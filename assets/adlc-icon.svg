@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 160 160" role="img" aria-labelledby="title">
+  <title id="title">ADLC</title>
+  <rect width="160" height="160" fill="#570E32"/>
+  <g transform="translate(81.5 80) skewX(-7.5) scale(1.03) translate(-80 -80)">
+    <g fill="#FF9B78" fill-rule="evenodd">
+      <path d="M 18 77 L 47.5 18 H 77 V 77 H 58.5 V 65 H 40.5 L 34.5 77 Z M 47.5 51 H 58.5 V 29 Z"/>
+      <path d="M 83 18 H 112 C 130.5 18 142 29.5 142 47.5 C 142 65.5 130.5 77 112 77 H 83 Z M 101.5 33.5 V 61.5 H 111 C 119.5 61.5 123.5 56.5 123.5 47.5 C 123.5 38.5 119.5 33.5 111 33.5 Z"/>
+      <path d="M 18 83 H 36.5 V 126 H 77 L 69 142 H 18 Z"/>
+      <path d="M 141 88.5 L 133.5 103.5 C 128.5 99.5 122.5 97.5 115 97.5 C 106 97.5 101.5 103 101.5 112.5 C 101.5 122 106 127.5 115 127.5 C 122.5 127.5 128.5 125.5 133.5 121.5 L 141 136.5 C 133.5 141 124.5 143 114 143 C 94.5 143 83 131 83 112.5 C 83 94 94.5 82 114 82 C 124.5 82 133.5 84 141 88.5 Z"/>
+    </g>
+    <rect x="61.5" y="61.5" width="37" height="37" transform="rotate(45 80 80)" fill="#570E32"/>
+    <rect x="67" y="67" width="26" height="26" rx="1.4" transform="rotate(45 80 80)" fill="#FFF0E6"/>
+  </g>
+</svg>
