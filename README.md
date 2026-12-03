@@ -1,4 +1,4 @@
-<p><img src="assets/adlc-icon.svg" alt="ADLC" width="72" height="72"></p>
+![Agent-Driven Development Lifecycle (ADLC)](assets/adlc-social-preview.png)
 
 # Agent-Driven Development Lifecycle (ADLC)
 
