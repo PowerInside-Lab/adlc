@@ -1,9 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
   <rect width="1280" height="640" fill="#570E32"/>
-  <rect x="28" y="28" width="1224" height="584" rx="18" fill="none" stroke="#FF9B78" stroke-opacity="0.22" stroke-width="2"/>
 
-  <!-- Bold 352x352 ADLC Monogram on left (x=68..420, y=144..496) -->
-  <g transform="translate(68, 144) scale(2.2)">
+  <!-- Left Monogram maximized right up to x=82px (41pt@2x safe boundary) -->
+  <g transform="translate(59, 140) scale(2.25)">
     <g transform="translate(81.5 80) skewX(-7.5) scale(1.03) translate(-80 -80)">
       
   <g fill="#FF9B78" fill-rule="evenodd">
@@ -18,12 +17,12 @@
     </g>
   </g>
 
-  <line x1="454" y1="164" x2="454" y2="476" stroke="#FF9B78" stroke-opacity="0.32" stroke-width="2.5"/>
+  <line x1="434" y1="166" x2="434" y2="474" stroke="#FF9B78" stroke-opacity="0.32" stroke-width="2.5"/>
 
-  <!-- Large high-legibility title (68px) + large punchy subtitle (42px, no trailing periods!) -->
-  <text x="498" y="220" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-1.8">Agent-Driven</text>
-  <text x="498" y="298" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="-1.8">Development Lifecycle</text>
+  <!-- Maximized Typography filling up to x~1196px (right at the 40pt@2x safe boundary!) -->
+  <text x="472" y="220" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="71" font-weight="700" letter-spacing="-2.0">Agent-Driven</text>
+  <text x="472" y="302" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="71" font-weight="700" letter-spacing="-2.0">Development Lifecycle</text>
 
-  <text x="500" y="394" fill="#FF9B78" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="42" font-weight="700" letter-spacing="-0.8">Human attention is the bottleneck</text>
-  <text x="500" y="448" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="42" font-weight="500" letter-spacing="-0.8" fill-opacity="0.9">Organize agents around you</text>
+  <text x="474" y="398" fill="#FF9B78" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="46" font-weight="700" letter-spacing="-0.9">Human attention is the bottleneck</text>
+  <text x="474" y="456" fill="#FFF0E6" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="46" font-weight="500" letter-spacing="-0.9" fill-opacity="0.9">Organize agents around you</text>
 </svg>
