@@ -19,7 +19,7 @@ adlc = "adlc.control:main"
 [dependency-groups]
 dev = [
   "coverage==7.13.0",
-  "pytest~=8.4.0",
+  "pytest>=8.4,<9.1",
   "pytest-xdist==3.8.0",
   "ruff",
 ]
