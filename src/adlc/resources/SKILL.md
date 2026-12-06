@@ -1,0 +1,150 @@
+---
+name: adlc
+description: Run a requested ADLC feature stage (specification, spec-review, plan, plan-review, plan-security-review, implement, code-review, code-security-review, accept, resolve, close), continue a workspace with its next stage, or report status. Use for /adlc, named stages, or lifecycle work requests; exclude ordinary engineering without a lifecycle request.
+---
+
+# ADLC — Agent-Driven Development Lifecycle
+
+This skill owns lifecycle execution when documents disagree.
+Repository-specific rules and paths live in `.adlc/config.yml`, `.adlc/test-map.yml`, `.adlc/rules/`, and `.adlc/templates/`.
+
+## Workflow
+
+1. **Prepare the first command:** `./adlc begin <stage|next> <slug> --tool <tool>`; the command resolves the model and effort itself (`references/model-policy.md`, "Effective runtime identity"), and `--model`/`--effort` are only the fallback for a harness it cannot measure.
+   It records the start and prints the brief.
+   A first stage also prepares the workspace, branch, and Linear issue (`references/linear.md`, "The link"): reuse the worktree's issue, or create one with `--title <name> --description <text>`.
+   Use `--unlinked` only when the user explicitly says to use no issue, never to avoid setup or an approval prompt.
+2. **Read the brief's listed files and summary.**
+   Open `adlc.yml` or a review report only when the summary names it and this stage needs it.
+   Read the named references and skills; say why any other reference was needed.
+3. **Do the stage per its stage file,** applying every rule in Rules below, and recording each answer with `./adlc decide` or `./adlc question` as it is taken.
+   Browser trials use [Retain and check a browser trial page](references/commands.md#retain-and-check-a-browser-trial-page); process waits use [Wait for the process that was started](references/commands.md#wait-for-the-process-that-was-started).
+   A feature request authorizes setup: reuse its slug, or announce a descriptive kebab-case slug; ask only for ambiguous identity or a `begin specification` conflict.
+   Coordinator wakes use `./adlc orca after-wake <saved feature>` after saved Run/identity validation, never a wake-suggested direct check: intake must save the request before consuming mail.
+   `./adlc orca start <slug>` resumes setup in the feature's own worktree and opens its coordinator.
+   A first `begin` links that worktree to Linear and refuses elsewhere; later stages run in any checkout.
+4. **Verify** with `./adlc verify <slug>`: the stage's checks, the record check alone in a document stage; cite its run number in the owning document.
+   The last phase of an implement assignment then runs `./adlc verify <slug> --debug`, which `finish` requires unless the selection is empty, unresolved, or whole-tier; an earlier phase of a multi-phase assignment runs none, because that run covers the change since the merge base.
+   After close, merge preparation owns final selected tests.
+5. **Finish with `./adlc finish` or `./adlc resolve-pass`**, complete post-finish work, then `./adlc commit <slug> --message … --paths …` (`references/commands.md`, "Completion commits") before reporting or continuing.
+   Print the completion report and `Next →` line as the execution mode below says.
+   After a review, copy the `Simplicity:` line the command printed: a hand-written result can disagree with the recorded one.
+6. **On a linked feature, `./adlc` posts Linear progress itself:** the issue, one comment per completed stage and resolve pass, and the completion (`references/linear.md`).
+   The specification's stage comment includes `--boundary`.
+   Do not duplicate these comments; questions and approvals stay in the worker terminal.
+
+## Rules
+
+Every stage applies these named rules.
+Cite names, never numbers: renumbering has already misdirected a citation.
+
+| Rule | What to do | Why |
+| --- | --- | --- |
+| `approval-stops` | Stop where the effective workflow says (`references/stops.yml`, plus the workspace's `stops`), at the confirmation, at a plan-declared approval stop, and at a manual `model-switch` wait. An approval is owed where its object ends; the worker that finished presents it in its own terminal and records the answer with `./adlc approve` or `./adlc confirm`. A plan-declared stop inside an open run is a `product` question; after its `question answer`, the same run continues. Otherwise continue within the user's requested bounds and the execution mode below, ending each completion report with the default decisions taken. In a driven feature, when the operator asks a stage author to hold, pause, or not start the next stage, the author runs `./adlc operator-hold <slug> --by author` before other work and tells the operator that the feature is on hold, that a stage that runs will finish, and that the operator releases the hold by saying that the feature can continue. Only when the operator says that, the author runs `./adlc operator-hold <slug> --release --by author` and names the stage that `./adlc next <slug>` then derives. A message that does neither records no hold and no release: answer it as usual. | A stop exists to put one decision in front of the operator. Continuing past an approval stop spends that decision; stopping with nothing to decide stalls the feature until the operator returns. A file the completion reads holds exactly the listed stops; prose is read past. In `brand-platform-profiles` the coordinator started the next stages while the operator still worked with the author, which cost a second revision and an unfinished reset (LT-1029). A hold that nobody asked for leaves the feature idle, and a release that nobody gave starts stages while the operator still works. |
+| `question-policy` | Every decision states its class, and the class decides who takes it; classify the actual action and its effects before you ask; a refusal, a Linear comment, or a moved default branch never changes it. `product` and `security` reach the user, except that a specification author's additional target, limit, threshold, cap, or time limit under `no-stops` is omitted with the recorded product default "do not add" (`references/specification.md`, step 4); discarding that proposal adds no requirement and needs no operator answer. `references/resolve.md`, step 1, owns the findings that need a bound question at every stops entry, and its answer commands. An engineering question is `engineering-structural` when a trigger in `references/stops.yml` holds: ask each independent decision once per stage in its own dialog, with the default you would take unasked. All else is `engineering-local`: take the default, list it in the completion report, and never relabel it to pass a refusal; record as decisions only the operator's answers and deviations from the approved design. Never ask about a security finding whose proposal executes its classified action, except an `S` addition. After two unsuccessful repair attempts on one check failure, state what changed, what still fails, and the cause or that it is unknown; continue on a concrete next step. When only a decision of the closed operator list removes the block, open it with `./adlc question add`, show it in your terminal, and continue with the answer; report `worker_done --outcome failed` only for a failure that no operator decision removes. | A question the asker could have answered spends the reader's attention, and a relabeled class records a decision the user never made (LT-166). A third unexplained attempt repeats work. A worker that reported failure for a decision only the operator could give was reset three times (LT-759); one shown question would have cost one answer. |
+| `operator-decides` | The operator decides; the agents establish facts: no agent asks the operator to run a command, repair something, or confirm a technical fact. An agent corrects its own input; the coordinator repairs or resets the stage (`./adlc orca reset`) only after a failure that names no bound question, because the worker continues with the operator's answer. The closed operator list: `direction-check`, `approval`, `question`, `finding-decision`, `risk-acceptance`, `acceptance`, `merge`, `stop-or-resume`, `paid-run`, and `outside-service`; `references/commands.md`, "Operator questions", defines each. Every refusal names its next actor: `caller`, `coordinator`, or `operator` with a key. | Features waited hours on facts agents could read (LT-320); it removes the silent-worker question and the manual exit (`process-budget`). |
+| `scope-discipline` | Change only what the stage asks, and record a needed deviation with its reason. Check what exists before creating it, so a re-run makes no duplicate. | An out-of-scope edit rides into the review as if it had been asked for. |
+| `branching` | A new feature's branch is `<slug>`; an older one keeps `feature/<slug>`. `begin specification` keeps Orca's `<slug>` at the default-branch head, fast-forwards it when Git proves it is only behind, or cuts it there by `git switch -c` — never a stash, a reset, or a worktree — and records that head as `base_commit`; it refuses and names any other conflict. `implement` and a code-changing `resolve` never run on the default branch: create the branch first and say so. | `base_commit` plus the branch diff is the review scope. Orca's Branch Prefix is one global setting, so a prefix renames every repository's branches. |
+| `verify-dont-trust` | The authoritative specifications listed in `.adlc/config.yml` `paths.specifications` (and any rules appended from `.adlc/rules/`) govern product behavior. Check every claim about current behaviour against the code, and say so when you did not; cite the base run that proves a red test pre-existing, and run `--debug --base` only without a valid proof. Notes, plans, state files, memory, and transcripts are claims, never evidence. | A restated claim carries the confidence of the original with none of its evidence. Untested phases left broken tests to later stages; one base failure cost four unrecorded reproductions. |
+| `verification-evidence` | Verification evidence follows the tested implementation state; `AGENTS.md`, section "Validation", owns the rule, and `references/tests.md` owns which tests a change writes and keeps. **Report skipped checks and why.** A Codex runner with restricted command-network access follows `references/commands.md`, section "Tool invocation", before running checks. | Current tests cannot prove an implementation that does not exist, and "not run" must stay visible rather than silent. |
+| `record-routing` | One home per fact, in the repository: a rule for future work in the agent instructions or its owning skill, its rationale in `<decisions_dir>` when configured; an approval decision in `adlc.yml`; a verdict or finding decision in the review report; the plan in `<workspace>/plan.md`; what shipped and why it deviated in `<workspace>/operator-note.md`; every other document at the path the brief allocates; a closed workspace moves whole to `<archive_dir>/<slug>/`. **An agent's private memory holds pointers only.** Commit final stage work under `references/commands.md`, "Completion commits". | Two of the three tools cannot read a private memory store, and no pull request corrects it. |
+| `process-notes` | When it occurs, record a block, unclear guidance, repeated work, a failure outside the change, or the operator's complaint (`--from operator`) as one line in your own words with `./adlc observe`. Record no note for your own wrong path, unmatched search pattern, or cut output: correct it and continue. Describe output and issue text; never paste them or a secret. | The first retrospective missed its run's real problems because nothing recorded them; notes are committed and posted on Linear, where a paste cannot be recalled. An agent's own wrong path was 803 of 4,890 agent notes. |
+| `continuous-documentation` | Correct a note, plan, or spec the moment work proves it wrong. A feature that changes an authoritative document declares each change as a `spec_amendments` entry — the document, the anchor, the intended end state — and ships it in the `resolve` cycle that decides it, or at `implement` at the latest. Declare each entry's `--effect`, which decides who judges it (`references/workflow.md`, "Amendments"). A review judges the declaration, not the text it replaces, and `close` refuses a `pending` entry. | Stale text inside a declared entry is an intended change, not a defect. |
+| `simplicity-criteria` | Apply `references/simplicity.md` in every stage that writes or reviews a plan or code; every review report carries a `Simplicity result` section, and an unresolved simplicity finding blocks an `approve` or `ship` verdict. | Simplicity is a criterion of every review, never a stage, so one definition serves them. |
+| `security-classification` | `specification` classifies the risk by the procedure in `references/specification.md`, step 9: the class comes from the security mechanism the change modifies and from its security effects, never from the area that a file name or an existing entry point touches. High risk adds `plan-security-review` when `plan` runs and `code-security-review` when `implement` runs, skipped only with the user's recorded risk acceptance. Classify every security finding by `references/security-severity.md`; only an `act` finding blocks security approval. | A closed procedure gives the same result in every tool; a severity word does not. |
+| `plain-language` | Before asking, read `references/question-writing.md` in full and write the question as it states; apply `references/commands.md`, "Operator questions"; `response-ste100` owns operator conversation, durable writing, and precise names. | The operator must be able to answer without reconstructing earlier work. |
+| `process-budget` | A change that adds an ADLC rule, stop, stage, or record obligation removes one, or shows the minutes it saves on a measured run. | A process that only adds rules makes its fixed cost, not the change, decide a feature's length. |
+| `model-and-provider-policy` | `references/model-policy.md` owns selection and "Effective runtime identity". Never ask about the model; record identity and deviations. Manual completion retains its model-switch handover. | Model policy is a recommendation, not an approval requirement. |
+
+## Repeat reviews
+
+Review the same specification, plan, or code phase as one object across critic replacements and report names.
+Use the brief's derived rounds; a revised resolve advances only its covered scopes, while both critics share that round.
+A new phase or requirement receives its first full review without resetting returning scope.
+
+Check the immediately preceding round's finding IDs before new findings.
+Cite the original report, actual previous decision, and current evidence in `Earlier finding checks`.
+Use `specification` or `plan` as the scope for those objects, and the phase ID for code.
+Use `verified-fix`, `retained-decision`, or `remaining-defect`; a non-fix decision remains its recorded disposition.
+State which older closures the repair affects and check those too; cite unchanged evidence instead of copying it.
+A remaining required-result defect blocks success and enters resolve under its original ID, because a new heading would duplicate the defect and an empty findings list would hide it.
+
+On returning scope, admit a new finding only with a concrete unmet required result and counterexample, or the repair that introduced the regression.
+The required result includes the agreed outcome, authoritative requirements, repository invariants, and accepted decisions.
+Do not restart an unrestricted critique of unchanged material: this replaces repeated full examination with closure checks and examination of the repair and required result.
+From round 3, optional concerns go to `Author fixes` as `Note:` items; concerns outside admissible round-2 scope use the same route.
+Each note names its evidence, why the required result does not depend on it, and the next author stage in the effective flow, or close.
+A note has no finding ID or severity, does not fail simplicity, opens no resolve, and cannot justify rejection.
+Use `Fix:` for corrections the author must apply; resolve applies fixes and leaves notes for the named receiver.
+The receiver records applied, deferred, or declined with a reason in its ordinary document.
+
+Required-result omissions and repair regressions can reject at every round.
+Preserve security pre-filters, classification, mandatory actions, and operator risk acceptance; an applicable security or integrity violation cannot become an optional note.
+Rounds provide no approval, test evidence, or permission to merge.
+The shared report template defines the explicit fields that completion checks; the reviewer assesses their truth.
+
+## Execution modes
+
+A manual agent follows `Next →`, the effective stops, and the user's bounds.
+A driven worker completes only its assignment, including post-finish work and the completion commit, and never dispatches a successor (`references/commands.md`, "Coordinator contract").
+`references/implement.md` owns assignment eligibility and per-phase completion: one worker takes the pending phases up to the next branch or issue precondition, an open question or a workflow stop keeps one phase per assignment, and `phase end` hands off to a new session when the context cannot hold the next phase.
+
+## Stages
+
+Each stage uses one id in commands, records, and file names; its method is `references/<id>.md`.
+`specification` opens the feature; `close` ends it.
+
+| Id | Purpose | After it |
+| --- | --- | --- |
+| `specification` | Write the feature spec, classify the risk, create the workspace | the specification's critics |
+| `spec-review` | Review a specification or design document | the author's `resolve` when findings are open, then `plan` |
+| `plan` | Write the phased implementation plan | the plan's critics |
+| `plan-review` | Review that plan | `plan-security-review` at high risk; otherwise the author's `resolve` when findings are open, then `implement` |
+| `plan-security-review` | Security review of the plan — high risk only | the author's `resolve` when findings are open, then `implement` |
+| `implement` | Build it and run automated checks | the code's critics |
+| `code-review` | Review the implementation against the plan | `code-security-review` at high risk; otherwise the author's `resolve` when findings are open, then `accept` |
+| `code-security-review` | Security review of the code — high risk only; the code's last critic | the author's `resolve` when findings are open, then `accept` |
+| `accept` | The operator tries the feature; a light worker on the code author's harness prepares and presents it, and each defect is a finding | the author's `resolve` for defects, else `close`; the accepted trial is the `code` approval |
+| `resolve` | Decide each finding (fix, defer, or reject), then remediate the agreed ones | the flow successor of the resolved review(s); `specification` after the operator confirms a wrong requirement |
+| `close` | Verify every required phase is implemented or cancelled by decision, reconcile the permanent record, close the feature | closed |
+
+`references/stops.yml` owns the flow: the stage order, each object's author and critics, and the security critics that apply at high risk; `./adlc next` evaluates it, and this table only describes it.
+`resolve` is not a position in the sequence: an object's critics all report, then its author resolves every open finding once, and no review is open when plan, implement, or close starts.
+A critic is never repeated because its findings are open.
+
+`references/resolve.md` owns how each `resolve` cycle decides findings.
+
+## Invocation
+
+`references/commands.md`, section "Tool invocation", owns per-tool syntax; the forms below name operations.
+
+- `/adlc <stage-id> <feature-slug> [target]` — run one stage. For `resolve`, `[target]` names the reviews; the default is every open one.
+- `/adlc next <feature-slug>` — read the workspace state and run the next stage.
+- `./adlc orca coordinator <feature-slug>` — recover the coordinator.
+- `/adlc status <feature-slug>` — `./adlc status <feature-slug>`, local and read-only, makes no network call and reports the Linear link.
+- `/adlc workflow`, `confirm`, `risk`, `hold`, and `stops` — correct, confirm, and tune this feature's workflow and risk class; `references/commands.md`, "Stop catalog", owns their arguments.
+- `[target]` overrides the stage target that each stage file's `Inputs` defines; without one the brief derives it from the workspace state.
+
+## Output
+
+A completion is refused unless its document says these, so write them as you go:
+
+- **The document sits at the path the brief allocated,** with the headings of the template the brief names from `.adlc/local/share/adlc/templates/`.
+- **Finding ids are continuous per feature and carry their kind:** `F<n>` ordinary, `S<n>` security, `K<n>` simplicity, read from the headings, so a gap or a repeat is refused. Every finding carries a proposed decision; a security finding carries its three classification fields instead of a severity word.
+- **A review report carries `## Confirmed finding decisions` before a resolve pass records against it.**
+  Write one row per finding with the decision and `default` or `user`.
+  `default` means the agent applied its own proposal.
+  The completion records the simplicity result from the `K` findings and refuses a `Result:` line that contradicts them.
+- **The verdict word** is the one its stage file states.
+
+## Record
+
+`./adlc` is the only writer of a lifecycle record: it validates the proposed record, writes it, and regenerates the timeline together.
+A hand edit separates these acts and can commit an invalid record or timeline before a test finds it.
+Only the verified collector writes `agent` usage rows (`finish`, `resolve-pass`, `present`, a critic's log): usage is measured, never declared.
+`./adlc verify` runs `./adlc validate` and the commit hooks do not, so a record hand-edited past `./adlc` surfaces at local verification.
+
+- **The mechanics are `references/commands.md`:** every command, the `next` derivation, the state and decision protocol, and the execution record.
+- **The workspace layout is `<features_dir>/README.md`:** one directory per feature, the `adlc.yml` key list, the archive rules, and the frozen-schema legend.
+- **`workflow` names one reviews and one stops entry** of `references/stops.yml`: the stages that run and where the run waits for the operator; `./adlc` calculates both (`references/workflow.md`), and the direction check confirms them.
+- **An empty `task` means only that the feature has no Linear issue** (`references/linear.md`, "The link"); it blocks no later stage.

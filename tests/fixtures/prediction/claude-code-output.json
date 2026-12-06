@@ -1,0 +1,21 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "result": "{\"run\":[\"backend/tests/test_trackers.py\"]}",
+  "structured_output": {
+    "run": [
+      "backend/tests/test_trackers.py"
+    ]
+  },
+  "stop_reason": "end_turn",
+  "session_id": "00000000-0000-0000-0000-000000000000",
+  "total_cost_usd": 0.0071,
+  "modelUsage": {
+    "claude-sonnet-5-5": {
+      "inputTokens": 412,
+      "outputTokens": 38
+    }
+  }
+}

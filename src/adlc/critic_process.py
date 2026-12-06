@@ -1,0 +1,158 @@
+"""Run one headless critic and send bounded, non-consuming exit attention."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+# The coordinator invokes this file by absolute path in fixture checkouts too.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from adlc import orca_cli
+
+SEND_ATTEMPTS = 2
+SEND_TIMEOUT = 10.0
+SEND_DEADLINE = 20.0
+
+
+def started(pid: int) -> str:
+    result = subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=2,
+    )
+    return " ".join(result.stdout.split()) if result.returncode == 0 else ""
+
+
+def save(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(value), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def identity(path: Path, run_id: str, request_id: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(value, dict)
+        or value.get("run_id") != run_id
+        or value.get("request_id") != request_id
+        or any(
+            type(value.get(key)) is not int or value[key] <= 0
+            for key in ("pid", "runner_pid")
+        )
+        or any(
+            not isinstance(value.get(key), str) or not value[key]
+            for key in ("pid_started", "runner_started", "notification_request")
+        )
+    ):
+        return None
+    return value
+
+
+def notify(orca: orca_cli.Orca, value: dict[str, Any], path: Path) -> None:
+    """Two attempts share one mutation identity and a total 20-second deadline."""
+    deadline = time.monotonic() + SEND_DEADLINE
+    outcome: dict[str, Any] = {
+        "request_id": value["notification_request"],
+        "outcome": "uncertain",
+        "attempts": 0,
+    }
+    save(path, outcome)
+    for attempt in range(SEND_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        orca.timeout = min(SEND_TIMEOUT, remaining)
+        outcome["attempts"] = attempt + 1
+        try:
+            message_id = orca.send_critic_exit(
+                run_id=value["run_id"],
+                request_id=value["request_id"],
+                pid=value["pid"],
+                pid_started=value["pid_started"],
+                retry_request=value["notification_request"],
+            )
+        except orca_cli.OrcaError as error:
+            outcome["error"] = error.code or "unconfirmed"
+        else:
+            outcome.update(outcome="confirmed", message_id=message_id)
+            break
+    save(path, outcome)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--request", required=True)
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--orca", required=True)
+    parser.add_argument("--child", action="store_true")
+    parser.add_argument("--ready-fd", type=int)
+    parser.add_argument("argv", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    if not argv:
+        parser.error("a critic command is required")
+    process_path = args.log.with_suffix(".process.json")
+    if args.child:
+        # Save before exec: even a child that exits immediately has an exact
+        # PID/start pair, and exec preserves that identity for the real critic.
+        value = {
+            "run_id": args.run,
+            "request_id": args.request,
+            "pid": os.getpid(),
+            "pid_started": started(os.getpid()),
+            "runner_pid": os.getppid(),
+            "runner_started": started(os.getppid()),
+            "notification_request": str(uuid.uuid4()),
+        }
+        save(process_path, value)
+        if args.ready_fd is not None:
+            try:
+                os.write(args.ready_fd, b"ready")
+            except BrokenPipeError:
+                pass  # The identity file still proves this uncertain launch.
+            finally:
+                os.close(args.ready_fd)
+        os.execvpe(argv[0], argv, os.environ)
+    child = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "--child", *sys.argv[1:]],
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+        pass_fds=(() if args.ready_fd is None else (args.ready_fd,)),
+    )
+    if args.ready_fd is not None:
+        os.close(args.ready_fd)
+    code = child.wait()
+    args.log.with_suffix(".exit").write_text(str(code), encoding="utf-8")
+    value = identity(process_path, args.run, args.request)
+    # The notifier cannot write a review. Close its log descriptors before the
+    # send so an alive notifier is not confused with a remaining critic writer.
+    with open(os.devnull, "w") as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    if value is not None:
+        notify(
+            orca_cli.Orca(args.orca), value, args.log.with_suffix(".notification.json")
+        )
+    return code if code >= 0 else 128 - code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

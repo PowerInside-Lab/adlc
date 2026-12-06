@@ -1,0 +1,715 @@
+"""The record of a shown operator question: the one statement that the
+operator has a pending decision.
+
+ADLC waits for the operator only for a question that an agent showed and that
+has no answer. The hooks of the agent's harness write that fact here, because
+only they see the display and the answer:
+
+- Claude Code: `hook operator-question` opens an entry at an `AskUserQuestion`
+  call that passes the structure check, and `hook operator-answer` closes it
+  at the dialog's answer or at the operator's next message in that terminal.
+- Codex has no question tool. The structure check saves a digest of the
+  checked question, and the entry opens when the turn ends with that question
+  as one line of its last message. A check alone opens nothing, because it
+  runs before the question is on the screen, and an interrupted turn shows
+  none.
+
+The file is `<features_dir>/<slug>/.operator-question.json`, ignored by Git. It
+has its own lock, because a hook must not wait for the coordination lock,
+which `plan` holds while it reads Orca. An entry holds the terminal, the
+session, the harness, the role, the decision the lifecycle record expects
+(`reason`), and the instants of the display, the answer, the end of the
+answering turn, and Orca's proof that the agent exited. It holds no text of the
+question or of the answer, because the text of a worker must not reach the
+coordinator through `plan`.
+
+An entry closes at the operator's answer or at a proved exit of its agent,
+because no answer can return to an agent that is gone. Only the coordinator
+reads Orca, and only for its current assignment, so the reader that has the
+proof saves it on the entry: after a reset or another assignment, and in the
+stop and display hooks, which read no Orca agent, the entry stays closed.
+
+When a worker's entry closes, the closing hook sends one status message to the
+feature's Run, also when the worker's Orca task is complete; the first turn end
+that the stop control lets end after the answer sends it once more, because
+the worker records the answer in that turn and the coordinator acts after it.
+Each send follows the event line and the saved record that it depends on.
+
+A release of the operator's hold that an author records sends the same message,
+and saves one turn-end wake in `wakes` (the terminal, the sessions, and the
+release instant), which the first allowed turn end of that terminal and
+session sends once more and removes: while the releasing turn is open, the
+coordinator holds the start that the release permits. A wake is no entry of a
+question, so no reader counts it as an operator wait.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+from adlc import SESSION_VARIABLES, events, orca_cli, runtime_identity, state, workspace
+from adlc.state import StateError
+
+RECORD_FILE = ".operator-question.json"
+LOCK_FILE = ".operator-question.lock"
+
+#: The question tools whose checked call this record follows.
+CLAUDE_QUESTION_TOOL = "AskUserQuestion"
+CODEX_QUESTION_TOOL = "request_user_input"
+
+#: The starts of a prompt that Orca or the harness submits, not the operator:
+#: the dispatch preamble, the harness's task notification, and its feedback
+#: after a blocked stop. Every other Orca delivery starts with `You have <n>
+#: orchestration message` (`automated_prompt`).
+AUTOMATED_STARTS = (
+    "You are working inside Orca",
+    "<task-notification>",
+    "Stop hook feedback:",
+)
+
+#: The characters a line of a Codex message can put around its question:
+#: white space and Markdown emphasis.
+LINE_FRAME = " \t*_"
+
+#: Failures that a record hook prints and survives: the record, Git, and Orca.
+#: A hook never blocks a prompt or a stop for them, because the tab and the wake
+#: are views of the record, and a lost event line proves nothing.
+HOOK_FAILURES = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    subprocess.SubprocessError,
+    StateError,
+    orca_cli.OrcaError,
+)
+
+
+def _report(step: str, error: BaseException) -> None:
+    print(f"adlc operator record: {step} failed: {error}", file=sys.stderr)
+
+
+def _instant() -> str:
+    return state.now()
+
+
+def _valid_session(value: Any) -> bool:
+    return isinstance(value, str) and bool(
+        runtime_identity._SESSION_ID.fullmatch(value)
+    )
+
+
+def _slug(root: Path) -> str:
+    """The feature of the checkout's branch, or "" without a workspace."""
+    from adlc import coordination
+
+    slug = coordination._branch_slug(root)
+    if not slug or not workspace.workspace_dir(root, slug).is_dir():
+        return ""
+    return slug
+
+
+def record_path(root: Path, slug: str) -> Path:
+    return workspace.workspace_dir(root, slug) / RECORD_FILE
+
+
+def _read(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"entries": [], "checks": {}, "wakes": []}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("entries"), list)
+        or not isinstance(data.get("checks"), dict)
+        or not isinstance(data.setdefault("wakes", []), list)
+    ):
+        raise ValueError(f"{path} is not an operator question record")
+    return data
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    """Replace the record atomically, as `DriverState.save` does."""
+    temporary = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            temporary = stream.name
+            stream.write(json.dumps(data, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _changing(root: Path, slug: str) -> Iterator[dict[str, Any]]:
+    """The record under its own lock; a change is saved when the block ends."""
+    from adlc import coordination
+
+    directory = workspace.workspace_dir(root, slug)
+    lock = directory / LOCK_FILE
+    with lock.open("a+", encoding="utf-8") as stream:
+        coordination._take_lock(
+            stream, lock, wait_seconds=coordination.HOOK_LOCK_SECONDS
+        )
+        try:
+            stream.seek(0)
+            stream.truncate()
+            stream.write(f"{os.getpid()}\n")
+            stream.flush()
+            path = directory / RECORD_FILE
+            data = _read(path)
+            before = json.dumps(data, sort_keys=True)
+            yield data
+            if json.dumps(data, sort_keys=True) != before:
+                _write(path, data)
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _driver_value(root: Path, slug: str, read: Callable[[dict[str, Any]], Any]) -> Any:
+    """One value of the saved driver state, read without its lock; `None`
+    when the file is absent or does not hold it."""
+    from adlc import coordination
+
+    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
+    try:
+        return read(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _role(root: Path, slug: str, session: str) -> str:
+    """`coordinator` for a session the driver registered as the feature's
+    coordinator, else `worker`."""
+    sessions = _driver_value(root, slug, lambda d: d["coordinator"]["sessions"])
+    if isinstance(sessions, list) and any(
+        isinstance(s, dict) and s.get("id") == session for s in sessions if session
+    ):
+        return "coordinator"
+    return "worker"
+
+
+def _reason(root: Path, slug: str) -> str:
+    """The decision the lifecycle record expects at the display."""
+    from adlc import control
+
+    try:
+        return control.owed_decision(state.load(root, slug).state)
+    except Exception as error:  # noqa: BLE001 - a hook reads any record
+        _report("reading the expected decision", error)
+        return "question"
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.strip(LINE_FRAME).split())
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(_normalized(text).encode()).hexdigest()
+
+
+def _holds(message: Any, digest: str) -> bool:
+    """Whether one line of a Codex turn's last message is the checked question."""
+    if not isinstance(message, str):
+        return False
+    return any(_digest(line) == digest for line in message.splitlines())
+
+
+def automated_prompt(prompt: str) -> bool:
+    """Whether Orca, ADLC, or the harness submitted this prompt."""
+    text = prompt.lstrip()
+    first = text.split("\n", 1)[0]
+    return (
+        text.startswith(AUTOMATED_STARTS)
+        or (first.startswith("You have ") and "orchestration message" in first)
+        or events.TASK_MARK in prompt
+    )
+
+
+def _answers(payload: Mapping[str, Any]) -> bool:
+    """Whether a `PostToolUse` of the question tool returns an answer."""
+    given = payload.get("tool_input")
+    response = payload.get("tool_response")
+    return any(
+        isinstance(source, dict)
+        and isinstance(source.get("answers"), dict)
+        and bool(source["answers"])
+        for source in (given, response)
+    )
+
+
+def _is_open(entry: Mapping[str, Any]) -> bool:
+    return not entry.get("answered") and not entry.get("exited")
+
+
+def _open(
+    data: dict[str, Any],
+    *,
+    terminal: str,
+    session: str,
+    harness: str,
+    role: str,
+    reason: str,
+) -> bool:
+    """Add the entry of a shown question; `False` when this terminal and
+    session already have an open one, which a repeated display keeps."""
+    if any(
+        _is_open(e) and e.get("terminal") == terminal and e.get("session") == session
+        for e in data["entries"]
+    ):
+        return False
+    data["entries"].append(
+        {
+            "terminal": terminal,
+            "session": session,
+            "harness": harness,
+            "role": role,
+            "reason": reason,
+            "shown": _instant(),
+            "answered": "",
+            "turn_ended": "",
+            "exited": "",
+            "copied": False,
+        }
+    )
+    return True
+
+
+def _client(root: Path, orca: Any) -> Any:
+    if orca is not None:
+        return orca
+    from adlc import coordination
+
+    found = coordination._hook_orca(root)
+    if found is None:
+        raise StateError("the `orca` command is unavailable", "start it from Orca")
+    return found
+
+
+def _retitle(root: Path, orca: Any, terminal: str, *, waiting: bool) -> None:
+    """Add or remove the waiting mark of the terminal's own tab. A failure is
+    printed: the tab is a view, and the record stays the truth."""
+    from adlc import coordination
+
+    mark = coordination.WAITING_MARK
+    try:
+        client = _client(root, orca)
+        found = next((t for t in client.terminal_list() if t.handle == terminal), None)
+        if found is None:
+            raise StateError(f"Orca lists no terminal {terminal}", "")
+        if waiting and not found.title.endswith(mark):
+            client.terminal_rename(terminal, found.title + mark)
+        elif not waiting and found.title.endswith(mark):
+            client.terminal_rename(terminal, found.title.removesuffix(mark))
+    except HOOK_FAILURES as error:
+        _report(f"retitling the tab of {terminal}", error)
+
+
+def _attend(root: Path, slug: str, orca: Any, entry: Mapping[str, Any]) -> None:
+    """Send the answer attention of a worker's entry to the feature's Run."""
+    run_id = _driver_value(root, slug, lambda d: d["run_id"])
+    if not isinstance(run_id, str) or not run_id:
+        return
+    try:
+        _client(root, orca).send_answer_attention(
+            run_id=run_id,
+            terminal=str(entry["terminal"]),
+            answered=str(entry["answered"]),
+        )
+    except HOOK_FAILURES as error:
+        _report("sending the answer attention", error)
+
+
+def release_wake(
+    root: Path,
+    slug: str,
+    released: str,
+    environ: Mapping[str, str] | None = None,
+    orca: Any = None,
+) -> None:
+    """Wake the coordinator after an author released the operator's hold: at
+    once, and once more at the end of the releasing turn when the command runs
+    in a harness session, because that turn is the operator's and holds the
+    start while it is open. A failure is printed and keeps the release."""
+    environ = os.environ if environ is None else environ
+    terminal = environ.get(orca_cli.TERMINAL_HANDLE) or ""
+    if not terminal:
+        return
+    wake: dict[str, Any] = {"terminal": terminal, "answered": released}
+    # A harness started inside another one inherits its session variable, so
+    # the wake accepts each session that the environment names.
+    sessions = [
+        environ[name]
+        for name in SESSION_VARIABLES.values()
+        if _valid_session(environ.get(name))
+    ]
+    if sessions:
+        try:
+            with _changing(root, slug) as data:
+                data["wakes"].append({**wake, "sessions": sessions})
+        except HOOK_FAILURES as error:
+            _report("saving the turn-end wake of the release", error)
+    _attend(root, slug, orca, wake)
+
+
+def _identity(
+    payload: Mapping[str, Any], environ: Mapping[str, str]
+) -> tuple[str, str]:
+    """The terminal and the session of a hook payload; empty values when one
+    is missing, so the hook writes nothing."""
+    terminal = environ.get(orca_cli.TERMINAL_HANDLE) or ""
+    session = payload.get("session_id")
+    if not terminal or not _valid_session(session):
+        return "", ""
+    return terminal, str(session)
+
+
+def display(
+    payload: Mapping[str, Any],
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+    orca: Any = None,
+) -> str:
+    """Record a question that passed the structure check. Returns the refusal
+    of a coordinator's display, else "".
+
+    A Claude `PreToolUse` of `AskUserQuestion` opens the entry. A Codex
+    `request_user_input` payload, which the agent pipes in by hand, saves the
+    digest of its question for the turn end. A coordinator shows no question
+    while another terminal's question is open, because the operator would
+    then hold two questions for one wait."""
+    environ = os.environ if environ is None else environ
+    tool = payload.get("tool_name")
+    if tool == CLAUDE_QUESTION_TOOL:
+        if payload.get("hook_event_name") != "PreToolUse":
+            return ""
+        session = payload.get("session_id")
+        if not _valid_session(session):
+            return ""
+        harness = "claude-code"
+    elif tool == CODEX_QUESTION_TOOL:
+        # The agent's shell runs the check, so the session is its thread.
+        session = environ.get(SESSION_VARIABLES["codex"]) or ""
+        harness = "codex"
+    else:
+        return ""
+    terminal = environ.get(orca_cli.TERMINAL_HANDLE) or ""
+    try:
+        slug = _slug(root) if terminal else ""
+        if not slug:
+            return ""
+        role = _role(root, slug, str(session))
+        with _changing(root, slug) as data:
+            if role == "coordinator":
+                other = next(
+                    (
+                        e
+                        for e in data["entries"]
+                        if _is_open(e) and e.get("terminal") != terminal
+                    ),
+                    None,
+                )
+                if other is not None:
+                    return (
+                        f"the worker in terminal {other.get('terminal')} waits for the "
+                        "operator's answer; a coordinator shows no question while a "
+                        "worker's question is open: end your turn and ask nothing "
+                        "about it, because its answer wakes you"
+                    )
+            if harness == "codex":
+                question = payload["tool_input"]["questions"][0]["question"]
+                data["checks"][terminal] = {
+                    "digest": _digest(question),
+                    "at": _instant(),
+                }
+                return ""
+            opened = _open(
+                data,
+                terminal=terminal,
+                session=str(session),
+                harness=harness,
+                role=role,
+                reason=_reason(root, slug),
+            )
+    except HOOK_FAILURES as error:
+        _report("recording the shown question", error)
+        return ""
+    if opened:
+        _retitle(root, orca, terminal, waiting=True)
+    return ""
+
+
+def _close(
+    root: Path,
+    slug: str,
+    terminal: str,
+    session: str,
+    orca: Any,
+) -> None:
+    """Close the open entry of this terminal and session with the answer."""
+    closed: dict[str, Any] = {}
+    with _changing(root, slug) as data:
+        for entry in data["entries"]:
+            if (
+                _is_open(entry)
+                and entry.get("terminal") == terminal
+                and entry.get("session") == session
+            ):
+                entry["answered"] = _instant()
+                closed = dict(entry)
+    if not closed:
+        return
+    _retitle(root, orca, terminal, waiting=False)
+    if closed.get("role") == "worker":
+        _attend(root, slug, orca, closed)
+
+
+def answer(
+    payload: Mapping[str, Any],
+    harness: str,
+    root: Path,
+    environ: Mapping[str, str] | None = None,
+    orca: Any = None,
+) -> None:
+    """`hook operator-answer`: close the open entry at the operator's answer.
+
+    On `UserPromptSubmit` it first appends the event line, whoever wrote the
+    prompt, because it replaces the separate recorder of that event. It prints
+    nothing on standard output, which Claude Code adds to the agent's context,
+    and it never blocks the prompt."""
+    environ = os.environ if environ is None else environ
+    event = payload.get("hook_event_name")
+    if event == "UserPromptSubmit":
+        try:
+            events.record(payload, harness, root, environ)
+        except HOOK_FAILURES as error:
+            _report("recording the prompt event", error)
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or automated_prompt(prompt):
+            return
+    elif event == "PostToolUse":
+        if payload.get("tool_name") != CLAUDE_QUESTION_TOOL or not _answers(payload):
+            return
+    else:
+        return
+    terminal, session = _identity(payload, environ)
+    try:
+        slug = _slug(root) if terminal else ""
+        if slug:
+            from adlc import install
+
+            install.preserve_lease_on_answer(root, slug)
+            _close(root, slug, terminal, session, orca)
+    except HOOK_FAILURES as error:
+        _report("recording the operator's answer", error)
+
+
+def turn_end(
+    payload: Mapping[str, Any],
+    harness: str,
+    root: Path,
+    stop_allowed: bool,
+    environ: Mapping[str, str] | None = None,
+    orca: Any = None,
+) -> None:
+    """The record's step at a `Stop`: append the event line, open a Codex
+    entry whose checked question ends the turn, and, when the stop control
+    lets the turn end, send the turn-end attention of each closed worker
+    entry of this terminal and session that has none yet, and of each saved
+    release wake of this terminal and session.
+
+    The close and the allowed stop can be in different turns: a blocked stop
+    ends the answering turn, and its feedback starts another, before the worker
+    records the answer."""
+    environ = os.environ if environ is None else environ
+    try:
+        events.record(payload, harness, root, environ)
+    except HOOK_FAILURES as error:
+        _report("recording the stop event", error)
+    terminal, session = _identity(payload, environ)
+    opened = False
+    ended: list[dict[str, Any]] = []
+    try:
+        slug = _slug(root) if terminal else ""
+        if not slug:
+            return
+        with _changing(root, slug) as data:
+            if harness == "codex":
+                check = data["checks"].pop(terminal, None)
+                if isinstance(check, dict) and _holds(
+                    payload.get("last_assistant_message"), str(check.get("digest"))
+                ):
+                    opened = _open(
+                        data,
+                        terminal=terminal,
+                        session=session,
+                        harness=harness,
+                        role=_role(root, slug, session),
+                        reason=_reason(root, slug),
+                    )
+            if stop_allowed:
+                for entry in data["entries"]:
+                    if (
+                        entry.get("role") == "worker"
+                        and entry.get("terminal") == terminal
+                        and entry.get("session") == session
+                        and entry.get("answered")
+                        and not entry.get("turn_ended")
+                    ):
+                        entry["turn_ended"] = _instant()
+                        ended.append(dict(entry))
+                waiting: list[dict[str, Any]] = []
+                for wake in data["wakes"]:
+                    mine = wake.get("terminal") == terminal and session in (
+                        wake.get("sessions") or ()
+                    )
+                    (ended if mine else waiting).append(wake)
+                data["wakes"] = waiting
+    except HOOK_FAILURES as error:
+        _report("recording the turn end", error)
+        return
+    if opened:
+        _retitle(root, orca, terminal, waiting=True)
+    for entry in ended:
+        _attend(root, slug, orca, entry)
+
+
+def _read_entries(root: Path, slug: str) -> list[dict[str, Any]]:
+    """The saved entries; none for a checkout without the feature workspace."""
+    if not slug or not workspace.workspace_dir(root, slug).is_dir():
+        return []
+    return [dict(e) for e in _read(record_path(root, slug))["entries"]]
+
+
+def never_exited(terminal: str) -> bool:
+    """The exit proof of a reader that reads no Orca agent."""
+    return False
+
+
+def _close_exited(root: Path, slug: str, terminal: str, orca: Any) -> None:
+    """Save Orca's proof that the agent of `terminal` exited on its open
+    entries, and remove the tab's waiting mark. A failed save is printed: the
+    reader still counts the entry closed, and its next proof saves it."""
+    closed = False
+    try:
+        with _changing(root, slug) as data:
+            for entry in data["entries"]:
+                if _is_open(entry) and entry.get("terminal") == terminal:
+                    entry["exited"] = _instant()
+                    closed = True
+    except HOOK_FAILURES as error:
+        _report(f"saving the exit of the agent in {terminal}", error)
+        return
+    if closed:
+        _retitle(root, orca, terminal, waiting=False)
+
+
+def pending(
+    root: Path, slug: str, exited: Callable[[str], bool], orca: Any = None
+) -> list[dict[str, Any]]:
+    """The entries of shown questions with no answer: the one statement that
+    the operator has a pending decision. An entry whose agent `exited` proves
+    gone is closed and saved so, because no answer can return to it."""
+    entries = [e for e in _read_entries(root, slug) if _is_open(e)]
+    gone = {
+        terminal
+        for terminal in {str(e.get("terminal") or "") for e in entries}
+        if terminal and exited(terminal)
+    }
+    for terminal in sorted(gone):
+        _close_exited(root, slug, terminal, orca)
+    return [e for e in entries if str(e.get("terminal") or "") not in gone]
+
+
+def answered_unended(
+    root: Path, slug: str, terminal: str, exited: Callable[[str], bool]
+) -> bool:
+    """Whether the worker in `terminal` has an answered question whose
+    answering turn has not ended yet: the worker still records the answer, so
+    the coordinator acts after the turn-end attention. A proved exit ends it."""
+    return any(
+        e.get("role") == "worker"
+        and e.get("terminal") == terminal
+        and e.get("answered")
+        and not e.get("turn_ended")
+        for e in _read_entries(root, slug)
+    ) and not exited(terminal)
+
+
+def _covered(rows: list[dict[str, Any]], entry: Mapping[str, Any]) -> bool:
+    """Whether a `human-wait` row overlaps the entry's display-to-answer
+    interval: that row is this stop."""
+    started, ended = str(entry["shown"]), str(entry["answered"])
+    return any(
+        row.get("kind") == "human-wait"
+        and str(row.get("started")) < ended
+        and (row.get("ended") is None or started < str(row["ended"]))
+        for row in rows
+    )
+
+
+def copy_to(ws: Any) -> list[str]:
+    """Write each answered entry that the lifecycle record has not copied as
+    one closed `human-wait` row: the operator waited from the display to the
+    answer, for the decision the entry names. An entry whose interval a
+    `human-wait` row already covers writes no row, because that row is this
+    stop: an acceptance part row, or an earlier copy. An entry closed by its
+    agent's exit writes no row, because the operator gave no answer. The
+    caller saves the record and then runs `mark_copied`, so a refused save
+    copies the entry at the next write."""
+    rows = ws.state.setdefault("execution", [])
+    written = 0
+    for entry in _read_entries(ws.root, ws.slug):
+        if not entry.get("answered") or entry.get("copied") or _covered(rows, entry):
+            continue
+        rows.append(
+            {
+                "seq": state.next_seq(ws.state),
+                "kind": "human-wait",
+                "started": str(entry["shown"]),
+                "ended": str(entry["answered"]),
+                "reason": str(entry.get("reason") or "question"),
+            }
+        )
+        written += 1
+    return (
+        [f"recorded {written} operator wait(s) of shown questions"] if written else []
+    )
+
+
+def mark_copied(ws: Any) -> None:
+    """Mark each answered entry that the saved lifecycle record covers, after
+    the save, so no entry is marked for a row that was not saved."""
+    if not any(
+        e.get("answered") and not e.get("copied")
+        for e in _read_entries(ws.root, ws.slug)
+    ):
+        return
+    rows = ws.state.get("execution") or []
+    with _changing(ws.root, ws.slug) as data:
+        for entry in data["entries"]:
+            if (
+                entry.get("answered")
+                and not entry.get("copied")
+                and _covered(rows, entry)
+            ):
+                entry["copied"] = True

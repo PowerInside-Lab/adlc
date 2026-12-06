@@ -1,0 +1,1495 @@
+"""Project configuration and test-map loader for `.adlc/config.yml` and `.adlc/test-map.yml`.
+
+Each repository owns its paths, verification checks, Linear routing, optional
+workflows, and test-selection tables in these two YAML files. This module is
+the single parser and validator for both files; when a file is absent, callers
+receive strictly generic defaults with no repository-specific values.
+"""
+
+from __future__ import annotations
+
+import stat
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+
+CONFIG_PATH = Path(".adlc") / "config.yml"
+TEST_MAP_PATH = Path(".adlc") / "test-map.yml"
+
+DEFAULT_FEATURES_DIR = Path("docs/features")
+DEFAULT_ARCHIVE_DIR = Path("docs/features/archive")
+DEFAULT_AGENT_INSTRUCTIONS: tuple[str, ...] = ("AGENTS.md",)
+DEFAULT_PYTEST_PYTHON = ".venv/bin/python"
+DEFAULT_BATCH_FEATURES = 30
+DEFAULT_EVENING_HOUR = 23
+
+_VALID_CHECK_SCOPES = frozenset({"static", "final"})
+_VALID_PREDICTION_BACKENDS = frozenset({"", "claude-code", "jev", "off"})
+
+_CONFIG_TOP_KEYS = frozenset(
+    {
+        "version",
+        "paths",
+        "linear",
+        "checks",
+        "pytest_direct_opt_ins",
+        "prediction",
+        "operator_note",
+        "brief",
+        "provenance_exclusions",
+        "spending",
+        "browser",
+        "regression",
+    }
+)
+
+_TEST_MAP_TOP_KEYS = frozenset(
+    {
+        "version",
+        "source_trees",
+        "test_trees",
+        "integration_tree",
+        "excluded_test_trees",
+        "reach_source_trees",
+        "schema_trees",
+        "always_full",
+        "reverse_map",
+        "mention_only_root_file_references",
+        "safe_trees",
+        "safe_root_files",
+        "declared_reader_files",
+        "static_check_files",
+        "static_check_python_trees",
+        "adlc_code_trees",
+        "adlc_record_trees",
+        "adlc_code_files",
+        "adlc_test_suite",
+        "package_scans",
+        "smoke",
+        "source_audits",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PathsConfig:
+    features_dir: Path = DEFAULT_FEATURES_DIR
+    archive_dir: Path = DEFAULT_ARCHIVE_DIR
+    decisions_dir: Path | None = None
+    agent_instructions: tuple[str, ...] = DEFAULT_AGENT_INSTRUCTIONS
+    specifications: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LinearConfig:
+    team: str = ""
+    project_id: str | None = None
+    area_projects: dict[str, str] = field(default_factory=dict)
+    suite_projects: dict[str, str] = field(default_factory=dict)
+    started_state: str = ""
+    completed_state: str = ""
+    areas: tuple[str, ...] = ()
+    kinds: tuple[str, ...] = ()
+    flaky_labels: tuple[str, ...] = ()
+
+    def project_for_area(self, area: str) -> str | None:
+        if area and area in self.area_projects:
+            return self.area_projects[area]
+        return self.project_id
+
+    def project_for_suite(self, suite: str) -> str | None:
+        if suite and suite in self.suite_projects:
+            return self.suite_projects[suite]
+        return self.project_id
+
+    def configured_projects(self) -> frozenset[str]:
+        ids = {
+            value
+            for value in (
+                self.project_id,
+                *self.area_projects.values(),
+                *self.suite_projects.values(),
+            )
+            if value
+        }
+        return frozenset(ids)
+
+    def accepts_project(self, project: str | None) -> bool:
+        normalized = project or None
+        if normalized is None:
+            return self.project_id is None
+        return normalized in self.configured_projects()
+
+
+@dataclass(frozen=True)
+class CheckConfig:
+    name: str
+    command: tuple[str, ...]
+    paths: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
+    scope: str = "static"
+    prerequisite: tuple[str, ...] = ()
+    prerequisite_env: dict[str, str] = field(default_factory=dict)
+    defer_on_missing_prerequisite: bool = False
+    require_primary_checkout: bool = False
+    required_urls: tuple[str, ...] = ()
+    required_env: tuple[str, ...] = ()
+    redact_output: bool = False
+    results_json: str = ""
+
+
+@dataclass(frozen=True)
+class PytestSuiteConfig:
+    name: str
+    python: str = DEFAULT_PYTEST_PYTHON
+    config_file: str = ""
+    paths: tuple[str, ...] = ()
+    ignore_paths: tuple[str, ...] = ()
+    prerequisite: tuple[str, ...] = ()
+    prerequisite_env: dict[str, str] = field(default_factory=dict)
+    readiness_command: tuple[str, ...] = ()
+    readiness_hint: str = ""
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PytestDirectOptIns:
+    env_vars: tuple[str, ...] = ()
+    markers: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, list[str]]:
+        return {
+            "env_vars": list(self.env_vars),
+            "markers": list(self.markers),
+            "paths": list(self.paths),
+        }
+
+
+@dataclass(frozen=True)
+class BriefConditionalRead:
+    paths: tuple[str, ...]
+    skill: str
+    catalog: str = ""
+    owner_table_prefix: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ProvenanceExclusionConfig:
+    paths: tuple[Path, ...]
+    start: str
+    end: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SpendingConfig:
+    stop_file: Path | None = None
+
+
+@dataclass(frozen=True)
+class BrowserConfig:
+    enabled: bool = True
+    google_authorization_timeout_seconds: int = 300
+
+
+@dataclass(frozen=True)
+class RegressionConfig:
+    runner_script: str = ""
+    log_directory: str = ""
+    batch_features: int = DEFAULT_BATCH_FEATURES
+    evening_hour: int = DEFAULT_EVENING_HOUR
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    linear: LinearConfig = field(default_factory=LinearConfig)
+    checks: tuple[CheckConfig, ...] = ()
+    pytest_suites: dict[str, PytestSuiteConfig] = field(default_factory=dict)
+    pytest_direct_opt_ins: PytestDirectOptIns = field(
+        default_factory=PytestDirectOptIns
+    )
+    prediction: str = ""
+    operator_note_required_lines: tuple[str, ...] = ()
+    brief_conditional_reads: tuple[BriefConditionalRead, ...] = ()
+    provenance_exclusions: tuple[ProvenanceExclusionConfig, ...] = ()
+    spending: SpendingConfig | None = None
+    browser: BrowserConfig | None = None
+    regression: RegressionConfig | None = None
+
+
+@dataclass(frozen=True)
+class SchemaTreesConfig:
+    migrations: str = ""
+    models: str = ""
+    repositories: str = ""
+    migration_check: str = ""
+
+
+@dataclass(frozen=True)
+class TestMapConfig:
+    source_trees: tuple[str, ...] = ()
+    test_trees: tuple[str, ...] = ()
+    integration_tree: str = ""
+    excluded_test_trees: tuple[str, ...] = ()
+    reach_source_trees: tuple[str, ...] = ()
+    schema_trees: SchemaTreesConfig = field(default_factory=SchemaTreesConfig)
+    always_full: tuple[str, ...] = ()
+    reverse_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    mention_only_root_file_references: tuple[tuple[str, str], ...] = ()
+    safe_trees: tuple[str, ...] = ()
+    safe_root_files: tuple[str, ...] = ()
+    declared_reader_files: tuple[str, ...] = ()
+    static_check_files: tuple[str, ...] = ()
+    static_check_python_trees: tuple[str, ...] = ()
+    adlc_code_trees: tuple[str, ...] = ()
+    adlc_record_trees: tuple[str, ...] = ()
+    adlc_code_files: tuple[str, ...] = ()
+    adlc_test_suite: str = ""
+    package_scans: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    smoke: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    source_audits: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def is_integration_module(self, path: str) -> bool:
+        """True when `path` lies inside the configured `integration_tree`."""
+        prefix = self.integration_tree.rstrip("/")
+        return bool(prefix) and path.removeprefix("./").startswith(prefix + "/")
+
+
+def _fail(source: str, message: str) -> Exception:
+    from adlc.state import StateError
+
+    return StateError(
+        f"{source}: {message}",
+        f"repair {source} and run the command again",
+    )
+
+
+def _parse_yaml_mapping(
+    text: str, source: str, allowed_keys: frozenset[str]
+) -> dict[str, Any]:
+    try:
+        data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    except yaml.YAMLError as error:
+        raise _fail(source, f"invalid YAML: {error}") from None
+    if not isinstance(data, dict):
+        raise _fail(source, "expected a YAML mapping at the top level")
+    version = data.get("version")
+    if type(version) is not int or version != 1:
+        raise _fail(source, f"`version` must be integer 1, got {version!r}")
+    unknown = sorted(set(data) - allowed_keys)
+    if unknown:
+        raise _fail(source, f"unknown top-level key(s): {', '.join(unknown)}")
+    return data
+
+
+def _require_mapping(value: Any, source: str, field_name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _fail(source, f"`{field_name}` must be a mapping")
+    return value
+
+
+def _require_string(
+    value: Any, source: str, field_name: str, *, allow_empty: bool = False
+) -> str:
+    if not isinstance(value, str):
+        raise _fail(source, f"`{field_name}` must be a string")
+    if not allow_empty and not value.strip():
+        raise _fail(source, f"`{field_name}` must be a non-empty string")
+    return value
+
+
+def _require_bool(value: Any, source: str, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise _fail(source, f"`{field_name}` must be a boolean")
+    return value
+
+
+def _require_string_list(
+    value: Any, source: str, field_name: str, *, allow_empty: bool = True
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _fail(source, f"`{field_name}` must be a list of strings")
+    items = tuple(
+        _require_string(entry, source, f"{field_name}[{index}]")
+        for index, entry in enumerate(value)
+    )
+    if not allow_empty and not items:
+        raise _fail(source, f"`{field_name}` must not be empty")
+    return items
+
+
+def _require_string_map(value: Any, source: str, field_name: str) -> dict[str, str]:
+    raw = _require_mapping(value, source, field_name)
+    result: dict[str, str] = {}
+    for key, item in raw.items():
+        k = _require_string(key, source, f"{field_name} key")
+        v = _require_string(item, source, f"{field_name}.{k}")
+        result[k] = v
+    return result
+
+
+def _validate_rel_path(
+    value: Any,
+    source: str,
+    field_name: str,
+    *,
+    root: Path | None = None,
+    strip_trailing_slash: bool = False,
+    check_symlink_escape: bool = False,
+    allow_trailing_space: bool = False,
+) -> str:
+    text = _require_string(value, source, field_name)
+    bad_ws = (text != text.lstrip()) if allow_trailing_space else (text != text.strip())
+    if bad_ws or "\x00" in text or "\\" in text:
+        raise _fail(
+            source, f"`{field_name}` must be a clean repository-relative path: {text!r}"
+        )
+    if text.startswith("/") or Path(text).is_absolute():
+        raise _fail(
+            source, f"`{field_name}` must be repository-relative, not absolute: {text!r}"
+        )
+    cleaned = text.rstrip("/") if strip_trailing_slash else text
+    posix = PurePosixPath(cleaned)
+    parts = posix.parts
+    if not parts or any(part in ("..", "") for part in parts) or parts == (".",):
+        raise _fail(
+            source,
+            f"`{field_name}` escapes or is invalid relative to repository root: {text!r}",
+        )
+    if ":" in parts[0]:
+        raise _fail(
+            source, f"`{field_name}` must be a relative path without a drive: {text!r}"
+        )
+    if check_symlink_escape and root is not None:
+        resolved_root = root.resolve()
+        candidate = (resolved_root / posix.as_posix()).resolve()
+        if not candidate.is_relative_to(resolved_root):
+            raise _fail(
+                source, f"`{field_name}` resolves outside the repository root: {text!r}"
+            )
+    return posix.as_posix() + ("/" if text.endswith("/") and not strip_trailing_slash else "")
+
+
+def _validate_rel_path_list(
+    value: Any,
+    source: str,
+    field_name: str,
+    *,
+    root: Path | None = None,
+    strip_trailing_slash: bool = False,
+    allow_trailing_space: bool = False,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _fail(source, f"`{field_name}` must be a list of relative paths")
+    return tuple(
+        _validate_rel_path(
+            entry,
+            source,
+            f"{field_name}[{index}]",
+            root=root,
+            strip_trailing_slash=strip_trailing_slash,
+            allow_trailing_space=allow_trailing_space,
+        )
+        for index, entry in enumerate(value)
+    )
+
+
+def _parse_paths(raw: Any, source: str, root: Path | None) -> PathsConfig:
+    if raw is None:
+        return PathsConfig()
+    data = _require_mapping(raw, source, "paths")
+    allowed = {
+        "features_dir",
+        "archive_dir",
+        "decisions_dir",
+        "agent_instructions",
+        "specifications",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `paths` key(s): {', '.join(unknown)}")
+    features = (
+        Path(
+            _validate_rel_path(
+                data["features_dir"],
+                source,
+                "paths.features_dir",
+                root=root,
+                strip_trailing_slash=True,
+                check_symlink_escape=True,
+            )
+        )
+        if "features_dir" in data and data["features_dir"] is not None
+        else DEFAULT_FEATURES_DIR
+    )
+    archive = (
+        Path(
+            _validate_rel_path(
+                data["archive_dir"],
+                source,
+                "paths.archive_dir",
+                root=root,
+                strip_trailing_slash=True,
+                check_symlink_escape=True,
+            )
+        )
+        if "archive_dir" in data and data["archive_dir"] is not None
+        else features / "archive"
+    )
+    decisions: Path | None = None
+    if data.get("decisions_dir") is not None:
+        decisions = Path(
+            _validate_rel_path(
+                data["decisions_dir"],
+                source,
+                "paths.decisions_dir",
+                root=root,
+                strip_trailing_slash=True,
+                check_symlink_escape=True,
+            )
+        )
+    agent_instructions = (
+        _validate_rel_path_list(
+            data["agent_instructions"],
+            source,
+            "paths.agent_instructions",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if "agent_instructions" in data and data["agent_instructions"] is not None
+        else DEFAULT_AGENT_INSTRUCTIONS
+    )
+    specifications = (
+        _require_string_list(data["specifications"], source, "paths.specifications")
+        if "specifications" in data and data["specifications"] is not None
+        else ()
+    )
+    return PathsConfig(
+        features_dir=features,
+        archive_dir=archive,
+        decisions_dir=decisions,
+        agent_instructions=agent_instructions,
+        specifications=specifications,
+    )
+
+
+def _parse_linear(raw: Any, source: str) -> LinearConfig:
+    if raw is None:
+        return LinearConfig()
+    data = _require_mapping(raw, source, "linear")
+    allowed = {
+        "team",
+        "project_id",
+        "area_projects",
+        "suite_projects",
+        "started_state",
+        "completed_state",
+        "areas",
+        "kinds",
+        "flaky_labels",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `linear` key(s): {', '.join(unknown)}")
+    team = (
+        _require_string(data["team"], source, "linear.team", allow_empty=True)
+        if "team" in data and data["team"] is not None
+        else ""
+    )
+    project_id = (
+        _require_string(data["project_id"], source, "linear.project_id")
+        if data.get("project_id") is not None
+        else None
+    )
+    area_projects = (
+        _require_string_map(data["area_projects"], source, "linear.area_projects")
+        if data.get("area_projects") is not None
+        else {}
+    )
+    suite_projects = (
+        _require_string_map(data["suite_projects"], source, "linear.suite_projects")
+        if data.get("suite_projects") is not None
+        else {}
+    )
+    started_state = (
+        _require_string(
+            data["started_state"], source, "linear.started_state", allow_empty=True
+        )
+        if data.get("started_state") is not None
+        else ""
+    )
+    completed_state = (
+        _require_string(
+            data["completed_state"], source, "linear.completed_state", allow_empty=True
+        )
+        if data.get("completed_state") is not None
+        else ""
+    )
+    areas = (
+        _require_string_list(data["areas"], source, "linear.areas")
+        if data.get("areas") is not None
+        else ()
+    )
+    kinds = (
+        _require_string_list(data["kinds"], source, "linear.kinds")
+        if data.get("kinds") is not None
+        else ()
+    )
+    flaky_labels = (
+        _require_string_list(data["flaky_labels"], source, "linear.flaky_labels")
+        if data.get("flaky_labels") is not None
+        else ()
+    )
+    return LinearConfig(
+        team=team,
+        project_id=project_id,
+        area_projects=area_projects,
+        suite_projects=suite_projects,
+        started_state=started_state,
+        completed_state=completed_state,
+        areas=areas,
+        kinds=kinds,
+        flaky_labels=flaky_labels,
+    )
+
+
+def _parse_check_item(
+    raw: Any, source: str, index: int, root: Path | None
+) -> CheckConfig:
+    field_name = f"checks.commands[{index}]"
+    data = _require_mapping(raw, source, field_name)
+    allowed = {
+        "name",
+        "command",
+        "paths",
+        "exclude_paths",
+        "scope",
+        "prerequisite",
+        "prerequisite_env",
+        "defer_on_missing_prerequisite",
+        "require_primary_checkout",
+        "required_urls",
+        "required_env",
+        "redact_output",
+        "results_json",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `{field_name}` key(s): {', '.join(unknown)}")
+    name = _require_string(data.get("name"), source, f"{field_name}.name")
+    command = _require_string_list(
+        data.get("command"), source, f"{field_name}.command", allow_empty=False
+    )
+    paths = (
+        _validate_rel_path_list(
+            data["paths"], source, f"{field_name}.paths", root=root
+        )
+        if data.get("paths") is not None
+        else ()
+    )
+    exclude_paths = (
+        _validate_rel_path_list(
+            data["exclude_paths"], source, f"{field_name}.exclude_paths", root=root
+        )
+        if data.get("exclude_paths") is not None
+        else ()
+    )
+    scope = (
+        _require_string(data["scope"], source, f"{field_name}.scope")
+        if data.get("scope") is not None
+        else "static"
+    )
+    if scope not in _VALID_CHECK_SCOPES:
+        raise _fail(
+            source,
+            f"`{field_name}.scope` must be one of {sorted(_VALID_CHECK_SCOPES)}, got {scope!r}",
+        )
+    prerequisite = (
+        _require_string_list(
+            data["prerequisite"], source, f"{field_name}.prerequisite", allow_empty=False
+        )
+        if data.get("prerequisite") is not None
+        else ()
+    )
+    prerequisite_env = (
+        _require_string_map(
+            data["prerequisite_env"], source, f"{field_name}.prerequisite_env"
+        )
+        if data.get("prerequisite_env") is not None
+        else {}
+    )
+    defer_on_missing_prerequisite = (
+        _require_bool(
+            data["defer_on_missing_prerequisite"],
+            source,
+            f"{field_name}.defer_on_missing_prerequisite",
+        )
+        if "defer_on_missing_prerequisite" in data
+        else False
+    )
+    require_primary_checkout = (
+        _require_bool(
+            data["require_primary_checkout"],
+            source,
+            f"{field_name}.require_primary_checkout",
+        )
+        if "require_primary_checkout" in data
+        else False
+    )
+    required_urls = (
+        _require_string_list(
+            data["required_urls"], source, f"{field_name}.required_urls"
+        )
+        if data.get("required_urls") is not None
+        else ()
+    )
+    for idx, url in enumerate(required_urls):
+        if not url.startswith(("http://", "https://")):
+            raise _fail(
+                source,
+                f"`{field_name}.required_urls[{idx}]` must be an http or https URL: {url!r}",
+            )
+    required_env = (
+        _require_string_list(data["required_env"], source, f"{field_name}.required_env")
+        if data.get("required_env") is not None
+        else ()
+    )
+    redact_output = (
+        _require_bool(data["redact_output"], source, f"{field_name}.redact_output")
+        if "redact_output" in data
+        else False
+    )
+    results_json = (
+        _validate_rel_path(
+            data["results_json"],
+            source,
+            f"{field_name}.results_json",
+            root=root,
+            strip_trailing_slash=True,
+            check_symlink_escape=True,
+        )
+        if data.get("results_json") is not None
+        else ""
+    )
+    return CheckConfig(
+        name=name,
+        command=command,
+        paths=paths,
+        exclude_paths=exclude_paths,
+        scope=scope,
+        prerequisite=prerequisite,
+        prerequisite_env=prerequisite_env,
+        defer_on_missing_prerequisite=defer_on_missing_prerequisite,
+        require_primary_checkout=require_primary_checkout,
+        required_urls=required_urls,
+        required_env=required_env,
+        redact_output=redact_output,
+        results_json=results_json,
+    )
+
+
+def _parse_pytest_suite(
+    name: str, raw: Any, source: str, root: Path | None
+) -> PytestSuiteConfig:
+    field_name = f"checks.pytest.{name}"
+    data = _require_mapping(raw, source, field_name)
+    allowed = {
+        "python",
+        "config_file",
+        "paths",
+        "ignore_paths",
+        "prerequisite",
+        "prerequisite_env",
+        "readiness_command",
+        "readiness_hint",
+        "env",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `{field_name}` key(s): {', '.join(unknown)}")
+    python = (
+        _validate_rel_path(
+            data["python"],
+            source,
+            f"{field_name}.python",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if data.get("python") is not None
+        else DEFAULT_PYTEST_PYTHON
+    )
+    config_file = (
+        _validate_rel_path(
+            data["config_file"],
+            source,
+            f"{field_name}.config_file",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if data.get("config_file") is not None
+        else ""
+    )
+    paths = (
+        _validate_rel_path_list(
+            data["paths"], source, f"{field_name}.paths", root=root
+        )
+        if data.get("paths") is not None
+        else ()
+    )
+    ignore_paths = (
+        _validate_rel_path_list(
+            data["ignore_paths"],
+            source,
+            f"{field_name}.ignore_paths",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if data.get("ignore_paths") is not None
+        else ()
+    )
+    prerequisite = (
+        _require_string_list(
+            data["prerequisite"], source, f"{field_name}.prerequisite", allow_empty=False
+        )
+        if data.get("prerequisite") is not None
+        else ()
+    )
+    prerequisite_env = (
+        _require_string_map(
+            data["prerequisite_env"], source, f"{field_name}.prerequisite_env"
+        )
+        if data.get("prerequisite_env") is not None
+        else {}
+    )
+    readiness_command = (
+        _require_string_list(
+            data["readiness_command"],
+            source,
+            f"{field_name}.readiness_command",
+            allow_empty=False,
+        )
+        if data.get("readiness_command") is not None
+        else ()
+    )
+    readiness_hint = (
+        _require_string(
+            data["readiness_hint"],
+            source,
+            f"{field_name}.readiness_hint",
+            allow_empty=True,
+        )
+        if data.get("readiness_hint") is not None
+        else ""
+    )
+    env = (
+        _require_string_map(data["env"], source, f"{field_name}.env")
+        if data.get("env") is not None
+        else {}
+    )
+    return PytestSuiteConfig(
+        name=name,
+        python=python,
+        config_file=config_file,
+        paths=paths,
+        ignore_paths=ignore_paths,
+        prerequisite=prerequisite,
+        prerequisite_env=prerequisite_env,
+        readiness_command=readiness_command,
+        readiness_hint=readiness_hint,
+        env=env,
+    )
+
+
+def _parse_checks(
+    raw: Any, source: str, root: Path | None
+) -> tuple[tuple[CheckConfig, ...], dict[str, PytestSuiteConfig]]:
+    if raw is None:
+        return (), {}
+    data = _require_mapping(raw, source, "checks")
+    allowed = {"commands", "pytest"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `checks` key(s): {', '.join(unknown)}")
+    commands_raw = data.get("commands")
+    commands: list[CheckConfig] = []
+    if commands_raw is not None:
+        if not isinstance(commands_raw, list):
+            raise _fail(source, "`checks.commands` must be a list")
+        seen_names: set[str] = set()
+        for index, entry in enumerate(commands_raw):
+            item = _parse_check_item(entry, source, index, root)
+            if item.name in seen_names:
+                raise _fail(source, f"duplicate check name {item.name!r} in `checks.commands`")
+            seen_names.add(item.name)
+            commands.append(item)
+    pytest_raw = data.get("pytest")
+    suites: dict[str, PytestSuiteConfig] = {}
+    if pytest_raw is not None:
+        mapping = _require_mapping(pytest_raw, source, "checks.pytest")
+        for suite_name, suite_entry in mapping.items():
+            key = _require_string(suite_name, source, "checks.pytest key")
+            suites[key] = _parse_pytest_suite(key, suite_entry, source, root)
+    return tuple(commands), suites
+
+
+def _parse_pytest_direct_opt_ins(
+    raw: Any, source: str, root: Path | None
+) -> PytestDirectOptIns:
+    if raw is None:
+        return PytestDirectOptIns()
+    data = _require_mapping(raw, source, "pytest_direct_opt_ins")
+    allowed = {"env_vars", "markers", "paths"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(
+            source, f"unknown `pytest_direct_opt_ins` key(s): {', '.join(unknown)}"
+        )
+    env_vars = (
+        _require_string_list(data["env_vars"], source, "pytest_direct_opt_ins.env_vars")
+        if data.get("env_vars") is not None
+        else ()
+    )
+    markers = (
+        _require_string_list(data["markers"], source, "pytest_direct_opt_ins.markers")
+        if data.get("markers") is not None
+        else ()
+    )
+    paths = (
+        _validate_rel_path_list(
+            data["paths"],
+            source,
+            "pytest_direct_opt_ins.paths",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if data.get("paths") is not None
+        else ()
+    )
+    return PytestDirectOptIns(env_vars=env_vars, markers=markers, paths=paths)
+
+
+def _parse_brief_conditional_reads(
+    raw: Any, source: str, root: Path | None
+) -> tuple[BriefConditionalRead, ...]:
+    if raw is None:
+        return ()
+    data = _require_mapping(raw, source, "brief")
+    allowed = {"conditional_reads"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `brief` key(s): {', '.join(unknown)}")
+    entries = data.get("conditional_reads")
+    if entries is None:
+        return ()
+    if not isinstance(entries, list):
+        raise _fail(source, "`brief.conditional_reads` must be a list")
+    items: list[BriefConditionalRead] = []
+    for index, entry in enumerate(entries):
+        field_name = f"brief.conditional_reads[{index}]"
+        item = _require_mapping(entry, source, field_name)
+        item_allowed = {"paths", "skill", "catalog", "owner_table_prefix", "reason"}
+        item_unknown = sorted(set(item) - item_allowed)
+        if item_unknown:
+            raise _fail(
+                source, f"unknown `{field_name}` key(s): {', '.join(item_unknown)}"
+            )
+        paths = _validate_rel_path_list(
+            item.get("paths"), source, f"{field_name}.paths", root=root
+        )
+        if not paths:
+            raise _fail(source, f"`{field_name}.paths` must not be empty")
+        skill = _validate_rel_path(
+            item.get("skill"),
+            source,
+            f"{field_name}.skill",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        catalog = (
+            _validate_rel_path(
+                item["catalog"],
+                source,
+                f"{field_name}.catalog",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if item.get("catalog") is not None
+            else ""
+        )
+        prefix_raw = item.get("owner_table_prefix")
+        prefixes: tuple[str, ...]
+        if prefix_raw is None:
+            prefixes = ()
+        elif isinstance(prefix_raw, str):
+            prefixes = (
+                _validate_rel_path(
+                    prefix_raw, source, f"{field_name}.owner_table_prefix", root=root
+                ),
+            )
+        else:
+            prefixes = _validate_rel_path_list(
+                prefix_raw, source, f"{field_name}.owner_table_prefix", root=root
+            )
+        reason = (
+            _require_string(
+                item["reason"], source, f"{field_name}.reason", allow_empty=True
+            )
+            if item.get("reason") is not None
+            else ""
+        )
+        items.append(
+            BriefConditionalRead(
+                paths=paths,
+                skill=skill,
+                catalog=catalog,
+                owner_table_prefix=prefixes,
+                reason=reason,
+            )
+        )
+    return tuple(items)
+
+
+def _parse_provenance_exclusions(
+    raw: Any, source: str, root: Path | None
+) -> tuple[ProvenanceExclusionConfig, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise _fail(source, "`provenance_exclusions` must be a list")
+    items: list[ProvenanceExclusionConfig] = []
+    for index, entry in enumerate(raw):
+        field_name = f"provenance_exclusions[{index}]"
+        data = _require_mapping(entry, source, field_name)
+        allowed = {"paths", "start", "end", "reason"}
+        unknown = sorted(set(data) - allowed)
+        if unknown:
+            raise _fail(source, f"unknown `{field_name}` key(s): {', '.join(unknown)}")
+        raw_paths = _validate_rel_path_list(
+            data.get("paths"),
+            source,
+            f"{field_name}.paths",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if not raw_paths:
+            raise _fail(source, f"`{field_name}.paths` must not be empty")
+        start = _require_string(data.get("start"), source, f"{field_name}.start")
+        end_raw = data.get("end")
+        if not isinstance(end_raw, str) or not end_raw:
+            raise _fail(source, f"`{field_name}.end` must be a non-empty string")
+        reason = _require_string(data.get("reason"), source, f"{field_name}.reason")
+        items.append(
+            ProvenanceExclusionConfig(
+                paths=tuple(Path(path) for path in raw_paths),
+                start=start,
+                end=end_raw,
+                reason=reason,
+            )
+        )
+    return tuple(items)
+
+
+def _parse_spending(raw: Any, source: str, root: Path | None) -> SpendingConfig | None:
+    if raw is None:
+        return None
+    data = _require_mapping(raw, source, "spending")
+    allowed = {"stop_file"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `spending` key(s): {', '.join(unknown)}")
+    stop_file: Path | None = None
+    if data.get("stop_file") is not None:
+        stop_file = Path(
+            _validate_rel_path(
+                data["stop_file"],
+                source,
+                "spending.stop_file",
+                root=root,
+                strip_trailing_slash=True,
+                check_symlink_escape=True,
+            )
+        )
+    return SpendingConfig(stop_file=stop_file)
+
+
+def _parse_browser(raw: Any, source: str) -> BrowserConfig | None:
+    if raw is None:
+        return None
+    if type(raw) is bool:
+        return BrowserConfig(enabled=True) if raw else None
+    data = _require_mapping(raw, source, "browser")
+    allowed = {"enabled", "google_authorization_timeout_seconds"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `browser` key(s): {', '.join(unknown)}")
+    enabled = (
+        _require_bool(data["enabled"], source, "browser.enabled")
+        if "enabled" in data
+        else True
+    )
+    if not enabled:
+        return None
+    timeout = data.get("google_authorization_timeout_seconds", 300)
+    if type(timeout) is not int or timeout < 1:
+        raise _fail(
+            source,
+            "`browser.google_authorization_timeout_seconds` must be a positive integer",
+        )
+    return BrowserConfig(
+        enabled=True, google_authorization_timeout_seconds=timeout
+    )
+
+
+def _parse_regression(
+    raw: Any, source: str, root: Path | None
+) -> RegressionConfig | None:
+    if raw is None:
+        return None
+    data = _require_mapping(raw, source, "regression")
+    allowed = {"runner_script", "log_directory", "batch_features", "evening_hour"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `regression` key(s): {', '.join(unknown)}")
+    runner_script = (
+        _validate_rel_path(
+            data["runner_script"],
+            source,
+            "regression.runner_script",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        if data.get("runner_script") is not None
+        else ""
+    )
+    log_directory = (
+        _require_string(data["log_directory"], source, "regression.log_directory")
+        if data.get("log_directory") is not None
+        else ""
+    )
+    if log_directory and (
+        "/" in log_directory
+        or "\\" in log_directory
+        or log_directory in (".", "..")
+    ):
+        raise _fail(
+            source,
+            f"`regression.log_directory` must be a single directory name: {log_directory!r}",
+        )
+    batch_features = data.get("batch_features", DEFAULT_BATCH_FEATURES)
+    if type(batch_features) is not int or batch_features < 1:
+        raise _fail(source, "`regression.batch_features` must be a positive integer")
+    evening_hour = data.get("evening_hour", DEFAULT_EVENING_HOUR)
+    if type(evening_hour) is not int or not 0 <= evening_hour <= 23:
+        raise _fail(source, "`regression.evening_hour` must be an integer 0..23")
+    return RegressionConfig(
+        runner_script=runner_script,
+        log_directory=log_directory,
+        batch_features=batch_features,
+        evening_hour=evening_hour,
+    )
+
+
+@lru_cache(maxsize=16)
+def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
+    source = CONFIG_PATH.as_posix()
+    root = Path(root_str) if root_str else None
+    data = _parse_yaml_mapping(text, source, _CONFIG_TOP_KEYS)
+    paths = _parse_paths(data.get("paths"), source, root)
+    linear = _parse_linear(data.get("linear"), source)
+    checks, pytest_suites = _parse_checks(data.get("checks"), source, root)
+    direct_opt_ins = _parse_pytest_direct_opt_ins(
+        data.get("pytest_direct_opt_ins"), source, root
+    )
+    prediction_raw = data.get("prediction")
+    prediction = (
+        _require_string(prediction_raw, source, "prediction", allow_empty=True)
+        .strip()
+        .lower()
+        if prediction_raw is not None
+        else ""
+    )
+    if prediction not in _VALID_PREDICTION_BACKENDS:
+        raise _fail(
+            source,
+            f"`prediction` must be one of {sorted(v for v in _VALID_PREDICTION_BACKENDS if v)}, got {prediction!r}",
+        )
+    operator_note_raw = data.get("operator_note")
+    operator_note_required_lines: tuple[str, ...] = ()
+    if operator_note_raw is not None:
+        note_map = _require_mapping(operator_note_raw, source, "operator_note")
+        unknown_note = sorted(set(note_map) - {"required_lines"})
+        if unknown_note:
+            raise _fail(
+                source, f"unknown `operator_note` key(s): {', '.join(unknown_note)}"
+            )
+        if note_map.get("required_lines") is not None:
+            operator_note_required_lines = _require_string_list(
+                note_map["required_lines"], source, "operator_note.required_lines"
+            )
+    brief_reads = _parse_brief_conditional_reads(data.get("brief"), source, root)
+    provenance = _parse_provenance_exclusions(
+        data.get("provenance_exclusions"), source, root
+    )
+    spending = _parse_spending(data.get("spending"), source, root)
+    browser = _parse_browser(data.get("browser"), source)
+    regression = _parse_regression(data.get("regression"), source, root)
+    return ProjectConfig(
+        paths=paths,
+        linear=linear,
+        checks=checks,
+        pytest_suites=pytest_suites,
+        pytest_direct_opt_ins=direct_opt_ins,
+        prediction=prediction,
+        operator_note_required_lines=operator_note_required_lines,
+        brief_conditional_reads=brief_reads,
+        provenance_exclusions=provenance,
+        spending=spending,
+        browser=browser,
+        regression=regression,
+    )
+
+
+_CONFIG_STAT_CACHE: dict[
+    tuple[str, int, int, int, int], ProjectConfig
+] = {}
+_TEST_MAP_STAT_CACHE: dict[
+    tuple[str, int, int, int, int], TestMapConfig
+] = {}
+
+
+def _stat_regular_file(path: Path, source: str) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise _fail(source, f"cannot stat file: {error}") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise _fail(source, "must be a regular non-symlink file")
+    return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+
+
+def load_config(root: Path) -> ProjectConfig:
+    """Load and validate `.adlc/config.yml` under `root`, or return generic defaults."""
+    resolved = root.resolve()
+    path = resolved / CONFIG_PATH
+    sig = _stat_regular_file(path, CONFIG_PATH.as_posix())
+    if sig is None:
+        return ProjectConfig()
+    key = (str(resolved), *sig)
+    cached = _CONFIG_STAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise _fail(CONFIG_PATH.as_posix(), f"cannot read file: {error}") from None
+    parsed = _parse_config_text(text, str(resolved))
+    if len(_CONFIG_STAT_CACHE) >= 64:
+        _CONFIG_STAT_CACHE.clear()
+    _CONFIG_STAT_CACHE[key] = parsed
+    return parsed
+
+
+def _parse_schema_trees(
+    raw: Any, source: str, root: Path | None
+) -> SchemaTreesConfig:
+    if raw is None:
+        return SchemaTreesConfig()
+    data = _require_mapping(raw, source, "schema_trees")
+    allowed = {"migrations", "models", "repositories", "migration_check"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise _fail(source, f"unknown `schema_trees` key(s): {', '.join(unknown)}")
+    return SchemaTreesConfig(
+        migrations=(
+            _validate_rel_path(
+                data["migrations"], source, "schema_trees.migrations", root=root
+            )
+            if data.get("migrations") is not None
+            else ""
+        ),
+        models=(
+            _validate_rel_path(data["models"], source, "schema_trees.models", root=root)
+            if data.get("models") is not None
+            else ""
+        ),
+        repositories=(
+            _validate_rel_path(
+                data["repositories"], source, "schema_trees.repositories", root=root
+            )
+            if data.get("repositories") is not None
+            else ""
+        ),
+        migration_check=(
+            _validate_rel_path(
+                data["migration_check"],
+                source,
+                "schema_trees.migration_check",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if data.get("migration_check") is not None
+            else ""
+        ),
+    )
+
+
+def _parse_path_list_map(
+    raw: Any,
+    source: str,
+    field_name: str,
+    *,
+    root: Path | None,
+    validate_keys_as_paths: bool = False,
+    validate_values_as_paths: bool = True,
+) -> dict[str, tuple[str, ...]]:
+    if raw is None:
+        return {}
+    mapping = _require_mapping(raw, source, field_name)
+    result: dict[str, tuple[str, ...]] = {}
+    for key, value in mapping.items():
+        clean_key = (
+            _validate_rel_path(key, source, f"{field_name} key", root=root)
+            if validate_keys_as_paths
+            else _require_string(key, source, f"{field_name} key")
+        )
+        if validate_values_as_paths:
+            result[clean_key] = _validate_rel_path_list(
+                value, source, f"{field_name}.{clean_key}", root=root
+            )
+        else:
+            result[clean_key] = _require_string_list(
+                value, source, f"{field_name}.{clean_key}"
+            )
+    return result
+
+
+def _parse_mention_only_refs(
+    raw: Any, source: str, root: Path | None
+) -> tuple[tuple[str, str], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise _fail(
+            source, "`mention_only_root_file_references` must be a list of 2-item pairs"
+        )
+    items: list[tuple[str, str]] = []
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise _fail(
+                source,
+                f"`mention_only_root_file_references[{index}]` must be a 2-item list [path, reference]",
+            )
+        reader = _validate_rel_path(
+            entry[0],
+            source,
+            f"mention_only_root_file_references[{index}][0]",
+            root=root,
+            strip_trailing_slash=True,
+        )
+        target = _require_string(
+            entry[1], source, f"mention_only_root_file_references[{index}][1]"
+        )
+        items.append((reader, target))
+    return tuple(items)
+
+
+@lru_cache(maxsize=16)
+def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
+    source = TEST_MAP_PATH.as_posix()
+    root = Path(root_str) if root_str else None
+    data = _parse_yaml_mapping(text, source, _TEST_MAP_TOP_KEYS)
+    return TestMapConfig(
+        source_trees=(
+            _validate_rel_path_list(
+                data["source_trees"], source, "source_trees", root=root
+            )
+            if data.get("source_trees") is not None
+            else ()
+        ),
+        test_trees=(
+            _validate_rel_path_list(data["test_trees"], source, "test_trees", root=root)
+            if data.get("test_trees") is not None
+            else ()
+        ),
+        integration_tree=(
+            _validate_rel_path(
+                data["integration_tree"], source, "integration_tree", root=root
+            )
+            if data.get("integration_tree") is not None
+            else ""
+        ),
+        excluded_test_trees=(
+            _validate_rel_path_list(
+                data["excluded_test_trees"], source, "excluded_test_trees", root=root
+            )
+            if data.get("excluded_test_trees") is not None
+            else ()
+        ),
+        reach_source_trees=(
+            _validate_rel_path_list(
+                data["reach_source_trees"],
+                source,
+                "reach_source_trees",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if data.get("reach_source_trees") is not None
+            else ()
+        ),
+        schema_trees=_parse_schema_trees(data.get("schema_trees"), source, root),
+        always_full=(
+            _validate_rel_path_list(
+                data["always_full"], source, "always_full", root=root
+            )
+            if data.get("always_full") is not None
+            else ()
+        ),
+        reverse_map=_parse_path_list_map(
+            data.get("reverse_map"),
+            source,
+            "reverse_map",
+            root=root,
+            validate_keys_as_paths=True,
+            validate_values_as_paths=True,
+        ),
+        mention_only_root_file_references=_parse_mention_only_refs(
+            data.get("mention_only_root_file_references"), source, root
+        ),
+        safe_trees=(
+            _validate_rel_path_list(data["safe_trees"], source, "safe_trees", root=root)
+            if data.get("safe_trees") is not None
+            else ()
+        ),
+        safe_root_files=(
+            _validate_rel_path_list(
+                data["safe_root_files"],
+                source,
+                "safe_root_files",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if data.get("safe_root_files") is not None
+            else ()
+        ),
+        declared_reader_files=(
+            _validate_rel_path_list(
+                data["declared_reader_files"],
+                source,
+                "declared_reader_files",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if data.get("declared_reader_files") is not None
+            else ()
+        ),
+        static_check_files=(
+            _validate_rel_path_list(
+                data["static_check_files"],
+                source,
+                "static_check_files",
+                root=root,
+            )
+            if data.get("static_check_files") is not None
+            else ()
+        ),
+        static_check_python_trees=(
+            _validate_rel_path_list(
+                data["static_check_python_trees"],
+                source,
+                "static_check_python_trees",
+                root=root,
+            )
+            if data.get("static_check_python_trees") is not None
+            else ()
+        ),
+        adlc_code_trees=(
+            _validate_rel_path_list(
+                data["adlc_code_trees"],
+                source,
+                "adlc_code_trees",
+                root=root,
+                allow_trailing_space=True,
+            )
+            if data.get("adlc_code_trees") is not None
+            else ()
+        ),
+        adlc_record_trees=(
+            _validate_rel_path_list(
+                data["adlc_record_trees"], source, "adlc_record_trees", root=root
+            )
+            if data.get("adlc_record_trees") is not None
+            else ()
+        ),
+        adlc_code_files=(
+            _validate_rel_path_list(
+                data["adlc_code_files"],
+                source,
+                "adlc_code_files",
+                root=root,
+                strip_trailing_slash=True,
+            )
+            if data.get("adlc_code_files") is not None
+            else ()
+        ),
+        adlc_test_suite=(
+            ""
+            if data.get("adlc_test_suite") in (None, "")
+            else _validate_rel_path(
+                data["adlc_test_suite"], source, "adlc_test_suite", root=root
+            )
+        ),
+        package_scans=_parse_path_list_map(
+            data.get("package_scans"),
+            source,
+            "package_scans",
+            root=root,
+            validate_keys_as_paths=False,
+            validate_values_as_paths=True,
+        ),
+        smoke=_parse_path_list_map(
+            data.get("smoke"),
+            source,
+            "smoke",
+            root=root,
+            validate_keys_as_paths=False,
+            validate_values_as_paths=True,
+        ),
+        source_audits=_parse_path_list_map(
+            data.get("source_audits"),
+            source,
+            "source_audits",
+            root=root,
+            validate_keys_as_paths=False,
+            validate_values_as_paths=False,
+        ),
+    )
+
+
+def load_test_map(root: Path) -> TestMapConfig:
+    """Load and validate `.adlc/test-map.yml` under `root`, or return an empty map."""
+    resolved = root.resolve()
+    path = resolved / TEST_MAP_PATH
+    sig = _stat_regular_file(path, TEST_MAP_PATH.as_posix())
+    if sig is None:
+        return TestMapConfig()
+    key = (str(resolved), *sig)
+    cached = _TEST_MAP_STAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise _fail(TEST_MAP_PATH.as_posix(), f"cannot read file: {error}") from None
+    parsed = _parse_test_map_text(text, str(resolved))
+    if len(_TEST_MAP_STAT_CACHE) >= 64:
+        _TEST_MAP_STAT_CACHE.clear()
+    _TEST_MAP_STAT_CACHE[key] = parsed
+    return parsed

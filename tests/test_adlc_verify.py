@@ -1,0 +1,3288 @@
+"""The tests of the check runner, `./adlc verify`.
+
+LT-1043 keeps only the tests that protect an item of its keep list: a delivery
+of an untested tree, a loss of a verification record, a provider call outside
+the budget, a credential in a record, a removal of uncommitted work, and a
+false pass.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+import yaml
+
+from _repo import REPO_ROOT, SRC_ROOT, write_fixture_test_map
+from adlc import (
+    affected,
+    control,
+    heavy_run,
+    reach,
+    regression,
+    state,
+    verify,
+    workspace,
+)
+from adlc.state import StateError, Workspace
+
+
+def _script(root: Path, name: str, body: str, exit_code: int = 0) -> tuple[str, ...]:
+    """A command that writes what the test needs and exits how it says."""
+    path = root / f"{name}.py"
+    path.write_text(body + f"\nraise SystemExit({exit_code})\n", encoding="utf-8")
+    return (sys.executable, str(path))
+
+
+# --- the evidence block ----------------------------------------------------------
+
+
+def _empty_suites() -> dict[str, Any]:
+    return {
+        suite: {
+            "status": "bounded",
+            "reason": "unaffected fixture",
+            "modules": [],
+            "ids": [],
+            "collection": "complete",
+            "execution": "complete",
+            "cases": {},
+            "pending": [],
+            "required_subjects": [],
+            "required_ids": [],
+            "missing_required": [],
+            "uncollected": [],
+            "started": {},
+            "unfinished": [],
+            "failures": {},
+        }
+        for suite in verify.SUITES
+    }
+
+
+def _selected_without_python(
+    root: Path, *args: Any, **kwargs: Any
+) -> tuple[dict[str, Any], str, list[verify.Check]]:
+    """Keep the Python scheduler out of command-transport tests."""
+    checks = (
+        [verify.run_check("frontend-tests", ("make", "test-frontend"), root)]
+        if kwargs.get("frontend_tests")
+        else []
+    )
+    return (
+        _empty_suites(),
+        "passed" if all(check.passed for check in checks) else "failed",
+        checks,
+    )
+
+
+def _report(**overrides: Any) -> verify.Report:
+    report = verify.Report(
+        checks=[
+            verify.Check(name="lint", command="make lint"),
+            verify.Check(
+                name="tests",
+                command="pytest",
+                summaries=[{"passed": 642}],
+                decision=["test-selection: integration suite skipped"],
+            ),
+        ],
+        head="abc1234",
+        finished="2026-08-27T18:00:00Z",
+        dirty=[],
+    )
+    for key, value in overrides.items():
+        setattr(report, key, value)
+    return report
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["alone", "with-backend"])
+@pytest.mark.parametrize(
+    "artifacts",
+    [
+        ("frontend/src/api/schema.d.ts",),
+        ("frontend/src/test/openapi.json",),
+        ("tools/cli/README.md",),
+        (
+            "frontend/src/api/schema.d.ts",
+            "frontend/src/test/openapi.json",
+            "tools/cli/README.md",
+        ),
+    ],
+    ids=["types", "openapi", "console-readme", "together"],
+)
+def test_generated_contracts_keep_their_readers_beside_backend_changes(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    artifacts: tuple[str, ...],
+    mixed: bool,
+) -> None:
+    """Safe-tree-only and mixed changes take different classifier branches.
+
+    The real diff, map, classifier, and derived selector must preserve the
+    backend readers and the README readers without inventing pytest readers
+    of frontend artifacts. Frontend checks remain selected for those inputs.
+    The change holds no test module, so the run owes none to the finish check.
+    """
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(
+        tmp_path,
+        config_overrides={
+            "checks": {
+                "commands": [
+                    {
+                        "name": "frontend-lint",
+                        "command": ["true"],
+                        "scope": "final",
+                        "paths": ["frontend/"],
+                    }
+                ]
+            }
+        },
+    )
+    backend = "backend/services/contracts.py"
+    unit = "backend/tests/test_contracts.py"
+    integration = "backend/tests/integration/test_contracts.py"
+    readme_readers = {
+        "backend/tests/test_dev_database_reset.py",
+        "tools/cli_tests/test_catalog_docs.py",
+    }
+    _write(
+        tmp_path,
+        {
+            **dict.fromkeys((*artifacts, *readme_readers, unit, integration), "\n"),
+            backend: "VALUE = 1\n",
+            "frontend/package.json": "{}\n",
+            ".gitignore": ".adlc-cache/\n.adlc-locks/\n",
+        },
+    )
+    reach.write(
+        tmp_path,
+        reach.ReachMap(
+            head="a" * 40,
+            recorded="2026-11-12T00:00:00Z",
+            modules={unit: frozenset({backend}), integration: frozenset({backend})},
+        ),
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=tmp_path, check=True)
+    base = state.head(tmp_path)
+    paths = [*artifacts, *([backend] if mixed else [])]
+    for path in paths:
+        with (tmp_path / path).open("a", encoding="utf-8") as target:
+            target.write("\n")
+
+    selected = verify.derive_change_selection(
+        tmp_path, base, affected.tree_hash(tmp_path, "demo")
+    )
+
+    assert selected.kind == "selected", selected.reason
+    decision = selected.decision
+    assert decision is not None
+    expected_unit = readme_readers if "tools/cli/README.md" in artifacts else set()
+    assert set(decision.unit_selection) == expected_unit | ({unit} if mixed else set())
+    assert list(decision.selection) == ([integration] if mixed else [])
+    assert not any(selected.modules.values())
+    assert not decision.suite_problems and not decision.deferring_paths
+    assert bool(
+        verify._selected_final_checks(tmp_path, decision, "reach", deferred=False)
+    ) is any(path.startswith("frontend/") for path in artifacts)
+
+
+# --- the recorded wait -----------------------------------------------------------
+
+
+def _workspace(
+    tmp_path: Path,
+    run_open: bool,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> Workspace:
+    clone_repository(git_template, tmp_path)
+    ws = state.create(tmp_path, "demo", "2026-08-27T12:00:00Z")
+    ws.state["risk"] = "low"
+    ws.state["workflow"] = {"reviews": "reviewed", "stops": "every-stop"}
+    ws.state["history"].append(
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": "2026-08-27T12:00:00Z",
+            "finished": "2026-08-27T12:05:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "max",
+            "base_commit": "abc1234",
+            "verdict": "specified",
+            "notes": "n",
+        }
+    )
+    if run_open:
+        ws.state["execution"].append(
+            {
+                "seq": 2,
+                "kind": "run",
+                "started": "2026-08-27T12:00:00Z",
+                "ended": None,
+                "stage": "implement",
+                "tool": "claude-code",
+            }
+        )
+    state.save(ws)
+    return ws
+
+
+def _rows(ws: Workspace, kind: str) -> list[dict[str, Any]]:
+    parsed = yaml.safe_load(ws.path.read_text(encoding="utf-8"))
+    return [row for row in parsed["execution"] if row["kind"] == kind]
+
+
+@pytest.mark.parametrize("outcome", ["returns", "raises"])
+def test_a_record_write_during_the_checks_survives_them(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    outcome: str,
+) -> None:
+    """A close once lost four decisions and a wait row: they were written
+    while the checks ran for minutes, and verify then saved the record it had
+    loaded before the checks over them. The write here goes through the real
+    `./adlc decide` path while the stubbed checks run."""
+    ws = _workspace(
+        tmp_path,
+        run_open=True,
+        git_template=git_template,
+        clone_repository=clone_repository,
+    )
+
+    def decide_meanwhile(*a: Any, **k: Any) -> verify.Report:
+        written = control.main(
+            [
+                "decide",
+                "demo",
+                "--question",
+                "written while the checks ran",
+                "--decision",
+                "kept",
+                "--by",
+                "default",
+            ],
+            root=tmp_path,
+        )
+        assert written == 0
+        if outcome == "raises":
+            raise RuntimeError("the check runner died")
+        return _report()
+
+    monkeypatch.setattr(verify, "run_all", decide_meanwhile)
+    if outcome == "raises":
+        with pytest.raises(RuntimeError):
+            verify.run_with_wait(ws, full=True)
+    else:
+        verify.run_with_wait(ws, full=True)
+        assert len(_verification_runs(tmp_path)) == 1
+    parsed = yaml.safe_load(ws.path.read_text(encoding="utf-8"))
+    assert [d["question"] for d in parsed["decisions"]] == [
+        "written while the checks ran"
+    ]
+    assert _rows(ws, "system-wait") == []
+
+
+# --- both sides of a rename ------------------------------------------------------
+
+
+def test_both_sides_of_a_rename_are_relevant_dirty(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    """A staged rename from the excluded workspace into the `adlc` package once
+    read as no relevant change, and the runner then claimed a tested tree
+    with no uncommitted edits."""
+    clone_repository(git_template, tmp_path)
+    source = tmp_path / "docs" / "features" / "demo" / "notes.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("x\n" * 50, encoding="utf-8")
+    (tmp_path / "backend").mkdir()
+    spaced = tmp_path / "backend" / "with space.md"
+    spaced.write_text("y\n", encoding="utf-8")
+    unicode_path = tmp_path / "backend" / "naïve.md"
+    unicode_path.write_text("z\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    (tmp_path / "packages/adlc/src/adlc").mkdir(parents=True)
+    subprocess.run(
+        [
+            "git",
+            "mv",
+            "docs/features/demo/notes.md",
+            "packages/adlc/src/adlc/notes.md",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "mv", "backend/with space.md", "docs/features/demo/moved.md"],
+        cwd=tmp_path,
+        check=True,
+    )
+    unicode_path.write_text("changed\n", encoding="utf-8")
+    assert verify.relevant_dirty(tmp_path, "demo") == [
+        "backend/naïve.md",
+        "backend/with space.md",
+        "packages/adlc/src/adlc/notes.md",
+    ]
+
+
+# --- the tested tree's identity ----------------------------------------------------
+
+
+def _commit_repo(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> Path:
+    """A committed repository with one feature workspace and one outside file,
+    so a workspace edit and an outside edit can be told apart."""
+    clone_repository(git_template, tmp_path)
+    (tmp_path / "docs" / "features" / "demo").mkdir(parents=True)
+    (tmp_path / "docs" / "features" / "demo" / "notes.md").write_text(
+        "x\n", encoding="utf-8"
+    )
+    (tmp_path / "outside.py").write_text("original\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "base"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    return tmp_path
+
+
+def _fake_tree_hash(root: Path, slug: str) -> str:
+    """Hash fixture inputs without Git, excluding its metadata, advisory locks
+    and the feature workspace.
+
+    Generated locks do not change tested inputs.
+    The real Git-backed hash has its own tests above.
+    """
+    excluded = root / "docs" / "features" / slug
+    digest = hashlib.sha1()
+    for path in sorted(root.rglob("*")):
+        if (
+            not path.is_file()
+            or ".git" in path.parts
+            or ".adlc-locks" in path.parts
+            or (root / ".adlc" / "local") in path.parents
+            or excluded in path.parents
+        ):
+            continue
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _write_checks_config(
+    root: Path,
+    commands: list[dict[str, Any]] | None = None,
+    pytest_suites: dict[str, Any] | None = None,
+) -> None:
+    """Write `.adlc/config.yml` `checks` for a fixture repository."""
+    cfg_path = root / ".adlc" / "config.yml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = (
+        yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if cfg_path.is_file()
+        else {"version": 1}
+    ) or {"version": 1}
+    checks_block: dict[str, Any] = {}
+    if commands is not None:
+        checks_block["commands"] = commands
+    if pytest_suites is not None:
+        checks_block["pytest"] = pytest_suites
+    cfg["checks"] = checks_block
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+
+@pytest.fixture
+def cheap_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub `tree_hash` and `run_selected_cases` when a test checks `run_all`
+    control flow rather than Git hashing or pytest execution."""
+
+    def fixture_final(
+        root: Path,
+        slug: str,
+        decision: affected.Decision,
+        runs: list[dict[str, Any]],
+        mode: str,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], str, list[verify.Check]]:
+        return _empty_suites(), "passed", []
+
+    monkeypatch.setattr(verify, "run_selected_cases", fixture_final)
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", ""))
+    )
+    monkeypatch.setattr(affected, "tree_hash", _fake_tree_hash)
+    monkeypatch.setattr(affected, "selection_base", lambda *args, **kwargs: "base")
+    monkeypatch.setattr(
+        affected,
+        "decide",
+        lambda slug, **kwargs: (
+            affected.Decision((), "stubbed", baseline="base"),
+            "base",
+        ),
+    )
+
+
+def _write_delivery_settings(root: Path) -> None:
+    write_fixture_test_map(root, batch_features=3, evening_hour=23)
+
+
+def _verify_workspace(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    *,
+    run_open: bool = True,
+) -> Workspace:
+    """A saved lifecycle workspace under a template repository, so
+    `run_with_wait` has a real run to wait on; the tree is stubbed by
+    `cheap_tree`, so no commit is needed."""
+    ws = _workspace(tmp_path, run_open, git_template, clone_repository)
+    with (tmp_path / ".gitignore").open("a") as ignored:
+        ignored.write("\n.adlc-locks/\n")
+    _write_delivery_settings(tmp_path)
+    return ws
+
+
+def test_the_hash_ignores_workspace_changes_and_sees_everything_else(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    repo = _commit_repo(tmp_path, git_template, clone_repository)
+    baseline = affected.tree_hash(repo, "demo")
+    assert baseline != "unknown"
+    assert affected.tree_hash(repo, "demo") == baseline, "computing it twice is equal"
+
+    (repo / "docs" / "features" / "demo" / "notes.md").write_text(
+        "edited\n", encoding="utf-8"
+    )
+    (repo / "docs" / "features" / "demo" / "new-file.md").write_text(
+        "new\n", encoding="utf-8"
+    )
+    assert (
+        affected.tree_hash(repo, "demo") == baseline
+    ), "a workspace change is invisible"
+
+    (repo / "outside.py").write_text("tracked edit\n", encoding="utf-8")
+    after_tracked_edit = affected.tree_hash(repo, "demo")
+    assert after_tracked_edit != baseline, "a tracked edit outside it changes the hash"
+
+    (repo / "untracked.py").write_text("new\n", encoding="utf-8")
+    after_untracked = affected.tree_hash(repo, "demo")
+    assert after_untracked != after_tracked_edit, "an untracked file changes it"
+
+    (repo / "outside.py").unlink()
+    after_deletion = affected.tree_hash(repo, "demo")
+    assert after_deletion != after_untracked, "a deletion changes it"
+
+    (repo / "untracked.py").rename(repo / "renamed.py")
+    after_rename = affected.tree_hash(repo, "demo")
+    assert after_rename != after_deletion, "a rename changes it"
+
+
+def test_an_edit_while_a_check_is_blocked_yields_unequal_tree_hashes(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    """A hash taken only before the run proves what it started from, not what
+    it tested: an edit while the five commands run must be caught, not missed
+    by a single hash taken up front."""
+    repo = _commit_repo(tmp_path, git_template, clone_repository)
+    release = repo / "release"
+    started = repo / "started"
+    command = _script(
+        repo,
+        "blocked",
+        "import time\n"
+        "from pathlib import Path\n"
+        f"started = Path({str(started)!r})\n"
+        f"release = Path({str(release)!r})\n"
+        "started.write_text('go')\n"
+        "while not release.exists():\n"
+        "    time.sleep(0.01)\n",
+    )
+
+    def edit_then_release() -> None:
+        # Waits for the check process itself to report in, rather than a fixed
+        # delay: `tree_before` is hashed before the check even launches, so any
+        # wait long enough to survive contention on a busy runner would also
+        # survive a race that only got lucky under load, and never fails loud.
+        while not started.exists():
+            time.sleep(0.01)
+        (repo / "outside.py").write_text("changed mid-run\n", encoding="utf-8")
+        release.write_text("go\n", encoding="utf-8")
+
+    releaser = threading.Thread(target=edit_then_release)
+    releaser.start()
+    try:
+        _write_checks_config(repo, [{"name": "lint", "command": list(command)}])
+        with mock.patch.object(
+            verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", ""))
+        ):
+            report = verify.run_all(repo, "demo")
+    finally:
+        releaser.join()
+
+    assert not report.one_tree
+    assert report.tree_before != report.tree_after
+
+
+def _verification_runs(tmp_path: Path) -> list[dict[str, Any]]:
+    return yaml.safe_load(
+        workspace.verification_path(tmp_path, "demo").read_text(encoding="utf-8")
+    )["runs"]
+
+
+def test_overlapping_static_and_named_debug_runs_keep_distinct_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    records_path = workspace.verification_path(tmp_path, ws.slug)
+    seeded = [verify._record_entry(_report(), seq) for seq in (3, 8)]
+    verify._save_records(records_path, seeded)
+    case_id = "backend/tests/test_overlap.py::test_debug_case"
+    module = tmp_path / case_id.split("::")[0]
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("def test_debug_case():\n    pass\n", encoding="utf-8")
+    static_loaded = threading.Event()
+    debug_loaded = threading.Event()
+    release_static = threading.Event()
+    reports: dict[str, verify.Report | None] = {}
+    errors: list[BaseException] = []
+
+    def static_checks(*args: Any, **kwargs: Any) -> verify.Report:
+        assert kwargs["runs"] == seeded
+        static_loaded.set()
+        assert debug_loaded.wait(10), "debug did not load its execution snapshot"
+        assert release_static.wait(10), "static result was not released"
+        return _report(checks=[verify.Check("lint", "make lint", returncode=1)])
+
+    def debug_cases(
+        root: Path,
+        slug: str,
+        decision: affected.Decision,
+        runs: list[dict[str, Any]],
+        mode: str,
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], str, list[verify.Check]]:
+        assert runs == seeded
+        assert kwargs["cases"] == {"unit": [case_id]}
+        debug_loaded.set()
+        assert static_loaded.wait(10), "static did not load its execution snapshot"
+        suites = _empty_suites()
+        suites["unit"].update(
+            modules=[case_id.split("::")[0]],
+            ids=[case_id],
+            cases={case_id: {"outcome": "passed", "retained": False}},
+        )
+        return (
+            suites,
+            "passed",
+            [verify.Check("tests", "named debug case", summaries=[{"passed": 1}])],
+        )
+
+    monkeypatch.setattr(verify, "run_all", static_checks)
+    monkeypatch.setattr(verify, "run_selected_cases", debug_cases)
+
+    def run_worker(name: str, execute: Callable[[], verify.Report | None]) -> None:
+        try:
+            reports[name] = execute()
+        except BaseException as error:
+            errors.append(error)
+
+    static_worker = threading.Thread(
+        target=run_worker,
+        args=("static", lambda: verify.run_with_wait(ws)),
+        daemon=True,
+    )
+    debug_worker = threading.Thread(
+        target=run_worker,
+        args=("debug", lambda: verify.run_debug_cases(ws, [case_id])),
+        daemon=True,
+    )
+    static_worker.start()
+    debug_worker.start()
+    try:
+        assert static_loaded.wait(10), "static checks did not start"
+        assert debug_loaded.wait(10), "debug checks did not start"
+        debug_worker.join(10)
+        assert not debug_worker.is_alive(), "debug did not record and return"
+    finally:
+        release_static.set()
+        static_worker.join(10)
+        debug_worker.join(10)
+    assert not static_worker.is_alive(), "static did not record and return"
+    assert not debug_worker.is_alive(), "debug did not return during cleanup"
+    assert not errors, errors
+
+    runs = _verification_runs(tmp_path)
+    assert runs[: len(seeded)] == seeded
+    assert len(runs) == len(seeded) + 2
+    assert [entry["seq"] for entry in runs] == [3, 8, 9, 10]
+    for name, entry, count in (("debug", runs[-2], 3), ("static", runs[-1], 4)):
+        report = reports[name]
+        assert report is not None
+        assert report.seq == entry["seq"]
+        assert report.scope == entry["scope"] == name
+        assert report.passed == entry["passed"] == (name == "debug")
+        assert yaml.safe_load(report.generated_records) == {"runs": runs[:count]}
+    debug = reports["debug"]
+    assert debug is not None
+    assert runs[-2]["result"] == debug.result == "passed"
+    assert debug.suites["unit"]["cases"][case_id]["origin_run"] == debug.seq == 9
+
+
+def test_reuse_never_fires_on_a_failing_record(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    failing = _script(tmp_path, "bad", "print('boom')", exit_code=1)
+    _write_checks_config(tmp_path, [{"name": "lint", "command": list(failing)}])
+    first = verify.run_with_wait(ws, full=True)
+    second = verify.run_with_wait(ws, full=True)
+    assert not first.passed
+    assert second.reused_from is None
+
+
+def test_reuse_never_fires_on_a_different_selection_base(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    command = _script(tmp_path, "ok", "print('ok')")
+    _write_checks_config(tmp_path, [{"name": "lint", "command": list(command)}])
+    first = verify.run_with_wait(ws, full=True)
+    with mock.patch.object(
+        affected,
+        "decide",
+        return_value=(affected.Decision((), "changed base"), "other"),
+    ):
+        different_base = verify.run_with_wait(ws, full=True)
+    assert different_base.reused_from is None
+    assert first.reused_from is None
+
+
+def test_reuse_never_fires_on_a_record_whose_tree_hashes_differ() -> None:
+    """An edit landed mid-run and was then reverted, so the tree is again the
+    one the run started from.
+
+    Every other condition matches: the record is a passed final run with
+    complete suites, and its selection base, test group, and mode are the
+    request's. The record still proves nothing about one tree, because no
+    single tree was under test from start to finish. The equal-hashes
+    condition is the only thing that can reject it here, which is why the
+    request asks for `tree_before`."""
+    unequal = {**_delivery_run(1, True), "tree_before": "aaa", "tree_after": "bbb"}
+    assert verify._find_reusable([unequal], "aaa", "base", "mixed", "full") is None
+    assert verify._find_reusable([unequal], "bbb", "base", "mixed", "full") is None
+
+
+def test_reuse_never_fires_on_an_unknown_hash() -> None:
+    """Outside a checkout the hash is `unknown`, and `unknown` never matches —
+    otherwise every run outside a checkout would "reuse" every other. Every
+    other condition of the record matches the request."""
+    unknown = {
+        **_delivery_run(1, True),
+        "tree_before": "unknown",
+        "tree_after": "unknown",
+    }
+    assert verify._find_reusable([unknown], "unknown", "base", "mixed", "full") is None
+
+
+# --- config-driven checks, prerequisites, deferral, redaction, and fsmonitor ------
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+
+
+def test_built_in_records_check_runs_under_records_only_and_fails_on_invalid_record(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 4, 6: under `records_only=True`, the built-in
+    `records` check (`./adlc validate`) still runs while configured application
+    checks are skipped with `DOCUMENT_ONLY_SKIP`, and a failing `records` check
+    fails the verification (control: valid record passes)."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    _write_checks_config(
+        tmp_path,
+        [
+            {"name": "lint", "command": [sys.executable, "-c", "pass"]},
+            {"name": "typecheck", "command": [sys.executable, "-c", "pass"]},
+        ],
+    )
+    called: list[str] = []
+
+    def fake_run_check(
+        name: str, command: tuple[str, ...], cwd: Path, **kwargs: Any
+    ) -> verify.Check:
+        called.append(name)
+        problems = control.validate_all(cwd) if name == "records" else []
+        return verify.Check(name, " ".join(command), returncode=int(bool(problems)))
+
+    monkeypatch.setattr(verify, "run_check", fake_run_check)
+    decision = affected.Decision((), "docs", baseline="base", changed=("docs/a.md",))
+
+    # Control: valid record passes, application checks skipped with DOCUMENT_ONLY_SKIP.
+    passed = verify.run_all(
+        tmp_path,
+        ws.slug,
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+        records_only=True,
+    )
+    assert passed.passed
+    assert called == ["records"]
+    by_name = {c.name: c for c in passed.checks}
+    assert by_name["records"].skipped is None and by_name["records"].passed
+    assert by_name["lint"].skipped == verify.DOCUMENT_ONLY_SKIP
+    assert by_name["typecheck"].skipped == verify.DOCUMENT_ONLY_SKIP
+
+    # Refusal proof: corrupting the record fails the built-in `records` check.
+    called.clear()
+    ws.path.write_text(
+        ws.path.read_text(encoding="utf-8").replace("risk: low", "risk: invalid"),
+        encoding="utf-8",
+    )
+    failed = verify.run_all(
+        tmp_path,
+        ws.slug,
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+        records_only=True,
+    )
+    assert not failed.passed
+    assert called == ["records"]
+    failed_records = next(c for c in failed.checks if c.name == "records")
+    assert failed_records.returncode == 1
+
+
+def test_configured_check_named_records_cannot_be_masked_by_built_in_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cheap_tree: None
+) -> None:
+    """ADLC keep-list item 6: a configured static check named `records` that
+    exits non-zero fails `run_all` even when the built-in `records` validator
+    passes concurrently (control: both passing produces a passing report)."""
+    fail_flag = tmp_path / "fail_configured_records"
+    builtin_log = tmp_path / "builtin_records.log"
+    configured_cmd = _script(
+        tmp_path,
+        "configured_records",
+        "from pathlib import Path\n"
+        f"if Path({str(fail_flag)!r}).exists():\n"
+        "    raise SystemExit(7)\n",
+    )
+    builtin_cmd = _script(
+        tmp_path,
+        "builtin_records",
+        f"with open({str(builtin_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write('ran\\n')\n",
+    )
+    _write_checks_config(
+        tmp_path,
+        [{"name": "records", "command": list(configured_cmd)}],
+    )
+    monkeypatch.setattr(verify, "RECORDS_CHECK", ("records", builtin_cmd))
+    decision = affected.Decision((), "code", baseline="base", changed=("app.py",))
+
+    # Failure case: configured `records` fails while built-in `records` passes.
+    fail_flag.write_text("1", encoding="utf-8")
+    failed = verify.run_all(
+        tmp_path,
+        "demo",
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+    )
+    assert not failed.passed
+    records_checks = [c for c in failed.checks if c.name == "records"]
+    assert len(records_checks) == 2
+    assert {c.returncode for c in records_checks} == {0, 7}
+    assert len(builtin_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Control: when the configured `records` check also exits 0, both pass.
+    fail_flag.unlink()
+    passed = verify.run_all(
+        tmp_path,
+        "demo",
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+    )
+    assert passed.passed
+    control_checks = [c for c in passed.checks if c.name == "records"]
+    assert len(control_checks) == 2
+    assert all(c.passed and c.returncode == 0 for c in control_checks)
+    assert len(builtin_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_configured_prerequisite_deduplicates_expands_virtual_env_and_gates_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cheap_tree: None
+) -> None:
+    """ADLC keep-list items 4, 6: a shared `prerequisite` runs once across
+    multiple checks, expands `{root}` in `prerequisite_env` (setting
+    `VIRTUAL_ENV=<root>/.venv` even when a different `VIRTUAL_ENV` is active),
+    and fails the run before dependent checks start on non-zero exit (control:
+    passing prerequisite runs all dependent checks)."""
+    prereq_log = tmp_path / "prereq.log"
+    dep_log = tmp_path / "deps.log"
+    fail_flag = tmp_path / "fail_prereq"
+    prereq_cmd = _script(
+        tmp_path,
+        "prereq",
+        "import os\n"
+        "from pathlib import Path\n"
+        f"with open({str(prereq_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(os.environ.get('VIRTUAL_ENV', '') + '\\n')\n"
+        f"if Path({str(fail_flag)!r}).exists():\n"
+        "    raise SystemExit(1)\n",
+    )
+    dep1_cmd = _script(
+        tmp_path,
+        "dep1",
+        f"open({str(dep_log)!r}, 'a', encoding='utf-8').write('dep1\\n')",
+    )
+    dep2_cmd = _script(
+        tmp_path,
+        "dep2",
+        f"open({str(dep_log)!r}, 'a', encoding='utf-8').write('dep2\\n')",
+    )
+    _write_checks_config(
+        tmp_path,
+        [
+            {
+                "name": "dep1",
+                "command": list(dep1_cmd),
+                "paths": ["src/"],
+                "prerequisite": list(prereq_cmd),
+                "prerequisite_env": {"VIRTUAL_ENV": "{root}/.venv"},
+            },
+            {
+                "name": "dep2",
+                "command": list(dep2_cmd),
+                "paths": ["src/"],
+                "prerequisite": list(prereq_cmd),
+                "prerequisite_env": {"VIRTUAL_ENV": "{root}/.venv"},
+            },
+        ],
+    )
+    monkeypatch.setenv("VIRTUAL_ENV", "/unrelated/active/venv")
+    decision = affected.Decision((), "src", baseline="base", changed=("src/app.py",))
+
+    # Refusal proof: failing prerequisite stops both dependent checks from starting.
+    fail_flag.write_text("1", encoding="utf-8")
+    blocked = verify.run_all(
+        tmp_path,
+        "demo",
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+    )
+    assert not blocked.passed
+    assert not dep_log.exists()
+    prereq_lines = prereq_log.read_text(encoding="utf-8").splitlines()
+    assert prereq_lines == [str((tmp_path / ".venv").resolve())]
+    dep_checks = {c.name: c for c in blocked.checks if c.name in ("dep1", "dep2")}
+    assert all(c.skipped is not None for c in dep_checks.values())
+
+    # Control: passing prerequisite runs once and both dependent checks run and pass.
+    fail_flag.unlink()
+    prereq_log.unlink()
+    passed = verify.run_all(
+        tmp_path,
+        "demo",
+        decision=decision,
+        selection_base="base",
+        tree_before="t",
+    )
+    assert passed.passed
+    assert prereq_log.read_text(encoding="utf-8").splitlines() == [
+        str((tmp_path / ".venv").resolve())
+    ]
+    assert set(dep_log.read_text(encoding="utf-8").splitlines()) == {"dep1", "dep2"}
+
+
+@pytest.mark.parametrize(
+    "missing_kind", ["prerequisite", "primary", "url", "env"]
+)
+def test_deferred_check_defers_on_each_missing_condition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_kind: str
+) -> None:
+    """ADLC keep-list item 4: a `defer_on_missing_prerequisite` check defers
+    without failing when prerequisite, primary checkout, required URL, or
+    required env var is missing, and never logs env var values."""
+    _write_checks_config(
+        tmp_path,
+        [
+            {
+                "name": "browser-e2e",
+                "command": [sys.executable, "-c", "raise SystemExit(1)"],
+                "scope": "final",
+                "paths": ["app/"],
+                "prerequisite": [sys.executable, "-c", "pass"],
+                "defer_on_missing_prerequisite": True,
+                "require_primary_checkout": True,
+                "required_urls": ["http://localhost:8100/health"],
+                "required_env": ["E2E_EMAIL", "E2E_PASSWORD"],
+                "redact_output": True,
+            }
+        ],
+    )
+    monkeypatch.setenv("E2E_EMAIL", "user@example.test")
+    monkeypatch.setenv("E2E_PASSWORD", "never-recorded-secret")
+    monkeypatch.setattr(
+        verify,
+        "_prerequisite_command_passes",
+        lambda r, c, e=None: missing_kind != "prerequisite",
+    )
+    monkeypatch.setattr(
+        verify,
+        "_checkout_is_primary",
+        lambda r: (
+            "the checkout is a linked worktree, not the primary checkout"
+            if missing_kind == "primary"
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        verify, "_origin_answers", lambda url: missing_kind != "url"
+    )
+    if missing_kind == "env":
+        monkeypatch.delenv("E2E_EMAIL")
+    decision = affected.Decision((), "app", baseline="base", changed=("app/x.ts",))
+    [check] = verify.run_browser_suites(tmp_path, decision, "reach")
+    assert check.passed and check.skipped is not None
+    assert "never-recorded-secret" not in json.dumps(verify._check_to_dict(check))
+
+
+def test_redact_output_strips_failure_tail_while_unredacted_check_retains_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 7: when all prerequisites are satisfied and the
+    command fails, `redact_output=True` omits stdout/stderr tail and secrets
+    from the stored check record while failing the check; control with
+    `redact_output=False` retains the failure tail."""
+    secret = "sentinel-password-7f3a"
+    results = tmp_path / "report" / "results.json"
+    cmd = _script(
+        tmp_path,
+        "e2e_fail",
+        "import json, os, pathlib\n"
+        f"print('secret=' + {secret!r})\n"
+        "print('FAILED sentinel::case')\n"
+        f"print('test-selection: leak ' + {secret!r})\n"
+        f"p = pathlib.Path({str(results)!r})\n"
+        "p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p.write_text(json.dumps({'cases': [{'status': 'failed'}]}))\n",
+        exit_code=1,
+    )
+    monkeypatch.setattr(verify, "_checkout_is_primary", lambda root: None)
+    monkeypatch.setattr(verify, "_origin_answers", lambda url: True)
+    monkeypatch.setenv("E2E_EMAIL", "u@example.test")
+    monkeypatch.setenv("E2E_PASSWORD", secret)
+
+    _write_checks_config(
+        tmp_path,
+        [
+            {
+                "name": "browser-e2e",
+                "command": list(cmd),
+                "scope": "final",
+                "paths": ["app/"],
+                "defer_on_missing_prerequisite": True,
+                "require_primary_checkout": True,
+                "required_urls": ["http://localhost:8100/health"],
+                "required_env": ["E2E_EMAIL", "E2E_PASSWORD"],
+                "redact_output": True,
+                "results_json": "report/results.json",
+            }
+        ],
+    )
+    decision = affected.Decision((), "app", baseline="base", changed=("app/x.ts",))
+    [redacted] = verify.run_browser_suites(tmp_path, decision, "reach")
+    assert redacted.returncode == 1 and not redacted.passed
+    assert redacted.tail == [] and redacted.failed_tests == []
+    assert redacted.summaries == [{"failed": 1}]
+    saved = json.dumps(verify._check_to_dict(redacted))
+    printed = verify.render(_report(checks=[redacted], scope="final", final_result="failed"))
+    assert secret not in saved and secret not in printed
+    assert "sentinel::case" not in saved and "sentinel::case" not in printed
+
+    # Control: `redact_output=False` retains the failure tail.
+    _write_checks_config(
+        tmp_path,
+        [
+            {
+                "name": "plain-e2e",
+                "command": list(cmd),
+                "scope": "final",
+                "paths": ["app/"],
+                "defer_on_missing_prerequisite": True,
+                "redact_output": False,
+            }
+        ],
+    )
+    [plain] = verify.run_browser_suites(tmp_path, decision, "reach")
+    assert plain.returncode == 1 and not plain.passed
+    assert any(secret in line for line in plain.tail)
+
+
+def test_direct_pytest_execution_uses_configured_suite_and_cleaned_env_without_make(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 6: `run_selected_cases` invokes pytest directly with
+    configured `python`, `config_file`, `ignore_paths`, and cleaned child env
+    (`ADLC_REACH_RECORD=0`, stripped `MAKE*`/`CASE_REQUEST`) without a Make
+    wrapper, and reports a failing test case as `failed`."""
+    import shlex
+
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+    _write(
+        tmp_path,
+        {
+            "custom_pytest.ini": "[pytest]\n",
+            "backend/tests/acceptance/test_ignored.py": (
+                "raise AssertionError('ignored path was collected')\n"
+            ),
+            "backend/tests/test_env_check.py": (
+                "import os\n"
+                "def test_env_clean():\n"
+                "    assert os.environ.get('ADLC_REACH_RECORD') == '0'\n"
+                "    assert os.environ.get('CUSTOM_SUITE_VAR') == 'from-config'\n"
+                "    for key in ('MAKEFLAGS', 'MAKEOVERRIDES', 'MAKELEVEL', 'MFLAGS', 'CASE_REQUEST'):\n"
+                "        assert key not in os.environ\n"
+            ),
+            "backend/tests/test_fail_control.py": (
+                "def test_must_fail():\n    assert False\n"
+            ),
+            ".gitignore": "__pycache__/\n.pytest_cache/\n.venv/\n",
+        },
+    )
+    _write_checks_config(
+        tmp_path,
+        pytest_suites={
+            "unit": {
+                "python": ".venv/bin/python",
+                "config_file": "custom_pytest.ini",
+                "paths": ["backend/tests/"],
+                "ignore_paths": ["backend/tests/acceptance"],
+                "env": {"CUSTOM_SUITE_VAR": "from-config"},
+            }
+        },
+    )
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8"
+    )
+    venv_python.chmod(0o755)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+
+    # Put a poison `make` on PATH to prove `make` is never invoked.
+    poison_bin = tmp_path / "poison-bin"
+    poison_bin.mkdir()
+    poison_make = poison_bin / "make"
+    poison_make.write_text(
+        f"#!{sys.executable}\nraise SystemExit('make must not be invoked')\n",
+        encoding="utf-8",
+    )
+    poison_make.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{poison_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("MAKEFLAGS", "stale")
+    monkeypatch.setenv("CASE_REQUEST", "/stale/request.json")
+    monkeypatch.setenv("CASE_WORKERS", "0")
+
+    ok_decision = affected.Decision(
+        (),
+        "unit",
+        ("backend/tests/test_env_check.py",),
+        unit_narrowed=True,
+        baseline=state.head(tmp_path),
+    )
+    suites, outcome, checks = verify.run_selected_cases(
+        tmp_path, "demo", ok_decision, [], "reach", retain_from="none"
+    )
+    assert outcome == "passed"
+    assert suites["unit"]["cases"]["backend/tests/test_env_check.py::test_env_clean"][
+        "outcome"
+    ] == "passed"
+    assert any(
+        "-c" in c.command
+        and "custom_pytest.ini" in c.command
+        and "--ignore=backend/tests/acceptance" in c.command
+        for c in checks
+    )
+
+    # Control: failing test case reports `failed` and never false-passes.
+    fail_decision = affected.Decision(
+        (),
+        "unit",
+        ("backend/tests/test_fail_control.py",),
+        unit_narrowed=True,
+        baseline=state.head(tmp_path),
+    )
+    fail_suites, fail_outcome, _ = verify.run_selected_cases(
+        tmp_path, "demo", fail_decision, [], "reach", retain_from="none"
+    )
+    assert fail_outcome == "failed"
+    assert fail_suites["unit"]["cases"][
+        "backend/tests/test_fail_control.py::test_must_fail"
+    ]["outcome"] == "failed"
+
+
+def test_run_check_disables_inherited_core_fsmonitor_while_preserving_git_config_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 6 (`LT-1098`): `run_check` appends
+    `core.fsmonitor=false` via `GIT_CONFIG_COUNT` so a subprocess under a Git
+    config with `core.fsmonitor=true` sees `false`, while preserving caller
+    `GIT_CONFIG_COUNT` entries."""
+    global_cfg = tmp_path / "gitconfig"
+    global_cfg.write_text("[core]\n\tfsmonitor = true\n", encoding="utf-8")
+    out_file = tmp_path / "probe.json"
+    probe_cmd = _script(
+        tmp_path,
+        "probe_fsmonitor",
+        "import json, subprocess\n"
+        "from pathlib import Path\n"
+        "fs = subprocess.check_output(['git', 'config', '--get', '--bool', 'core.fsmonitor'], text=True).strip()\n"
+        "keep = subprocess.check_output(['git', 'config', '--get', 'adlc.preserved'], text=True).strip()\n"
+        f"Path({str(out_file)!r}).write_text(json.dumps({{'fsmonitor': fs, 'preserved': keep}}))\n",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "adlc.preserved")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "yes-kept")
+
+    check = verify.run_check("probe", probe_cmd, tmp_path)
+    assert check.passed, check.tail
+    observed = json.loads(out_file.read_text(encoding="utf-8"))
+    assert observed == {"fsmonitor": "false", "preserved": "yes-kept"}
+
+
+def test_a_browser_check_is_never_reused_as_delivery_evidence() -> None:
+    run: dict[str, Any] = {
+        "scope": "final",
+        "final_result": "passed",
+        "passed": True,
+        "tree_before": "t",
+        "tree_after": "t",
+        "selection_base": "base",
+        "test_group": "mixed",
+        "selection_mode": "full",
+        "suites": _empty_suites(),
+        "checks": [],
+    }
+    assert verify._find_reusable([run], "t", "base", "mixed", "full") is not None
+    for name in ("browser-visual", "browser-e2e"):
+        with_browser = {**run, "checks": [{"name": name, "skipped": "deferred"}]}
+        assert (
+            verify._find_reusable([with_browser], "t", "base", "mixed", "full") is None
+        )
+
+
+def _delivery_run(
+    seq: int, passed: bool, failed: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    suites = _empty_suites()
+    suites["unit"]["cases"] = {node: {"outcome": "failed"} for node in failed}
+    return {
+        "seq": seq,
+        "scope": "final",
+        "final_result": "passed" if passed else "failed",
+        "passed": passed,
+        "tree_before": "t",
+        "tree_after": "t",
+        "selection_base": "base",
+        "test_group": "mixed",
+        "selection_mode": "full",
+        "suites": suites,
+        "checks": [],
+    }
+
+
+def test_a_passed_delivery_check_is_no_evidence_after_a_later_one_failed_a_case() -> (
+    None
+):
+    """A later check that failed a case the pass never ran supersedes the pass."""
+    passed = _delivery_run(1, True)
+    failed = _delivery_run(2, False, ("backend/tests/test_late.py::test_case",))
+    assert verify._find_reusable([passed], "t", "base", "mixed", "full") is passed
+    assert verify._find_reusable([passed, failed], "t", "base", "mixed", "full") is None
+    assert verify._superseded_by_failure([passed, failed], passed)
+    assert not verify._superseded_by_failure([failed, passed], passed)
+
+
+@pytest.mark.parametrize("family", ["application", "mixed", "adlc"])
+def test_reachable_record_never_satisfies_full_evidence(
+    family: str, repo_root: Path
+) -> None:
+    record = {
+        "passed": True,
+        "scope": "final",
+        "final_result": "passed",
+        "suites": _empty_suites(),
+        "tree_before": "tree",
+        "tree_after": "tree",
+        "selection_base": "base",
+        "test_group": family,
+        "selection_mode": "reach",
+    }
+    assert (
+        verify._find_reusable([record], "tree", "base", family, "full", root=repo_root)
+        is None
+    )
+    record["selection_mode"] = "full"
+    assert (
+        verify._find_reusable([record], "tree", "base", family, "reach", root=repo_root)
+        is None
+    )
+    assert (
+        verify._find_reusable(
+            [record], "tree", "base", "different", "reach", root=repo_root
+        )
+        is None
+    )
+    assert (
+        verify._find_reusable(
+            [record], "tree", "unresolved", family, "reach", root=repo_root
+        )
+        is None
+    )
+
+
+def test_the_merge_run_selects_by_reach_and_reuses_a_selected_pass(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+) -> None:
+    """Delivery uses the actual target and reach selection, then reuses a valid
+    passing record without executing its checks again."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    requests: list[dict[str, Any]] = []
+
+    def decide(slug: str, **kwargs: Any) -> tuple[affected.Decision, str]:
+        requests.append(kwargs)
+        group = "application"
+        return affected.Decision((), "stubbed", test_group=group), "target"
+
+    def checks(root: Path, slug: str, **kwargs: Any) -> verify.Report:
+        return verify.Report(
+            [],
+            "head",
+            "now",
+            [],
+            tree_before=kwargs["tree_before"],
+            tree_after=kwargs["tree_before"],
+            selection_base=kwargs["selection_base"],
+            test_group=kwargs["decision"].test_group,
+            selection_mode=kwargs["selection_mode"],
+            scope=kwargs.get("scope", "static"),
+            final_result="passed" if kwargs.get("scope") == "final" else None,
+            suites=_empty_suites(),
+        )
+
+    with (
+        mock.patch.object(affected, "decide", side_effect=decide),
+        mock.patch.object(verify, "run_all", side_effect=checks) as run_all,
+    ):
+        first = verify.run_for_merge(ws, "target")
+        again = verify.run_for_merge(ws, "target")
+
+    [call] = run_all.call_args_list
+    assert call.kwargs["selection_mode"] == "reach"
+    assert call.kwargs["target"] == "target"
+    assert {request["target"] for request in requests} == {"target"}
+    typecheck, typecheck_base = call.kwargs["typecheck"]
+    assert (typecheck.test_group, typecheck_base) == ("application", "target")
+    [entry] = _verification_runs(tmp_path)
+    assert (entry["selection_mode"], entry["test_group"]) == ("reach", "application")
+    assert first.seq == entry["seq"]
+    assert again.reused_from == entry["seq"]
+
+
+def test_the_merge_run_does_not_reuse_a_pass_after_a_later_check_failed_a_case(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    late = "backend/tests/test_late.py::test_case"
+
+    def checks(root: Path, slug: str, **kwargs: Any) -> verify.Report:
+        return verify.Report(
+            [],
+            "head",
+            "now",
+            [],
+            tree_before=kwargs["tree_before"],
+            tree_after=kwargs["tree_before"],
+            selection_base=kwargs["selection_base"],
+            test_group=kwargs["decision"].test_group,
+            selection_mode=kwargs["selection_mode"],
+            scope="final",
+            final_result="passed",
+            suites=_empty_suites(),
+        )
+
+    decision = affected.Decision((), "stubbed", test_group="application")
+    with (
+        mock.patch.object(affected, "decide", return_value=(decision, "target")),
+        mock.patch.object(verify, "run_all", side_effect=checks) as run_all,
+    ):
+        verify.run_for_merge(ws, "target")
+        failed = checks(
+            ws.root,
+            ws.slug,
+            tree_before="tree",
+            selection_base="target",
+            decision=decision,
+            selection_mode="reach",
+        )
+        failed.final_result = "failed"
+        failed.suites["unit"]["cases"] = {late: {"outcome": "failed"}}
+        verify._record(ws, failed)
+        verify.run_for_merge(ws, "target")
+    assert run_all.call_count == 2, "the pass before the failure settled nothing"
+
+
+def test_an_inert_edit_keeps_the_identity_and_the_result_reusable(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan, a note, or another feature's record edited after a passing run
+    leaves the tested tree as it was, so the next request reuses the result;
+    a name Git would read as a pattern is still one literal path."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    write_fixture_test_map(tmp_path, batch_features=3, evening_hour=23)
+    (tmp_path / ".gitignore").write_text(".adlc/local/\n.adlc-locks/\n", encoding="utf-8")
+    for relative in (
+        "docs/x.md",
+        "docs/a [b]*.md",
+        "docs/features/other/adlc.yml",
+        "backend/main.py",
+    ):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(
+        affected,
+        "decide",
+        lambda slug, **kwargs: (affected.Decision((), "stubbed"), "base"),
+    )
+
+    def checks(root: Path, slug: str, **kwargs: Any) -> verify.Report:
+        return verify.Report(
+            [],
+            "head",
+            "now",
+            verify.relevant_dirty(root, slug),
+            tree_before=kwargs["tree_before"],
+            tree_after=affected.tree_hash(root, slug),
+            selection_base=kwargs["selection_base"],
+            test_group="application",
+            selection_mode=kwargs["selection_mode"],
+            scope=kwargs.get("scope", "static"),
+            final_result="passed" if kwargs.get("scope") == "final" else None,
+            suites=_empty_suites(),
+        )
+
+    monkeypatch.setattr(verify, "run_all", checks)
+    first = verify.run_with_wait(ws, full=True)
+    for inert in ("docs/x.md", "docs/a [b]*.md", "docs/features/other/adlc.yml"):
+        (tmp_path / inert).write_text("edited\n", encoding="utf-8")
+    (tmp_path / "docs" / "new-note.md").write_text("new\n", encoding="utf-8")
+    reused = verify.run_with_wait(ws, full=True)
+    (tmp_path / "backend" / "main.py").write_text("edited\n", encoding="utf-8")
+    executed = verify.run_with_wait(ws, full=True)
+
+    assert first.one_tree and first.reused_from is None
+    assert reused.reused_from == first.seq
+    assert reused.dirty == []
+    assert executed.reused_from is None
+    assert executed.tree_after != first.tree_after
+    assert executed.dirty == ["backend/main.py"]
+
+
+# --- per-run evidence (cycle 2, ph5) -------------------------------------------------
+
+
+def test_static_verification_starts_no_prediction_collection_tests_or_test_wait(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A static run asks the selector for no prediction, which is a paid model
+    call, and its record is never final evidence."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("ordinary verification started final test work")
+
+    predicts: list[object] = []
+    stubbed_decide = affected.decide
+
+    def decide(slug: str, **kwargs: Any) -> tuple[affected.Decision, str]:
+        predicts.append(kwargs.get("predict"))
+        return stubbed_decide(slug, **kwargs)
+
+    monkeypatch.setattr(verify, "run_selected_cases", forbidden)
+    monkeypatch.setattr(regression, "_test_server_problem", forbidden)
+    monkeypatch.setattr(verify, "_open_wait", forbidden)
+    monkeypatch.setattr(affected, "decide", decide)
+    command = _script(tmp_path, "static", "print('ok')")
+    _write_checks_config(tmp_path, [{"name": "lint", "command": list(command)}])
+    first = verify.run_with_wait(ws)
+    second = verify.run_with_wait(ws)
+    assert predicts and all(predict is False for predict in predicts)
+    assert first.passed and second.passed
+    assert first.scope == second.scope == "static"
+    assert first.final_result is second.final_result is None
+    assert second.reused_from is None
+    assert _rows(state.load(tmp_path, "demo"), "system-wait") == []
+    assert (
+        verify._find_reusable(
+            _verification_runs(tmp_path),
+            first.tree_after,
+            "base",
+            "application",
+            "reach",
+        )
+        is None
+    )
+    reusable = _delivery_run(1, True)
+    assert verify._find_reusable([reusable], "t", "base", "mixed", "full") is not None
+    static = {**reusable, "scope": "static"}
+    assert verify._find_reusable([static], "t", "base", "mixed", "full") is None
+
+
+# --- the owned timeline before the records check ---------------------------------
+
+
+def _records_probe(seen: list[str]) -> Callable[..., verify.Check]:
+    """A `run_check` whose `records` check saves what the real validator would
+    report at call time, so a test reads what that check saw."""
+
+    def probe(
+        name: str, command: tuple[str, ...], cwd: Path, **kwargs: Any
+    ) -> verify.Check:
+        problems = control.validate_all(cwd)
+        seen.extend(problems)
+        return verify.Check(
+            name=name, command=" ".join(command), returncode=int(bool(problems))
+        )
+
+    return probe
+
+
+@pytest.mark.parametrize("shape", ["no-marker", "symlink"])
+def test_an_unowned_timeline_stays_and_the_records_check_still_fails(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+    shape: str,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    path = tmp_path / "docs" / "features" / "demo" / "timeline.md"
+    path.unlink()
+    if shape == "no-marker":
+        path.write_text("mine\n", encoding="utf-8")
+    else:
+        (tmp_path / "elsewhere.md").write_text("mine\n", encoding="utf-8")
+        path.symlink_to(tmp_path / "elsewhere.md")
+    seen: list[str] = []
+    with (
+        mock.patch.object(verify, "run_check", _records_probe(seen)),
+        pytest.raises(StateError),
+    ):
+        verify.run_with_wait(ws)
+    assert path.is_symlink() == (shape == "symlink")
+    assert path.read_text(encoding="utf-8") == "mine\n"
+    assert seen == []
+    assert not workspace.verification_path(tmp_path, ws.slug).exists()
+    assert not ws.path.with_name("verification.yml").exists()
+
+
+@pytest.mark.parametrize("cause", ["invalid-risk", "missing-plan"])
+def test_an_invalid_record_leaves_its_timeline_and_the_records_check_fails(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+    cause: str,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    directory = tmp_path / "docs" / "features" / "demo"
+    timeline = directory / "timeline.md"
+    timeline.write_text(
+        timeline.read_text(encoding="utf-8") + "hand edit\n", encoding="utf-8"
+    )
+    record = directory / "adlc.yml"
+    if cause == "invalid-risk":
+        record.write_text(
+            record.read_text(encoding="utf-8").replace("risk: low", "risk: bogus"),
+            encoding="utf-8",
+        )
+    else:
+        ws.state["documents"]["plan"] = "docs/features/demo/plan.md"
+        record.write_text(state.dumps(ws.state), encoding="utf-8")
+    before = (record.read_bytes(), timeline.read_bytes())
+    seen: list[str] = []
+    with (
+        mock.patch.object(verify, "run_check", _records_probe(seen)),
+        pytest.raises(StateError),
+    ):
+        verify.run_with_wait(ws)
+    assert (record.read_bytes(), timeline.read_bytes()) == before
+    assert seen
+    (run,) = _verification_runs(tmp_path)
+    assert run["passed"] is False
+    (check,) = run["checks"]
+    assert check["name"] == "records"
+    assert check["returncode"] == 1
+
+
+@pytest.mark.parametrize("delivery", [False, True])
+def test_queue_expiry_records_numbered_no_start_evidence_for_full_and_delivery(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: bool,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    module = "backend/tests/test_wait.py"
+    decision = affected.Decision(
+        (),
+        "bounded",
+        (module,),
+        unit_narrowed=True,
+        integration_narrowed=True,
+        baseline="base",
+    )
+    monkeypatch.setattr(affected, "decide", lambda *a, **k: (decision, "base"))
+    monkeypatch.setattr(
+        verify,
+        "run_selected_cases",
+        lambda *a, **k: pytest.fail("expired command started tests"),
+    )
+    if delivery:
+        ws.state["execution"] = []
+        state.save(ws)
+
+    @contextlib.contextmanager
+    def held(command, slug, *, on_wait=None, **kwargs):
+        if on_wait:
+            on_wait(True)
+            assert (
+                _rows(state.load(tmp_path, "demo"), "system-wait")[-1]["ended"] is None
+            )
+            on_wait(False)
+        raise heavy_run.AcquisitionExpired(heavy_run.Waited(4500, "healthy blocker"))
+        yield
+
+    monkeypatch.setattr(heavy_run, "held", held)
+    report = (
+        verify.run_for_merge(ws, "target")
+        if delivery
+        else verify.run_with_wait(ws, full=True)
+    )
+    assert not report.passed and report.final_result == "incomplete"
+    [entry] = _verification_runs(tmp_path)
+    assert entry["seq"] == report.seq
+    assert entry["waited_seconds"] == 4500
+    assert module in entry["selected_modules"]["unit"]
+    waits = _rows(state.load(tmp_path, "demo"), "system-wait")
+    assert [r["reason"] for r in waits] == ([] if delivery else ["queue"])
+    assert all(r["ended"] is not None for r in waits)
+
+
+# --- stage-derived record-only verification -------------------------------------
+
+
+def _verify_in_stage(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str | None,
+    *,
+    uncommitted: list[str] | None = None,
+    full: bool = False,
+) -> tuple[verify.Report, dict[str, Any]]:
+    """`run_with_wait` in a run of `stage` (no run when `None`), with the
+    checks themselves replaced: the report and the keywords `run_all` got."""
+    ws = _verify_workspace(
+        tmp_path, git_template, clone_repository, run_open=stage is not None
+    )
+    write_fixture_test_map(
+        tmp_path,
+        config_overrides={
+            "checks": {
+                "commands": [
+                    {
+                        "name": "lint",
+                        "command": ["true"],
+                        "paths": ["backend/", "frontend/"],
+                    }
+                ]
+            }
+        },
+    )
+    if stage is not None:
+        ws.state["execution"][-1]["stage"] = stage
+        state.save(ws)
+    seen: dict[str, Any] = {}
+
+    def fake_run_all(*args: Any, **kwargs: Any) -> verify.Report:
+        seen.update(kwargs)
+        return _report(checks=[verify.Check(name="records", command="./adlc validate")])
+
+    monkeypatch.setattr(verify, "run_all", fake_run_all)
+    monkeypatch.setattr(verify, "uncommitted", lambda root, slug: uncommitted or [])
+    return verify.run_with_wait(ws, full=full), seen
+
+
+@pytest.mark.parametrize(
+    ("stage", "path"),
+    [("plan", "backend/x.py"), ("resolve", "frontend/src/App.vue")],
+)
+def test_document_stage_with_an_application_path_runs_every_check(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    cheap_tree: None,
+    stage: str,
+    path: str,
+) -> None:
+    _, seen = _verify_in_stage(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        stage,
+        uncommitted=["docs/note.md", path],
+    )
+    assert seen["records_only"] is False
+
+
+def test_verification_without_an_open_run_runs_every_check(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    cheap_tree: None,
+) -> None:
+    _, seen = _verify_in_stage(
+        tmp_path, git_template, clone_repository, monkeypatch, None
+    )
+    assert seen["records_only"] is False
+
+
+@pytest.mark.parametrize(
+    "stage", ["implement", "code-review", "code-security-review", "close"]
+)
+def test_code_stage_verification_runs_every_check(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    cheap_tree: None,
+    stage: str,
+) -> None:
+    _, seen = _verify_in_stage(
+        tmp_path, git_template, clone_repository, monkeypatch, stage
+    )
+    assert seen["records_only"] is False
+
+
+def test_full_verification_ignores_the_stage(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    cheap_tree: None,
+) -> None:
+    _, seen = _verify_in_stage(
+        tmp_path, git_template, clone_repository, monkeypatch, "plan", full=True
+    )
+    assert seen["records_only"] is False
+
+
+@pytest.mark.parametrize("cause", ["report-edit", "invalid-record"])
+def test_verification_failure_bookkeeping_preserves_an_edit_found_during_checks(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    cheap_tree: None,
+    cause: str,
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    path = ws.path.with_name("timeline.md")
+    original_record = ws.path.read_bytes()
+    original_timeline = path.read_bytes()
+    edited = original_timeline + b"edit made during checks\n"
+    invalid_record = original_record.replace(b"risk: low", b"risk: bogus")
+
+    def edit_during_check(
+        name: str, command: tuple[str, ...], cwd: Path, **kwargs: Any
+    ) -> verify.Check:
+        if cause == "report-edit":
+            path.write_bytes(edited)
+        else:
+            ws.path.write_bytes(invalid_record)
+        return verify.Check(name=name, command=" ".join(command), returncode=1)
+
+    with (
+        mock.patch.object(verify, "run_check", edit_during_check),
+        pytest.raises(StateError),
+    ):
+        verify.run_with_wait(ws)
+    assert path.read_bytes() == (
+        edited if cause == "report-edit" else original_timeline
+    )
+    assert ws.path.read_bytes() == (
+        original_record if cause == "report-edit" else invalid_record
+    )
+    (run,) = _verification_runs(tmp_path)
+    assert run["passed"] is False
+    (check,) = run["checks"]
+    assert check["name"] == "records"
+    assert check["returncode"] == 1
+
+
+# --- the base proof of a failed case ---------------------------------------------
+
+PROVED_BASE = "b" * 40
+PROVED_NODE = "backend/tests/test_proved.py::test_case"
+
+
+def _proof_phase(outcome: str = "passed", **report: Any) -> dict[str, Any]:
+    return {"outcome": outcome, "xfail": False, "seconds": 0, **report}
+
+
+def _proof_report(
+    message: str, file: str | None = "backend/tests/test_proved.py", line: int = 3
+) -> dict[str, Any]:
+    return {
+        "message": message,
+        "truncated": False,
+        "locations": [{"label": "crash", "file": file, "line": line}] if file else [],
+    }
+
+
+def _proved_failure(
+    phase: str = "call", message: str | None = "assert 1 == 2", **report: Any
+) -> dict[str, Any]:
+    """A case whose `phase` failed, with a failure report unless `message` is
+    `None`; later message lines vary as a temporary path does."""
+    failed = _proof_phase(
+        "failed",
+        **(
+            {"failure": _proof_report(message + "\n/tmp/pytest-418/x", **report)}
+            if message is not None
+            else {}
+        ),
+    )
+    phases = {
+        "setup": _proof_phase(),
+        "call": _proof_phase(),
+        "teardown": _proof_phase(),
+    }
+    phases[phase] = failed
+    if phase == "setup":
+        del phases["call"]
+    return {
+        "outcome": "failed" if phase == "call" else "error",
+        "phases": phases,
+        "retained": False,
+    }
+
+
+def _with_teardown_error(case: dict[str, Any]) -> dict[str, Any]:
+    """`case` with an added teardown failure, as a broken fixture adds one
+    after the unchanged call failure."""
+    teardown = _proof_phase(
+        "failed", failure=_proof_report("RuntimeError: teardown", line=9)
+    )
+    return {
+        **case,
+        "outcome": "error",
+        "phases": {**case["phases"], "teardown": teardown},
+    }
+
+
+def _unmoved(commit: str, file: str, line: int) -> int | None:
+    """The line map of a tested tree that holds every base line unmoved."""
+    return line
+
+
+def _proof_entry(
+    case: dict[str, Any] | None,
+    *,
+    commit: str = PROVED_BASE,
+    unfinished: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    return {
+        "seq": 4,
+        "scope": "base",
+        "commit": commit,
+        "result": "failed",
+        "suites": {
+            "unit": {
+                "cases": {PROVED_NODE: case} if case is not None else {},
+                "unfinished": list(unfinished),
+            }
+        },
+    }
+
+
+def _proof_kind(
+    runs: list[dict[str, Any]], current: dict[str, Any]
+) -> tuple[str, str | None]:
+    from adlc import workspace
+
+    runs = workspace.parse_verification(verify._records_text(runs))["runs"]
+    proof = verify.base_proof(runs, "unit", PROVED_NODE, PROVED_BASE, root=REPO_ROOT)
+    verdict = verify.proof_verdict(current, proof, _unmoved)
+    return verdict.kind, verdict.side
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        _proved_failure(message="assert 1 == 3"),
+        _proved_failure("setup", message="RuntimeError: fixture"),
+        _proved_failure(file="backend/tests/conftest.py"),
+        _proved_failure(line=7),
+        _with_teardown_error(_proved_failure()),
+    ],
+    ids=[
+        "another-first-line",
+        "setup-replaces-call",
+        "another-file",
+        "another-line-same-message",
+        "added-teardown-error",
+    ],
+)
+def test_a_different_failure_of_a_proved_node_differs(
+    current: dict[str, Any],
+) -> None:
+    runs = [_proof_entry(_proved_failure())]
+
+    assert _proof_kind(runs, current) == ("differs", None)
+
+
+def test_a_different_message_keeps_its_signature_beside_a_temporary_directory() -> None:
+    base = "CalledProcessError: /tmp/pytest-of-u/pytest-1050/work failed"
+    now = "CalledProcessError: /tmp/pytest-of-u/pytest-1051/work timed out"
+
+    assert verify.failure_signature(
+        _proved_failure(message=base)
+    ) != verify.failure_signature(_proved_failure(message=now))
+
+
+def test_the_counter_of_a_truncated_test_directory_name_does_not_separate_two_runs() -> (
+    None
+):
+    base = "FileNotFoundError: /tmp/pytest-of-u/pytest-1/test_unproved_termination_refu5/staging_manage.sh"
+    now = "FileNotFoundError: /tmp/pytest-of-u/pytest-1/test_unproved_termination_refu0/staging_manage.sh"
+    other = "FileNotFoundError: /tmp/pytest-of-u/pytest-1/test_unproved_termination_refu0/deploy.sh"
+
+    assert verify.failure_signature(
+        _proved_failure(message=base)
+    ) == verify.failure_signature(_proved_failure(message=now))
+    assert verify.failure_signature(
+        _proved_failure(message=base)
+    ) != verify.failure_signature(_proved_failure(message=other))
+
+
+def test_a_generated_request_id_does_not_separate_two_runs() -> None:
+    """Each request gets a new random id, and an error body in an assertion
+    message holds it; another message beside the id still differs."""
+    base = 'AssertionError: [\'403: {"retryable":false},"request_id":"req_2bbc5eb2dfbbfbe97d21018f"}\']'
+    now = 'AssertionError: [\'403: {"retryable":false},"request_id":"req_b12b34c5a302c7fd459873b4"}\']'
+    other = 'AssertionError: [\'404: {"retryable":false},"request_id":"req_b12b34c5a302c7fd459873b4"}\']'
+
+    assert verify.failure_signature(
+        _proved_failure(message=base)
+    ) == verify.failure_signature(_proved_failure(message=now))
+    assert verify.failure_signature(
+        _proved_failure(message=base)
+    ) != verify.failure_signature(_proved_failure(message=other))
+
+
+_COMMIT_MESSAGE = (
+    "AssertionError: assert 'stale' in 'regenerated timeline.md\\n"
+    "[demo {commit}] scope(demo): done\\n 2 files changed\\n"
+    "[INFO] Restored changes from /var/cache/pre-commit/{patch}.\\n'"
+)
+
+
+def _commit_failure(
+    commit: str, patch: str = "patch1794539960-11070"
+) -> dict[str, Any]:
+    return _proved_failure(message=_COMMIT_MESSAGE.format(commit=commit, patch=patch))
+
+
+def test_a_longer_run_of_hook_padding_from_a_cut_message_does_not_separate_two_runs() -> (
+    None
+):
+    """Pytest cuts a long message to a fixed length, so a shorter patch name
+    leaves one more dot of the hook's padding visible."""
+    base = _proved_failure(message="assert x in 'a 3 de...Skipped\\n'")
+    now = _proved_failure(message="assert x in 'a 3 de....Skipped\\n'")
+    other = _proved_failure(message="assert x in 'a 3 de....Passed\\n'")
+
+    assert verify.failure_signature(base) == verify.failure_signature(now)
+    assert verify.failure_signature(base) != verify.failure_signature(other)
+
+
+def test_a_different_run_of_dots_in_a_compared_value_still_separates_two_failures() -> (
+    None
+):
+    base = _proved_failure(message="assert response == 'ok': actual='...'")
+    now = _proved_failure(message="assert response == 'ok': actual='....'")
+
+    assert _proof_kind([_proof_entry(base)], now) == ("differs", None)
+
+
+def test_a_different_word_still_separates_two_runs_beside_a_hash_and_a_patch_name() -> (
+    None
+):
+    base = _commit_failure("7f9f158", "patch1794539960-11070")
+    other = _proved_failure(
+        message=_COMMIT_MESSAGE.format(
+            commit="bae8de4", patch="patch1794543472-95756"
+        ).replace("done", "failed")
+    )
+
+    assert verify.failure_signature(base) != verify.failure_signature(other)
+
+
+@pytest.mark.parametrize("reduced", [False, True])
+def test_a_base_location_is_compared_at_its_line_in_the_tested_tree(
+    reduced: bool,
+) -> None:
+    """An edit above an unchanged failure moves its line, and the map moves
+    the base line with it; a line that the change edited matches nothing."""
+    rows = [_proof_entry(_proved_failure())]
+    if reduced:
+        from adlc import workspace
+
+        rows = workspace.parse_verification(verify._records_text(rows))["runs"]
+    proof = verify.base_proof(
+        rows,
+        "unit",
+        PROVED_NODE,
+        PROVED_BASE,
+        root=REPO_ROOT,
+    )
+    moved: list[tuple[str, str, int]] = []
+
+    def two_lines_down(commit: str, file: str, line: int) -> int | None:
+        moved.append((commit, file, line))
+        return line + 2
+
+    current = _proved_failure(line=5)
+    assert verify.proof_verdict(current, proof, two_lines_down).kind == "matches"
+    assert moved == [(PROVED_BASE, PROVED_MODULE, 3)]
+    assert verify.proof_verdict(current, proof, _unmoved).kind == "differs"
+    edited = verify.proof_verdict(current, proof, lambda commit, file, line: None)
+    assert edited.kind == "differs"
+
+
+def test_a_bare_exception_line_is_compared_with_the_line_after_it() -> None:
+    """An assertion with an empty message starts its report with a bare
+    `AssertionError:`; the explanation after it separates two failures of one
+    assertion line."""
+    bare = "AssertionError: \nassert 2 == 0"
+    runs = [_proof_entry(_proved_failure(message=bare))]
+
+    assert _proof_kind(runs, _proved_failure(message=bare)) == ("matches", None)
+    changed = _proved_failure(message="AssertionError: \nassert 1 == 0")
+    assert _proof_kind(runs, changed) == ("differs", None)
+
+
+def test_the_tested_lines_follow_the_diff_from_the_base_commit(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    clone_repository(git_template, tmp_path)
+    module, other = tmp_path / "test_moved.py", tmp_path / "test_other.py"
+    module.write_text("".join(f"l{n}\n" for n in range(1, 7)), encoding="utf-8")
+    other.write_text("a\nb\n", encoding="utf-8")
+
+    def git(*arguments: str) -> str:
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    # Two lines above l1, an edit of l3, a removal of l5, and a line after l6.
+    module.write_text("n1\nn2\nl1\nl2\nL3\nl4\nl6\nadded\n", encoding="utf-8")
+    git("add", "-A")
+    tree = git("write-tree")
+
+    moved = verify.tested_lines(tmp_path, tree)
+
+    assert [moved(base, "test_moved.py", line) for line in range(1, 7)] == [
+        3,
+        4,
+        None,
+        6,
+        None,
+        7,
+    ]
+    assert moved(base, "test_other.py", 2) == 2
+    assert verify.tested_lines(tmp_path, "unknown")(base, "test_other.py", 2) is None
+
+
+def test_a_missing_failure_report_is_indeterminate_and_names_the_missing_side() -> None:
+    """No comparison is made without both reports, and the verdict names the
+    side whose report is missing."""
+    missing_base = [_proof_entry(_proved_failure(message=None))]
+    assert _proof_kind(missing_base, _proved_failure()) == ("indeterminate", "base")
+    assert _proof_kind(missing_base, _proved_failure(message=None)) == (
+        "indeterminate",
+        "base",
+    )
+
+    proved = [_proof_entry(_proved_failure())]
+    empty = _proved_failure()
+    empty["phases"]["call"]["failure"]["message"] = "  \n"
+    for current in (_proved_failure(message=None), empty):
+        assert _proof_kind(proved, current) == ("indeterminate", "current")
+
+
+def test_a_base_pass_proves_the_failure_is_the_changes_own() -> None:
+    runs = [_proof_entry({"outcome": "passed", "phases": {}, "retained": False})]
+
+    assert _proof_kind(runs, _proved_failure()) == ("passed-at-base", None)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _proof_entry({"outcome": "skipped", "phases": {}, "retained": False}),
+        _proof_entry({"outcome": "xfailed", "phases": {}, "retained": False}),
+        _proof_entry({"outcome": "deselected", "phases": {}, "retained": False}),
+        _proof_entry(None),
+        _proof_entry(None, unfinished=(PROVED_NODE,)),
+    ],
+    ids=["skipped", "expected-failure", "deselected", "uncollected", "unfinished"],
+)
+def test_no_failure_at_the_base_proves_nothing(entry: dict[str, Any]) -> None:
+    assert _proof_kind([entry], _proved_failure()) == ("no-proof", None)
+
+
+def test_a_proof_of_another_base_commit_is_stale_and_accepted_for_nothing() -> None:
+    runs = [_proof_entry(_proved_failure(), commit="a" * 40)]
+
+    assert _proof_kind(runs, _proved_failure()) == ("stale", None)
+
+
+# --- the implement finish check -------------------------------------------------
+
+PROVED_MODULE = PROVED_NODE.split("::", 1)[0]
+CHECKED_TREE = "c" * 40
+
+
+def _phase_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    current: dict[str, Any],
+    proofs: list[dict[str, Any]],
+    **fields: Any,
+) -> verify.PhaseTestCheck:
+    """The finish check of an implement run (row 2) that closed one phase,
+    over the `proofs` and one derived entry whose case is `current`; the
+    derivation selects the proved module now, and `fields` changes the
+    entry."""
+    ws = _workspace(tmp_path, True, git_template, clone_repository)
+    ws.state["execution"].append(
+        {
+            "seq": 3,
+            "kind": "phase",
+            "started": "2026-08-27T12:01:00Z",
+            "ended": "2026-08-27T12:02:00Z",
+            "phase": "ph1-repair",
+        }
+    )
+    state.save(ws)
+    selection = verify.ChangeSelection(
+        "selected",
+        affected.Decision((), "fixture", (PROVED_MODULE,)),
+        {"unit": [PROVED_MODULE]},
+    )
+    monkeypatch.setattr(verify, "derive_change_selection", lambda *a: selection)
+    monkeypatch.setattr(affected, "tree_hash", lambda root, slug: CHECKED_TREE)
+    monkeypatch.setattr(affected, "selection_base", lambda root: PROVED_BASE)
+    monkeypatch.setattr(verify, "tested_lines", lambda root, tree: _unmoved)
+    derived = {
+        "seq": 5,
+        "scope": "debug",
+        "stage": "implement",
+        "phase": "ph1-repair",
+        "stage_run": 2,
+        "selector": verify.CHANGE_SELECTOR,
+        "head": state.head(tmp_path),
+        "tree_before": CHECKED_TREE,
+        "tree_after": CHECKED_TREE,
+        "result": "failed" if current["outcome"] in ("failed", "error") else "passed",
+        "selected_modules": {"unit": [PROVED_MODULE], "adlc": []},
+        "suites": {
+            "unit": {
+                "modules": [PROVED_MODULE],
+                "ids": [PROVED_NODE],
+                "collection": "complete",
+                "execution": "complete",
+                "pending": [],
+                "cases": {PROVED_NODE: current},
+            }
+        },
+        **fields,
+    }
+    records_path = workspace.verification_path(tmp_path, ws.slug)
+    records_path.parent.mkdir(parents=True, exist_ok=True)
+    records_path.write_text(
+        yaml.safe_dump({"runs": [*proofs, derived]}), encoding="utf-8"
+    )
+    saved = state.load(tmp_path, "demo")
+    run = next(row for row in saved.state["execution"] if row["kind"] == "run")
+    return verify.phase_test_problems(saved, run)
+
+
+@pytest.mark.parametrize(
+    ("current", "proofs"),
+    [
+        (_proved_failure(), []),
+        (_proved_failure(), [_proof_entry(_proved_failure(), commit="a" * 40)]),
+        (_proved_failure(), [_proof_entry(_proved_failure(message=None))]),
+        (_proved_failure(message=None), [_proof_entry(_proved_failure())]),
+        (_proved_failure(message="assert 1 == 3"), [_proof_entry(_proved_failure())]),
+        (
+            _proved_failure(),
+            [_proof_entry({"outcome": "passed", "phases": {}, "retained": False})],
+        ),
+    ],
+    ids=[
+        "no-proof",
+        "stale",
+        "base-without-report",
+        "current-without-report",
+        "differs",
+        "passed-at-base",
+    ],
+)
+def test_a_failure_without_a_matching_valid_proof_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    current: dict[str, Any],
+    proofs: list[dict[str, Any]],
+) -> None:
+    checked = _phase_check(
+        tmp_path, monkeypatch, git_template, clone_repository, current, proofs
+    )
+
+    assert checked.problems
+    assert checked.accepted == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"head": "f" * 40},
+        {"tree_after": "d" * 40},
+        {"result": "incomplete"},
+        {"selected_modules": {"unit": ["backend/tests/test_other.py"]}},
+        {
+            "suites": {
+                "unit": {
+                    "ids": [PROVED_NODE, PROVED_MODULE + "::test_other"],
+                    "collection": "complete",
+                    "execution": "complete",
+                    "cases": {PROVED_NODE: _proved_failure()},
+                }
+            }
+        },
+        {
+            "suites": {
+                "unit": {
+                    "ids": [],
+                    "collection": "incomplete",
+                    "execution": "not-started",
+                    "cases": {},
+                }
+            }
+        },
+        {"keyword": "test_case"},
+        {"marker": "slow"},
+        {"selector": "named cases"},
+    ],
+    ids=[
+        "other-head",
+        "other-tree",
+        "incomplete",
+        "other-modules",
+        "uncompleted-case",
+        "uncollected-suite",
+        "keyword",
+        "marker",
+        "named",
+    ],
+)
+def test_a_derived_entry_that_does_not_cover_the_selection_accepts_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    fields: dict[str, Any],
+) -> None:
+    """A proof that would match the failure accepts nothing while the entry
+    does not cover the current selection."""
+    checked = _phase_check(
+        tmp_path,
+        monkeypatch,
+        git_template,
+        clone_repository,
+        _proved_failure(),
+        [_proof_entry(_proved_failure())],
+        **fields,
+    )
+
+    assert checked.problems
+    assert checked.accepted == []
+
+
+def test_old_case_bearing_final_record_requires_current_environment_proof() -> None:
+    """A passed final record that holds case outcomes is not reused by the
+    early path, which has no current environment proof; every other condition
+    of the record matches the request."""
+    entry = _delivery_run(1, True)
+    node = "backend/tests/test_cases.py::test_case"
+    entry["suites"]["unit"].update(ids=[node], cases={node: {"outcome": "passed"}})
+    assert verify._find_reusable([entry], "t", "base", "mixed", "full") is None
+
+
+@pytest.mark.parametrize("omission", ["uncollected", "unfinished", "completed"])
+def test_current_reader_obligation_rejects_a_historical_optional_pass(
+    tmp_path: Path, omission: str
+) -> None:
+    _write_delivery_settings(tmp_path)
+    suites = _empty_suites()
+    module = "backend/tests/test_reader.py"
+    node = module + "::test_content"
+    value = suites["unit"]
+    value["modules"] = [module]
+    if omission == "uncollected":
+        value.update(uncollected={module: "optional"}, omitted_modules=[module])
+    else:
+        value["ids"] = [node]
+        if omission == "unfinished":
+            value.update(
+                omitted=[node],
+                started={node: 1},
+                unfinished=[node],
+                stopped="delivery test deadline reached during tests",
+            )
+        else:
+            value.update(
+                cases={node: {"outcome": "passed"}},
+                required_ids=[node],
+                required_subjects=[module],
+            )
+    run = {
+        "suites": suites,
+        "test_group": "application",
+    }
+    decision = affected.Decision(
+        (), "current bound", baseline="base", qualified_readers=(module,)
+    )
+    with mock.patch.object(verify, "_request", side_effect=AssertionError):
+        assert verify.has_delivery_policy(
+            run, tmp_path, decision=decision, slug="demo", target="target"
+        ) is (omission == "completed")
+
+
+@pytest.mark.parametrize(
+    ("change", "valid"),
+    [
+        ("unrelated-test", True),
+        ("other-body", True),
+        ("same-body", False),
+        ("fixture", False),
+        ("runner", False),
+        ("dependency", False),
+        ("configuration", False),
+        ("selection-owner", False),
+        ("unknown-source", False),
+    ],
+)
+def test_base_proof_reuse_checks_historical_inputs(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    change: str,
+    valid: bool,
+) -> None:
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    module = tmp_path / PROVED_NODE.split("::")[0]
+    module.parent.mkdir(parents=True, exist_ok=True)
+    source = "def test_case():\n    x = 1\n    assert x == 2\n\ndef test_other():\n    pass\n"
+    module.write_text(source)
+    git("add", "-A")
+    git("commit", "-qm", "proof")
+    original = git("rev-parse", "HEAD")
+    paths = {
+        "unrelated-test": "backend/tests/test_unrelated.py",
+        "fixture": "backend/tests/conftest.py",
+        "runner": "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "dependency": "requirements.txt",
+        "configuration": "backend/pyproject.toml",
+        "selection-owner": "packages/adlc/src/adlc/reach.py",
+        "unknown-source": "backend/unmapped.py",
+    }
+    if change in ("other-body", "same-body"):
+        module.write_text(
+            source.replace("    pass", "    assert True")
+            if change == "other-body"
+            else source.replace("x = 1", "x = 2")
+        )
+    else:
+        changed = tmp_path / paths[change]
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        changed.write_text(
+            "def test_unrelated():\n    pass\n"
+            if change == "unrelated-test"
+            else "# changed\n"
+        )
+    git("add", "-A")
+    git("commit", "-qm", "main moved")
+    current_base = git("rev-parse", "HEAD")
+    # A feature edit to the failed body must not contaminate historical analysis.
+    module.write_text(source.replace("assert x == 2", "assert x == 3"))
+    runs = [_proof_entry(_proved_failure(), commit=original)]
+    proof = verify.base_proof(runs, "unit", PROVED_NODE, current_base, root=tmp_path)
+    assert proof is not None and proof.valid is valid, proof
+    assert proof.commit == original
+    if not valid:
+        assert proof.reason
+    else:
+        current = _proved_failure()
+        current_proof = verify.base_proof(
+            [_proof_entry(_proved_failure(), commit=current_base)],
+            "unit",
+            PROVED_NODE,
+            current_base,
+            root=tmp_path,
+        )
+        git("add", "-A")
+        moved = verify.tested_lines(tmp_path, git("write-tree"))
+        assert verify.proof_verdict(current, proof, moved) == verify.proof_verdict(
+            current, current_proof, moved
+        )
+        assert verify.proof_verdict(current, proof, moved).kind == "differs"
+    assert not verify.base_proof(
+        runs, "unit", PROVED_NODE, "unknown", root=tmp_path
+    ).valid
+    unavailable = [_proof_entry(_proved_failure(), commit="f" * 40)]
+    assert not verify.base_proof(
+        unavailable, "unit", PROVED_NODE, current_base, root=tmp_path
+    ).valid
+
+
+def test_unreadable_historical_application_sources_cannot_authorize_proof(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    module = tmp_path / PROVED_MODULE
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text("def test_case():\n    assert False\n")
+    module.with_name("unreadable.py").write_text("def broken(\n")
+    git("add", "-A")
+    git("commit", "-qm", "proof with an unreadable reader-analysis input")
+    commit = git("rev-parse", "HEAD")
+    module.with_name("test_other.py").write_text("def test_other():\n    pass\n")
+    git("add", "-A")
+    git("commit", "-qm", "unrelated main change")
+    proof = verify.base_proof(
+        [_proof_entry(_proved_failure(), commit=commit)],
+        "unit",
+        PROVED_NODE,
+        git("rev-parse", "HEAD"),
+        root=tmp_path,
+    )
+    assert proof is not None and not proof.valid
+
+
+@pytest.mark.parametrize("outcome", ["passed", "different"])
+def test_the_newest_base_result_blocks_an_older_matching_failure(outcome: str) -> None:
+    older = _proof_entry(_proved_failure())
+    newer = _proof_entry(_proved_failure(message="a new failure"))
+    newer["seq"] = 5
+    if outcome == "passed":
+        newer["suites"]["unit"]["cases"][PROVED_NODE] = {"outcome": "passed"}
+    assert _proof_kind([older, newer], _proved_failure())[0] == (
+        "passed-at-base" if outcome == "passed" else "differs"
+    )
+
+
+def test_feature_reader_topology_cannot_hide_a_historical_input_change(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    module = "packages/adlc/tests/test_adlc_proved.py"
+    path = tmp_path / module
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        'INPUT = "packages/adlc/src/adlc/resources/references/proof-input.sh"\ndef test_case():\n    assert False\n'
+    )
+    other = path.with_name("test_adlc_other.py")
+    other.write_text("def test_other():\n    pass\n")
+    write_fixture_test_map(tmp_path, batch_features=3, evening_hour=23)
+    (tmp_path / ".gitignore").write_text(".adlc/local/\n.adlc-locks/\n", encoding="utf-8")
+    script = tmp_path / "packages/adlc/src/adlc/resources/references/proof-input.sh"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("echo old\n")
+    git("add", "-A")
+    git("commit", "-qm", "proof")
+    original = git("rev-parse", "HEAD")
+    script.write_text("echo changed\n")
+    git("add", "-A")
+    git("commit", "-qm", "main input change")
+    base = git("rev-parse", "HEAD")
+    path.write_text("def test_case():\n    assert False\n")
+    other.write_text(
+        'INPUT = "packages/adlc/src/adlc/resources/references/proof-input.sh"\ndef test_other():\n    pass\n'
+    )
+    node = module + "::test_case"
+    entry = _proof_entry(None, commit=original)
+    entry["suites"] = {"adlc": {"cases": {node: _proved_failure()}}}
+    proof = verify.base_proof([entry], "adlc", node, base, root=tmp_path)
+    assert proof is not None and not proof.valid
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["e2e-prerequisite", "e2e-live-run"],
+)
+def test_carried_check_environment_rejects_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    state_box: dict[str, str | None] = {
+        "e2e_missing": "linked worktree",
+    }
+    invoked: list[Any] = []
+
+    def fail_subprocess(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        invoked.append(cmd)
+        raise AssertionError(f"unexpected subprocess call: {cmd!r}")
+
+    _write_checks_config(
+        tmp_path,
+        [
+            {
+                "name": "browser-e2e",
+                "command": ["make", "test-e2e"],
+                "scope": "final",
+                "defer_on_missing_prerequisite": True,
+                "redact_output": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(verify.subprocess, "run", fail_subprocess)
+    monkeypatch.setattr(
+        verify,
+        "_missing_deferred_prerequisite",
+        lambda root, cfg_check: state_box["e2e_missing"],
+    )
+
+    frontend_check = verify.Check("frontend-tests", "make test-frontend", returncode=0)
+    e2e_check = verify.Check(
+        "browser-e2e",
+        "make test-e2e",
+        returncode=0,
+        skipped=None if change == "e2e-live-run" else "linked worktree",
+    )
+
+    # `frontend-tests` never carries forward and never invokes `node --version`.
+    assert verify._carried_check_environment(tmp_path, frontend_check) is None
+    assert not invoked
+    saved_e2e = verify._carried_check_environment(tmp_path, e2e_check)
+    # An earlier gallery result proves no environment, so it is never carried.
+    gallery = verify.Check("browser-visual", "make test-visual", returncode=0)
+    assert verify._carried_check_environment(tmp_path, gallery) is None
+    if change == "e2e-live-run":
+        assert saved_e2e is None
+        return
+    assert saved_e2e is not None
+
+    state_box["e2e_missing"] = None
+    assert verify._carried_check_environment(tmp_path, e2e_check) != saved_e2e
+
+
+def test_unprofiled_frontend_outcomes_require_current_checks() -> None:
+    run = {
+        "scope": "final",
+        "passed": True,
+        "final_result": "passed",
+        "suites": _empty_suites(),
+        "tree_before": "tree",
+        "tree_after": "tree",
+        "selection_base": "base",
+        "test_group": "application",
+        "selection_mode": "full",
+        "checks": [{"name": "frontend-tests", "returncode": 0}],
+    }
+    assert verify._find_reusable([run], "tree", "base", "application", "full") is None
+
+
+@pytest.mark.parametrize("use_python_yaml", [False, True])
+def test_compact_evidence_keeps_independent_values_and_retry_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_python_yaml: bool
+) -> None:
+    import copy
+
+    from adlc import workspace
+
+    if use_python_yaml:
+        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+        monkeypatch.delattr(yaml, "CSafeDumper", raising=False)
+    node = "backend/tests/test_a_long_module_name.py::test_case[value]"
+    case = {
+        "outcome": "flaky",
+        "seconds": 1.25,
+        "retained": False,
+        "origin_run": 1,
+        "origin_tree": "tree",
+        "phases": {"call": {"outcome": "failed", "duration": 1.25}},
+        "attempts": [
+            {
+                "outcome": "failed",
+                "seconds": 1.25,
+                "failure": {"message": "first failure"},
+            },
+            {"outcome": "passed", "seconds": 0.75},
+        ],
+        "owner": {"issue": "LT-99", "confirmed": True},
+    }
+    profile = {"plugins": ["pytest_fixture"], "config": {"args": ["-x"]}}
+    original = {
+        "seq": 1,
+        "execution_profiles": {"p1": profile},
+        "suites": {"unit": {"ids": [node], "cases": {node: case}}},
+    }
+    retained = copy.deepcopy(original)
+    retained["seq"] = 2
+    retained["suites"]["unit"]["cases"][node].update(
+        retained=True, validity={"kind": "same-tree"}
+    )
+    runs = [original, retained, {**copy.deepcopy(retained), "seq": 3}]
+    before = copy.deepcopy(runs)
+    text = verify._records_text(runs)
+    assert runs == before
+    expected = copy.deepcopy(runs)
+    for run in expected:
+        for value in run["suites"]["unit"]["cases"].values():
+            value.pop("seconds", None)
+            value.pop("validity", None)
+    assert yaml.load(text, Loader=yaml.SafeLoader) == {"runs": expected}
+    loaded = workspace.parse_verification(text)["runs"]
+    assert loaded == expected
+    loaded[1]["suites"]["unit"]["cases"][node]["phases"]["call"]["duration"] = 99
+    loaded[1]["suites"]["unit"]["ids"].append("new")
+    loaded[1]["execution_profiles"]["p1"]["config"]["args"].append("-v")
+    assert loaded[0] == expected[0]
+    assert loaded[2] == expected[2]
+    assert runs == before
+    path = tmp_path / "verification.yml"
+    path.write_text(yaml.safe_dump({"runs": runs}))
+    assert verify._load_records(path) == (runs, None)
+    verify._save_records(path, runs)
+    assert path.read_text() == text
+    assert verify._records_text(workspace.parse_verification(text)["runs"]) == text
+
+
+def test_evidence_sharing_distinguishes_scalar_types_and_unproved_origins() -> None:
+    from adlc import workspace
+
+    runs = [
+        {
+            "seq": 1,
+            "values": [{"x": True}, {"x": 1}, {"x": 1.0}],
+            "suites": {
+                "unit": {"cases": {"node": {"retained": True, "origin_run": 99}}}
+            },
+        }
+    ]
+    loaded = workspace.parse_verification(verify._records_text(runs))["runs"]
+    assert [type(value["x"]) for value in loaded[0]["values"]] == [bool, int, float]
+    assert loaded == runs
+    with pytest.raises(yaml.YAMLError):
+        workspace.parse_verification("runs: &runs [*runs]")
+
+
+def test_unproved_or_malformed_case_fields_survive_the_writer() -> None:
+    from adlc import workspace
+
+    runs = [
+        {
+            "seq": 1,
+            "suites": {
+                "unit": {
+                    "cases": {
+                        "node": {"origin_run": [], "outcome": "unknown"},
+                        "other": None,
+                    }
+                },
+                "unknown": None,
+            },
+        },
+        {"seq": 2, "suites": None},
+    ]
+    assert workspace.parse_verification(verify._records_text(runs)) == {"runs": runs}
+
+
+def test_merge_does_not_introduce_an_original_reuse_field() -> None:
+    from adlc import workspace
+
+    runs = [
+        {
+            "seq": 1,
+            "suites": {
+                "unit": {
+                    "cases": {
+                        "node": {
+                            "outcome": "passed",
+                            "origin_run": 1,
+                            "retained": False,
+                        }
+                    }
+                }
+            },
+        },
+        {
+            "seq": 2,
+            "suites": {
+                "unit": {"cases": {"node": {"outcome": "passed", "origin_run": 1}}}
+            },
+        },
+    ]
+    text = verify._records_text(runs)
+    assert workspace.parse_verification(text) == {"runs": runs}
+
+
+def test_record_writes_detect_changed_generated_bytes(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+) -> None:
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    report = _report()
+    report.suites = {
+        "unit": {
+            "cases": {
+                "backend/tests/test_case.py::test_case": {
+                    "outcome": "passed",
+                    "seconds": 2.0,
+                    "validity": {"reason": "old"},
+                    "phases": {"call": {"outcome": "passed", "seconds": 2.0}},
+                }
+            }
+        }
+    }
+    before_ws = state.load(tmp_path, "demo")
+    verify._record(ws, report)
+    verify._replace_verification(ws, report)
+    path = workspace.verification_path(tmp_path, "demo")
+    assert path.read_text() == report.generated_records
+    verify.delivery_outputs(before_ws, [], report)
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(StateError):
+        verify.delivery_outputs(before_ws, [], report)
+
+
+@pytest.mark.parametrize(
+    ("tier", "marker", "expression"),
+    [
+        (None, None, "not slow"),
+        ("ordinary", "smoke", "(smoke) and not slow"),
+        ("slow", None, "slow"),
+        ("slow", "smoke", "(smoke) and slow"),
+        ("fast", None, None),
+    ],
+)
+def test_a_request_tier_selects_or_excludes_the_slow_tier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tier: str | None,
+    marker: str | None,
+    expression: str | None,
+) -> None:
+    """A request without a tier excludes the slow tier, `slow` selects it
+    alone for the batch run, and an unknown tier starts no pytest."""
+    module = "backend/tests/test_ready.py"
+    (tmp_path / module).parent.mkdir(parents=True)
+    (tmp_path / module).write_text("def test_ready():\n    pass\n")
+    request: dict[str, Any] = {
+        "suite": "unit",
+        "modules": [module],
+        "collect": True,
+        "events": str(tmp_path / "events.jsonl"),
+        "marker": marker,
+    }
+    if tier is not None:
+        request["tier"] = tier
+    path = tmp_path / "request.json"
+    path.write_text(json.dumps(request))
+    built = verify._build_pytest_invocation(tmp_path.resolve(), request, path)
+    if expression is None:
+        assert built is None
+        return
+    assert built is not None
+    command, _env = built
+    markers = [command[at + 1] for at, word in enumerate(command) if word == "-m"]
+    # pytest keeps the last `-m`; the first is `python -m pytest`.
+    assert markers[-1] == expression
+
+
+def _prepared_request_fixture(root: Path, git_template: Path, clone_repository):
+    clone_repository(git_template, root)
+    module = "backend/tests/test_ready.py"
+    (root / module).parent.mkdir(parents=True)
+    (root / module).write_text("def test_ready():\n    pass\n")
+    (root / ".gitignore").write_text(".adlc-locks/\n")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "ready request"], cwd=root, check=True)
+    decision = affected.Decision(
+        (),
+        "fixture",
+        (module,),
+        unit_narrowed=True,
+        integration_narrowed=True,
+        baseline=state.head(root),
+    )
+    return module, decision
+
+
+@pytest.mark.parametrize(
+    "when,mode",
+    [
+        ("before-preparation", "reach"),
+        ("while-waiting", "reach"),
+        ("while-waiting", "full"),
+    ],
+)
+def test_a_changed_derived_selection_base_starts_no_work(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+    mode: str,
+) -> None:
+    _, decision = _prepared_request_fixture(tmp_path, git_template, clone_repository)
+    subprocess.run(["git", "branch", "selection-target"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "--allow-empty", "-qm", "new target"],
+        cwd=tmp_path,
+        check=True,
+    )
+    admitted = []
+
+    def move_target() -> None:
+        subprocess.run(
+            ["git", "update-ref", "refs/heads/selection-target", "HEAD"],
+            cwd=tmp_path,
+            check=True,
+        )
+
+    @contextlib.contextmanager
+    def admission(*args, **kwargs):
+        admitted.append(True)
+        if when == "while-waiting":
+            move_target()
+        yield heavy_run.Waited(0, "")
+
+    monkeypatch.setattr(heavy_run, "held", admission)
+    if when == "before-preparation":
+        move_target()
+    with pytest.raises(verify.StalePreparation):
+        with verify._prepared_lock(
+            tmp_path,
+            "fixture",
+            "derived request",
+            decision,
+            [],
+            mode,
+            budget=heavy_run.AdmissionBudget(),
+            retain_from="debug",
+            target="selection-target",
+        ):
+            pytest.fail("a stale derived selection started work")
+    assert bool(admitted) == (when == "while-waiting")
+
+
+@pytest.mark.parametrize("change", ["source", "settings"])
+def test_changed_prepared_inputs_start_no_command_after_admission(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    module, decision = _prepared_request_fixture(
+        tmp_path, git_template, clone_repository
+    )
+
+    @contextlib.contextmanager
+    def admitted(*args, **kwargs):
+        if change == "source":
+            (tmp_path / module).write_text("def test_ready():\n    assert False\n")
+        else:
+            monkeypatch.setenv("PYTEST_WORKERS", "17")
+        yield heavy_run.Waited(1, "holder")
+
+    monkeypatch.setattr(heavy_run, "held", admitted)
+    with pytest.raises(verify.StalePreparation):
+        with verify._prepared_lock(
+            tmp_path,
+            "fixture",
+            "ready",
+            decision,
+            [],
+            "reach",
+            budget=heavy_run.AdmissionBudget(),
+            retain_from="debug",
+            cases={"unit": [module]},
+        ):
+            pytest.fail("stale work started")
+
+
+def test_reduction_keeps_values_of_aliases_outside_case_mappings():
+    from adlc import workspace
+
+    case = {"seconds": 3.0, "validity": {"reason": "old"}, "outcome": "failed"}
+    cases = {"node": case}
+    suite = {"cases": cases, "failures": cases}
+    run = {
+        "seq": 1,
+        "suites": {"unit": suite},
+        "other_suite": suite,
+        "other_case": case,
+    }
+    reduced = workspace.parse_verification(verify._records_text([run]))["runs"][0]
+    assert reduced["suites"]["unit"]["cases"]["node"] == {"outcome": "failed"}
+    assert reduced["suites"]["unit"]["failures"] == cases
+    assert reduced["other_suite"] == suite and reduced["other_case"] == case
+    assert case == {"seconds": 3.0, "validity": {"reason": "old"}, "outcome": "failed"}
+
+
+def test_legacy_proof_with_an_already_required_reader_needs_current_collection(
+    tmp_path: Path,
+) -> None:
+    _write_delivery_settings(tmp_path)
+    module = "backend/tests/test_content.py"
+    node = module + "::test_read"
+    suites = _empty_suites()
+    suites["unit"].update(
+        modules=[module],
+        ids=[node],
+        required_subjects=[module],
+        required_ids=[node],
+        cases={node: {"outcome": "passed"}},
+    )
+    run = {
+        "suites": suites,
+        "delivery_proof": {"selection": {}},
+        "test_group": "application",
+    }
+    decision = affected.Decision((), "current content", qualified_readers=(module,))
+    assert not verify.has_delivery_policy(run, tmp_path, decision=decision)
+    run["delivery_proof"]["selection"]["qualified_readers"] = [module]
+    assert verify.has_delivery_policy(run, tmp_path, decision=decision)
+
+
+def test_verification_path_isolates_non_git_roots_shares_worktrees_and_refuses_bad_slug(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """ADLC keep-list item 2: non-Git roots never write into the host `.git/`,
+    linked worktrees share `<git common dir>/adlc/verification/<slug>.yml`, and
+    invalid slugs are refused before joining a path (control: valid slug)."""
+    non_git = tmp_path / "plain"
+    non_git.mkdir()
+    with monkeypatch.context() as env:
+        env.setenv("GIT_DIR", str(git_template / ".git"))
+        resolved_non_git = workspace.verification_path(non_git, "demo")
+    assert resolved_non_git == non_git / ".adlc" / "local" / "verification" / "demo.yml"
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    clone_repository(git_template, primary)
+    (primary / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=primary, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=primary, check=True)
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "demo", str(linked)],
+        cwd=primary,
+        check=True,
+    )
+    with monkeypatch.context() as env:
+        env.setenv("GIT_DIR", str(git_template / ".git"))
+        primary_path = workspace.verification_path(primary, "demo")
+        linked_path = workspace.verification_path(linked, "demo")
+    assert primary_path == linked_path
+    assert (
+        primary_path
+        == primary.resolve() / ".git" / "adlc" / "verification" / "demo.yml"
+    )
+
+    with pytest.raises(ValueError):
+        workspace.verification_path(primary, "../escape")
+    assert not (primary.resolve() / ".git" / "adlc" / "escape.yml").exists()
+
+
+def test_record_writes_local_storage_and_advances_last_verification_seq(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """ADLC keep-list item 2: `_record` writes only local storage, updates
+    `last_verification_seq` in `adlc.yml`, and `_next_record_seq` advances past
+    `last_verification_seq` even after local verification evidence is removed."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    first = _report()
+    verify._record(ws, first)
+    local_path = workspace.verification_path(tmp_path, ws.slug)
+    assert first.seq == 1
+    assert local_path.is_file()
+    assert not (ws.directory / "verification.yml").exists()
+    assert state.load(tmp_path, ws.slug).state["last_verification_seq"] == 1
+
+    # Simulate a second clone with no local verification file: seq still advances.
+    local_path.unlink()
+    reloaded = state.load(tmp_path, ws.slug)
+    assert verify._next_record_seq([], reloaded.state) == 2
+    second = _report()
+    verify._record(reloaded, second)
+    assert second.seq == 2
+    assert state.load(tmp_path, ws.slug).state["last_verification_seq"] == 2
+    assert not (ws.directory / "verification.yml").exists()
+
+
+def test_suite_python_probes_and_runner_fail_closed_when_absent(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 6: `suite_python(root)`, `_runtime_profile_reader`,
+    `_execution_settings`, and the case runner invoke `root/.venv/bin/python`
+    and fail closed when absent without falling back to `sys.executable`."""
+    import shlex
+
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+    (tmp_path / "backend/tests").mkdir(parents=True)
+    module = "backend/tests/test_suite_python.py"
+    (tmp_path / module).write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (tmp_path / ".gitignore").write_text(
+        "__pycache__/\n.pytest_cache/\n.venv/\ninvocations.log\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+
+    log_path = tmp_path / "invocations.log"
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log_path))}\n"
+        f'exec {shlex.quote(sys.executable)} "$@"\n',
+        encoding="utf-8",
+    )
+    venv_python.chmod(0o755)
+    monkeypatch.delenv("VENV_BIN", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(SRC_ROOT))
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    verify._runtime_profile_for.cache_clear()
+
+    # Valid control: suite_python, runtime profile, execution settings, and case runner
+    # all execute through root/.venv/bin/python.
+    assert verify.suite_python(tmp_path) == str(venv_python)
+    profile = verify._runtime_profile_reader(tmp_path)()
+    assert "distributions" in profile
+    settings = verify._execution_settings(tmp_path)
+    assert settings
+    decision = affected.Decision(
+        (), "unit fixture", (module,), unit_narrowed=True, baseline=state.head(tmp_path)
+    )
+    suites, outcome, _ = verify.run_selected_cases(
+        tmp_path, "demo", decision, [], "reach", retain_from="none"
+    )
+    assert outcome == "passed"
+    assert suites["unit"]["cases"][f"{module}::test_ok"]["outcome"] == "passed"
+    logged = log_path.read_text(encoding="utf-8").splitlines()
+    assert any(
+        "adlc_pytest_plugin.py" in line and "--runtime-profile" in line
+        for line in logged
+    )
+    assert any("-m pytest -p adlc_pytest_plugin" in line for line in logged)
+
+    # Refusal proof: removing root/.venv/bin/python fails closed everywhere with no
+    # fallback to sys.executable.
+    venv_python.unlink()
+    verify._runtime_profile_for.cache_clear()
+    with pytest.raises(StateError):
+        verify.suite_python(tmp_path)
+    with pytest.raises(StateError):
+        verify._runtime_profile_reader(tmp_path)
+    with pytest.raises(StateError):
+        verify._execution_settings(tmp_path)
+    log_count_before = len(log_path.read_text(encoding="utf-8").splitlines())
+    failed_suites, failed_outcome, failed_checks = verify.run_selected_cases(
+        tmp_path, "demo", decision, [], "reach", retain_from="none"
+    )
+    assert failed_outcome in ("failed", "incomplete")
+    assert failed_suites["unit"]["collection"] != "complete"
+    assert failed_suites["unit"]["cases"] == {}
+    assert any(not check.passed for check in failed_checks)
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == log_count_before
+
+
+def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """ADLC keep-list item 6: consumer repositories with `adlc_test_suite: ""`
+    and omitted `checks.pytest.adlc` route `source_audits.all` to `unit`,
+    enforce them in `_audits_hold`, scope them in `_base_input_scope`, and
+    invalidate retained results when an audited input changes (control:
+    unrelated edit retains)."""
+    from adlc import regression
+
+    clone_repository(git_template, tmp_path)
+    audit_module = "backend/tests/test_map_audits.py"
+    audit_node = f"{audit_module}::test_no_application_module_imports_the_adlc_package"
+    write_fixture_test_map(
+        tmp_path,
+        source_audits={"adlc": [], "all": [audit_node]},
+        overrides={"adlc_test_suite": ""},
+        config_overrides={
+            "checks": {
+                "pytest": {
+                    "unit": {"python": ".venv/bin/python"},
+                    "integration": {"python": ".venv/bin/python"},
+                }
+            }
+        },
+    )
+    _write(
+        tmp_path,
+        {
+            audit_module: "def test_no_application_module_imports_the_adlc_package():\n    pass\n",
+            "backend/app.py": "VALUE = 1\n",
+            "README.md": "initial\n",
+        },
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+    commit_base = state.head(tmp_path)
+    origin_tree = affected.tree_hash(tmp_path, "fixture")
+
+    settings = regression.load(tmp_path)
+    decision = affected.Decision((), "unit fixture", baseline=commit_base)
+    scopes = {suite: {} for suite in verify.SUITES}
+    additions = {suite: [] for suite in verify.SUITES}
+    required, _ = verify._required_delivery_subjects(
+        tmp_path, decision, scopes, additions, settings.source_audits, []
+    )
+    assert audit_node in required["unit"]
+    assert required["adlc"] == []
+
+    # Refusal proof: omitting the required unit audit fails `_audits_hold`;
+    # control step with the audit in `suites["unit"]` passes with empty `adlc`.
+    missing_run = {
+        "test_group": "application",
+        "suites": {
+            "adlc": {"required_subjects": [], "required_ids": []},
+            "unit": {"required_subjects": [], "required_ids": []},
+            "integration": {"required_subjects": [], "required_ids": []},
+        },
+    }
+    assert not verify._audits_hold(missing_run, root=tmp_path)
+    holding_run = {
+        "test_group": "application",
+        "suites": {
+            "adlc": {"required_subjects": [], "required_ids": []},
+            "unit": {"required_subjects": [audit_node], "required_ids": [audit_node]},
+            "integration": {"required_subjects": [], "required_ids": []},
+        },
+    }
+    assert verify._audits_hold(holding_run, root=tmp_path)
+
+    # Retention proof: an unrelated edit retains the unit audit, while an edit
+    # to a scanned application file invalidates it.
+    profile = {
+        "runtime": {
+            "implementation": "CPython",
+            "version": "3.13",
+            "system": "fixture",
+            "architecture": "fixture",
+            "distributions": "a" * 64,
+        },
+        "options": "b" * 64,
+        "configuration": "c" * 64,
+        "plugins": ["pytest"],
+        "workers": 0,
+        "mode": "serial",
+        "distribution": "no",
+        "selection": {"keyword": "", "marker": "not slow"},
+        "runner": {"ENVIRONMENT": "test", "DEBUG": "False"},
+    }
+    prior = {
+        "seq": 1,
+        "scope": "final",
+        "tree_before": origin_tree,
+        "tree_after": origin_tree,
+        "execution_profiles": {"p1": profile},
+        "suites": {
+            "unit": {
+                "ids": [audit_node],
+                "cases": {
+                    audit_node: {
+                        "outcome": "passed",
+                        "origin_tree": origin_tree,
+                        "origin_run": 1,
+                        "invocation": "p1",
+                        "retained": False,
+                        "phases": {
+                            phase: {"outcome": "passed", "seconds": 0, "xfail": False}
+                            for phase in ("setup", "call", "teardown")
+                        },
+                    }
+                },
+            }
+        },
+    }
+    (tmp_path / "README.md").write_text("unrelated doc edit\n", encoding="utf-8")
+    retained = verify.retain_completed_case(
+        verify.GitChangeFacts(tmp_path),
+        "unit",
+        audit_node,
+        [prior],
+        affected.tree_hash(tmp_path, "fixture"),
+        current_profile=profile,
+    )
+    assert retained is not None and retained["retained"] is True
+
+    (tmp_path / "backend/app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    invalidated = verify.retain_completed_case(
+        verify.GitChangeFacts(tmp_path),
+        "unit",
+        audit_node,
+        [prior],
+        affected.tree_hash(tmp_path, "fixture"),
+        current_profile=profile,
+    )
+    assert invalidated is None
+
+    # Base proof scope: unit source_audits are tracked on non-adlc suites and
+    # changing `.adlc/test-map.yml` invalidates historical proof scope.
+    (tmp_path / "README.md").write_text("initial\n", encoding="utf-8")
+    (tmp_path / "backend/app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "backend/tests/test_other.py").write_text(
+        "def test_other():\n    pass\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "other test"], cwd=tmp_path, check=True)
+    scope = verify._base_input_scope(tmp_path, "unit", commit_base, state.head(tmp_path))
+    assert not scope.problem
+    assert audit_node in scope.source_audits

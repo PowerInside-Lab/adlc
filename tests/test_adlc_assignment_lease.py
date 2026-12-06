@@ -1,0 +1,757 @@
+"""Assignment-lease boundary, Pin A coordinator tolerance, and one-assignment ADLC_BIN.
+
+Protects ADLC keep-list item 5: upgrades and `sync` never switch `.adlc/local/bin/adlc`
+or `.adlc/local/share/adlc/` under an open assignment, an open stage run, an unanswered
+or answering-turn `.operator-question.json` wait (Claude Code / Codex), or an active or
+unknown Antigravity Orca `observation.agentWait` hold.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import test_adlc_bootstrap_pin as boot_fixtures
+
+from adlc import (
+    coordination,
+    install,
+    operator_record,
+    policy,
+    state,
+    worker_observation,
+)
+
+
+def _setup_two_pin_repo(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    index_url: str,
+    wheelhouse: Path,
+) -> tuple[Path, str, str]:
+    """Create a Git repo with Pin A (`tree_a`) committed first and Pin B (`tree_b`)
+    committed second, leaving `.adlc/lock` pointing at Pin A."""
+    repo = tmp_path / "repo"
+    tree_a = boot_fixtures._create_source_package_repo(
+        repo,
+        git_template,
+        clone_repository,
+        wheelhouse,
+        marker_value="pin-A",
+        index_url=index_url,
+    )
+    # Create a second tree OID for Pin B without updating `.adlc/lock` yet.
+    (repo / "packages/adlc/src/adlc/resources/marker.yml").write_text(
+        "marker: pin-B\n", encoding="utf-8"
+    )
+    boot_fixtures._git(repo, "add", "packages/adlc")
+    boot_fixtures._git(repo, "commit", "-qm", "pin B package")
+    tree_b = boot_fixtures._git(repo, "rev-parse", "HEAD:packages/adlc")
+    assert tree_a != tree_b
+    return repo, tree_a, tree_b
+
+
+def _run_adlc(repo: Path, env: dict[str, str], *args: str) -> dict[str, Any]:
+    result = subprocess.run(
+        [str(repo / "adlc"), *args],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip())
+
+
+def test_assignment_lease_holds_across_operator_question_and_switches_at_next_boundary(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 5: an open `.operator-question.json` wait under Pin A
+    causes `sync` to stage Pin B without altering `.adlc/local/`; a Pin A
+    coordinator stays valid across transition (never `unobserved`); `hook
+    operator-answer` keeps Pin A through the answering turn; and releasing once
+    idle atomically switches to Pin B."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _tree_a, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        # Materialize Pin A and acquire lease for an open stage run + operator question.
+        synced_a = install.sync_checkout(repo)
+        assert synced_a["status"] == "synced"
+        pin_a = synced_a["pin"]
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        slug = "demo"
+        boot_fixtures._git(repo, "checkout", "-qb", slug)
+        ws = state.create(repo, slug, "2026-12-04T10:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "every-stop"}
+        ws.state["execution"].append(
+            {
+                "seq": 1,
+                "kind": "run",
+                "started": "2026-12-04T10:00:00Z",
+                "ended": None,
+                "stage": "specification",
+                "tool": "claude-code",
+            }
+        )
+        state.save(ws)
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-worker-1",
+            assigned_tool="claude-code",
+        )
+        # Open an unanswered `.operator-question.json` entry under Pin A.
+        worker_session = "22222222-2222-2222-2222-222222222222"
+        q_path = operator_record.record_path(repo, slug)
+        q_path.parent.mkdir(parents=True, exist_ok=True)
+        q_path.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "role": "worker",
+                            "terminal": "term-worker-1",
+                            "session": worker_session,
+                            "shown": "2026-12-04T10:01:00Z",
+                            "answered": "",
+                            "turn_ended": "",
+                        }
+                    ],
+                    "checks": {},
+                    "wakes": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Advance `.adlc/lock` to Pin B and run `sync`: must pre-build Pin B and
+        # record `staged_pin` without altering `.adlc/local/bin/adlc`.
+        boot_fixtures._write_source_lock(repo, tree_b)
+        staged = install.sync_checkout(repo)
+        assert staged["status"] == "staged"
+        assert staged["active_pin"] == pin_a
+        pin_b = staged["staged_pin"]
+        assert pin_b != pin_a
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Pin A coordinator tolerance across transition: pre-transition Grok
+        # `--agent .grok/agents/adlc-coordinator.md` stays `loaded` / `observed`,
+        # never `unobserved`.
+        table = policy.load(repo)
+        grok_session = {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "tool": "grok",
+            "registered": True,
+            "hook_version": coordination.COORDINATOR_HOOK_VERSION,
+        }
+        fake_processes = {
+            os.getppid(): (100, "2026-12-04T10:00:00Z", "python -m adlc"),
+            100: (
+                1,
+                "2026-12-04T10:00:00Z",
+                "grok --agent .grok/agents/adlc-coordinator.md "
+                "--session-id 11111111-1111-1111-1111-111111111111",
+            ),
+        }
+        assert (
+            worker_observation.coordinator_hooks(
+                fake_processes, grok_session, table, ancestry=True
+            )
+            == "loaded"
+        )
+        driver = coordination.DriverState(
+            slug=slug,
+            worktree=str(repo.resolve()),
+            coordinator={"terminal": "term-coord", "sessions": [grok_session]},
+        )
+        caller_state = coordination._caller_state(
+            driver,
+            repo,
+            {"ORCA_TERMINAL_HANDLE": "term-coord", "ORCA_WORKTREE_ID": f"r::{repo}"},
+            fake_processes,
+            table,
+        )
+        assert caller_state == "observed"
+
+        # Operator answers (`hook operator-answer`): lease stays held through the
+        # answering turn so both hook and completion commands run under Pin A.
+        operator_record.answer(
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "AskUserQuestion",
+                "tool_response": {"answers": {"q": "go"}},
+                "session_id": worker_session,
+            },
+            "claude-code",
+            repo,
+            environ={"ORCA_TERMINAL_HANDLE": "term-worker-1"},
+        )
+        answered_record = json.loads(q_path.read_text(encoding="utf-8"))
+        assert answered_record["entries"][0]["answered"]
+        # Even if the stage run finishes before turn_end, answering turn holds Pin A.
+        ws.state["execution"] = []
+        ws.state["history"].append(
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-04T10:00:00Z",
+                "finished": "2026-12-04T10:02:00Z",
+                "tool": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "provider": "anthropic",
+                "effort": "high",
+                "base_commit": "0" * 40,
+                "verdict": "done",
+                "notes": "Spec written.",
+            }
+        )
+        state.save(ws)
+        still_held = install.release_lease_if_idle(repo, slug=slug)
+        assert still_held["released"] is False
+        assert "answering turn in progress" in still_held["reasons"]
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Answering turn finishes (`turn_ended` set): lease now releases atomically
+        # to Pin B and clears `staged_pin`.
+        entries = json.loads(q_path.read_text(encoding="utf-8"))
+        entries["entries"][0]["turn_ended"] = "2026-12-04T10:02:30Z"
+        q_path.write_text(json.dumps(entries), encoding="utf-8")
+
+        released = install.release_lease_if_idle(repo, slug=slug)
+        assert released["released"] is True
+        assert released["pin"] == pin_b
+        local_state = install.read_local_state(repo)
+        assert not local_state.get("active_pin")
+        assert not local_state.get("staged_pin")
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
+
+
+def test_antigravity_agent_wait_and_unknown_wait_hold_lease_until_closed_or_exited(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 5: an Antigravity author's active or unknown Orca
+    `observation.agentWait` holds `active_pin` until terminal closure, proved
+    exit, or explicit `agentWait: None`."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    class _FakeOrca:
+        def __init__(self) -> None:
+            self.receipt: dict[str, Any] = {
+                "observation": {"agentWait": {"kind": "question"}}
+            }
+            self.open_terminals: list[str] = ["term-ag-1"]
+
+        def worker_show(self, dispatch_id: str) -> Any:
+            return SimpleNamespace(
+                receipt=self.receipt,
+                liveness="live",
+                host_liveness="live",
+                liveness_reason="",
+            )
+
+        def terminal_list(self) -> list[Any]:
+            return [SimpleNamespace(handle=h) for h in self.open_terminals]
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _tree_a, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        synced_a = install.sync_checkout(repo)
+        pin_a = synced_a["pin"]
+        slug = "ag-demo"
+        driver_path = repo / "docs" / "features" / slug / ".driver.json"
+        driver_path.parent.mkdir(parents=True, exist_ok=True)
+        driver_path.write_text(
+            json.dumps(
+                {
+                    "slug": slug,
+                    "assignment": {
+                        "dispatch_id": "ctx_ag_1",
+                        "terminal": "term-ag-1",
+                        "tool": "antigravity",
+                        "accepted": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_orca = _FakeOrca()
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-ag-1",
+            assigned_tool="antigravity",
+            orca=fake_orca,
+        )
+
+        # Stage Pin B while Orca reports active Antigravity agentWait.
+        boot_fixtures._write_source_lock(repo, tree_b)
+        staged = install.sync_checkout(repo, orca=fake_orca)
+        assert staged["status"] == "staged"
+        assert staged["active_pin"] == pin_a
+        pin_b = staged["staged_pin"]
+
+        # Unknown wait (no `agentWait` key in observation, terminal still open):
+        # still holds Pin A!
+        fake_orca.receipt = {"observation": {}}
+        held_unknown = install.release_lease_if_idle(repo, slug=slug, orca=fake_orca)
+        assert held_unknown["released"] is False
+        assert "antigravity agentWait unknown" in held_unknown["reasons"]
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Terminal closure releases the hold and switches atomically to Pin B.
+        fake_orca.open_terminals = []
+        released = install.release_lease_if_idle(repo, slug=slug, orca=fake_orca)
+        assert released["released"] is True
+        assert released["pin"] == pin_b
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
+
+
+def test_one_assignment_adlc_bin_override_returns_to_lock_on_release(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 5: a one-assignment `ADLC_BIN` override serves that
+    assignment and returns to `.adlc/lock` once the lease releases."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _tree_a, _tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        synced_a = install.sync_checkout(repo)
+        assert synced_a["status"] == "synced"
+
+        custom_bin = tmp_path / "custom-adlc"
+        custom_bin.write_text(
+            '#!/bin/sh\necho \'{"marker": "custom-adlc-bin"}\'\n',
+            encoding="utf-8",
+        )
+        custom_bin.chmod(0o755)
+
+        slug = "bin-demo"
+        ws = state.create(repo, slug, "2026-12-04T11:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "every-stop"}
+        ws.state["execution"].append(
+            {
+                "seq": 1,
+                "kind": "run",
+                "started": "2026-12-04T11:00:00Z",
+                "ended": None,
+                "stage": "specification",
+                "tool": "claude-code",
+            }
+        )
+        state.save(ws)
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_tool="claude-code",
+            adlc_bin=str(custom_bin),
+        )
+
+        # While the leased assignment is active, `./adlc` dispatches to `adlc_bin`.
+        assert _run_adlc(repo, env, "status")["marker"] == "custom-adlc-bin"
+
+        # Finish the run and release lease: `adlc_bin` clears and `./adlc` returns to `.adlc/lock`.
+        ws.state["execution"] = []
+        ws.state["history"].append(
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-04T11:00:00Z",
+                "finished": "2026-12-04T11:05:00Z",
+                "tool": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "provider": "anthropic",
+                "effort": "high",
+                "base_commit": "0" * 40,
+                "verdict": "done",
+                "notes": "Spec written.",
+            }
+        )
+        state.save(ws)
+        released = install.release_lease_if_idle(repo, slug=slug)
+        assert released["released"] is True
+        assert not install.read_local_state(repo).get("adlc_bin")
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+
+def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_lease(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 5 (F10): real CLI/command paths (`sync`, `upgrade`,
+    `coordination.plan`, and `finish`/`begin` lease checks) construct the Orca
+    client by default so an active Antigravity `agentWait` holds Pin A without
+    requiring `orca=` injection, and an existing unreadable `adlc.yml` keeps
+    the hold instead of dropping it."""
+    from adlc import control, orca_cli
+
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    class _FakeOrca:
+        receipt: dict[str, Any] = {"observation": {"agentWait": {"kind": "question"}}}
+        open_terminals: list[str] = ["term-ag-cmd"]
+        calls: int = 0
+
+        def worker_show(self, dispatch_id: str) -> Any:
+            type(self).calls += 1
+            return SimpleNamespace(
+                receipt=type(self).receipt,
+                liveness="live",
+                host_liveness="live",
+                liveness_reason="",
+            )
+
+        def terminal_list(self) -> list[Any]:
+            return [SimpleNamespace(handle=h) for h in type(self).open_terminals]
+
+    monkeypatch.setattr(orca_cli, "Orca", _FakeOrca)
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _tree_a, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        assert control.main(["sync"], root=repo) == 0
+        pin_a = install.read_local_state(repo)
+        assert not pin_a.get("active_pin")
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        slug = "ag-cmd"
+        boot_fixtures._git(repo, "checkout", "-qb", slug)
+        ws = state.create(repo, slug, "2026-12-04T12:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "every-stop"}
+        ws.state["history"].append(
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-04T12:00:00Z",
+                "finished": "2026-12-04T12:02:00Z",
+                "tool": "antigravity",
+                "model": "gemini-4-neon",
+                "provider": "google",
+                "effort": "high",
+                "base_commit": "0" * 40,
+                "verdict": "done",
+                "notes": "Spec written.",
+            }
+        )
+        state.save(ws)
+        driver_path = repo / "docs" / "features" / slug / ".driver.json"
+        driver_path.write_text(
+            json.dumps(
+                {
+                    "slug": slug,
+                    "assignment": {
+                        "dispatch_id": "ctx_ag_cmd",
+                        "terminal": "term-ag-cmd",
+                        "tool": "antigravity",
+                        "accepted": True,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Accepted Antigravity assignment, no open `adlc.yml` run, no `.operator-question.json`.
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-ag-cmd",
+            assigned_tool="antigravity",
+        )
+
+        # `control.main(["upgrade", "--self"])` must stage Pin B rather than switching.
+        assert control.main(["upgrade", "--self"], root=repo) == 0
+        assert _FakeOrca.calls >= 1
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+        after_upgrade = install.read_local_state(repo)
+        assert after_upgrade.get("staged_pin")
+        assert after_upgrade.get("active_pin") != after_upgrade.get("staged_pin")
+
+        # `control.main(["sync"])` must keep Pin A materialized while `agentWait` holds.
+        assert control.main(["sync"], root=repo) == 0
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # `coordination.plan` must also keep the lease held while `agentWait` is active.
+        try:
+            coordination.plan(repo, slug)
+        except Exception:
+            pass
+        assert install.read_local_state(repo).get("active_pin")
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # `release_lease_if_idle` with default `orca=None` (used by `finish` / `begin`) holds too.
+        held = install.release_lease_if_idle(repo, slug=slug)
+        assert held["released"] is False
+        assert "antigravity agentWait active" in held["reasons"]
+
+        # Corrupting existing `adlc.yml` must fail closed and keep the hold even after
+        # Antigravity wait clears.
+        _FakeOrca.receipt = {"observation": {"agentWait": None}}
+        valid_yaml = ws.path.read_text(encoding="utf-8")
+        ws.path.write_text("schema: [unclosed\n", encoding="utf-8")
+        unreadable_held = install.release_lease_if_idle(repo, slug=slug)
+        assert unreadable_held["released"] is False
+        assert "unreadable stage record" in unreadable_held["reasons"]
+        assert control.main(["sync"], root=repo) == 0
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Control: once `adlc.yml` is readable again and `agentWait` is cleared,
+        # `sync` / `release_lease_if_idle` switches atomically to Pin B.
+        ws.path.write_text(valid_yaml, encoding="utf-8")
+        released = install.release_lease_if_idle(repo, slug=slug)
+        assert released["released"] is True
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
+        assert tree_b
+
+
+def test_materialize_for_env_updates_share_across_shared_base_python_and_fails_closed(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 5 (S2): switching between two pins whose venv
+    `bin/python` symlinks resolve to the same base CPython binary still
+    materializes `.adlc/local/share/adlc/` from the target pin's installed
+    resources, and a target materialization failure fails closed without
+    updating `.adlc/local/bin/adlc`, `.adlc/local/share/adlc/`, or `pin-stamp`."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _tree_a, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        synced_a = install.sync_checkout(repo)
+        assert synced_a["status"] == "synced"
+        env_a = Path(synced_a["env"])
+        share_marker = repo / ".adlc" / "local" / "share" / "adlc" / "marker.yml"
+        assert share_marker.read_text(encoding="utf-8") == "marker: pin-A\n"
+
+        # Build Pin B into a second uv env sharing the same base Python binary.
+        boot_fixtures._write_source_lock(repo, tree_b)
+        synced_b = install.sync_checkout(repo)
+        assert synced_b["status"] == "synced"
+        env_b = Path(synced_b["env"])
+        assert env_a != env_b
+        assert (env_a / "bin" / "python").resolve() == (
+            env_b / "bin" / "python"
+        ).resolve()
+        assert share_marker.read_text(encoding="utf-8") == "marker: pin-B\n"
+
+        # Negative / fail-closed proof: a failing target env raises `StateError`
+        # and leaves `.adlc/local/bin/adlc`, `.adlc/local/share/adlc/`, and
+        # `pin-stamp` untouched on Pin B.
+        before_bin = install.local_bin_path(repo).read_text(encoding="utf-8")
+        before_stamp = install.pin_stamp_path(repo).read_text(encoding="utf-8")
+        broken_env = tmp_path / "broken-env"
+        broken_python = broken_env / "bin" / "python"
+        broken_python.parent.mkdir(parents=True)
+        broken_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        broken_python.chmod(0o755)
+        with pytest.raises(state.StateError):
+            install.materialize_for_env(repo, broken_env)
+        assert install.local_bin_path(repo).read_text(encoding="utf-8") == before_bin
+        assert install.pin_stamp_path(repo).read_text(encoding="utf-8") == before_stamp
+        assert share_marker.read_text(encoding="utf-8") == "marker: pin-B\n"
+
+
+def test_release_lease_switching_to_pin_b_materializes_pytest_plugin_pth_and_settings(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 6: releasing an assignment lease onto a Pin B that
+    bundles `adlc_pytest_plugin` materializes `pytest_plugin/`, `.venv`
+    `_adlc_pytest_plugin.pth`, and `.claude/settings.local.json`."""
+    import shutil
+
+    from _repo import SRC_ROOT
+
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo = tmp_path / "repo-plugin"
+        boot_fixtures._create_source_package_repo(
+            repo,
+            git_template,
+            clone_repository,
+            wheelhouse,
+            marker_value="pin-A",
+            index_url=index_url,
+        )
+        site_packages = repo / ".venv" / "lib" / "python3.13" / "site-packages"
+        site_packages.mkdir(parents=True)
+
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        # Materialize Pin A (no standalone pytest plugin yet) and acquire a lease.
+        synced_a = install.sync_checkout(repo)
+        assert synced_a["status"] == "synced"
+        assert not (site_packages / "_adlc_pytest_plugin.pth").exists()
+        assert not (repo / ".claude" / "settings.local.json").exists()
+
+        slug = "plugin-switch"
+        boot_fixtures._git(repo, "checkout", "-qb", slug)
+        ws = state.create(repo, slug, "2026-12-06T00:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "every-stop"}
+        ws.state["execution"].append(
+            {
+                "seq": 1,
+                "kind": "run",
+                "started": "2026-12-06T00:00:00Z",
+                "ended": None,
+                "stage": "specification",
+                "tool": "claude-code",
+            }
+        )
+        state.save(ws)
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-worker-plugin",
+            assigned_tool="claude-code",
+        )
+
+        # Build Pin B with real `install.py` and `resources/` (plus lightweight
+        # `state`/`workspace` stubs for the offline stub `yaml` wheel).
+        pkg_src = repo / "packages" / "adlc" / "src" / "adlc"
+        shutil.rmtree(pkg_src)
+        pkg_src.mkdir(parents=True)
+        (pkg_src / "__init__.py").write_text("", encoding="utf-8")
+        (pkg_src / "state.py").write_text(
+            "class StateError(Exception):\n    pass\n", encoding="utf-8"
+        )
+        (pkg_src / "workspace.py").write_text(
+            "from pathlib import Path\nFEATURES_DIR = Path('docs/features')\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(
+            SRC_ROOT / "adlc" / "install.py",
+            pkg_src / "install.py",
+        )
+        shutil.copytree(
+            SRC_ROOT / "adlc" / "resources",
+            pkg_src / "resources",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        boot_fixtures._git(repo, "add", "packages/adlc")
+        boot_fixtures._git(repo, "commit", "-qm", "pin B with standalone pytest plugin")
+        tree_b = boot_fixtures._git(repo, "rev-parse", "HEAD:packages/adlc")
+        boot_fixtures._write_source_lock(repo, tree_b)
+
+        # While leased, sync stages Pin B without materializing the plugin yet.
+        staged = install.sync_checkout(repo)
+        assert staged["status"] == "staged"
+        assert not (site_packages / "_adlc_pytest_plugin.pth").exists()
+
+        # Close the open run and release the lease: Pin B materializes plugin, `.pth`, and settings.
+        ws.state["execution"] = []
+        ws.state["history"].append(
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-06T00:00:00Z",
+                "finished": "2026-12-06T00:05:00Z",
+                "tool": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "provider": "anthropic",
+                "effort": "high",
+                "base_commit": "0" * 40,
+                "verdict": "done",
+                "notes": "Closed run.",
+            }
+        )
+        state.save(ws)
+        released = install.release_lease_if_idle(repo, slug=slug)
+        assert released["released"] is True
+        assert (
+            repo / ".adlc/local/share/adlc/pytest_plugin/adlc_pytest_plugin.py"
+        ).is_file()
+        assert (
+            repo / ".adlc/local/share/adlc/pytest_plugin/_adlc_pth_boot.py"
+        ).is_file()
+        pth_lines = (
+            (site_packages / "_adlc_pytest_plugin.pth")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        assert len(pth_lines) == 2
+        settings = json.loads(
+            (repo / ".claude" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        assert "adlc_pytest_plugin" in settings["env"]["PYTEST_PLUGINS"]

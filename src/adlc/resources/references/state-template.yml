@@ -1,0 +1,179 @@
+# ADLC feature state. Machine-updated by ADLC stages; humans may read and correct it.
+# Contract: .agents/skills/adlc/SKILL.md, <features_dir>/README.md.
+# This file is bookkeeping, not evidence: the `verify-dont-trust` ADLC rule applies to it in full.
+schema: 4 # record shape; the only shape the ADLC tooling reads. Schema 1, 2, and 3 workspaces are frozen history: never validated, never rendered, never rewritten.
+slug: example-feature # names the workspace; its operator note is operator-note.md inside it
+branch: "" # optional git branch name persisted at first begin (supports prefixed branches such as dima/example-feature)
+title: ""
+risk: unclassified # low | medium | high — classified at specification (the `security-classification` rule). The starting value unclassified is valid only until specification writes its first history entry; after that it is a defect.
+stage: specification # last completed stage id: specification, spec-review, plan, plan-review, plan-security-review, implement, code-review, code-security-review, close. A resolve cycle leaves it at the resolved review's id.
+status: active # active | closed — closed at close, or at a specification the user ends with "do not build" (verdict: dropped)
+workflow: {reviews: "", stops: ""} # one entry of each list in `references/stops.yml`: reviews (document | direct | planned | spec-reviewed | reviewed | secured, secured only at risk high) says what runs after the specification; stops (every-stop | start-and-end | end-only | no-stops) says where the run waits for the operator. Calculated at the specification's completion; "" reads as the fullest entry (reviewed, every-stop) until then. Changed by `./adlc workflow`, which records the change as a decision
+stops: {} # this feature's override of `.adlc/local/share/adlc/references/stops.yml`, merged key by key; {} means the shipped workflow entries decide every stop. Written by `./adlc stops`, which records the override as a decision
+runners: {} # this feature's override of `references/model-policy.yml`: {build: <tool>, review: [<tool>, ...]}, both optional; {} inherits the shared policy. Written by `./adlc runners`, which records the override as a decision
+complexity: "" # trivial | standard | complex — selects the model-policy cell of every stage class; "" reads as complex, the cells every earlier record ran at. Written by the `specification` completion and by `./adlc complexity`, each with a decision
+created: "2026-01-01T00:00:00Z" # UTC instant, `date -u +%FT%TZ`; every instant in this file is a quoted string of exactly this shape
+updated: "2026-01-01T00:00:00Z" # the last completed state update
+base_commit: "" # default-branch head at the first stage, where `<slug>` was cut (the `branching` rule)
+task: "" # Empty or one https://linear.app/<workspace>/issue/<KEY-n> URL: the Linear issue linked to the feature's worktree. Empty means no issue is linked, not that the operator declined one. See references/linear.md.
+documents:
+  feature_spec: "" # <workspace>/spec.md — the feature specification written at specification; `spec` below names the authoritative documents it amends
+  spec: "" # authoritative spec path(s) this feature traces to
+  plan: "" # <workspace>/plan.md, set at plan; the workspace keeps it after close
+  operator_note: "" # <workspace>/operator-note.md, set by implement once the note exists — every declared path must exist in the repository
+  threat_model: "" # <workspace>/threat-model.md — high risk only
+  retrospective: "" # <workspace>/retrospective.md, declared by the close completion: the summary, the problems, and the follow-ups the close worker writes; the completion refuses a retrospective without a summary section
+  # No `reviews` list: review reports are the `review:` paths of the review entries in `history`.
+spec_amendments: []
+# The declared supersession set (the `continuous-documentation` rule): every authoritative passage this feature
+# changes. Authored at specification, refined at spec-review and plan, shipped by the resolve cycle
+# that closes the deciding review, audited entry by entry at close. Reviews test this list;
+# they never judge the stale baseline text an entry covers. An empty list asserts the
+# feature changes no authoritative document.
+#   - id: A1
+#     document: "docs/design-specification.md"
+#     section: "" # section id or line anchor, e.g. "§5.4" or ":1249-1265"
+#     current: "" # one line: what the document says today
+#     intended: "" # one line: the end state after the amendment, or the open question that blocks it
+#     effect: behaviour # wording | behaviour; an entry that does not state wording is a behaviour change
+#     declared_in: "" # the flow stage at which the entry was declared; empty reads as specification
+#     status: pending # pending | shipped
+#     shipped_in: "" # file:line of the amended text, set together with status: shipped
+phases: []
+# The frozen completion obligations, created from the reviewed plan before
+# implementation or review starts with a declared plan. A resolve pass appends a
+# later remediation phase; direct deletion, rename, addition, or reorder is invalid.
+#   - id: ph1-database-schema
+#     status: required # required | cancelled | transferred
+#     estimate_minutes: 45 # the plan's `Estimate: <n> min` line, parsed once at the freeze; absent on an inventory frozen before plans stated one
+#     decision: <decision-id> # cancelled and transferred only
+#     destination: receiving-feature # transferred only
+history: []
+# One entry per stage run, appended by the stage, in the order the runs happened.
+# `seq` is the event number: strictly increasing across entries and resolve passes;
+# only the copies of one batch pass (written under every review it covered) share a seq.
+#   - seq: 1
+#     stage: specification # a stage id; never `resolve` — a resolve cycle is a pass under its review
+#     phases: ["ph1-database-schema", "ph2-repository"] # implement and the code-review-class reviews, when the plan has phases: the complete phase identifiers covered
+#     started: "2026-01-01T00:00:00Z" # when the run began (the `run` row it replaces)
+#     finished: "2026-01-01T00:00:00Z" # when this entry was written; started <= finished
+#     tool: claude-code # a harness in references/model-policy.yml: claude-code | codex | grok | antigravity
+#     model: ""
+#     provider: "" # anthropic | openai | deepseek — reviews should differ from the producer (the `model-and-provider-policy` rule)
+#     effort: "" # the reasoning effort the run used, when the tool exposes one
+#     base_commit: ""
+#     closure_findings: [] # new critics: original IDs whose earlier checks remain blocking; key presence selects prospective closure validation
+#     verdict: "" # the stage's verdict; only "done" satisfies a frozen phase obligation
+#     notes: "" # one line: the stage's outcome
+#     boundary: "" # specification entries only, one line: the boundary posted on the Linear issue
+# A review entry (spec-review, plan-review, plan-security-review, code-review,
+# code-security-review) adds:
+#     review: <workspace>/<stage-id>.md # the review report; a repeated review adds the first phase it covers (code-review-ph9-source-provenance-cleanup.md) or a counter when it covers none (plan-review-2.md)
+#     findings: ["F1", "F2", "S1", "K1"] # the ids this review defined — F ordinary, S security, K simplicity; continuous per feature; [] when the review found nothing
+#     simplicity: pass # the simplicity assessment result, read from the review report's `Result:` line; pass or fail; absent on a review recorded before the line was required
+# An implement entry may carry `findings` too: the ids of the defects the run filed for
+# the user's finding decision and decided by decision, never by a resolve pass. They count in
+# the sequence, so the next review continues after them and no id is skipped.
+#     resolution: # one pass per resolve cycle that covered this review; absent until one runs
+#       - seq: 4
+#         started: "2026-01-01T00:00:00Z"
+#         finished: "2026-01-01T00:00:00Z"
+#         tool: ""
+#         model: ""
+#         provider: ""
+#         effort: ""
+#         base_commit: ""
+#         outcome: all-closed # all-closed | partial | record (a documentation-only pass that changed no finding decision)
+#         summary: "" # one line
+#         phases_added: ["ph9-source-provenance-cleanup"] # only when a large remediation added plan phases
+# Openness is derived: empty findings → closed; otherwise the last non-record pass decides
+# (all-closed → closed, partial or none → open). `record` never changes openness.
+# The tool + model + finished + base_commit quadruple also indexes that tool's session history.
+decisions: []
+# One entry per answer to a `question-policy` question or recorded default:
+#   - id: D1
+#     at: "2026-01-01T00:00:00Z" # the instant the decision was taken
+#     stage: plan # the stage that ran; a decision taken in a resolve cycle has stage: resolve …
+#     review: "" # … and names the review it resolved: <workspace>/<review-file>.md
+#     question: ""
+#     decision: ""
+#     decided_by: user # user | default
+#     class: product # product | security | engineering-structural | engineering-local — what the decision is about, which decides who takes it; engineering-local is never decided_by: user. Absent on records written before the class existed, and those stay valid: a reader reports unknown, never a defect
+#     default: "" # optional: the answer the agent proposed before asking
+#     default_accepted: true # optional, with a default: whether that proposal stood
+#     phase_action: proceed # optional for a substantive user phase approval: proceed requires true default acceptance; complete-changed and block require false; all require a proposed default
+#     promoted: "" # <decisions_dir>/NNN-<slug>.md when the decision binds beyond this feature
+open_questions: []
+# One entry per durable question. Only product, security, and
+# engineering-structural questions are asked; an engineering-local one is
+# answered by the agent and recorded as a default decision.
+#   - id: Q1
+#     stage: plan
+#     question: ""
+#     class: product
+#     default: "" # what the agent takes if the question goes unanswered; required except on security, where the classified action is the default
+observations: []
+# One entry per process event, recorded when it occurs: `./adlc observe` (a stage agent, or the operator's words with --from operator),
+# the coordinator's notes and the command-written events, which `./adlc commit` copies from `.driver.json`. Absent on a record
+# written before the list existed; its first entry then adds a `recording-started` entry at that instant.
+# A note is the recording party's own line: no raw prompt, terminal output, issue text, personal identifier, or secret,
+# because the record is committed and its notes are posted on the Linear issue.
+#   - at: "2026-01-01T00:00:00Z"
+#     stage: implement # the stage id the event belongs to, `resolve` included
+#     source: agent # agent | coordinator | operator | command | backfill
+#     tool: claude-code # the harness that recorded it
+#     kind: blocked # note kinds: blocked | unclear | repeated | tool-failure | test-failure | feedback | assessment; command kinds: held | failed-report | retry | lost-wait | release-pending | question | orca-error | delivery-attempt | restart | recording-started
+#     count: 1 # an equal entry right after this one raises the count instead of adding an entry
+#     note: "" # note kinds only: one line, any length
+#     code: "" # orca-error only: the stable error code, never the message
+execution: []
+# The interval rows the lifecycle records cannot hold — implementation phases,
+# waits, pauses, interrupted runs, and agent invocations. Allowlisted
+# scalars only — closed vocabularies and bounded tokens, with no raw content,
+# paths, personal identifiers, or credentials. Artifact pointers and sanitized
+# decisions belong in their declared fields above. `seq` is this list's own counter.
+#   - seq: 1
+#     kind: run # run | abandoned | phase | human-wait | system-wait | pause | agent
+#     started: "2026-01-01T00:00:00Z"
+#     ended: null # an instant, or null while the interval is open; always null on abandoned
+#     stage: implement # run and abandoned only; a stage id, `resolve` included
+#     replaces: 41 # run and abandoned only, optional: the abandoned row of the same stage this coordinator replacement continues
+#     tool: claude-code # run and abandoned only: claude-code | codex | grok | antigravity — the way back into that tool's session when the run is abandoned
+#     phase: ph1-database-schema # phase rows only: the complete plan phase identifier
+#     notes: "" # phase rows only, optional: one line on what the phase delivered
+#     reason: approval # human-wait: approval | finding decision | question | model-switch | acceptance. system-wait: tests | provider | tool | queue | other
+#     ref: a1 # agent rows only: the invocation id, unique in this list
+#     source: claude-code # agent rows only: the collector that wrote the row
+#     usage: # agent rows only, optional; a missing number is unavailable, never zero
+#       provider: anthropic
+#       requested_model: claude-opus-5-5
+#       served_model: claude-opus-5-5
+#       model_api_seconds: 0
+#       input_tokens: 0 # includes cached_input_tokens
+#       cached_input_tokens: 0
+#       output_tokens: 0 # includes reasoning_tokens
+#       reasoning_tokens: 0
+# A `run` row is the placeholder for a run in progress: written when the run starts,
+# deleted when the history entry or pass that completes it is written. An interrupted
+# run leaves an open `run` row that the next run turns into `abandoned`, deleting the
+# open `phase` and `system-wait` rows it left behind (their end is unknown).
+# An open `phase`, `system-wait`, or `pause` row needs a run in progress, and every
+# `phase` row lies inside an `implement` run; the validator rejects anything else.
+# `./adlc timeline` renders <workspace>/timeline.md from this file after
+# every write to it.
+paid_runs: []
+# One entry per paid run of an `implement`, `accept`, or `resolve` stage run, written only by `./adlc spend start` and `spend end`.
+# The run names the operator's spending authorization: a `paid-run:` decision whose `spending` binding holds
+# `run` (the stage-run row), an optional `extends` (the authorization it raises), `total` {units, calls, usd},
+# and `items`, each {id, account, target, units, calls, usd}. Amounts compare in whole units, calls, and cents.
+#   - id: P1
+#     authorization: D<n> # the spending decision this run counts against
+#     run: 42 # the stage-run row that started it
+#     item: instant-audit # a listed item of the authorization, with its account and target
+#     account: acme
+#     target: "http://127.0.0.1:8100" # localhost or 127.0.0.1 only
+#     reserved: {units: 28, calls: 0, usd: 0.0} # the ceiling held from the start
+#     started: "2026-01-01T00:00:00Z"
+#     ended: null # an instant once ended
+#     actual: null # {units, calls, usd} once ended
+#     unknown: [] # the meters recorded at their reservation because the actual spend is unknown

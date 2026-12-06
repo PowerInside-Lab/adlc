@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "adlc"
+version = "0.1.0"
+description = "Agent-Driven Development Lifecycle control plane"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.15"
+dependencies = [
+  "pyyaml>=6.0",
+]
+
+[project.scripts]
+adlc = "adlc.control:main"
+
+[dependency-groups]
+dev = [
+  "coverage==7.13.0",
+  "pytest~=8.4.0",
+  "pytest-xdist==3.8.0",
+  "ruff",
+]
+build = [
+  "hatchling==1.27.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/adlc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = "--strict-markers"
+markers = [
+  "slow: opt-in slow ADLC tier; ordinary runs and delivery checks deselect it",
+  "orca_checkout_check: run the real first-begin worktree check against the fake orca",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = [
+  "E",  # pycodestyle errors
+  "F",  # pyflakes
+  "B",  # flake8-bugbear
+  "I",  # isort
+  "UP", # pyupgrade
+]
+ignore = [
+  "E501",  # line length is enforced by black
+  "UP046", # PEP 695 type parameters; the codebase uses explicit TypeVars
+  "UP047",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["adlc", "_repo"]

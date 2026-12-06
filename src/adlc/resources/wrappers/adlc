@@ -1,0 +1,105 @@
+#!/bin/sh
+# Tracked ADLC pin launcher.
+# Verifies wrapper SHA-256 digests against `.adlc/lock`, honors `--use-lock-pin`,
+# `ADLC_BIN`, and active assignment leases, delegates to `.adlc/local/bin/adlc`
+# when synchronized, or bootstraps via `uv run --no-project python .adlc/bootstrap.py`.
+# Internal launcher failures exit 1 or 126 (never 2, which is reserved for hook blocks).
+set -eu
+
+use_lock_pin=0
+if [ "${1:-}" = "--use-lock-pin" ]; then
+    use_lock_pin=1
+    shift
+fi
+
+root=$(cd "$(dirname "$0")" && pwd)
+lock_file="$root/.adlc/lock"
+bootstrap_file="$root/.adlc/bootstrap.py"
+
+if [ ! -f "$lock_file" ] || [ ! -f "$bootstrap_file" ]; then
+    echo "adlc: missing .adlc/lock or .adlc/bootstrap.py in $root" >&2
+    exit 1
+fi
+
+sha256_of() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        echo "adlc: neither shasum nor sha256sum is available" >&2
+        exit 126
+    fi
+}
+
+lock_value() {
+    awk -F= -v k="$1" '$1 == k {sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}' "$lock_file"
+}
+
+expected_adlc=$(lock_value adlc_sha256)
+expected_bootstrap=$(lock_value bootstrap_sha256)
+actual_adlc=$(sha256_of "$root/adlc")
+actual_bootstrap=$(sha256_of "$bootstrap_file")
+
+if [ -z "$expected_adlc" ] || [ "$actual_adlc" != "$expected_adlc" ]; then
+    echo "adlc: tracked wrapper digest mismatch for $root/adlc" >&2
+    exit 1
+fi
+if [ -z "$expected_bootstrap" ] || [ "$actual_bootstrap" != "$expected_bootstrap" ]; then
+    echo "adlc: tracked wrapper digest mismatch for $bootstrap_file" >&2
+    exit 1
+fi
+
+run_bootstrap() {
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "adlc: uv is not installed on PATH; install uv >= 0.11.14" >&2
+        exit 126
+    fi
+    exec uv run --quiet --no-project python "$bootstrap_file" run "$@"
+}
+
+if [ "$use_lock_pin" -eq 1 ]; then
+    run_bootstrap --use-lock-pin --root "$root" -- "$@"
+fi
+
+if [ -n "${ADLC_BIN:-}" ]; then
+    if [ ! -f "$ADLC_BIN" ] || [ ! -x "$ADLC_BIN" ]; then
+        echo "adlc: ADLC_BIN is not an executable regular file: $ADLC_BIN" >&2
+        exit 126
+    fi
+    export ADLC_CHECKOUT_ROOT="$root"
+    exec "$ADLC_BIN" "$@"
+fi
+
+local_bin="$root/.adlc/local/bin/adlc"
+pin_stamp="$root/.adlc/local/pin-stamp"
+local_state="$root/.adlc/local/state.json"
+local_share="$root/.adlc/local/share/adlc/SKILL.md"
+
+if [ -x "$local_bin" ] && [ -f "$local_share" ] && [ -f "$pin_stamp" ]; then
+    # Never bypass bootstrap if a leased one-assignment adlc_bin is recorded.
+    has_leased_bin=0
+    has_active_pin=0
+    if [ -f "$local_state" ]; then
+        if grep -q '"adlc_bin"[[:space:]]*:[[:space:]]*"[^"]' "$local_state" 2>/dev/null; then
+            has_leased_bin=1
+        fi
+        if grep -q '"active_pin"[[:space:]]*:[[:space:]]*"[^"]' "$local_state" 2>/dev/null; then
+            has_active_pin=1
+        fi
+    fi
+    if [ "$has_leased_bin" -eq 0 ]; then
+        if [ "$has_active_pin" -eq 1 ]; then
+            export ADLC_CHECKOUT_ROOT="$root"
+            exec "$local_bin" "$@"
+        fi
+        lock_digest=$(sha256_of "$lock_file")
+        stamp_digest=$(cat "$pin_stamp" 2>/dev/null || true)
+        if [ "$lock_digest" = "$stamp_digest" ]; then
+            export ADLC_CHECKOUT_ROOT="$root"
+            exec "$local_bin" "$@"
+        fi
+    fi
+fi
+
+run_bootstrap --root "$root" -- "$@"

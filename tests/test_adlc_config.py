@@ -1,0 +1,122 @@
+"""Tests for `.adlc/config.yml` and `.adlc/test-map.yml` loading and validation.
+
+Protects ADLC keep-list item 2: malformed configuration or path-traversal
+directives refuse before any lifecycle write can target the wrong directory.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from adlc import config
+from adlc.state import StateError
+
+
+def test_config_and_test_map_refuse_malformed_and_path_traversal(
+    tmp_path: Path,
+) -> None:
+    """Keep-list item 2: malformed YAML, wrong version, and path traversal refuse
+    with StateError and create no files; control valid files load cleanly."""
+    adlc_dir = tmp_path / ".adlc"
+    adlc_dir.mkdir()
+
+    # Control: absent files resolve default workspace paths without writing files.
+    default_cfg = config.load_config(tmp_path)
+    assert default_cfg.paths.features_dir == Path("docs/features")
+    assert default_cfg.paths.archive_dir == Path("docs/features/archive")
+
+    config_file = adlc_dir / "config.yml"
+    test_map_file = adlc_dir / "test-map.yml"
+
+    # Malformed YAML refuses.
+    config_file.write_text("version: [unterminated\n", encoding="utf-8")
+    with pytest.raises(StateError):
+        config.load_config(tmp_path)
+
+    # Wrong version refuses.
+    config_file.write_text("version: 2\n", encoding="utf-8")
+    with pytest.raises(StateError):
+        config.load_config(tmp_path)
+
+    # Path traversal in features_dir and archive_dir refuses and writes nothing.
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+    for bad_path in ("../outside", "/etc/passwd", "docs/../../escape"):
+        config_file.write_text(
+            f"version: 1\npaths:\n  features_dir: {bad_path}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(StateError):
+            config.load_config(tmp_path)
+
+        config_file.write_text(
+            f"version: 1\npaths:\n  archive_dir: {bad_path}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(StateError):
+            config.load_config(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+
+    # Malformed test-map.yml and path traversal refuse.
+    test_map_file.write_text("version: 1\nsource_trees:\n  - ../outside/\n", encoding="utf-8")
+    with pytest.raises(StateError):
+        config.load_test_map(tmp_path)
+
+    test_map_file.write_text("version: 99\n", encoding="utf-8")
+    with pytest.raises(StateError):
+        config.load_test_map(tmp_path)
+
+    # Control: valid config.yml and test-map.yml load cleanly with the exact same root.
+    config_file.write_text(
+        "version: 1\n"
+        "paths:\n"
+        "  features_dir: work/features\n"
+        "  archive_dir: work/features/archive\n"
+        "  decisions_dir: work/decisions\n"
+        "  specifications:\n"
+        "    - product-spec.md\n"
+        "linear:\n"
+        "  team: ENG\n"
+        "  project_id: proj-default\n"
+        "  area_projects:\n"
+        "    ADLC: proj-adlc\n"
+        "  suite_projects:\n"
+        "    adlc: proj-adlc\n"
+        "  areas: [Core, ADLC]\n"
+        "  kinds: [Bug, Feature]\n"
+        "  flaky_labels: [Tests, Bug]\n"
+        "spending:\n"
+        "  stop_file: .local/spend-stop.json\n"
+        "browser:\n"
+        "  enabled: true\n",
+        encoding="utf-8",
+    )
+    loaded = config.load_config(tmp_path)
+    assert loaded.paths.features_dir == Path("work/features")
+    assert loaded.paths.archive_dir == Path("work/features/archive")
+    assert loaded.paths.decisions_dir == Path("work/decisions")
+    assert loaded.paths.specifications == ("product-spec.md",)
+    assert loaded.linear.project_for_area("ADLC") == "proj-adlc"
+    assert loaded.linear.project_for_area("Core") == "proj-default"
+    assert loaded.linear.project_for_suite("adlc") == "proj-adlc"
+    assert loaded.linear.project_for_suite("unit") == "proj-default"
+    assert loaded.spending is not None
+    assert loaded.spending.stop_file == Path(".local/spend-stop.json")
+    assert loaded.browser is not None and loaded.browser.enabled is True
+
+    test_map_file.write_text(
+        "version: 1\n"
+        "source_trees:\n"
+        "  - src/\n"
+        "test_trees:\n"
+        "  - tests/\n"
+        "reverse_map:\n"
+        "  src/app.py:\n"
+        "    - tests/test_app.py\n",
+        encoding="utf-8",
+    )
+    loaded_map = config.load_test_map(tmp_path)
+    assert loaded_map.source_trees == ("src/",)
+    assert loaded_map.test_trees == ("tests/",)
+    assert loaded_map.reverse_map == {"src/app.py": ("tests/test_app.py",)}

@@ -1,0 +1,376 @@
+"""The document checks of `adlc.documents` that real features ran into.
+
+Each test names the issue or the feature record where the check failed: a
+reopened workspace that could not plan its second cycle, a plan that called an
+existing test module new so that a whole-file write removed its tests, and the
+review report forms that the notes of named features show were refused.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from adlc import documents, lifecycle
+
+# --- plans and phase identity ----------------------------------------------------
+
+_PHASE_BODY = "\n".join(f"{section}\n\nText.\n" for section in documents.PHASE_SECTIONS)
+
+
+def _plan(*phases: str) -> str:
+    return "# Plan\n\n" + "\n".join(
+        f"## {phase} — Title\n\n{_PHASE_BODY}" for phase in phases
+    )
+
+
+def _write_plan(root: Path, *phases: str) -> str:
+    path = root / "docs" / "features" / "demo"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "plan.md").write_text(_plan(*phases), encoding="utf-8")
+    return "docs/features/demo/plan.md"
+
+
+def _state(root: Path, **overrides: Any) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "schema": 4,
+        "slug": "demo",
+        "documents": {"plan": "docs/features/demo/plan.md"},
+        "history": [],
+        "execution": [],
+    }
+    state.update(overrides)
+    return state
+
+
+def test_a_reopened_records_new_plan_replaces_the_closed_cycles_bindings(
+    tmp_path: Path,
+) -> None:
+    """adlc-model-and-effort-tuning D56: the first re-specified workspace could
+    not plan its second cycle: the
+    settled inventory had to equal the new plan's headings, and the closed
+    cycle's history links had to resolve there, so every shape of a
+    second-cycle plan was refused. A close audits its own cycle's obligations,
+    so only the rows past it bind the current plan document."""
+    _write_plan(tmp_path, "ph1-new-direction")
+    state = _state(
+        tmp_path,
+        phases=[{"id": "ph1-old-thing", "status": "required"}],
+        history=[
+            {"seq": 4, "stage": "implement", "phases": ["ph1-old-thing"]},
+            {"seq": 6, "stage": "close"},
+            {"seq": 7, "stage": "specification"},
+        ],
+        execution=[{"seq": 3, "kind": "phase", "phase": "ph1-old-thing"}],
+    )
+    assert lifecycle.settled_inventory(state)
+    assert documents.inventory_plan_problems(tmp_path, state) == []
+    assert documents.phase_map_problems(tmp_path, state) == []
+
+
+# --- the phase file lists --------------------------------------------------------
+
+_FILE_LIST_PLAN = """# Plan
+
+## ph1-guide-pages — Sub-pages
+
+Estimate: 10 min
+
+### Scope
+
+`Page.references` holds the sub-pages, a `PageReference` names its parent,
+and `render_page` raises `ValueError` for an unknown name; `Existing` stays.
+
+### Files
+
+- New: `src/app.py`, `./src/fresh.py`,
+  `tests/test_app.py`
+- Edited: `src/pages.py` — `ReferencePage`, `Page.references`; `Makefile`.
+
+### Tests
+
+- New: `src/other.py`, outside the Files, is not a file list.
+"""
+
+
+def test_the_plan_file_check_refuses_a_tracked_new_file(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """LT-151: a plan called a test module with ten tests new, the whole-file
+    write removed them, and the next verification run passed, because a
+    removed test cannot fail."""
+    clone_repository(git_template, tmp_path)
+    for name, text in {
+        "src/app.py": "class Existing:\n    pass\n",
+        "tests/test_app.py": "def test_one():\n    pass\n",
+        "src/other.py": "",
+        "src/pages.py": "class Page:\n    pass\n",
+        "Makefile": "",
+    }.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    plan = "docs/features/demo/plan.md"
+    (tmp_path / plan).parent.mkdir(parents=True)
+    (tmp_path / plan).write_text(_FILE_LIST_PLAN, encoding="utf-8")
+    assert not documents.plan_file_check(tmp_path, plan, ()).refused
+
+    subprocess.run(["git", "add", "src", "tests", "Makefile"], cwd=tmp_path, check=True)
+
+    assert documents.plan_file_check(tmp_path, plan, ()).refused
+    assert (tmp_path / plan).read_text(encoding="utf-8") == _FILE_LIST_PLAN
+
+
+# --- the 22 forms that the notes name -------------------------------------------
+
+_REVIEW = """# code-review — demo
+
+## Verdict
+
+**Approve.**
+
+## Simplicity result
+
+Result: fail
+
+- One-implementation abstractions: K1.
+- Redundancy: none.
+
+### F1 — Blocking — the writer skips its validator
+
+Body.
+
+- Proposed decision: fix now.
+
+### S1 — act — the token is logged in full
+
+- Attacker: anyone.
+- Impact: data.
+- Action: act.
+- Proposed decision: fix now.
+
+Body.
+
+### K1 — Medium — the registry has one implementation
+
+Body.
+
+- Proposed decision: fix now.
+"""
+
+
+def _closure_record(root: Path) -> dict[str, Any]:
+    """A record whose plan review found F1, and the report that found it."""
+    (root / "prior.md").write_text(
+        "### F1 — High — omitted result\n\n- Proposed decision: fix now\n\n"
+        "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"
+        "| --- | --- | --- |\n| F1 | fix now | default |\n"
+    )
+    return {
+        "workflow": {"reviews": "reviewed", "stops": "no-stops"},
+        "history": [
+            {
+                "seq": 1,
+                "stage": "plan-review",
+                "review": "prior.md",
+                "findings": ["F1"],
+                "phases": ["ph1-part"],
+                "resolution": [{"seq": 2, "outcome": "revised"}],
+            }
+        ],
+    }
+
+
+_CLOSURE_REPORT = """## Review context
+
+Object: plan
+
+| Scope | Round | Examination |
+| --- | --- | --- |
+| plan | 2 | returning |
+
+New requirements: none
+Prior reports: prior.md
+Resolve references: 2
+Affected older closures: none
+
+## Earlier finding checks
+
+| Finding | Report | Decision | Result | Evidence | Blocks | Scope |
+| --- | --- | --- | --- | --- | --- | --- |
+| F1 | prior.md | fix now | verified-fix | plan.md:7 current algorithm | no | plan |
+
+## Findings
+
+## Author fixes
+
+None.
+
+## Verdict
+
+approve
+
+## Simplicity result
+
+Result: pass
+"""
+
+_DECIDED_BY_FORMS = {
+    "project-reporting-time-zone@2026-10-11": "user (D18)",
+    "project-reporting-time-zone@2026-10-12": "user (D18, D19)",
+    "squash-alembic-migrations@2026-10-11": "user; D7",
+    "sign-up-draft-preview-page@2026-10-21-a": "user (D16)",
+    "sign-up-draft-preview-page@2026-10-21-b": "user, D17",
+    "tool-call-log-and-onboarding-measurement@2026-10-21-a": "user plus D32",
+    "tool-call-log-and-onboarding-measurement@2026-10-21-b": "`user` (D31)",
+    "trial-framing-and-activation-after-payment@2026-10-21": "**user** (D5)",
+    "setup-proposal-brand-names@2026-10-23": "user — D9",
+    "web-application-foundation-and-sign-in@2026-10-24": "user (D12).",
+    "web-application-foundation-and-sign-in@2026-10-25": "User (D13)",
+    "one-name-for-the-ai-assistant@2026-11-05": "user, confirmed at resolve",
+    "account-team-members@2026-11-06": "user D14",
+}
+
+
+def _decisions_review(finding_cell: str = "F1", decider: str = "user") -> str:
+    return (
+        "### F1 — High — x\n\n- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"
+        f"| --- | --- | --- |\n| {finding_cell} | fix now | {decider} |\n"
+    )
+
+
+def _resolution(tmp_path: Path, text: str) -> list[str]:
+    (tmp_path / "r.md").write_text(text, encoding="utf-8")
+    return documents.resolution_problems(tmp_path, "r.md", ["F1"])
+
+
+@pytest.mark.parametrize("decider", _DECIDED_BY_FORMS.values(), ids=_DECIDED_BY_FORMS)
+def test_a_report_in_a_form_that_a_note_names_is_recorded_decided_by_cell(
+    tmp_path: Path, decider: str
+) -> None:
+    text = _decisions_review(decider=decider)
+    assert _resolution(tmp_path, text) == []
+    rows = documents.finding_decision_rows(text.split(documents.CONFIRMED_HEADING)[1])
+    assert rows["F1"].decided_by == "user"
+
+
+def test_a_report_in_a_form_that_a_note_names_is_recorded_finding_cell(
+    tmp_path: Path,
+) -> None:
+    """adlc-rigid-constraint-audit, 2026-10-29: the cell holds the id and its title."""
+    assert _resolution(tmp_path, _decisions_review(finding_cell="F1 — the title")) == []
+
+
+@pytest.mark.parametrize(
+    "class_line",
+    [
+        "Class: engineering-structural, because it adds a make target.",
+        "Class: engineering-structural; the change adds a command",
+        "Class: `product` (D3)",
+        "Class: **product** — the rule changes",
+    ],
+    ids=(
+        "adlc-delivery-selection-never-defers-by-size@2026-10-27",
+        "adlc-hung-test-run-ends-and-lock-wait-names-holder@2026-10-27",
+        "adlc-operator-decision-closes-finding@2026-10-29",
+        "adlc-regenerate-stale-timeline@2026-10-29",
+    ),
+)
+def test_a_report_in_a_form_that_a_note_names_is_recorded_class_line(
+    class_line: str,
+) -> None:
+    text = _REVIEW.replace(
+        "### F1 — Blocking — the writer skips its validator\n\nBody.\n",
+        f"### F1 — Blocking — the writer skips its validator\n\n- {class_line}\n"
+        "- Scope revision: none.\n",
+    )
+    findings = documents.read_findings(text)
+    assert findings[0].klass in documents.STATED_CLASSES
+    assert documents.finding_problems(findings, {"F": 0, "S": 0, "K": 0}) == []
+
+
+def test_a_report_in_a_form_that_a_note_names_is_recorded_check_row(
+    tmp_path: Path,
+) -> None:
+    """business-plan-change, 2026-11-12: copied cells and a reason after each value."""
+    record = _closure_record(tmp_path)
+    text = _CLOSURE_REPORT.replace(
+        "| F1 | prior.md | fix now | verified-fix | plan.md:7 current algorithm | no | plan |",
+        "| F1 | | | verified-fix, the plan now states it | plan.md:7 | no, nothing remains | |",
+    )
+    (tmp_path / "current.md").write_text(text)
+    assert (
+        documents.review_closure_problems(
+            tmp_path, "current.md", record, "plan-review", (), "approve"
+        )
+        == []
+    )
+
+
+def test_a_report_in_a_form_that_a_note_names_is_recorded_finding_scope(
+    tmp_path: Path,
+) -> None:
+    """emails-to-member-who-acts, 2026-11-09: the finding names no Scope in a review of one scope."""
+    (tmp_path / "current.md").write_text(
+        "## Findings\n\n### F1 — Medium — gap\n\n- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n## Verdict\n\nship with fixes\n"
+    )
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "current.md",
+            {"history": []},
+            "code-review",
+            ("ph1-a",),
+            "ship with fixes",
+        )
+        == []
+    )
+
+
+def test_a_report_in_a_form_that_a_note_names_is_recorded_without_a_verdict_section(
+    tmp_path: Path,
+) -> None:
+    """web-application-foundation-and-sign-in, 2026-10-24: no `## Verdict` section."""
+    (tmp_path / "current.md").write_text(
+        "## Findings\n\n### F1 — Medium — gap\n\n- Scope revision: none\n"
+        "- Proposed decision: fix now.\n"
+    )
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "current.md",
+            {"history": []},
+            "plan-review",
+            (),
+            "approve with changes",
+        )
+        == []
+    )
+
+
+def test_a_report_in_a_form_that_a_note_names_is_recorded_without_a_findings_heading(
+    tmp_path: Path,
+) -> None:
+    """adlc-route-unfinishable-findings, 2026-11-13: the findings follow no `## Findings` heading."""
+    (tmp_path / "current.md").write_text(
+        "## Verdict\n\napprove with changes\n\n### F1 — Medium — gap\n\n"
+        "- Scope revision: none\n- Proposed decision: fix now.\n"
+    )
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "current.md",
+            {"history": []},
+            "plan-review",
+            (),
+            "approve with changes",
+        )
+        == []
+    )

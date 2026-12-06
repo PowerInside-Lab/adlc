@@ -13,12 +13,39 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
 - **Authors and critics come from different AI providers.**
   Independent critics from a separate model family review specifications, plans, code, and security boundaries against real evidence — and UI changes build live browser prototypes inspected against rendered DOM geometry before backend wiring.
 - **Git holds shared memory, standing rules, and deterministic gates.**
-  Every stage reads from and writes to a structured feature folder in Git rather than relying on fragile chat context, while fifteen standing rules and CLI gates verify test evidence, approvals, and scope boundaries before anything merges.
+  Every stage reads from and writes to a structured feature folder in Git rather than relying on fragile chat context, while standing rules and CLI gates verify test evidence, approvals, and scope boundaries before anything merges.
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-This repository contains the ADLC documentation.
-The standalone code is planned for a later release.
+## Prerequisites (`v0.1.0`)
+
+- **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12–3.14 (or network access for `uv` to install CPython 3.13).
+- **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
+- **Linear connected in Orca:** `.adlc/config.yml` names `linear.team` (plus `started_state` and `completed_state` when the team defines multiple states of a type); `project_id`, `area_projects`, `areas`, and `kinds` are optional.
+- **At least one supported agent harness:** Claude Code and Codex participate in automatic author rotation, Antigravity (`agy`) runs as an explicit author (`--build antigravity`) and reviewer, and Grok runs reviews and coordinator roles.
+- **Direct push permission on the default branch:** `v0.1` delivers verified merge commits by direct push.
+- **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
+
+## Quick Start (`v0.1.0`)
+
+Initialize a Git repository on the pinned release wheel:
+
+```sh
+uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-py3-none-any.whl \
+  adlc init \
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-requirements.txt \
+  --requirements-sha256 2d44e2612ae745bc713fdce9411c77b279f2e6d818e5c0ba39cc860923885014
+./adlc validate
+```
+
+To upgrade an existing ADLC repository to a later release:
+
+```sh
+./adlc upgrade \
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-requirements.txt \
+  --requirements-sha256 2d44e2612ae745bc713fdce9411c77b279f2e6d818e5c0ba39cc860923885014
+./adlc sync
+```
 
 ## Documentation
 

@@ -1,0 +1,8579 @@
+"""Run static checks during stages and record selected case evidence at final preparation.
+
+Command output is streamed with a bounded failure tail.
+Complete pytest identifiers and outcomes are recorded separately from that display limit.
+Temporary requests and controller events are removed after validated evidence is recorded.
+Static checks never open a test wait; explicit final work closes its wait even on interruption.
+A debug run executes named or change-derived cases for a stage worker and records `scope: debug`, which no reader of final evidence accepts.
+"""
+
+from __future__ import annotations
+
+import ast
+import codecs
+import concurrent.futures
+import contextlib
+import copy
+import functools
+import hashlib
+import json
+import os
+import re
+import selectors
+import shlex
+import shutil
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.request
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
+
+import yaml
+
+from adlc import (
+    RECORDED_RUN_VARIABLE,
+    affected,
+    config,
+    documents,
+    heavy_run,
+    kpi,
+    lifecycle,
+    reach,
+    resolve_repo_root,
+    resources,
+    state,
+    timeline,
+    workflow_rules,
+    workspace,
+)
+from adlc.execution import phase_key
+from adlc.state import StateError, Workspace
+
+if TYPE_CHECKING:
+    from adlc import regression
+
+
+#: How much output survives a failed check. Enough to see the failure and its
+#: assertion; far less than a suite's log, which is the thing this bound exists
+#: to keep out of a stage's context.
+MAX_TAIL_LINES = 40
+MAX_TAIL_BYTES = 64 * 1024
+#: The failed cases whose failure report the block prints. The section is
+#: bounded as the tail is; the rest are in the local verification record.
+MAX_PRINTED_FAILURES = 10
+FAILURE_LABELS = {"crash", "case-frame", "test-definition"}
+#: The read size. Fixed, so a command that writes megabytes without a newline
+#: cannot make one read allocate megabytes.
+CHUNK_BYTES = 8192
+INACTIVITY_SECONDS = 600
+MONITOR_SECONDS = 1.0
+#: The stages whose unfiltered derived run takes the delivery check's required
+#: selection: changed tests, smoke cases, and source audits.
+REQUIRED_SELECTION_STAGES = ("implement", "code-review", "resolve")
+
+#: Built-in record-validation check, always executed and exempt from
+#: `records_only` skipping.
+RECORDS_CHECK: tuple[str, tuple[str, ...]] = ("records", ("./adlc", "validate"))
+
+#: Label used on synthetic skipped/blocked test-runner checks.
+_TESTS_COMMAND = "pytest"
+
+#: Why a document stage's verification records an application check as skipped.
+DOCUMENT_ONLY_SKIP = "document-only stage"
+
+#: Prefix for checks skipped because none of their configured input paths changed.
+NO_INPUT_SKIP_PREFIX = "no input of "
+
+#: Timeout in seconds for probing HTTP URLs on deferred checks.
+BROWSER_ORIGIN_SECONDS = 10
+
+#: Timeout in seconds for prerequisite commands (e.g. environment or browser checks).
+BROWSER_PREREQUISITE_SECONDS = 60
+
+#: The outcome words a pytest summary states, and the order the record names
+#: them in.
+COUNTED: tuple[str, ...] = (
+    "passed",
+    "failed",
+    "skipped",
+    "error",
+    "errors",
+    "deselected",
+    "xfailed",
+    "xpassed",
+)
+
+_SUMMARY = re.compile(r"(\d+)\s+(" + "|".join(COUNTED) + r")\b")
+#: What makes a line the run's summary rather than prose that happens to say
+#: "3 failed": pytest always ends the summary with its own duration.
+_SUMMARY_LINE = re.compile(r"\bin\s+\d+(?:\.\d+)?s\b")
+_DECISION = re.compile(r"^(test-selection|adlc-selection):\s*(.+)$")
+#: A failed or erroring test in pytest's short summary: its node id only, so
+#: the record stores no test output. Only the collection check takes its
+#: identifiers from this line: an `ERROR` line of a module that fails at import
+#: names a module that has no case, so no case event holds it.
+_FAILED = re.compile(r"^(?:FAILED|ERROR) (\S+)")
+#: The most failed-test identifiers one check keeps; the rest are counted.
+MAX_FAILED_TESTS = 200
+
+
+@dataclass
+class Check:
+    """One command's result: the numbers, the decision, and a bounded tail."""
+
+    name: str
+    command: str
+    returncode: int | None = 0
+    skipped: str | None = None
+    #: One entry per pytest summary the command printed. A multi-suite run
+    #: can print more than one summary, and a single merged number would hide
+    #: which suite ran what.
+    summaries: list[dict[str, int]] = field(default_factory=list)
+    decision: list[str] = field(default_factory=list)
+    tail: list[str] = field(default_factory=list)
+    #: The selected modules per suite, kept as data.
+    selected_modules: dict[str, Any] = field(default_factory=dict)
+    #: The command's elapsed seconds; None for a skipped check and for a run
+    #: recorded before the field existed.
+    seconds: int | None = None
+    #: The node ids of the failed and erroring tests, at most
+    #: `MAX_FAILED_TESTS`, and how many more failed beyond them. An execution
+    #: check holds the identifiers of its case outcomes, so a worker can pass
+    #: each one to `./adlc verify <slug> --debug`; any other check holds the
+    #: identifier on pytest's printed short-summary line.
+    failed_tests: list[str] = field(default_factory=list)
+    failed_tests_more: int = 0
+    stopped: str | None = None
+    cleanup_seconds: float = 0.0
+    #: The run that executed a carried frontend or browser check; None when
+    #: this run executed it.
+    origin_run: int | None = None
+    # Invocation-local boundary; not part of the check record.
+    signal_events_limit: int | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.returncode == 0 and self.stopped is None
+
+
+@dataclass
+class Report:
+    """Everything the `verification-evidence` rule asks a stage to record."""
+
+    checks: list[Check]
+    head: str
+    finished: str
+    dirty: list[str]
+    #: When this run began. A recorded run used to state only when it ended, so
+    #: the time a feature spent waiting on its own tests could not be read back
+    #: from the record at all — the `system-wait` rows that measure it exist
+    #: only while a lifecycle run is open, and a reused run opens none. A run
+    #: that predates this key reports its duration as unknown, never as zero.
+    started: str = "unknown"
+    #: The tested tree's identity before and after the run. Equal and not
+    #: `unknown` means a complete run really tested one tree; a reuse compares
+    #: against this pair, never against `head` plus the dirty list alone.
+    tree_before: str = "unknown"
+    tree_after: str = "unknown"
+    selection_base: str = "unresolved"
+    #: The merge-base commit used to compute required test scope against the
+    #: actual merge target, before retaining completed case outcomes.
+    selection_baseline: str = "unresolved"
+    #: Which selector chose the application tests (`affected.PREDICTION`,
+    #: `affected.MAP`, `affected.WHOLE`, or `affected.RULE`), and its backend
+    #: and model or why the prediction was not used.
+    selector: str = "unresolved"
+    selector_detail: str = ""
+    #: The test group (`adlc`, `application`, or `mixed`) and the application
+    #: selection mode (`full` runs whole suites; `reach` runs the modules the
+    #: changed files can reach) are independent facts of one run.
+    test_group: str = "application"
+    selection_mode: str = "reach"
+    #: This run's own place in the local verification record, once recorded.
+    seq: int | None = None
+    #: Set only when this run is a reuse: the `seq` of the record it reused.
+    reused_from: int | None = None
+    #: Each suite's selected modules, or `ALL`; empty when no selection ran.
+    selected_modules: dict[str, Any] = field(default_factory=dict)
+    #: A note about the local verification record itself — malformed, wrong
+    #: shape — printed in the block rather than silently discarded.
+    record_warning: str | None = None
+    #: The machine that ran the checks (`machine()`); a reuse carries its
+    #: source's. Empty for a run recorded before the field existed.
+    machine: dict[str, Any] = field(default_factory=dict)
+    #: Whole seconds the test phase waited for the machine-wide heavy-run lock;
+    #: includes an expired acquisition, even though no test started.
+    #: A reuse or a check that needed no acquisition leaves it `None`.
+    waited_seconds: int | None = None
+    scope: str = "static"
+    final_result: str | None = None
+    suites: dict[str, Any] = field(default_factory=dict)
+    #: A debug or base run's own `passed`, `failed`, or `incomplete`. It is a
+    #: separate field, so such a report never states a `final_result` a
+    #: final-evidence reader could accept.
+    result: str | None = None
+    #: The open stage run's stage and the phase the run is attributed to
+    #: (`_attributed_phase`), for a debug or base run.
+    stage: str | None = None
+    phase: str | None = None
+    #: The `seq` of the open stage run's row, for a debug or base run. Two
+    #: implement runs can start in one second, so only this ties an entry to
+    #: its run; the printed `run:` is the entry's own `seq`.
+    stage_run: int | None = None
+    #: A debug run's `-k` and `-m` narrow; a narrowed run covers part of its
+    #: selection, so the implement finish check accepts it for nothing.
+    keyword: str | None = None
+    marker: str | None = None
+    #: A named debug run with `--rerun` executed every selected case and
+    #: retained no earlier outcome; `environment` holds the variables that
+    #: `--env` set for its test processes. An outcome of a run with
+    #: `environment` supplies no retention evidence and settles no delivery
+    #: obligation, because a run without the variable did not repeat it.
+    rerun: bool = False
+    environment: dict[str, str] | None = None
+    generated_records: str = ""
+    feature_reader_modules: list[str] | None = None
+    #: Whether a feature-selected run completed its whole required selection
+    #: (`required_selection_complete`); `None` for a run that is not
+    #: feature-selected.
+    required_selection_complete: bool | None = None
+    slug: str = ""
+    #: A debug run's printed base proof of each failed case (`proof_lines`);
+    #: printed only, never recorded.
+    proof_lines: list[str] = field(default_factory=list)
+    delivery_proof: dict[str, Any] | None = None
+    admission: dict[str, Any] | None = None
+    root: Path | None = None
+
+    @property
+    def passed(self) -> bool:
+        if self.scope == "base":
+            # A failure at the base is the proof the run exists to record, so
+            # only a run that did not complete every named case fails.
+            return self.result in ("passed", "failed")
+        return all(
+            check.passed or self.flaky_check(check) for check in self.checks
+        ) and (
+            self.scope == "static"
+            or (self.result if self.scope == "debug" else self.final_result) == "passed"
+        )
+
+    def flaky_check(self, check: Check) -> bool:
+        """Preserve the failed command exit and accept only its owned retries."""
+        return bool(
+            self.scope == "final"
+            and self.one_tree
+            and check.name == "tests"
+            and check.returncode not in (None, 0)
+            and check.stopped is None
+            and check.failed_tests
+            and any(
+                check.command == command.get("command")
+                and check.returncode == command.get("returncode")
+                and set(check.failed_tests) <= set(command.get("failed", []))
+                and len(command.get("failed", []))
+                == len(check.failed_tests) + check.failed_tests_more
+                and all(
+                    case_outcome(node, suite["cases"].get(node, {}), root=self.root)
+                    == "flaky"
+                    for node in command["failed"]
+                )
+                for suite in self.suites.values()
+                for command in suite.get("retry_commands", [])
+            )
+        )
+
+    @property
+    def one_tree(self) -> bool:
+        """A complete run saw one tree from start to finish: the tree hash
+        before the first command equals the hash after the last one, and
+        neither is `unknown`.
+
+        Equality alone is not enough: two `unknown` hashes are equal but prove
+        nothing, so an unresolvable tree is never reusable either.
+        """
+        return self.tree_before == self.tree_after and self.tree_before != "unknown"
+
+
+class _Tail:
+    """A ring of the last lines, bounded by count and by bytes.
+
+    The byte bound is the one that matters: a line count alone lets one
+    pathological line hold the whole log in memory, which is exactly what this
+    exists to prevent.
+    """
+
+    def __init__(self) -> None:
+        self.lines: deque[str] = deque()
+        self.size = 0  # encoded bytes, newline included, of every kept line
+
+    def add(self, line: str) -> None:
+        # Evict before appending, and count what the line costs on the wire:
+        # a bound in characters lets a multibyte line hold several times the
+        # stated bytes, and a deque that evicts on its own leaves `size` counting
+        # lines it no longer holds.
+        incoming = _byte_length(line)
+        if incoming > MAX_TAIL_BYTES:
+            # One line larger than the whole bound keeps its end, where a
+            # summary or an assertion would be; the bound stays a bound.
+            line = _last_bytes(line, MAX_TAIL_BYTES - 1)
+            incoming = _byte_length(line)
+        while self.lines and (
+            len(self.lines) >= MAX_TAIL_LINES or self.size + incoming > MAX_TAIL_BYTES
+        ):
+            self.size -= _byte_length(self.lines.popleft())
+        self.lines.append(line)
+        self.size += incoming
+
+    def take(self) -> list[str]:
+        taken = list(self.lines)
+        self.lines.clear()
+        self.size = 0
+        return taken
+
+
+def _byte_length(line: str) -> int:
+    return len(line.encode("utf-8")) + 1
+
+
+def _last_bytes(text: str, limit: int) -> str:
+    """The end of `text` that fits in `limit` encoded bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[-limit:].decode("utf-8", errors="ignore")
+
+
+def _disable_git_fsmonitor(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a child environment with `core.fsmonitor=false` appended via
+    `GIT_CONFIG_COUNT`, preserving any caller-supplied Git config entries.
+
+    A host with `core.fsmonitor=true` spawns a detached `git fsmonitor--daemon`
+    that inherits open stdout/stderr pipes from short-lived test/check
+    subprocesses and holds them open until the inactivity timeout fires.
+    """
+    child = dict(os.environ if env is None else env)
+    raw_count = child.get("GIT_CONFIG_COUNT", "").strip()
+    try:
+        count = int(raw_count) if raw_count else 0
+    except ValueError:
+        count = 0
+    if count < 0:
+        count = 0
+    if (
+        count > 0
+        and child.get(f"GIT_CONFIG_KEY_{count - 1}") == "core.fsmonitor"
+        and child.get(f"GIT_CONFIG_VALUE_{count - 1}") == "false"
+    ):
+        return child
+    child[f"GIT_CONFIG_KEY_{count}"] = "core.fsmonitor"
+    child[f"GIT_CONFIG_VALUE_{count}"] = "false"
+    child["GIT_CONFIG_COUNT"] = str(count + 1)
+    return child
+
+
+def run_check(
+    name: str,
+    command: tuple[str, ...],
+    cwd: Path,
+    *,
+    echo: TextIO | None = None,
+    events_path: Path | None = None,
+    suite: str = "",
+    expected: list[str] | None = None,
+    owned: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> Check:
+    """Monitor output, recorded progress, process exit, and owned-child cleanup.
+
+    A command with `events_path` runs as an owned process group; `owned` gives
+    the same cleanup to a command that records no case event.
+    """
+    check = Check(name=name, command=" ".join(command))
+    tail = _Tail()
+    began = last_progress = time.monotonic()
+    cleanup_began = None
+    events = PytestCaseEvents(expected) if events_path is not None else None
+
+    def capture_stop() -> None:
+        nonlocal cleanup_began
+        cleanup_began = time.monotonic()
+        if events_path is not None:
+            try:
+                check.signal_events_limit = events_path.stat().st_size
+            except OSError:
+                check.signal_events_limit = 0
+
+    process = heavy_run.start(
+        list(command),
+        owned=events is not None or owned,
+        on_signal=capture_stop,
+        cwd=cwd,
+        env=_disable_git_fsmonitor(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+    pending = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        assert process.stdout is not None
+        os.set_blocking(process.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            output_open = True
+            while True:
+                if events is not None and events_path is not None:
+                    before = events.progress_count
+                    events.read(events_path)
+                    if events.progress_count != before:
+                        last_progress = time.monotonic()
+                now = time.monotonic()
+                exited = heavy_run.poll_cleanup(process)
+                if not output_open and exited:
+                    break
+                if heavy_run.stopping() and check.stopped is None:
+                    check.stopped = "a termination signal stopped the recorded command"
+                elif (
+                    events is not None
+                    and check.stopped is None
+                    and now - last_progress >= INACTIVITY_SECONDS
+                ):
+                    check.stopped = (
+                        f"{suite} {name} stopped after {now - last_progress:.0f} s without valid test progress; "
+                        f"last accepted event: {events.last_event or 'none'}"
+                    )
+                if check.stopped is not None:
+                    heavy_run.stop(process)
+                    exited = heavy_run.poll_cleanup(process)
+                if events is not None:
+                    heavy_run.update_progress(
+                        suite,
+                        "cleanup" if check.stopped else name,
+                        now - last_progress,
+                        events.last_event,
+                        now,
+                        INACTIVITY_SECONDS,
+                    )
+                if exited and not output_open:
+                    break
+                timeout = MONITOR_SECONDS
+                if events is not None and check.stopped is None:
+                    timeout = min(
+                        timeout, max(0, INACTIVITY_SECONDS - (now - last_progress))
+                    )
+                for key, _ in selector.select(timeout):
+                    try:
+                        chunk = os.read(key.fd, CHUNK_BYTES)
+                    except BlockingIOError:
+                        continue
+                    pending += decoder.decode(chunk, final=not chunk)
+                    if not chunk:
+                        selector.unregister(process.stdout)
+                        output_open = False
+                    *complete, pending = pending.split("\n")
+                    for line in complete:
+                        _absorb(check, tail, line)
+                        _echo(echo, line)
+                    pending = _last_bytes(pending, MAX_TAIL_BYTES)
+        if pending:
+            _absorb(check, tail, pending)
+            _echo(echo, pending)
+    finally:
+        if heavy_run.stopping():
+            check.stopped = "a termination signal stopped the recorded command"
+        heavy_run.stop(process)
+        while not heavy_run.poll_cleanup(process):
+            time.sleep(heavy_run.POLL_SECONDS)
+        if process.stdout is not None:
+            process.stdout.close()
+        check.returncode = process.wait()
+        ended = time.monotonic()
+        check.cleanup_seconds = (
+            max(0, ended - cleanup_began) if cleanup_began is not None else 0.0
+        )
+        check.seconds = round(ended - began - check.cleanup_seconds)
+    if check.stopped:
+        check.decision.append(check.stopped)
+        tail.add(check.stopped)
+        _echo(echo, check.stopped)
+    if not check.passed:
+        check.tail = tail.take()
+    return check
+
+
+def _echo(echo: TextIO | None, line: str) -> None:
+    """Pass one line of a command's output on as it arrives."""
+    if echo is not None:
+        echo.write(line + "\n")
+        echo.flush()
+
+
+def _absorb(check: Check, tail: _Tail, line: str) -> None:
+    """Parse the one line, then let it go."""
+    tail.add(line)
+    stripped = line.strip()
+    if _DECISION.match(stripped):
+        check.decision.append(stripped)
+    failed = _FAILED.match(stripped)
+    if failed:
+        if len(check.failed_tests) < MAX_FAILED_TESTS:
+            check.failed_tests.append(failed.group(1))
+        else:
+            check.failed_tests_more += 1
+    if _SUMMARY_LINE.search(line):
+        counted = {word: int(number) for number, word in _SUMMARY.findall(line)}
+        if counted:
+            check.summaries.append(counted)
+
+
+def relevant_dirty(root: Path, slug: str) -> list[str]:
+    """The uncommitted paths that change the tested implementation state.
+
+    An inert path (`affected.is_inert`) is left out, as the result's identity
+    (`affected.tree_hash`) leaves it out: no check can observe it.
+    """
+    return [
+        path
+        for path in uncommitted(root, slug)
+        if not affected.is_inert(path, root=root)
+    ]
+
+
+def uncommitted(root: Path, slug: str) -> list[str]:
+    """Every uncommitted path outside the feature's selected workspace.
+
+    The workspace holds stage protocol and reporting, so a change there
+    cannot change what the tests see.
+    """
+    try:
+        result = subprocess.run(
+            # `-uall` lists every untracked file. Without it git collapses a
+            # whole untracked directory into `docs/`, and a path inside the
+            # feature's own workspace would then read as a relevant change.
+            # `-z` separates entries with NUL and never quotes a path, so a
+            # space, a quote, or a non-ASCII name arrives as written, and a
+            # rename arrives as two entries — the destination, then the source
+            # — instead of one `old -> new` line that reads as neither.
+            ["git", "status", "--porcelain", "-z", "-uall"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []  # not a directory this process can run git in
+    if result.returncode != 0:
+        return []
+    try:
+        excluded = f"{workspace.relative_workspace_dir(root, slug).as_posix()}/"
+    except ValueError:
+        excluded = ""
+    paths: set[str] = set()
+    entries = result.stdout.split("\0")
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        status, path = entry[:2], entry[3:]
+        candidates = [path]
+        if ("R" in status or "C" in status) and index < len(entries):
+            # Both sides of a rename or copy change the tested tree: the
+            # source is gone and the destination is new.
+            candidates.append(entries[index])
+            index += 1
+        paths.update(
+            c for c in candidates if c and (not excluded or not c.startswith(excluded))
+        )
+    return sorted(paths)
+
+
+_DeliveryRequest = Callable[[Path, str, str, str, bool], tuple[affected.Decision, str]]
+_delivery_request: ContextVar[_DeliveryRequest | None] = ContextVar(
+    "delivery_request", default=None
+)
+
+
+@contextlib.contextmanager
+def delivery_selections() -> Iterator[None]:
+    """Share classification and reader analysis for the lifetime of one merge command."""
+
+    @functools.cache
+    def classify(
+        root: Path, slug: str, target: str, tree: str
+    ) -> tuple[affected.Decision, str, affected.ReachResolution]:
+        resolution = affected.ReachResolution(tree)
+        try:
+            decision, base = affected.decide(
+                slug, root=root, target=target, deferred=resolution
+            )
+        except Exception as error:
+            decision, base = _unresolved_request(error)
+        return decision, base, resolution
+
+    @functools.cache
+    def select(
+        root: Path, slug: str, target: str, tree: str, predict: bool
+    ) -> tuple[affected.Decision, str]:
+        decision, base, resolution = classify(root, slug, target, tree)
+        if base == "unresolved":
+            return decision, base
+        return resolution.finish(root, slug, decision, predict=predict), base
+
+    token = _delivery_request.set(select)
+    try:
+        yield
+    finally:
+        _delivery_request.reset(token)
+
+
+def _request(
+    slug: str,
+    selection_mode: str,
+    root: Path | None = None,
+    target: str | None = None,
+    predict: bool = True,
+) -> tuple[affected.Decision, str]:
+    try:
+        select = _delivery_request.get()
+        if (
+            select is not None
+            and selection_mode == "reach"
+            and root is not None
+            and target is not None
+        ):
+            tree = affected.tree_hash(root, slug)
+            if tree != "unknown":
+                return select(root.resolve(), slug, target, tree, predict)
+        return affected.decide(
+            slug, mode=selection_mode, root=root, target=target, predict=predict
+        )
+    except Exception as error:
+        return _unresolved_request(error)
+
+
+def _unresolved_request(error: Exception) -> tuple[affected.Decision, str]:
+    return (
+        affected.Decision(
+            (),
+            f"unresolved inputs: {error}",
+            test_group="mixed",
+            suite_problems={
+                suite: f"unresolved: {error}"
+                for suite in ("adlc", "unit", "integration")
+            },
+        ),
+        "unresolved",
+    )
+
+
+def _expand_env(root: Path, overrides: Mapping[str, str]) -> dict[str, str]:
+    """Merge `overrides` into `os.environ`, expanding `{root}` to `root.resolve()`."""
+    resolved = str(root.resolve())
+    merged = dict(os.environ)
+    for key, value in overrides.items():
+        merged[key] = value.replace("{root}", resolved)
+    return merged
+
+
+def _path_matches_check(path: str, cfg_check: config.CheckConfig) -> bool:
+    """True when `path` falls under `cfg_check.paths` and outside `exclude_paths`."""
+    normalized = path.removeprefix("./")
+    for excluded in cfg_check.exclude_paths:
+        if excluded.endswith("/"):
+            if normalized.startswith(excluded):
+                return False
+        elif normalized == excluded:
+            return False
+    if not cfg_check.paths:
+        return True
+    return any(
+        normalized.startswith(pattern) if pattern.endswith("/") else normalized == pattern
+        for pattern in cfg_check.paths
+    )
+
+
+def _check_selected(
+    cfg_check: config.CheckConfig,
+    decision: affected.Decision,
+    *,
+    selection_mode: str,
+    selection_base: str = "",
+) -> bool:
+    """True when `cfg_check` must run for `decision` under `selection_mode`."""
+    if (
+        selection_mode == "full"
+        or selection_base == "unresolved"
+        or decision.baseline == "unresolved"
+        or not cfg_check.paths
+    ):
+        return True
+    return any(_path_matches_check(path, cfg_check) for path in decision.changed)
+
+
+def deferred_check_names(root: Path) -> tuple[str, ...]:
+    """Configured check names that defer when prerequisites are unsatisfied."""
+    return tuple(
+        c.name for c in config.load_config(root).checks if c.defer_on_missing_prerequisite
+    )
+
+
+def _final_command_check_names(root: Path | None) -> tuple[str, ...]:
+    """Configured final-scope command check names, plus historical browser names."""
+    if root is None:
+        return ("frontend-tests", *kpi.BROWSER_CHECKS)
+    configured = tuple(
+        c.name for c in config.load_config(root).checks if c.scope == "final"
+    )
+    return tuple(dict.fromkeys((*configured, *kpi.BROWSER_CHECKS)))
+
+
+def _selected_final_checks(
+    root: Path,
+    decision: affected.Decision,
+    selection_mode: str,
+    *,
+    selection_base: str = "",
+    deferred: bool | None = None,
+) -> list[config.CheckConfig]:
+    """Return selected final-scope `CheckConfig` entries, optionally filtered by
+    `defer_on_missing_prerequisite`."""
+    selected: list[config.CheckConfig] = []
+    for cfg_check in config.load_config(root).checks:
+        if cfg_check.scope != "final":
+            continue
+        if deferred is not None and cfg_check.defer_on_missing_prerequisite != deferred:
+            continue
+        if _check_selected(
+            cfg_check,
+            decision,
+            selection_mode=selection_mode,
+            selection_base=selection_base,
+        ):
+            selected.append(cfg_check)
+    return selected
+
+
+def _git_lines(root: Path, args: list[str], environment: dict[str, str]) -> list[str]:
+    result = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_disable_git_fsmonitor(environment),
+        timeout=BROWSER_PREREQUISITE_SECONDS,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"git rev-parse exited {result.returncode}")
+    return result.stdout.splitlines()
+
+
+def _checkout_is_primary(root: Path) -> str | None:
+    """None when `root` is the primary checkout, else the reason it is not or
+    cannot be told.
+
+    Git's repository-local variables select a repository regardless of `-C`, so
+    an inherited `GIT_DIR` of the primary checkout makes a worktree report
+    `primary`: the discovery runs without the variables that
+    `git rev-parse --local-env-vars` lists.
+    """
+    try:
+        local = set(_git_lines(root, ["--local-env-vars"], dict(os.environ)))
+        environment = {k: v for k, v in os.environ.items() if k not in local}
+        lines = _git_lines(
+            root, ["--absolute-git-dir", "--git-common-dir"], environment
+        )
+        if len(lines) != 2:
+            return (
+                f"git rev-parse printed {len(lines)} lines, so the checkout is unknown"
+            )
+        same = Path(lines[0]).resolve() == (root / lines[1]).resolve()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return f"the checkout could not be determined ({type(error).__name__})"
+    return (
+        None if same else "the checkout is a linked worktree, not the primary checkout"
+    )
+
+
+def _origin_answers(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=BROWSER_ORIGIN_SECONDS) as response:
+            return 200 <= response.status < 300
+    except (OSError, ValueError):
+        return False
+
+
+def _prerequisite_command_passes(
+    root: Path,
+    command: Sequence[str],
+    env_overrides: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether a deferred check's prerequisite command exits 0; its output is never kept."""
+    try:
+        return (
+            subprocess.run(
+                list(command),
+                cwd=root,
+                env=_disable_git_fsmonitor(
+                    _expand_env(root, env_overrides or {})
+                ),
+                capture_output=True,
+                check=False,
+                timeout=BROWSER_PREREQUISITE_SECONDS,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_results_counts(path: Path) -> dict[str, int]:
+    """Read structured pass/skip/fail counts from an optional JSON results file."""
+    data = _read_json_object(path)
+    cases = data.get("cases") if data is not None else None
+    if not isinstance(cases, list):
+        return {}
+    counts: dict[str, int] = {}
+    for case in cases:
+        if not isinstance(case, dict):
+            continue
+        status = case.get("status")
+        word = (
+            "passed"
+            if status == "passed"
+            else "skipped" if status == "skipped" else "failed"
+        )
+        counts[word] = counts.get(word, 0) + 1
+    return counts
+
+
+def _missing_deferred_prerequisite(
+    root: Path, cfg_check: config.CheckConfig
+) -> str | None:
+    """Return the first unsatisfied deferral condition for `cfg_check`, or None."""
+    if cfg_check.prerequisite and not _prerequisite_command_passes(
+        root, cfg_check.prerequisite, cfg_check.prerequisite_env
+    ):
+        return f"prerequisite failed ({' '.join(cfg_check.prerequisite)})"
+    if cfg_check.require_primary_checkout:
+        not_primary = _checkout_is_primary(root)
+        if not_primary:
+            return not_primary
+    if cfg_check.required_urls:
+        silent = [url for url in cfg_check.required_urls if not _origin_answers(url)]
+        if silent:
+            return "no answer from " + ", ".join(silent)
+    if cfg_check.required_env:
+        unset = [name for name in cfg_check.required_env if not os.environ.get(name)]
+        if unset:
+            return ", ".join(unset) + " not set in the environment"
+    return None
+
+
+def _deferred_check_record(
+    name: str, command: str, reason: str, started: Check | None = None
+) -> Check:
+    return Check(
+        name,
+        command,
+        skipped=reason,
+        decision=[f"{name} result: deferred — {reason}"],
+        seconds=started.seconds if started else None,
+        cleanup_seconds=started.cleanup_seconds if started else 0.0,
+    )
+
+
+def _redacted_check_record(
+    name: str,
+    check: Check,
+    result: str,
+    counts: dict[str, int],
+) -> Check:
+    """Record a check without stdout/stderr tail, raw decision lines, or failed-test names."""
+    return Check(
+        name,
+        check.command,
+        returncode=check.returncode,
+        summaries=[counts] if counts else [],
+        decision=[f"{name} result: {result}"],
+        seconds=check.seconds,
+        cleanup_seconds=check.cleanup_seconds,
+        stopped=check.stopped,
+    )
+
+
+def _run_configured_command_check(
+    root: Path,
+    cfg_check: config.CheckConfig,
+    *,
+    owned: bool = False,
+) -> Check:
+    """Execute one configured `CheckConfig` command, honoring deferral,
+    `results_json`, and `redact_output`."""
+    command_text = " ".join(cfg_check.command)
+    if cfg_check.defer_on_missing_prerequisite:
+        missing = _missing_deferred_prerequisite(root, cfg_check)
+        if missing:
+            return _deferred_check_record(cfg_check.name, command_text, missing)
+    results_path = root / cfg_check.results_json if cfg_check.results_json else None
+    if results_path is not None:
+        results_path.unlink(missing_ok=True)
+    check = run_check(cfg_check.name, cfg_check.command, root, owned=owned)
+    counts = _read_results_counts(results_path) if results_path is not None else {}
+    if cfg_check.redact_output:
+        return _redacted_check_record(
+            cfg_check.name, check, "run" if check.passed else "failed", counts
+        )
+    if counts and not check.summaries:
+        check.summaries.append(counts)
+    return check
+
+
+def run_browser_suites(
+    root: Path,
+    decision: affected.Decision,
+    selection_mode: str,
+    *,
+    owned: bool = False,
+) -> list[Check]:
+    """Run all configured deferred final-scope checks selected by `decision`."""
+    return [
+        _run_configured_command_check(root, cfg_check, owned=owned)
+        for cfg_check in _selected_final_checks(
+            root, decision, selection_mode, deferred=True
+        )
+    ]
+
+
+def _prereq_key(
+    command: tuple[str, ...], env_overrides: Mapping[str, str]
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+    return (command, tuple(sorted(env_overrides.items())))
+
+
+def _run_prerequisites(
+    root: Path,
+    specs: Sequence[tuple[tuple[str, ...], Mapping[str, str]]],
+) -> dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], Check]:
+    """Run each distinct non-deferred prerequisite once per verification run."""
+    results: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], Check] = {}
+    for command, env_overrides in specs:
+        if not command:
+            continue
+        key = _prereq_key(command, env_overrides)
+        if key in results:
+            continue
+        merged_env = _expand_env(root, env_overrides)
+        results[key] = run_check(
+            f"prerequisite:{command[-1]}",
+            command,
+            root,
+            env=merged_env,
+        )
+    return results
+
+
+def _suite_readiness_problem(root: Path, suite: str) -> tuple[str, str, str] | None:
+    """Run a pytest suite's configured `readiness_command`, returning
+    `(command_text, detail, hint)` on failure or `None` when ready or unconfigured."""
+    suite_cfg = config.load_config(root).pytest_suites.get(suite)
+    if suite_cfg is None or not suite_cfg.readiness_command:
+        return None
+    try:
+        python = suite_python(root, configured=suite_cfg.python)
+    except StateError as error:
+        return (shlex.join(suite_cfg.readiness_command), str(error), suite_cfg.readiness_hint)
+    cmd = [
+        python if token == "{python}" else token
+        for token in suite_cfg.readiness_command
+    ]
+    try:
+        probe = subprocess.run(
+            cmd,
+            cwd=root,
+            env=_disable_git_fsmonitor(_expand_env(root, suite_cfg.env)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return (shlex.join(cmd), str(error), suite_cfg.readiness_hint)
+    if probe.returncode == 0:
+        return None
+    detail_lines = (probe.stderr or probe.stdout).strip().splitlines()
+    detail = detail_lines[-1] if detail_lines else f"exit {probe.returncode}"
+    return (shlex.join(cmd), detail, suite_cfg.readiness_hint)
+
+
+@functools.cache
+def machine() -> dict[str, Any]:
+    """The host name and logical CPU count of this machine.
+
+    The same suite takes about nine times longer on one of the operator's
+    machines than on the other, so two recorded test times compare only when
+    one machine ran both; without the machine in the record, a comparison
+    across machines once read as a regression of the code.
+    """
+    return {"host": socket.gethostname(), "logical_cpus": os.cpu_count()}
+
+
+def describe_machine(described: dict[str, Any]) -> str:
+    """One line for a recorded `machine`; `unknown` for a run without one."""
+    if not described:
+        return "unknown"
+    parts = []
+    if described.get("cpu"):
+        parts.append(str(described["cpu"]))
+    if described.get("physical_cores") is not None:
+        parts.append(f"{described['physical_cores']} physical cores")
+    if described.get("logical_cpus") is not None:
+        parts.append(f"{described['logical_cpus']} logical CPUs")
+    host = str(described.get("host", "unknown"))
+    return f"{host} — {', '.join(parts)}" if parts else host
+
+
+class StalePreparation(Exception):
+    """Admission observed changed inputs; release and prepare at a fresh position."""
+
+
+def _preparation_identity(
+    root: Path,
+    slug: str,
+    arguments: dict[str, Any],
+    *,
+    initial: bool = False,
+) -> str:
+    baseline = arguments["baseline"]
+    if not arguments.get("cases") and (not initial or arguments["mode"] != "reach"):
+        try:
+            baseline = affected.selection_base(root, arguments.get("target"))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            baseline = "unresolved"
+    return _fingerprint(
+        {
+            "head": state.head(root),
+            "tree": affected.tree_hash(root, slug),
+            "selection_base": baseline,
+            "settings": _execution_settings(root),
+            "arguments": arguments,
+        }
+    )
+
+
+class ExecutionRequired(Exception):
+    """A selection with no case to execute found one that must execute."""
+
+
+def _prepare_unchanged(
+    root: Path,
+    slug: str,
+    decision: affected.Decision,
+    runs: list[dict[str, Any]],
+    mode: str,
+    *,
+    cases: dict[str, list[str]] | None = None,
+    readers: dict[str, list[str]] | None = None,
+    keyword: str | None = None,
+    marker: str | None = None,
+    retain_from: str = "final",
+    delivery_shape: bool = False,
+    target: str | None = None,
+    records_snapshot: dict[str, str | None] | None = None,
+) -> tuple[PreparedCases, Callable[[], bool]]:
+    """Prepare the selected cases and return them with a check that the
+    inputs of the preparation are unchanged since."""
+    if records_snapshot is None:
+        records_snapshot = {"digest": None}
+        if slug and _records_path(root, slug).is_file():
+            current, _ = _load_records(
+                _records_path(root, slug), snapshot=records_snapshot
+            )
+            runs[:] = current
+    arguments = {
+        "decision": str(decision),
+        "baseline": decision.baseline,
+        "target": target,
+        "mode": mode,
+        "cases": cases,
+        "readers": readers,
+        "keyword": keyword,
+        "marker": marker,
+        "retain_from": retain_from,
+        "delivery_shape": delivery_shape,
+    }
+    identity = _preparation_identity(root, slug, arguments, initial=True)
+    prepared = prepare_selected_cases(
+        root,
+        slug,
+        decision,
+        runs,
+        mode,
+        retain_from=retain_from,
+        delivery_shape=delivery_shape,
+        cases=cases,
+        readers=readers,
+        keyword=keyword,
+        marker=marker,
+    )
+
+    def unchanged() -> bool:
+        if identity != _preparation_identity(root, slug, arguments):
+            return False
+        if not slug:
+            return True
+        path = _records_path(root, slug)
+        with state.record_lock(workspace.workspace_dir(root, slug), shared=True):
+            digest = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.is_file()
+                else None
+            )
+            if digest == records_snapshot.get("digest"):
+                return True
+            snapshot: dict[str, str | None] = {}
+            current, _ = _load_records(path, snapshot=snapshot)
+            profiles = _retention_profiles(
+                root, prepared, current, cases or {}, retain_from, delivery_shape
+            )
+            previous = prepared.retention_profiles
+            if profiles.keys() != previous.keys() or any(
+                not equivalent_execution_profiles(
+                    previous[key], profile, key[1].split("::", 1)[0]
+                )
+                for key, profile in profiles.items()
+            ):
+                return False
+            runs[:] = current
+            records_snapshot.update(snapshot)
+            return True
+
+    return prepared, unchanged
+
+
+@contextlib.contextmanager
+def _prepared_lock(
+    root: Path,
+    slug: str,
+    command: str,
+    decision: affected.Decision,
+    runs: list[dict[str, Any]],
+    mode: str,
+    *,
+    budget: heavy_run.AdmissionBudget,
+    on_wait: Callable[[bool], None] | None = None,
+    cases: dict[str, list[str]] | None = None,
+    readers: dict[str, list[str]] | None = None,
+    keyword: str | None = None,
+    marker: str | None = None,
+    retain_from: str = "final",
+    delivery_shape: bool = False,
+    expected_tree: str | None = None,
+    target: str | None = None,
+    records_snapshot: dict[str, str | None] | None = None,
+) -> Iterator[tuple[heavy_run.Waited, PreparedCases]]:
+    prepared, unchanged = _prepare_unchanged(
+        root,
+        slug,
+        decision,
+        runs,
+        mode,
+        cases=cases,
+        readers=readers,
+        keyword=keyword,
+        marker=marker,
+        retain_from=retain_from,
+        delivery_shape=delivery_shape,
+        target=target,
+        records_snapshot=records_snapshot,
+    )
+    if expected_tree is not None and prepared.tree != expected_tree or not unchanged():
+        raise StalePreparation
+    with heavy_run.held(command, slug, on_wait=on_wait, budget=budget) as waited:
+        if not unchanged():
+            raise StalePreparation
+        yield waited, prepared
+
+
+def run_all(
+    root: Path,
+    slug: str,
+    *,
+    selection_mode: str = "reach",
+    tree_before: str | None = None,
+    selection_base: str = "unresolved",
+    decision: affected.Decision | None = None,
+    typecheck: tuple[affected.Decision, str] | None = None,
+    target: str | None = None,
+    holder_command: str = "./adlc verify",
+    scope: str = "static",
+    runs: list[dict[str, Any]] | None = None,
+    wait_workspace: Workspace | None = None,
+    records_only: bool = False,
+    acquisition_budget: heavy_run.AdmissionBudget | None = None,
+) -> Report:
+    """Run cheap checks concurrently, then tests only when every check passes.
+
+    The tests run under the machine-wide heavy-run lock (`heavy_run.held`),
+    which `holder_command` names to a run that waits for it; the static checks
+    take no lock.
+
+    `target` is the merge target commit the tests measure the change set
+    against (`run_for_merge`); without one, the selector uses the default
+    branch. `typecheck` is the decision and selection base whose change set
+    the type check covers, when it is not `decision`'s (`run_for_merge`).
+
+    `records_only` runs the `records` check and records every application
+    check as skipped: a document stage changes no path they read.
+    """
+    acquisition_budget = acquisition_budget or heavy_run.AdmissionBudget()
+    owned_waits = _OwnedWaits(wait_workspace) if wait_workspace else None
+    cfg = config.load_config(root)
+    started = acquisition_budget.requested
+    tree_before = affected.tree_hash(root, slug) if tree_before is None else tree_before
+    if decision is None:
+        decision, selection_base = _request(
+            slug,
+            "full" if scope == "static" else selection_mode,
+            root,
+            target,
+            predict=scope != "static",
+        )
+    # Build static check plan from `.adlc/config.yml` plus the built-in `records` check.
+    static_configs = [c for c in cfg.checks if c.scope == "static"]
+    selected_final_non_deferred = (
+        _selected_final_checks(
+            root,
+            decision,
+            selection_mode,
+            selection_base=selection_base,
+            deferred=False,
+        )
+        if scope == "final" and not records_only
+        else []
+    )
+    selected_final_deferred = (
+        _selected_final_checks(
+            root,
+            decision,
+            selection_mode,
+            selection_base=selection_base,
+            deferred=True,
+        )
+        if scope == "final" and not records_only
+        else []
+    )
+    # Collect deduplicated non-deferred prerequisites for runnable checks.
+    prereq_specs: list[tuple[tuple[str, ...], Mapping[str, str]]] = []
+    static_plan: list[tuple[str, tuple[str, ...] | None, str | None, config.CheckConfig | None]] = []
+    for cfg_check in static_configs:
+        if records_only:
+            static_plan.append(
+                (cfg_check.name, None, DOCUMENT_ONLY_SKIP, cfg_check)
+            )
+            continue
+        if not _check_selected(
+            cfg_check,
+            decision,
+            selection_mode=selection_mode,
+            selection_base=selection_base,
+        ):
+            static_plan.append(
+                (
+                    cfg_check.name,
+                    None,
+                    f"{NO_INPUT_SKIP_PREFIX}{cfg_check.name} in the change set",
+                    cfg_check,
+                )
+            )
+            continue
+        if cfg_check.prerequisite and not cfg_check.defer_on_missing_prerequisite:
+            prereq_specs.append((cfg_check.prerequisite, cfg_check.prerequisite_env))
+        static_plan.append((cfg_check.name, cfg_check.command, None, cfg_check))
+    # Built-in `records` check is always included and exempt from `records_only`.
+    static_plan.append((RECORDS_CHECK[0], RECORDS_CHECK[1], None, None))
+    if scope == "final" and not records_only:
+        for cfg_check in selected_final_non_deferred:
+            if cfg_check.prerequisite:
+                prereq_specs.append((cfg_check.prerequisite, cfg_check.prerequisite_env))
+        for suite_cfg in cfg.pytest_suites.values():
+            if suite_cfg.prerequisite:
+                prereq_specs.append((suite_cfg.prerequisite, suite_cfg.prerequisite_env))
+
+    prereq_results = _run_prerequisites(root, prereq_specs)
+    checks: list[Check] = [
+        check for check in prereq_results.values() if not check.passed
+    ]
+
+    tasks: list[tuple[str, tuple[str, ...] | None, str | None, config.CheckConfig | None]] = []
+    for name, command, note, cfg_check in static_plan:
+        if (
+            command is not None
+            and cfg_check is not None
+            and cfg_check.prerequisite
+            and not cfg_check.defer_on_missing_prerequisite
+        ):
+            key = _prereq_key(cfg_check.prerequisite, cfg_check.prerequisite_env)
+            prereq_check = prereq_results.get(key)
+            if prereq_check is not None and not prereq_check.passed:
+                tasks.append(
+                    (
+                        name,
+                        None,
+                        f"{' '.join(cfg_check.prerequisite)} failed",
+                        cfg_check,
+                    )
+                )
+                continue
+        tasks.append((name, command, note, cfg_check))
+
+    runnable_count = sum(1 for task in tasks if task[1] is not None)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(runnable_count, 1)
+    ) as pool:
+        submitted: list[
+            tuple[
+                str,
+                tuple[str, ...] | None,
+                str | None,
+                config.CheckConfig | None,
+                concurrent.futures.Future[Check] | None,
+            ]
+        ] = []
+        for name, command, note, cfg_check in tasks:
+            if command is None:
+                future = None
+            elif cfg_check is not None:
+                future = pool.submit(_run_configured_command_check, root, cfg_check)
+            else:
+                future = pool.submit(run_check, name, command, root)
+            submitted.append((name, command, note, cfg_check, future))
+        for name, _command, note, cfg_check, future in submitted:
+            if future is None:
+                skipped_cmd = (
+                    " ".join(cfg_check.command)
+                    if cfg_check is not None
+                    else " ".join(RECORDS_CHECK[1])
+                )
+                checks.append(Check(name, skipped_cmd, skipped=note))
+                continue
+            check = future.result()
+            if note:
+                check.decision.append(note)
+            checks.append(check)
+
+    failed = next((check.command for check in checks if not check.passed), None)
+    admission = None
+    waited_seconds: int | None = None
+    suites: dict[str, Any] = {}
+    final_result = None
+    if scope == "final":
+        final_non_deferred_runnable: list[config.CheckConfig] = []
+        final_skipped: list[Check] = []
+        for cfg_check in selected_final_non_deferred:
+            skip_reason = None
+            if cfg_check.prerequisite:
+                key = _prereq_key(cfg_check.prerequisite, cfg_check.prerequisite_env)
+                prereq_check = prereq_results.get(key)
+                if prereq_check is not None and not prereq_check.passed:
+                    skip_reason = f"{' '.join(cfg_check.prerequisite)} failed"
+            if skip_reason is None and failed:
+                skip_reason = f"{failed} failed"
+            elif skip_reason is None and (
+                selection_base == "unresolved" or decision.baseline == "unresolved"
+            ):
+                skip_reason = (
+                    f"resolve the feature baseline and merge target before {cfg_check.name}"
+                )
+            elif skip_reason is None and tree_before == "unknown":
+                skip_reason = f"resolve the input tree before {cfg_check.name}"
+            if skip_reason is not None:
+                final_skipped.append(
+                    Check(
+                        cfg_check.name,
+                        " ".join(cfg_check.command),
+                        returncode=None,
+                        skipped=skip_reason,
+                    )
+                )
+            else:
+                final_non_deferred_runnable.append(cfg_check)
+
+        blocked = failed
+        if blocked is None and (
+            selection_base == "unresolved" or decision.baseline == "unresolved"
+        ):
+            blocked = "resolve the feature baseline and merge target before tests"
+        if blocked is None and tree_before == "unknown":
+            blocked = "resolve the input tree before tests"
+        if blocked:
+            checks.append(
+                Check(
+                    "tests",
+                    _TESTS_COMMAND,
+                    returncode=None,
+                    skipped=f"{failed} failed" if failed else blocked,
+                )
+            )
+            final_result = "incomplete"
+        else:
+            scopes = resolve_suite_scopes(root, decision, selection_mode)
+            starts_tests = decision.baseline != "unresolved" and any(
+                scope_val["modules"] for scope_val in scopes.values()
+            )
+            starts_tests = starts_tests or bool(
+                final_non_deferred_runnable or selected_final_deferred
+            )
+            try:
+                with (
+                    _prepared_lock(
+                        root,
+                        slug,
+                        holder_command,
+                        decision,
+                        runs or [],
+                        selection_mode,
+                        budget=acquisition_budget,
+                        expected_tree=tree_before,
+                        target=target,
+                        on_wait=(
+                            owned_waits.queue if owned_waits and starts_tests else None
+                        ),
+                    ) as (waited, prepared),
+                    _recorded_run(slug),
+                ):
+                    if owned_waits and starts_tests:
+                        owned_waits.open()
+                    suites, final_result, test_checks = run_selected_cases(
+                        root,
+                        slug,
+                        decision,
+                        runs or [],
+                        selection_mode,
+                        prepared=prepared,
+                        frontend_tests=bool(final_non_deferred_runnable)
+                        and selection_mode == "reach",
+                        browser_tests=bool(selected_final_deferred)
+                        and selection_mode == "reach",
+                    )
+                    if selection_mode == "full":
+                        for cfg_check in final_non_deferred_runnable:
+                            final_check = _run_configured_command_check(root, cfg_check)
+                            test_checks.append(final_check)
+                            if not final_check.passed:
+                                final_result = "failed"
+                        deferred_checks = run_browser_suites(root, decision, "full")
+                        test_checks.extend(deferred_checks)
+                        if any(not check.passed for check in deferred_checks):
+                            final_result = "failed"
+            except StalePreparation:
+                return run_all(
+                    root,
+                    slug,
+                    selection_mode=selection_mode,
+                    target=target,
+                    holder_command=holder_command,
+                    scope=scope,
+                    runs=_load_records(_records_path(root, slug))[0],
+                    wait_workspace=wait_workspace,
+                    records_only=records_only,
+                    acquisition_budget=acquisition_budget,
+                )
+            except heavy_run.AcquisitionExpired as error:
+                waited = error.waited
+                suites, final_result, test_checks = _expired_selection(scopes, error)
+            finally:
+                if owned_waits:
+                    owned_waits.close()
+            waited_seconds = waited.seconds
+            admission = waited.evidence()
+            for check in test_checks:
+                if check.name == "tests":
+                    check.decision.append(
+                        f"queue: waited {waited.seconds} s for {waited.holder}"
+                        if waited.holder
+                        else "queue: no wait"
+                    )
+                    break
+            checks.extend(test_checks)
+        if final_skipped:
+            checks.extend(final_skipped)
+            if final_result != "failed":
+                final_result = "incomplete"
+    modules = next(
+        (check.selected_modules for check in checks if check.selected_modules), {}
+    )
+    if suites and not modules:
+        modules = {suite: value["modules"] for suite, value in suites.items()}
+    return Report(
+        checks=checks,
+        slug=slug,
+        head=state.head(root),
+        started=started,
+        finished=state.now(),
+        dirty=relevant_dirty(root, slug),
+        tree_before=tree_before,
+        tree_after=affected.tree_hash(root, slug),
+        selection_base=selection_base,
+        selection_baseline=decision.baseline,
+        selector=decision.selector,
+        selector_detail=decision.selector_detail,
+        test_group=decision.test_group,
+        selection_mode=selection_mode,
+        selected_modules=modules,
+        machine=machine(),
+        waited_seconds=waited_seconds,
+        admission=admission,
+        scope=scope,
+        final_result=final_result,
+        suites=suites,
+        root=root,
+    )
+
+
+def _expired_selection(
+    scopes: dict[str, Any], error: heavy_run.AcquisitionExpired
+) -> tuple[dict[str, Any], str, list[Check]]:
+    for scope in scopes.values():
+        scope["reason"] = f"{scope['reason']}; {error}"
+    return (
+        scopes,
+        "incomplete",
+        [
+            Check(
+                "tests",
+                _TESTS_COMMAND,
+                returncode=1,
+                decision=[str(error)],
+                selected_modules={
+                    suite: scope["modules"] for suite, scope in scopes.items()
+                },
+                stopped=str(error),
+            )
+        ],
+    )
+
+
+def _tree_line(report: Report) -> str:
+    if report.one_tree:
+        return f"tree: {report.tree_after}"
+    return (
+        f"tree: changed during the run ({report.tree_before} → {report.tree_after}); "
+        "not reusable"
+    )
+
+
+def _summary_line(report: Report) -> str:
+    """The last line of the block: the run (or the reused run), its result, and
+    for a feature-selected run its required-selection state.
+
+    A critic that cuts the output with `tail` reads these from this line alone;
+    without it the critic repeated the whole check to read them again.
+    """
+    if report.scope in ("debug", "base"):
+        result = report.result
+    elif report.final_result:
+        result = report.final_result
+    else:
+        result = "passed" if report.passed else "failed"
+    run = (
+        f"reused: run {report.reused_from}"
+        if report.reused_from is not None
+        else f"run {report.seq}" if report.seq is not None else "run: not recorded"
+    )
+    line = f"  summary: {run} — result: {result}"
+    if report.required_selection_complete is not None:
+        line += "; required selection: " + (
+            "complete" if report.required_selection_complete else "incomplete"
+        )
+    return line
+
+
+def _execution_order_lines(evidence: dict[str, Any]) -> list[str]:
+    """Each execution invocation of one suite of a forced debug run: its
+    process, and for a serial process its cases in the order they started.
+
+    An invocation without a recorded profile or a started case, such as one
+    that stopped at collection or before its first case, prints nothing.
+    """
+    profiles = evidence.get("execution_profiles") or {}
+    started = evidence.get("started") or {}
+    lines: list[str] = []
+    for invocation, request in (evidence.get("requests") or {}).items():
+        profile = profiles.get(invocation)
+        cases = sorted(
+            (node for node in request.get("ids") or [] if node in started),
+            key=lambda node: started[node],
+        )
+        if request.get("collect") or not profile or not cases:
+            continue
+        if profile.get("workers"):
+            lines.append(f"parallel, {profile['workers']} pytest workers")
+            continue
+        lines.append("one process, serial, in this order:")
+        lines += [f"{number}. {node}" for number, node in enumerate(cases, 1)]
+    return lines
+
+
+def render(report: Report) -> str:
+    """The evidence block a stage copies into its operator note or review."""
+    lines = ["Verification evidence", "", f"  scope: {report.scope}"]
+    finished = kpi._instant(report.finished)
+    if report.scope == "debug":
+        lines += [
+            f"  result: {report.result}",
+            f"  stage: {report.stage}",
+            f"  phase: {report.phase or 'none open'}",
+            "  final tests: pending — a debug run is not final evidence",
+        ]
+    elif report.scope == "base":
+        lines += [
+            f"  result: {report.result}",
+            f"  commit: {report.head}",
+            f"  stage: {report.stage}",
+            f"  phase: {report.phase or 'none open'}",
+            "  final tests: pending — a base run records outcomes at the base "
+            "commit and is not final evidence",
+        ]
+    elif report.final_result:
+        lines.append(
+            "  final tests: "
+            + kpi.result_words(report.final_result, report.selection_mode)
+        )
+        lines += [f"    {line}" for line in kpi.deferred_lines(report.suites)]
+        lines += [
+            f"    {line}"
+            for line in kpi.deferred_browser_lines(
+                [_check_to_dict(check) for check in report.checks]
+            )
+        ]
+    else:
+        lines.append("  final tests: pending — static checks only")
+    if report.seq is not None and report.reused_from is None:
+        lines.append(f"  run: {report.seq}")
+    if report.rerun:
+        lines.append(
+            "  fresh execution: requested with --rerun; no earlier outcome was copied"
+        )
+    if report.environment:
+        lines.append(
+            "  environment: "
+            + ", ".join(f"{name}={value}" for name, value in report.environment.items())
+        )
+    if report.admission:
+        admission = report.admission
+        lines.append(f"  admission: registration {admission['registration']}")
+        lines.append(
+            f"  ownership: {admission.get('owned_seconds')} s; cleanup {admission.get('cleanup_seconds')} s"
+        )
+    for suite, evidence in report.suites.items():
+        results = evidence.get("cases", {})
+        counts: dict[str, int] = {}
+        retained_counts: dict[str, int] = {}
+        for node, result in results.items():
+            outcome = case_outcome(node, result, root=report.root)
+            bucket = retained_counts if result.get("retained") else counts
+            bucket[outcome] = bucket.get(outcome, 0) + 1
+        lines.append(
+            f"  {suite}: {evidence['status']} — new {counts}; retained {retained_counts}; "
+            f"{len(evidence.get('pending', []))} pending; {len(results)} total"
+        )
+        if report.rerun:
+            lines += [f"    {line}" for line in _execution_order_lines(evidence)]
+        attempts = [
+            attempt
+            for case in results.values()
+            if not case.get("retained")
+            for attempt in case.get("attempts", [])
+        ]
+        if attempts:
+            lines.append(
+                f"    failed-case attempts: {len(attempts)}; measured case seconds: {sum(a.get('seconds', 0) for a in attempts):.3f}"
+            )
+        if report.scope == "debug" and evidence.get("modules"):
+            lines.append(
+                f"    bound: {len(evidence['modules'])} module(s) — {evidence['reason']}"
+            )
+        if report.scope == "base":
+            for node, case in evidence.get("cases", {}).items():
+                lines.append(f"    {node}: {_base_outcome_words(case, report.seq)}")
+    copied = sum(
+        1
+        for evidence in report.suites.values()
+        for case in evidence.get("cases", {}).values()
+        if case.get("retained")
+    )
+    if (
+        report.scope == "debug"
+        and report.selector == "named cases"
+        and not report.rerun
+        and copied
+    ):
+        lines.append(
+            f"  copied: {copied} case outcome(s) from earlier runs; "
+            "--rerun executes them again"
+        )
+    if report.required_selection_complete is not None:
+        lines.append(
+            "  required selection: "
+            + ("complete" if report.required_selection_complete else "incomplete")
+        )
+    if _delivery_shaped(report.suites) or (
+        report.scope == "debug"
+        and report.stage == "resolve"
+        and report.feature_reader_modules is not None
+    ):
+        incomplete = (
+            report.result if report.scope == "debug" else report.final_result
+        ) == "incomplete"
+        covered_resolve = (
+            report.scope == "debug"
+            and report.stage == "resolve"
+            and report.feature_reader_modules is not None
+        )
+        if incomplete:
+            lines += [f"  {line}" for line in unfinished_delivery_work(report.suites)]
+        if incomplete or (covered_resolve and report.result == "failed"):
+            lines.append(
+                "  next action: "
+                + delivery_next_action(
+                    report.slug,
+                    report.suites,
+                    report.feature_reader_modules,
+                    report=report,
+                )
+            )
+    if report.reused_from is not None:
+        lines.append(
+            f"  reused: run {report.reused_from}, finished {report.finished}, "
+            f"tree {report.tree_after}"
+        )
+        lines.append("")
+    deferred_names = set(kpi.BROWSER_CHECKS) | (
+        set(deferred_check_names(report.root)) if report.root is not None else set()
+    )
+    for check in report.checks:
+        if check.skipped:
+            word = "deferred" if check.name in deferred_names else "skipped"
+            lines.append(f"  {check.command}: {word} — {check.skipped}")
+            continue
+        verdict = (
+            f"flaky pass with confirmed owner (original exit {check.returncode})"
+            if report.flaky_check(check)
+            else ("passed" if check.passed else f"FAILED (exit {check.returncode})")
+        )
+        counted = "; ".join(
+            ", ".join(f"{summary[word]} {word}" for word in COUNTED if word in summary)
+            for summary in check.summaries
+        )
+        took = f" in {check.seconds} s" if check.seconds is not None else ""
+        lines.append(
+            f"  {check.command}: {verdict}{f' — {counted}' if counted else ''}"
+            + (took if check.summaries else "")
+        )
+        for decision in check.decision:
+            lines.append(f"    {decision}")
+        failed = len(check.failed_tests) + check.failed_tests_more
+        if failed:
+            lines.append(f"    failed tests: {failed}")
+    lines += [
+        "",
+        f"  finished (Toronto): {kpi._toronto(finished) if finished else report.finished}",
+        f"  machine: {describe_machine(report.machine)}",
+        f"  tested HEAD: {report.head}",
+        f"  test group: {report.test_group}",
+        f"  selection mode: {report.selection_mode}",
+        f"  selection baseline: {report.selection_baseline}",
+        f"  selector: {report.selector}"
+        + (f" ({report.selector_detail})" if report.selector_detail else ""),
+        "  relevant dirty paths: "
+        + (", ".join(report.dirty) if report.dirty else "none"),
+        f"  {_tree_line(report)}",
+    ]
+    if report.record_warning:
+        lines.append(f"  {report.record_warning}")
+    if not report.passed or report.scope == "base":
+        # A base run passes with a failed case, whose report is its proof.
+        lines += _failure_section(report)
+    if report.proof_lines:
+        lines += ["", "  base proof of each failed case:"]
+        lines += [f"    {line}" for line in report.proof_lines]
+    if not report.passed:
+        lines.append("")
+        for check in report.checks:
+            if check.tail:
+                lines.append(f"  last {len(check.tail)} line(s) of {check.command}:")
+                lines += [f"    {line}" for line in check.tail]
+    lines.append(_summary_line(report))
+    return "\n".join(lines)
+
+
+#: Printed label for each recorded location label, in the order of meaning:
+#: where the exception was raised, the case's own frame, where the test is
+#: defined.
+_LOCATION_WORDS = {
+    "crash": "crash",
+    "case-frame": "case frame",
+    "test-definition": "test defined at",
+}
+
+
+def failed_cases(suites: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each failed or erroring case as `(suite, node, case)`; a completed case
+    record replaces the partial phase evidence of the same node."""
+    return [
+        (suite, node, result)
+        for suite, evidence in suites.items()
+        for node, result in {
+            **evidence.get("failures", {}),
+            **evidence.get("cases", {}),
+        }.items()
+        if result.get("outcome") in ("failed", "error")
+    ]
+
+
+def _failure_section(report: Report) -> list[str]:
+    """The failure report of each failed or erroring case, above the tail."""
+    failed = failed_cases(report.suites)
+    if not failed:
+        return []
+    lines = ["", "  failed cases:"]
+    for suite, node, result in failed[:MAX_PRINTED_FAILURES]:
+        partial = (
+            " (unfinished phase evidence)"
+            if node not in report.suites[suite].get("cases", {})
+            else ""
+        )
+        lines.append(f"  {node} ({suite}): {result['outcome']}{partial}")
+        reported = False
+        for phase in ("setup", "call", "teardown"):
+            failure = result.get("phases", {}).get(phase, {}).get("failure")
+            if failure is None:
+                continue
+            reported = True
+            for label in _LOCATION_WORDS:
+                for location in failure["locations"]:
+                    if location["label"] == label:
+                        lines.append(
+                            f"    {_LOCATION_WORDS[label]}: "
+                            f"{location['file']}:{location['line']}"
+                        )
+            lines.append(f"    {phase} message:")
+            lines += [f"      {line}" for line in failure["message"].splitlines()]
+            if failure["truncated"]:
+                lines.append("      (message cut at the recorder's bound)")
+        if not reported:
+            lines.append("    no failure report was recorded")
+    if len(failed) > MAX_PRINTED_FAILURES:
+        lines.append(
+            f"  {len(failed) - MAX_PRINTED_FAILURES} more failed case(s) "
+            "in the local verification record"
+        )
+    return lines
+
+
+def _records_path(root: Path, slug: str) -> Path:
+    return workspace.verification_path(root, slug)
+
+
+def _load_records(
+    path: Path, *, snapshot: dict[str, str | None] | None = None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Every recorded run, oldest first, and a warning when the file exists but
+    does not parse as one.
+
+    A missing file is the ordinary case before the first run and needs no
+    warning. A malformed one only disables reuse — it is never a reason to
+    fail the checks — but silently discarding it would hide a corrupted
+    record, so the caller prints the warning in the rendered block.
+    """
+    if snapshot is not None:
+        snapshot["digest"] = None
+    if not path.is_file():
+        return [], None
+    try:
+        raw = path.read_bytes()
+        if snapshot is not None:
+            snapshot["digest"] = hashlib.sha256(raw).hexdigest()
+        loaded = workspace.parse_verification(raw.decode("utf-8"))
+    except yaml.YAMLError:
+        return [], f"{path.name} does not parse; treated as no recorded run"
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("runs"), list):
+        return (
+            [],
+            f"{path.name} is not the expected shape; treated as no recorded run",
+        )
+    runs = loaded["runs"]
+    # The sequence is checked by type, not merely by presence: numbering the
+    # next run and reading a reusable match both convert it, so a hand-written
+    # `seq: first` would raise there instead of degrading here.
+    if not all(
+        isinstance(run, dict) and isinstance(run.get("seq"), int) for run in runs
+    ):
+        return (
+            [],
+            f"{path.name} holds a malformed run entry; treated as no recorded run",
+        )
+    return runs, None
+
+
+def failed_delivery_runs(root: Path, slug: str) -> list[int]:
+    """The run numbers of the failed delivery checks, oldest first: each
+    `scope: final` run whose `passed` is false."""
+    runs = kpi.read_verification_runs(root, slug)
+    return [
+        int(run["seq"])
+        for run in runs
+        if run.get("scope") == "final" and run.get("passed") is False
+    ]
+
+
+def _save_records(
+    path: Path, runs: list[dict[str, Any]], *, text: str | None = None
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    workspace.write_text_atomically(path, _records_text(runs) if text is None else text)
+
+
+class _MergeKey:
+    """The library's merge tag, distinct from a literal `<<` evidence key."""
+
+
+_MERGE_KEY = _MergeKey()
+
+
+def _same_evidence_values(left: Any, right: Any) -> bool:
+    """Compare proof values without equating YAML booleans and numbers."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        keys = {(type(key), key): key for key in left}
+        other_keys = {(type(key), key): key for key in right}
+        return keys.keys() == other_keys.keys() and all(
+            _same_evidence_values(left[key], right[other_keys[token]])
+            for token, key in keys.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _same_evidence_values(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, set):
+        return {(type(v), v) for v in left} == {(type(v), v) for v in right}
+    return left == right
+
+
+def _reduced_records(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy runs, omitting unused case totals and retention explanations.
+
+    Phase durations and retry-attempt totals remain execution proof.
+    Unknown fields and malformed shapes remain available to their readers.
+    """
+    result = copy.deepcopy(runs)
+    for index, run in enumerate(result):
+        suites = run.get("suites")
+        if not isinstance(suites, dict):
+            continue
+        projected = {}
+        for name, suite in suites.items():
+            if not isinstance(suite, dict) or not isinstance(suite.get("cases"), dict):
+                projected[name] = suite
+                continue
+            projected[name] = {
+                **suite,
+                "cases": {
+                    node: (
+                        {
+                            key: value
+                            for key, value in case.items()
+                            if key not in ("seconds", "validity")
+                        }
+                        if isinstance(case, dict)
+                        else case
+                    )
+                    for node, case in suite["cases"].items()
+                },
+            }
+        # Replace each path container: an alias outside cases keeps all values.
+        result[index] = {**run, "suites": projected}
+    return result
+
+
+def _shared_records(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a disposable reference graph without changing caller evidence."""
+    values: dict[Any, tuple[Any, int]] = {}
+
+    def share(value: Any) -> tuple[Any, int]:
+        if isinstance(value, dict):
+            pairs = [(share(k), share(v)) for k, v in value.items()]
+            key = (dict, tuple((k[1], v[1]) for k, v in pairs))
+            result = {k[0]: v[0] for k, v in pairs}
+        elif isinstance(value, list):
+            items = [share(v) for v in value]
+            key = (list, tuple(v[1] for v in items))
+            result = [v[0] for v in items]
+        elif isinstance(value, set):
+            items = [share(v) for v in value]
+            key = (set, frozenset(v[1] for v in items))
+            result = {v[0] for v in items}
+        else:
+            key = (type(value), value)
+            result = value
+        if key not in values:
+            values[key] = (result, len(values))
+        return values[key]
+
+    originals: dict[tuple[Any, str, str], dict[str, Any]] = {}
+    output = []
+    for run in runs:
+        suites = {}
+        if not isinstance(run.get("suites", {}), dict):
+            output.append(run)
+            continue
+        for name, suite in run.get("suites", {}).items():
+            if not isinstance(suite, dict) or not isinstance(
+                suite.get("cases", {}), dict
+            ):
+                suites[name] = suite
+                continue
+            cases = {}
+            for node, case in suite.get("cases", {}).items():
+                if not isinstance(case, dict):
+                    cases[node] = case
+                    continue
+                origin = case.get("origin_run")
+                original = (
+                    originals.get((origin, name, node))
+                    if isinstance(origin, int)
+                    else None
+                )
+                payload = {k: v for k, v in case.items() if k != "retained"}
+                if case.get("retained") and original is not None:
+                    _, token = share(payload)
+                    _, original_token = share(
+                        {k: v for k, v in original.items() if k != "retained"}
+                    )
+                    # A merge must not introduce an omitted reuse field.
+                    if token == original_token and all(
+                        key in case for key in original if key == "retained"
+                    ):
+                        shared_original, _ = share(original)
+                        cases[node] = {
+                            _MERGE_KEY: shared_original,
+                            **{k: v for k, v in case.items() if k == "retained"},
+                        }
+                        continue
+                cases[node] = case
+                if not case.get("retained"):
+                    originals[(run.get("seq"), name, node)] = case
+            suites[name] = {**suite, "cases": cases} if "cases" in suite else suite
+        output.append({**run, "suites": suites} if "suites" in run else run)
+    return share({"runs": output})[0]
+
+
+def _records_text(runs: list[dict[str, Any]]) -> str:
+    class Dumper(getattr(yaml, "CSafeDumper", yaml.SafeDumper)):
+        def ignore_aliases(self, data: Any) -> bool:
+            if isinstance(data, str) and len(data) > 32:
+                return False
+            return super().ignore_aliases(data)
+
+    Dumper.add_representer(
+        _MergeKey,
+        lambda dumper, value: dumper.represent_scalar("tag:yaml.org,2002:merge", "<<"),
+    )
+    return yaml.dump(
+        _shared_records(_reduced_records(runs)),
+        Dumper=Dumper,
+        sort_keys=False,
+        default_flow_style=None,
+        width=1000000,
+    )
+
+
+def delivery_inputs(ws: Workspace) -> list[dict[str, Any]]:
+    """Read the evidence before a delivery run, refusing malformed history."""
+    runs, warning = _load_records(_records_path(ws.root, ws.slug))
+    if warning:
+        raise StateError(warning, "repair the evidence before preparing delivery")
+    return runs
+
+
+def delivery_outputs(
+    ws: Workspace, before: list[dict[str, Any]], report: Report
+) -> dict[str, str]:
+    """Describe only the exact tracked outputs the delivery run's owners serialize.
+
+    The caller compares the complete Git tree as well; workspace exclusion
+    from tested trees must not authorize unrelated workspace edits. Local
+    verification evidence is validated against `report.generated_records` but
+    never committed to Git.
+    """
+    from adlc import timeline
+
+    seq = _next_record_seq(before, ws.state)
+    if report.seq != seq:
+        raise StateError("the delivery run has no new evidence row", "prepare again")
+    path = _records_path(ws.root, ws.slug)
+    evidence = report.generated_records
+    expected_rows = {"runs": _reduced_records([*before, _record_entry(report, seq)])}
+    if (
+        not evidence
+        or not _same_evidence_values(
+            workspace.parse_verification(evidence), expected_rows
+        )
+        or not path.is_file()
+        or path.read_text(encoding="utf-8") != evidence
+    ):
+        raise StateError(
+            "the delivery evidence differs from its run",
+            "preserve the edit and repair the evidence",
+        )
+    expected_state = dict(ws.state)
+    prior_seq = expected_state.get("last_verification_seq")
+    if type(prior_seq) is not int or seq > prior_seq:
+        expected_state["last_verification_seq"] = seq
+    relative = ws.path.relative_to(ws.root).as_posix()
+    return {
+        relative: state.dumps(expected_state, state.header(ws.root)),
+        (ws.directory / timeline.TIMELINE_FILE)
+        .relative_to(ws.root)
+        .as_posix(): timeline.render(
+            expected_state,
+            relative,
+            kpi.collect(ws.root, expected_state, ws.path.parent),
+        ),
+    }
+
+
+def _next_record_seq(
+    runs: list[dict[str, Any]], record: dict[str, Any] | None = None
+) -> int:
+    local_max = max((int(run.get("seq") or 0) for run in runs), default=0)
+    saved = record.get("last_verification_seq") if isinstance(record, dict) else None
+    recorded_max = saved if type(saved) is int and saved > 0 else 0
+    return max(local_max, recorded_max) + 1
+
+
+def _check_to_dict(check: Check, *, measured: bool = True) -> dict[str, Any]:
+    """One check's record; `measured` is False for a reuse, which ran no
+    command and so has no seconds or failures of its own."""
+    entry: dict[str, Any] = {
+        "name": check.name,
+        "command": check.command,
+        "returncode": check.returncode,
+        "skipped": check.skipped,
+        "summaries": check.summaries,
+        "decision": check.decision,
+    }
+    if check.origin_run is not None:
+        entry["origin_run"] = check.origin_run
+    if check.stopped is not None:
+        entry["stopped"] = check.stopped
+    if measured and check.seconds is not None:
+        entry["seconds"] = check.seconds
+    if measured and check.cleanup_seconds:
+        entry["cleanup_seconds"] = check.cleanup_seconds
+    if measured and check.failed_tests:
+        entry["failed_tests"] = check.failed_tests
+        if check.failed_tests_more:
+            entry["failed_tests_more"] = check.failed_tests_more
+    return entry
+
+
+def _check_from_dict(data: dict[str, Any]) -> Check:
+    origin_run = data.get("origin_run")
+    seconds = data.get("seconds")
+    return Check(
+        name=str(data.get("name", "")),
+        command=str(data.get("command", "")),
+        returncode=(
+            int(data["returncode"]) if data.get("returncode") is not None else None
+        ),
+        skipped=data.get("skipped"),
+        stopped=data.get("stopped"),
+        cleanup_seconds=float(data.get("cleanup_seconds") or 0),
+        summaries=list(data.get("summaries") or []),
+        decision=list(data.get("decision") or []),
+        seconds=(
+            seconds
+            if isinstance(seconds, int) and not isinstance(seconds, bool)
+            else None
+        ),
+        failed_tests=[str(test) for test in data.get("failed_tests") or []],
+        failed_tests_more=int(data.get("failed_tests_more") or 0),
+        origin_run=(
+            origin_run
+            if isinstance(origin_run, int) and not isinstance(origin_run, bool)
+            else None
+        ),
+    )
+
+
+def _record_entry(report: Report, seq: int) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "seq": seq,
+        "started": report.started,
+        "finished": report.finished,
+        "head": report.head,
+        "tree_before": report.tree_before,
+        "tree_after": report.tree_after,
+        "selection_base": report.selection_base,
+        "selection_baseline": report.selection_baseline,
+        "selector": report.selector,
+        "selector_detail": report.selector_detail,
+        "test_group": report.test_group,
+        "selection_mode": report.selection_mode,
+        "passed": report.passed,
+        "scope": report.scope,
+        "checks": [
+            _check_to_dict(
+                check,
+                measured=report.reused_from is None
+                or report.delivery_proof is not None,
+            )
+            for check in report.checks
+        ],
+    }
+    if report.scope in ("final", "debug", "base"):
+        if report.scope == "final":
+            entry["final_result"] = report.final_result
+        else:
+            if report.scope == "base":
+                # The commit a proof is valid for; a base run's HEAD is the base.
+                entry["commit"] = report.head
+            entry.update(
+                stage=report.stage,
+                phase=report.phase,
+                stage_run=report.stage_run,
+                result=report.result,
+            )
+            if report.keyword:
+                entry["keyword"] = report.keyword
+            if report.marker:
+                entry["marker"] = report.marker
+            if report.rerun:
+                entry["rerun"] = True
+            if report.environment:
+                entry["environment"] = dict(report.environment)
+        entry["execution_profiles"] = {
+            invocation: profile
+            for suite in report.suites.values()
+            for invocation, profile in suite.get("execution_profiles", {}).items()
+        }
+        entry["suites"] = {
+            name: {
+                key: value
+                for key, value in suite.items()
+                if key != "execution_profiles"
+            }
+            for name, suite in report.suites.items()
+        }
+        for suite in report.suites.values():
+            for result in suite.get("cases", {}).values():
+                if report.reused_from is None and not result.get("retained"):
+                    result["origin_run"] = seq
+                    result["origin_tree"] = (
+                        report.tree_after if report.one_tree else "unknown"
+                    )
+    if report.admission is not None:
+        entry["admission"] = report.admission
+    if report.delivery_proof is not None:
+        entry["delivery_proof"] = report.delivery_proof
+    if report.feature_reader_modules is not None:
+        entry["feature_reader_modules"] = report.feature_reader_modules
+    if report.required_selection_complete is not None:
+        entry["required_selection_complete"] = report.required_selection_complete
+    if report.machine:
+        entry["machine"] = report.machine
+    if report.waited_seconds is not None:
+        entry["waited_seconds"] = report.waited_seconds
+    if report.reused_from is not None:
+        entry["reused_from"] = report.reused_from
+    elif report.selected_modules:
+        entry["selected_modules"] = report.selected_modules
+    return entry
+
+
+def _report_from_record(
+    record: dict[str, Any],
+    dirty: list[str],
+    finished: str,
+    *,
+    slug: str = "",
+    root: Path | None = None,
+) -> Report:
+    """The reused run's result, at the instant it was reused.
+
+    `started` is deliberately not copied. A reuse runs no command, so charging
+    it the source run's minutes would report work that never happened — and the
+    same source can be reused many times, so the error compounds. Nor is the
+    source's `finished`: the entry records its own instant, the moment the
+    reuse was decided, so the record reads in the order it was written, and
+    `reused_from` is the link to when the result it carries was proved.
+    """
+    checks = [_check_from_dict(c) for c in record.get("checks") or []]
+    for check in checks:
+        # A reuse ran no command: no seconds and no failures of its own.
+        check.seconds, check.failed_tests, check.failed_tests_more = None, [], 0
+    suites = copy.deepcopy(record.get("suites") or {})
+    for suite in suites.values():
+        for value in suite.get("cases", {}).values():
+            value["retained"] = True
+    return Report(
+        checks=checks,
+        head=str(record.get("head", "unknown")),
+        finished=finished,
+        dirty=dirty,
+        tree_before=str(record.get("tree_before", "unknown")),
+        tree_after=str(record.get("tree_after", "unknown")),
+        selection_base=str(record.get("selection_base", "unresolved")),
+        selection_baseline=str(record.get("selection_baseline", "unresolved")),
+        selector=str(record.get("selector", "unresolved")),
+        selector_detail=str(record.get("selector_detail", "")),
+        test_group=str(record["test_group"]),
+        selection_mode=str(record["selection_mode"]),
+        machine=dict(record.get("machine") or {}),
+        scope=str(record.get("scope", "legacy")),
+        slug=slug,
+        final_result=record.get("final_result"),
+        suites=suites,
+        delivery_proof=copy.deepcopy(record.get("delivery_proof")),
+        root=root,
+    )
+
+
+def _case_outcomes(
+    run: dict[str, Any], *, root: Path | None = None
+) -> Iterator[tuple[str, str, str]]:
+    """Each recorded case of `run` as (suite, node, outcome), a failure included."""
+    for suite, value in (run.get("suites") or {}).items():
+        cases = value.get("cases", {})
+        for node, case in {**cases, **value.get("failures", {})}.items():
+            yield suite, node, case_outcome(node, cases.get(node, case), root=root)
+
+
+def _owed_delivery_failures(
+    runs: list[dict[str, Any]], *, root: Path | None = None
+) -> set[tuple[str, str]]:
+    """The (suite, node) cases that a delivery check failed and no later run passed.
+
+    A delivery check is a `final` run. Only its failure creates the obligation;
+    a debug run only settles it, so a case that failed in a debug run alone
+    keeps the selection rule of the stage that ran it. Only a pass settles it:
+    a skipped or expected-failure result proves nothing about the failure.
+    """
+    owed: set[tuple[str, str]] = set()
+    for run in runs:
+        # A pass under a variable that `--env` set is no pass of the case
+        # that the delivery check runs without it.
+        if run.get("scope") not in ("debug", "final") or run.get("environment"):
+            continue
+        for suite, node, outcome in _case_outcomes(run, root=root):
+            if outcome in ("passed", "xpassed", "flaky"):
+                owed.discard((suite, node))
+            elif outcome in ("failed", "error") and run.get("scope") == "final":
+                owed.add((suite, node))
+    return owed
+
+
+def _superseded_by_failure(
+    runs: list[dict[str, Any]],
+    previous: dict[str, Any],
+    *,
+    root: Path | None = None,
+) -> bool:
+    """Whether a later delivery check failed a case that `previous` does not hold.
+
+    A pass of an earlier tree stands for no merge candidate once a later check
+    found a case that it never ran fail: the later failure is the newer fact.
+    """
+    held = {
+        (suite, node)
+        for suite, value in (previous.get("suites") or {}).items()
+        for node in value.get("cases", {})
+    }
+    position = next(i for i, run in enumerate(runs) if run is previous)
+    return any(
+        outcome in ("failed", "error") and (suite, node) not in held
+        for later in runs[position + 1 :]
+        if later.get("scope") == "final"
+        for suite, node, outcome in _case_outcomes(later, root=root)
+    )
+
+
+def _find_reusable(
+    runs: list[dict[str, Any]],
+    tree: str,
+    base: str,
+    test_group: str,
+    selection_mode: str,
+    root: Path | None = None,
+    decision: affected.Decision | None = None,
+) -> dict[str, Any] | None:
+    """The latest recorded run this exact request can reuse, else `None`.
+
+    Reusable means: it passed, it saw one tree from start to finish, that tree
+    is the tree this request is about to test, and the selection base, the
+    test group, selection mode, and current delivery policy match. Historical
+    full results cannot supply a delivery policy proof.
+    """
+    if tree == "unknown" or base == "unresolved":
+        return None
+    accepted = {selection_mode}
+    for run in reversed(runs):
+        if (
+            run.get("scope") == "final"
+            and isinstance(run.get("suites"), dict)
+            and has_complete_suite_results(run["suites"], root=root)
+            # This early path has no current configured pytest proof. Current
+            # collection and per-case retention establish environment equality.
+            and not any(
+                value.get("cases") for value in (run.get("suites") or {}).values()
+            )
+            and run.get("final_result") == "passed"
+            and (
+                selection_mode != "reach"
+                or has_delivery_policy(run, root, decision=decision)
+            )
+            and run.get("passed") is True
+            and not _superseded_by_failure(runs, run, root=root)
+            and not any(
+                c.get("name") in _final_command_check_names(root)
+                for c in run.get("checks", [])
+            )
+            and run.get("tree_before") == run.get("tree_after")
+            and run.get("tree_before") == tree
+            and run.get("selection_base") == base
+            and run.get("test_group") == test_group
+            and run.get("selection_mode") in accepted
+        ):
+            return run
+    return None
+
+
+def _fingerprint(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _delivery_selection(
+    root: Path, slug: str, decision: affected.Decision
+) -> dict[str, Any]:
+    excluded = workspace.relative_workspace_dir(root, slug).as_posix() + "/"
+    return {
+        "changed": sorted(
+            p
+            for p in decision.changed
+            if not affected.is_inert(p, root=root) and not p.startswith(excluded)
+        ),
+        "group": decision.test_group,
+        "scopes": {
+            suite: {key: value[key] for key in ("status", "modules")}
+            for suite, value in resolve_suite_scopes(root, decision, "reach").items()
+        },
+        "qualified_readers": sorted(decision.qualified_readers),
+    }
+
+
+def _same_delivery_selection(previous: Any, current: dict[str, Any]) -> bool:
+    if not isinstance(previous, dict):
+        return False
+    readers = previous.get("qualified_readers", [])
+    if not isinstance(readers, list) or not all(isinstance(m, str) for m in readers):
+        return False
+    return {**previous, "qualified_readers": readers} == current
+
+
+def _carried_check_environment(root: Path, check: Check) -> dict[str, Any] | None:
+    """Read the verifiable environment facts for one configured deferred check.
+
+    Returns `None` when the check failed, for non-deferred final checks (which
+    always rerun), or when its external environment cannot be proved from
+    prerequisite state.
+    """
+    if not check.passed or check.skipped is None:
+        return None
+    cfg_check = next(
+        (
+            c
+            for c in config.load_config(root).checks
+            if c.name == check.name and c.defer_on_missing_prerequisite
+        ),
+        None,
+    )
+    if cfg_check is None:
+        return None
+    missing = _missing_deferred_prerequisite(root, cfg_check)
+    if missing and missing == check.skipped:
+        return {"status": "deferred", "skipped": missing}
+    return None
+
+
+def _delivery_proof(
+    root: Path, slug: str, target: str, report: Report, runs: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Bind requests, exact identities and audited inputs to this candidate."""
+    from adlc import regression
+
+    try:
+        settings_body = regression.settings_text(root)
+    except OSError:
+        return None
+    if not any(value.get("cases") for value in report.suites.values()):
+        return None
+    invocations: dict[str, Any] = {}
+    for value in report.suites.values():
+        for invocation, request in value.get("requests", {}).items():
+            profile = value.get("execution_profiles", {}).get(invocation)
+            if valid_execution_profile(profile):
+                invocations[_fingerprint(request)] = {
+                    "request": request,
+                    "profile": profile,
+                }
+        for case in value.get("cases", {}).values():
+            origin = next(
+                (r for r in runs if r.get("seq") == case.get("origin_run")), None
+            )
+            if origin is not None:
+                for origin_suite in origin.get("suites", {}).values():
+                    for invocation, request in origin_suite.get("requests", {}).items():
+                        profile = origin.get("execution_profiles", {}).get(invocation)
+                        if valid_execution_profile(profile):
+                            invocations[_fingerprint(request)] = {
+                                "request": request,
+                                "profile": profile,
+                            }
+                for item in (origin.get("delivery_proof") or {}).get("invocations", []):
+                    invocations[_fingerprint(item["request"])] = item
+    corpus = {
+        node: _fingerprint(inputs) if inputs is not None else None
+        for value in report.suites.values()
+        for node in value.get("required_ids", [])
+        if (inputs := affected.audit_inputs(root, node, report.tree_after)) is not None
+    }
+    final_check_names = _final_command_check_names(root)
+    carried_environments = {
+        check.name: environment
+        for check in report.checks
+        if check.name in final_check_names
+        and (environment := _carried_check_environment(root, check)) is not None
+    }
+    proof: dict[str, Any] = {
+        "version": 1,
+        "candidate": report.head,
+        "target": target,
+        "tree": report.tree_after,
+        "selection": _delivery_selection(
+            root, slug, _request(slug, "reach", root, target, predict=False)[0]
+        ),
+        "policy": _fingerprint(settings_body),
+        "invocations": list(invocations.values()),
+        "corpora": corpus,
+        "reason": "current collection and original execution inputs",
+    }
+    if carried_environments:
+        proof["carried_environments"] = carried_environments
+    return proof
+
+
+def _configuration_probe(
+    root: Path, slug: str, request: dict[str, Any]
+) -> tuple[Check, dict[str, Any] | None]:
+    """Run the configured recorder before collection, without a test lock."""
+    with tempfile.TemporaryDirectory(prefix="adlc-configuration-") as directory:
+        path, events = (
+            Path(directory) / "request.json",
+            Path(directory) / "events.jsonl",
+        )
+        payload = {
+            **request,
+            "root": str(root),
+            "events": str(events),
+            "invocation": "p1",
+            "configure_only": True,
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        built = _build_pytest_invocation(root, payload, path)
+        if built is None:
+            return Check("configuration", _TESTS_COMMAND, returncode=2), None
+        command, child_env = built
+        with _recorded_run(slug):
+            check = run_check(
+                "configuration",
+                command,
+                root,
+                events_path=events,
+                suite=request["suite"],
+                env=child_env,
+            )
+        evidence = read_pytest_case_events(events)
+    if (
+        check.passed
+        and check.stopped is None
+        and evidence["valid"]
+        and evidence.get("configuration_complete") is True
+        and (not evidence["session"] or evidence.get("exit") == 0)
+        and not evidence["collected"]
+        and not evidence["started"]
+        and not evidence["cases"]
+    ):
+        return check, evidence.get("profile")
+    return check, None
+
+
+def _reuse_delivery(
+    ws: Workspace,
+    target: str,
+    tree: str,
+    runs: list[dict[str, Any]],
+    decision: affected.Decision,
+) -> tuple[Report | None, list[dict[str, Any]]]:
+    root, slug = ws.root, ws.slug
+    started = state.now()
+    probes: list[dict[str, Any]] = []
+    if (
+        tree == "unknown"
+        or relevant_dirty(root, slug)
+        or not any(r.get("delivery_proof") for r in runs)
+    ):
+        return None, probes
+    if decision.baseline == "unresolved":
+        return None, probes
+    from adlc import regression
+
+    selection = _delivery_selection(root, slug, decision)
+    policy_digest = _fingerprint(regression.settings_text(root))
+    final_check_names = _final_command_check_names(root)
+    deferred_names = set(deferred_check_names(root)) | set(kpi.BROWSER_CHECKS)
+    expected_carried = tuple(
+        c.name for c in _selected_final_checks(root, decision, "reach")
+    )
+    for index in range(len(runs) - 1, -1, -1):
+        previous = runs[index]
+        proof = previous.get("delivery_proof")
+        if not (
+            previous.get("scope") == "final"
+            and previous.get("passed") is True
+            and previous.get("final_result") == "passed"
+            and previous.get("tree_before") == previous.get("tree_after")
+            and not _superseded_by_failure(runs, previous, root=root)
+            and not any(
+                later.get("scope") == "final"
+                and (
+                    (
+                        later.get("tree_before") == later.get("tree_after") == tree
+                        and later.get("passed") is False
+                    )
+                    or any(
+                        isinstance(c, dict)
+                        and c.get("name") in final_check_names
+                        and not _check_from_dict(c).passed
+                        for c in later.get("checks") or []
+                    )
+                )
+                for later in runs[index + 1 :]
+            )
+            and isinstance(proof, dict)
+            and proof.get("version") == 1
+            and proof.get("tree") == tree
+            and proof.get("tree") == previous.get("tree_after")
+            and proof.get("target") == target
+            and proof.get("candidate") == previous.get("head")
+            and _same_delivery_selection(proof.get("selection"), selection)
+            and proof.get("policy") == policy_digest
+            and affected.is_tree(root, tree)
+            and has_delivery_policy(
+                previous, root, decision=decision, slug=slug, target=target
+            )
+        ):
+            continue
+        if (
+            subprocess.run(
+                [
+                    "git",
+                    "merge-base",
+                    "--is-ancestor",
+                    str(proof.get("candidate", "")),
+                    "HEAD",
+                ],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            ).returncode
+            != 0
+        ):
+            continue
+        origin_seq = int(previous.get("reused_from") or previous["seq"])
+        carried_checks: list[Check] = []
+        valid_carried = True
+        for raw_check in previous.get("checks") or []:
+            if not isinstance(raw_check, dict) or raw_check.get("name") not in final_check_names:
+                continue
+            carried = _check_from_dict(raw_check)
+            if not carried.passed or (
+                carried.name not in deferred_names and carried.skipped is not None
+            ):
+                valid_carried = False
+                break
+            carried.seconds = None
+            carried.cleanup_seconds = 0.0
+            carried.failed_tests = []
+            carried.failed_tests_more = 0
+            if carried.origin_run is None:
+                carried.origin_run = origin_seq
+            carried_checks.append(carried)
+        if not valid_carried or not set(expected_carried) <= {
+            check.name for check in carried_checks
+        }:
+            continue
+        if carried_checks:
+            saved_environments = proof.get("carried_environments")
+            if not isinstance(saved_environments, dict):
+                return None, probes
+            for carried in carried_checks:
+                saved_env = saved_environments.get(carried.name)
+                if not isinstance(saved_env, dict) or (
+                    _carried_check_environment(root, carried) != saved_env
+                ):
+                    return None, probes
+        profiles: dict[str, Any] = {}
+        probe_checks: list[Check] = []
+        invocations = proof.get("invocations")
+        if not isinstance(invocations, list):
+            continue
+        for item in invocations:
+            if not isinstance(item, dict) or not valid_execution_profile(
+                item.get("profile")
+            ):
+                return None, probes
+            request = item.get("request")
+            if not isinstance(request, dict) or not request.get("modules"):
+                return None, probes
+        if invocations and affected.tree_hash(root, slug) != tree:
+            return None, probes
+        for item in invocations:
+            request = item["request"]
+            check, profile = _configuration_probe(root, slug, request)
+            probes.append(_check_to_dict(check))
+            probe_checks.append(check)
+            if profile is None or not equivalent_execution_profiles(
+                item.get("profile"), profile
+            ):
+                return None, probes
+            profiles[_fingerprint(request)] = profile
+        if invocations and affected.tree_hash(root, slug) != tree:
+            return None, probes
+        facts = GitChangeFacts(root)
+        retained: dict[str, dict[str, Any]] = {}
+        valid = True
+        for suite, value in previous["suites"].items():
+            retained[suite] = {}
+            for node, case in value.get("cases", {}).items():
+                origin = next(
+                    (r for r in runs if r.get("seq") == case.get("origin_run")), {}
+                )
+                original_profile = origin.get("execution_profiles", {}).get(
+                    case.get("invocation")
+                )
+                current_profile = next(
+                    (
+                        profiles[_fingerprint(item["request"])]
+                        for item in invocations
+                        if node in (item["request"].get("collected_ids") or [])
+                        and not item["request"].get("collect")
+                        and equivalent_execution_profiles(
+                            original_profile,
+                            item["profile"],
+                            node.split("::", 1)[0],
+                        )
+                    ),
+                    None,
+                )
+                result = retain_completed_case(
+                    facts,
+                    suite,
+                    node,
+                    runs,
+                    tree,
+                    current_profile=current_profile,
+                )
+                if result is None:
+                    valid = False
+                    break
+                retained[suite][node] = result
+            if not valid:
+                break
+        if not valid or affected.tree_hash(root, slug) != tree:
+            return None, probes
+        report = _report_from_record(previous, [], state.now(), slug=slug, root=root)
+        report.started = started
+        report.head = state.head(root)
+        report.tree_before = report.tree_after = tree
+        report.selection_base = report.selection_baseline = target
+        report.reused_from = origin_seq
+        report.checks = [*probe_checks, *carried_checks]
+        for suite, cases in retained.items():
+            report.suites[suite]["cases"] = cases
+        report.delivery_proof = {
+            **proof,
+            "candidate": report.head,
+            "target": target,
+            "tree": tree,
+            "reason": "identical tree and target with unchanged selection, case inputs, audit corpora, configured profiles, and carried check environments",
+            "probe_checks": probes,
+        }
+        report.finished = state.now()
+        return report, probes
+    return None, probes
+
+
+def run_for_merge(ws: Workspace, target: str) -> Report:
+    """Run the delivery check of the completed merge candidate against its
+    actual target.
+
+    Current collection establishes execution equivalence before case retention.
+    A changed candidate reconstructs the required feature scope before retaining
+    valid completed results from each original tested tree.
+    A suite with no narrow answer is deferred to the batch run; only an
+    unresolved baseline or target leaves the check incomplete.
+    This runs after close, outside the lifecycle execution window.
+    """
+    root, slug = ws.root, ws.slug
+    tree = affected.tree_hash(root, slug)
+    decision, base = _request(slug, "reach", root, target, predict=False)
+    records_path = _records_path(root, slug)
+    runs, warning = _load_records(records_path)
+    # Records without input proof use current collection and case retention.
+    try:
+        report, probes = _reuse_delivery(ws, target, tree, runs, decision)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        SyntaxError,
+        UnicodeError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+    ):
+        report, probes = None, []
+    if report is not None:
+        report.record_warning = warning
+        _record(ws, report)
+        return report
+    current_decision, _ = _request(slug, "reach", root, target, predict=False)
+    match = _find_reusable(
+        runs, tree, base, decision.test_group, "reach", root, current_decision
+    )
+    if match is not None:
+        report = _report_from_record(
+            match, relevant_dirty(root, slug), state.now(), root=root
+        )
+        report.reused_from = int(match["seq"])
+        report.record_warning = warning
+        return report
+    typecheck_decision = decision
+    for prior in reversed(runs):
+        if prior.get("scope") in ("debug", "base"):
+            # A debug or base run ran no static check, so its `passed` proves
+            # no static state; a base run passes with a failed case, and its
+            # clean copy hashes a real tree.
+            continue
+        previous_tree = prior.get("tree_after", "unknown")
+        static_checks = [
+            check
+            for check in prior.get("checks", [])
+            if check.get("name") not in {"tests", "collection"}
+        ]
+        static_passed = prior.get("passed") is True or (
+            bool(static_checks)
+            and all(check.get("returncode") == 0 for check in static_checks)
+        )
+        if (
+            static_passed
+            and prior.get("tree_before") == previous_tree
+            and previous_tree != "unknown"
+            and affected.is_tree(root, previous_tree)
+            and tree != "unknown"
+        ):
+            paths = sorted(
+                set(decision.changed)
+                | set(affected.changed_since(root, previous_tree, tree))
+            )
+            typecheck_decision = affected.Decision(
+                (),
+                "candidate changes since prior known static state",
+                changed=tuple(paths),
+                test_group=affected.test_group_for(paths, root=ws.root),
+            )
+            break
+    report = run_all(
+        root,
+        slug,
+        selection_mode="reach",
+        tree_before=tree,
+        selection_base=base,
+        decision=_request(slug, "reach", root, target)[0],
+        typecheck=(typecheck_decision, base),
+        target=target,
+        holder_command="./adlc merge",
+        scope="final",
+        runs=runs,
+    )
+    report.record_warning = warning
+    if report.one_tree and report.final_result == "passed":
+        report.delivery_proof = _delivery_proof(root, slug, target, report, runs)
+        if report.delivery_proof is not None:
+            report.delivery_proof["probe_checks"] = probes
+    _record(ws, report)
+    _publish_flaky_owners(ws, report)
+    return report
+
+
+def _replace_verification(ws: Workspace, report: Report) -> None:
+    """Persist publication progress on its original measured run."""
+    with state.record_lock(ws.directory):
+        path = _records_path(ws.root, ws.slug)
+        runs, warning = _load_records(path)
+        if warning or report.seq is None:
+            raise StateError(
+                "cannot update the measured retry record",
+                "repair the verification record before publication",
+            )
+        index = next(
+            (i for i, run in enumerate(runs) if run["seq"] == report.seq), None
+        )
+        if index is None:
+            raise StateError(
+                "the measured retry run is missing",
+                "repair the verification record before publication",
+            )
+        runs[index] = _record_entry(report, report.seq)
+        report.generated_records = _records_text(runs)
+        _save_records(path, runs, text=report.generated_records)
+    _regenerate(ws)
+
+
+def _publish_flaky_owners(ws: Workspace, report: Report) -> None:
+    """Local attempts reach disk before any owner operation can leave the machine."""
+    from adlc import linear
+
+    pending = [
+        (suite, node, case)
+        for suite, value in report.suites.items()
+        for node, case in value.get("cases", {}).items()
+        if retry_passed(node, case, root=ws.root) and case_outcome(node, case, root=ws.root) != "flaky"
+    ]
+    if not pending or not report.one_tree:
+        return
+    runs, _ = _load_records(_records_path(ws.root, ws.slug))
+    for suite, node, case in pending:
+        origin = next((run for run in runs if run["seq"] == case.get("origin_run")), {})
+        try:
+            linear.confirm_flaky_owner(
+                linear.client(),
+                ws,
+                suite=suite,
+                node=node,
+                case=case,
+                run=origin.get("seq"),
+                source=origin.get("head", ""),
+                target=origin.get("selection_base", ""),
+                save=lambda: _replace_verification(ws, report),
+            )
+            case.pop("owner_error", None)
+        except StateError:
+            case["owner_error"] = "flaky-test owner publication is not confirmed"
+        _replace_verification(ws, report)
+    unresolved_failure = any(
+        case_outcome(node, value.get("cases", {}).get(node, case), root=ws.root)
+        in ("failed", "error")
+        for value in report.suites.values()
+        for node, case in {
+            **value.get("failures", {}),
+            **value.get("cases", {}),
+        }.items()
+    )
+    final_check_names = _final_command_check_names(ws.root)
+    unresolved_failure |= any(
+        check.name in final_check_names and not check.passed
+        for check in report.checks
+    )
+    report.final_result = (
+        "failed"
+        if unresolved_failure
+        else (
+            "passed"
+            if has_complete_suite_results(report.suites, root=ws.root)
+            else "incomplete"
+        )
+    )
+    if report.final_result == "passed":
+        report.delivery_proof = _delivery_proof(
+            ws.root, ws.slug, report.selection_base, report, runs
+        )
+    _replace_verification(ws, report)
+
+
+def _records_only(ws: Workspace) -> tuple[bool, str | None]:
+    """Whether the open run's stage verifies the record alone, and why or why not.
+
+    A document stage changes no code, so only the record check applies.
+    An uncommitted path that an application check reads, or no open run to
+    name the stage, runs every check: the stage name alone must not let
+    changed code escape lint and type checks.
+    """
+    run = lifecycle.open_run(ws.state)
+    if run is None:
+        return False, "every check runs: no stage run is open"
+    stage = run.get("stage")
+    if stage not in workflow_rules.DOCUMENT_STAGES and stage != "resolve":
+        return False, None
+    for path in uncommitted(ws.root, ws.slug):
+        if affected.is_static_check_input(path, root=ws.root):
+            return (
+                False,
+                f"every check runs: the uncommitted change holds {path}, "
+                "which an application check reads",
+            )
+    return True, f"document-only stage {stage}: application checks skipped"
+
+
+def run_with_wait(ws: Workspace, *, rerun: bool = False, full: bool = False) -> Report:
+    """Run static checks each time, or an explicitly requested final whole-suite check.
+
+    Only final results can be reused.
+    A static request starts no prediction, collection, tests, or test wait.
+    An explicit final request closes its wait even when a command is interrupted.
+    """
+    root, slug = ws.root, ws.slug
+    regenerated = state.write_timeline(ws)
+    tree_before = affected.tree_hash(root, slug)
+    # Resolve the test group without consulting the application reachability map.
+    decision, base = _request(slug, "full", root, predict=False)
+    selection_mode = "full" if full else "reach"
+    records_only, reason = (False, None) if full else _records_only(ws)
+    runs, warning = _load_records(_records_path(root, slug))
+
+    if full and not rerun:
+        match = _find_reusable(
+            runs, tree_before, base, decision.test_group, selection_mode
+        )
+        if match is not None:
+            report = _report_from_record(
+            match, relevant_dirty(root, slug), state.now(), root=root
+        )
+            report.reused_from = int(match["seq"])
+            report.record_warning = warning
+            _record(ws, report)
+            return report
+
+    report = run_all(
+        root,
+        slug,
+        selection_mode=selection_mode,
+        tree_before=tree_before,
+        selection_base=base,
+        decision=decision,
+        scope="final" if full else "static",
+        runs=runs,
+        wait_workspace=ws if full else None,
+        records_only=records_only,
+    )
+    for check in report.checks:
+        if check.name == "records":
+            if regenerated is not None:
+                check.decision.append(
+                    f"regenerated {regenerated.as_posix()} before the check"
+                )
+            if reason:
+                check.decision.append(reason)
+    report.record_warning = warning
+    _record(ws, report)
+    return report
+
+
+#: The stages whose critics run the feature's selection with `--feature`.
+FEATURE_TEST_STAGES = ("code-review", "code-security-review")
+
+
+def run_debug_cases(
+    ws: Workspace,
+    ids: list[str],
+    keyword: str | None = None,
+    marker: str | None = None,
+    *,
+    feature: bool = False,
+    rerun: bool = False,
+    environment: dict[str, str] | None = None,
+    acquisition_budget: heavy_run.AdmissionBudget | None = None,
+) -> Report | None:
+    """Run a stage worker's named cases, or the cases its uncommitted change
+    selects, and record them as one `scope: debug` entry.
+
+    It runs no static check: the stage's own `./adlc verify` runs them once per
+    phase, and a debug run would repeat them for each reproducer. It makes no
+    prediction request either: the bounded reader rules already give the bound
+    that retention trusts, and a request costs seconds on every run.
+
+    Named selections reach pytest as its arguments at execution. Both kinds of
+    run start at `HEAD`, the open run's last commit, and retain the earlier
+    debug outcomes that the current tree leaves valid. A named list that spells
+    every case of a module runs as the module's path does: the two forms of
+    one selection behave the same. A derived run and a selection that holds a
+    module entry run with the pytest workers under the heavy-run lock, because
+    each can hold several modules, unless the proof pass below finds nothing to
+    execute; a selection of node IDs only takes no lock and runs serially, so
+    one reproducer never waits behind a whole suite. Both lock-holding kinds
+    execute every suite after a completed failure: a failed case is never retained,
+    so a pre-existing failure in an earlier suite would otherwise leave the
+    later suites unrun on every repeat, and the implement finish check needs
+    the required selection completed (`phase_test_problems`). The eligible
+    derived stage runs take delivery's required selection: changed tests,
+    smoke cases, and source audits, and no other reader.
+
+    Before such a run queues, a proof pass collects the selection outside the
+    lock, which executes no case (`_prove_retained`). When every collected case
+    has retained evidence, the inputs are unchanged after the pass, and no
+    frontend check is selected, the run records its result without the lock, a
+    queue wait, or a `waited_seconds`. Otherwise it queues, collects again, and
+    decides as before, because the wait can change the tree or the record.
+
+    With `feature`, a code critic runs the selection that the delivery check
+    will run for the feature's own change since its last merge of the default
+    branch, plus the whole test `ids` modules its search found reading the
+    changed values (`_select_cases_of_feature`). A critic that ran no test
+    passed changes whose own new tests failed at delivery.
+
+    A code critic's repeat of that run on the same tree, reader modules, and
+    filters reuses an earlier `passed` run whose required selection was
+    complete, when the ordinary case retention still holds for its cases
+    (`_reusable_feature_run`): it starts no test case and records the reuse.
+    The repeat only displays a result the earlier run proved. `rerun` and a
+    `resolve` run always test.
+
+    With `rerun` and no `feature`, a named run is forced: it executes every
+    selected case, retains no earlier outcome (`retain_from="none"`), and
+    makes no proof pass, so a worker can prove an ordered or repeated sequence
+    on a tree where the cases already passed. `environment` holds the
+    variables that `--env` set for its test processes; the entry records
+    `rerun` and `environment`. A `--feature` run keeps its own `rerun`
+    meaning above.
+
+    Returns `None`, after it printed the reason, when a derived selection has
+    no case to run: nothing started, so nothing is recorded.
+    """
+    acquisition_budget = acquisition_budget or heavy_run.AdmissionBudget()
+    root, slug = ws.root, ws.slug
+    run = lifecycle.open_run(ws.state)
+    if run is None:
+        raise StateError(
+            f"no stage run is open for {slug}: a debug run records the stage and "
+            "phase of an open run and its test wait",
+            "outside a stage run, start the cases with `make test-focus "
+            "SELECTION=<node-id>` or `.venv/bin/pytest <node-id>`",
+        )
+    if feature and run.get("stage") not in (*FEATURE_TEST_STAGES, "resolve"):
+        raise StateError(
+            f"--feature is the code critics' run; the open run is {run.get('stage')}",
+            f"name the cases with `./adlc verify {slug} --debug <node-id>`",
+        )
+    phase = _attributed_phase(ws.state.get("execution") or [], run)
+    started = acquisition_budget.requested
+    head = state.head(root)
+    tree_before = affected.tree_hash(root, slug)
+    records_snapshot: dict[str, str | None] = {}
+    runs, warning = _load_records(_records_path(root, slug), snapshot=records_snapshot)
+    readers: dict[str, list[str]] = {}
+    if feature:
+        readers = _group_test_modules(root, ids)
+        if run.get("stage") == "resolve":
+            _resolve_feature_permission(ws, run, runs, readers)
+        cases: dict[str, list[str]] = {}
+        decision = _select_cases_of_feature(root, slug, tree_before)
+    else:
+        cases = _group_named_cases(root, ids, slug)
+        decision = (
+            _select_named_cases(cases, head)
+            if cases
+            else _select_cases_of_change(root, slug, tree_before)
+        )
+    if decision is None:
+        return None
+    forced = rerun and not feature
+    retain_from = "none" if forced else "debug"
+    if feature and not rerun and run.get("stage") in FEATURE_TEST_STAGES:
+        match = _reusable_feature_run(
+            root, slug, runs, tree_before, decision, readers, keyword, marker
+        )
+        if match is not None:
+            report = _report_from_record(
+                match, relevant_dirty(root, slug), state.now(), slug=slug, root=root
+            )
+            report.reused_from = int(match["seq"])
+            report.head = head
+            report.record_warning = warning
+            report.result = match["result"]
+            report.stage = str(run.get("stage"))
+            report.phase = phase
+            report.stage_run = run.get("seq")
+            report.keyword, report.marker = keyword, marker
+            report.feature_reader_modules = list(match["feature_reader_modules"])
+            report.required_selection_complete = True
+            _record(ws, report)
+            return report
+    reproducers = _names_cases_only(cases)
+    required_only = (
+        run.get("stage") in REQUIRED_SELECTION_STAGES
+        and not cases
+        and not keyword
+        and not marker
+    )
+    delivery_shape = feature or required_only
+    # A derived or `--feature` run starts the frontend selection of its own
+    # change set; a run of named cases or a narrowed run starts none, because
+    # `-k` and `-m` are pytest expressions. A delivery-shaped run starts it
+    # inside the delivery check, after the required cases.
+    selected_final_checks = (
+        _selected_final_checks(root, decision, "reach", deferred=False)
+        if not cases and not keyword and not marker
+        else []
+    )
+    frontend_tests = bool(selected_final_checks)
+    owned_waits = _OwnedWaits(ws)
+
+    def finished(
+        suites: dict[str, Any],
+        result: str,
+        checks: list[Check],
+        waited: heavy_run.Waited | None,
+    ) -> Report:
+        if heavy_run.stopping():
+            result = "incomplete"
+        report = Report(
+            checks=checks,
+            slug=slug,
+            head=head,
+            started=started,
+            finished=state.now(),
+            dirty=relevant_dirty(root, slug),
+            tree_before=tree_before,
+            tree_after=affected.tree_hash(root, slug),
+            selection_base=decision.baseline,
+            selection_baseline=decision.baseline,
+            selector=decision.selector,
+            test_group=decision.test_group,
+            selected_modules={
+                suite: list(value["modules"]) for suite, value in suites.items()
+            },
+            record_warning=warning,
+            machine=machine(),
+            waited_seconds=waited.seconds if waited else None,
+            admission=waited.evidence() if waited else None,
+            scope="debug",
+            suites=suites,
+            result=result,
+            stage=str(run.get("stage")),
+            phase=phase,
+            stage_run=run.get("seq"),
+            keyword=keyword,
+            marker=marker,
+            rerun=forced,
+            environment=environment,
+            feature_reader_modules=(
+                sorted(module for modules in readers.values() for module in modules)
+                if feature
+                else None
+            ),
+            required_selection_complete=(
+                required_selection_complete(suites, root=root)
+                if delivery_shape
+                else None
+            ),
+            root=root,
+        )
+        _record(ws, report)
+        report.proof_lines = proof_lines(
+            root, slug, runs, report.suites, report.tree_after
+        )
+        return report
+
+    def execute_debug() -> Report:
+        suites = resolve_suite_scopes(root, decision, "reach")
+        for suite, modules in readers.items():
+            suites[suite]["modules"] = list(
+                dict.fromkeys([*suites[suite]["modules"], *modules])
+            )
+        result, checks, waited = "incomplete", [], None
+        try:
+            if not reproducers and not frontend_tests and not forced:
+                proof = _prove_retained(
+                    ws,
+                    decision,
+                    runs,
+                    records_snapshot,
+                    cases=cases,
+                    keyword=keyword,
+                    marker=marker,
+                    feature=delivery_shape,
+                    readers=readers,
+                    progress=suites,
+                )
+                if proof is not None:
+                    return finished(*proof, None)
+            with (
+                _recorded_run(slug),
+                (
+                    heavy_run.owned_processes()
+                    if reproducers
+                    else _prepared_lock(
+                        root,
+                        slug,
+                        "./adlc verify --debug",
+                        decision,
+                        runs,
+                        "reach",
+                        budget=acquisition_budget,
+                        on_wait=owned_waits.queue,
+                        retain_from=retain_from,
+                        cases=cases,
+                        keyword=keyword,
+                        marker=marker,
+                        delivery_shape=delivery_shape,
+                        readers=readers,
+                        records_snapshot=records_snapshot,
+                    )
+                ) as acquired,
+            ):
+                waited, prepared = acquired if acquired is not None else (None, None)
+                owned_waits.open()
+                suites, result, checks = run_selected_cases(
+                    root,
+                    slug,
+                    decision,
+                    runs,
+                    "reach",
+                    retain_from=retain_from,
+                    cases=cases,
+                    keyword=keyword,
+                    marker=marker,
+                    continue_after_failure=not reproducers,
+                    delivery_shape=delivery_shape,
+                    readers=readers,
+                    frontend_tests=frontend_tests and delivery_shape,
+                    prepared=prepared,
+                    environment=environment,
+                )
+                if frontend_tests and not delivery_shape:
+                    for cfg_check in selected_final_checks:
+                        final_check = _run_configured_command_check(root, cfg_check)
+                        checks.append(final_check)
+                        if not final_check.passed:
+                            result = "failed"
+        except KeyboardInterrupt as error:
+            if not heavy_run.stopping():
+                raise
+            if isinstance(error, heavy_run.AcquisitionStopped):
+                waited = error.waited
+            for scope in suites.values():
+                if scope["modules"]:
+                    scope["execution"] = "incomplete"
+                    scope["pending"] = [
+                        node for node in scope["ids"] if node not in scope["cases"]
+                    ]
+            checks = [
+                Check(
+                    "tests",
+                    _TESTS_COMMAND,
+                    returncode=None,
+                    stopped="a termination signal stopped the run before execution",
+                )
+            ]
+        except StalePreparation:
+            return run_debug_cases(
+                ws,
+                ids,
+                keyword,
+                marker,
+                feature=feature,
+                rerun=rerun,
+                environment=environment,
+                acquisition_budget=acquisition_budget,
+            )
+        except heavy_run.AcquisitionExpired as error:
+            waited = error.waited
+            scopes = resolve_suite_scopes(root, decision, "reach")
+            for suite, modules in readers.items():
+                scopes[suite]["modules"] = list(
+                    dict.fromkeys([*scopes[suite]["modules"], *modules])
+                )
+            suites, result, checks = _expired_selection(scopes, error)
+        finally:
+            owned_waits.close()
+        return finished(suites, result, checks, waited)
+
+    with heavy_run.owned_processes():
+        return execute_debug()
+
+
+def _find_reusable_feature_run(
+    runs: list[dict[str, Any]],
+    tree: str,
+    base: str,
+    readers: dict[str, list[str]],
+    keyword: str | None,
+    marker: str | None,
+    *,
+    root: Path | None = None,
+) -> dict[str, Any] | None:
+    """The latest `--feature` run of this exact request, when it passed with
+    its whole required selection complete; else `None`.
+
+    The request is the tree, the merge base, the reader modules, and the
+    keyword and marker filters: a narrower or wider filter selects other cases.
+    The latest such run decides, so a later failure of the same request is
+    never hidden by an older pass.
+    """
+    if tree == "unknown" or base == "unresolved":
+        return None
+    wanted = sorted(module for modules in readers.values() for module in modules)
+    for run in reversed(runs):
+        if (
+            run.get("scope") == "debug"
+            and run.get("feature_reader_modules") == wanted
+            and (run.get("keyword") or None) == (keyword or None)
+            and (run.get("marker") or None) == (marker or None)
+            and run.get("selection_base") == base
+            and run.get("tree_before") == run.get("tree_after") == tree
+        ):
+            # An entry of the earlier format passed with selected cases
+            # omitted at a time limit: it is not complete, so it tests again.
+            return (
+                run
+                if run.get("result") == "passed"
+                and run.get("required_selection_complete") is True
+                and has_complete_suite_results(run.get("suites") or {}, root=root)
+                else None
+            )
+    return None
+
+
+def _reusable_feature_run(
+    root: Path,
+    slug: str,
+    runs: list[dict[str, Any]],
+    tree: str,
+    decision: affected.Decision,
+    readers: dict[str, list[str]],
+    keyword: str | None,
+    marker: str | None,
+) -> dict[str, Any] | None:
+    """The earlier passed run of this request, only when the ordinary case
+    retention still holds for each of its cases.
+
+    `decide_cases` applies the later-failure and unfinished-run rules and the
+    comparison of the original execution profile with the current one. The
+    current profile comes from the configuration probe, which starts no case
+    (`_configuration_probe`), so a changed `.venv`, plugin, or pytest setting
+    leaves a case pending and the request tests again.
+    """
+    previous = _find_reusable_feature_run(
+        runs, tree, decision.baseline, readers, keyword, marker, root=root
+    )
+    if previous is None:
+        return None
+    collected: dict[str, SuiteCases] = {}
+    for suite, value in previous["suites"].items():
+        nodes = tuple(value.get("cases", {}))
+        modules = sorted({node.split("::", 1)[0] for node in nodes})
+        if not nodes:
+            continue
+        _, profile = _configuration_probe(
+            root,
+            slug,
+            {
+                "suite": suite,
+                "modules": modules,
+                "cases": None,
+                "keyword": keyword,
+                "marker": marker,
+                "ids": None,
+                "collect": True,
+            },
+        )
+        if profile is None:
+            return None
+        collected[suite] = SuiteCases(nodes, True, dict.fromkeys(modules, profile))
+    change = CaseChange(tree, "debug", decision, GitChangeFacts(root))
+    pending = decide_cases(collected, runs, change).pending
+    return None if any(pending.values()) else previous
+
+
+def _prove_retained(
+    ws: Workspace,
+    decision: affected.Decision,
+    runs: list[dict[str, Any]],
+    records_snapshot: dict[str, str | None],
+    *,
+    cases: dict[str, list[str]],
+    keyword: str | None,
+    marker: str | None,
+    feature: bool,
+    readers: dict[str, list[str]],
+    progress: dict[str, Any],
+) -> tuple[dict[str, Any], str, list[Check]] | None:
+    """Collect a queued debug selection outside the lock, and return its result
+    only when it has no case to execute.
+
+    `ExecutionRequired` stops the pass before any execution starts. Any other
+    result, or a record or tree that changed during the pass, returns `None`:
+    the caller queues and prepares the selection again, so the retention
+    decision is the one a run without this pass makes. A pass that proves
+    nothing records nothing.
+    """
+    root, slug = ws.root, ws.slug
+    pass_runs = list(runs)
+    prepared, unchanged = _prepare_unchanged(
+        root,
+        slug,
+        decision,
+        pass_runs,
+        "reach",
+        cases=cases,
+        readers=readers,
+        keyword=keyword,
+        marker=marker,
+        retain_from="debug",
+        delivery_shape=feature,
+        records_snapshot=dict(records_snapshot),
+    )
+    progress.update(prepared.scopes)
+    owned_waits = _OwnedWaits(ws)
+    try:
+        with _recorded_run(slug), heavy_run.owned_processes():
+            owned_waits.open()
+            try:
+                suites, result, checks = run_selected_cases(
+                    root,
+                    slug,
+                    decision,
+                    pass_runs,
+                    "reach",
+                    retain_from="debug",
+                    cases=cases,
+                    keyword=keyword,
+                    marker=marker,
+                    continue_after_failure=True,
+                    delivery_shape=feature,
+                    readers=readers,
+                    prepared=prepared,
+                    execute=False,
+                )
+            finally:
+                owned_waits.close()
+    except ExecutionRequired:
+        return None
+    if heavy_run.stopping():
+        return suites, "incomplete", checks
+    if (
+        result != "passed"
+        or any(
+            scope["collection"] != "complete"
+            or scope["execution"] != "complete"
+            or scope["pending"]
+            for scope in suites.values()
+        )
+        or not unchanged()
+    ):
+        return None
+    runs[:] = pass_runs
+    return suites, result, checks
+
+
+def _attributed_phase(execution: list[Any], run: dict[str, Any]) -> str | None:
+    """The phase that a debug or base entry of the open stage `run` records.
+
+    An open phase row wins. Otherwise, inside an implement run, it is the
+    phase that this run closed last: an implement phase runs its derived
+    debug run after `phase end`, so an entry that recorded only an open phase
+    recorded none. A phase row belongs to `run` when its `seq` is greater than
+    the run row's; instants resolve to whole seconds and cannot separate two
+    runs, so a phase that an earlier run closed is attributed to nothing.
+    """
+    rows = [
+        row for row in execution if isinstance(row, dict) and row.get("kind") == "phase"
+    ]
+    opened = next((row for row in rows if row.get("ended") is None), None)
+    if opened is not None:
+        return opened.get("phase")
+    run_seq = run.get("seq")
+    if run.get("stage") != "implement" or type(run_seq) is not int:
+        return None
+    closed = [
+        row for row in rows if type(row.get("seq")) is int and row["seq"] > run_seq
+    ]
+    return max(closed, key=lambda row: row["seq"]).get("phase") if closed else None
+
+
+def _base_case_selection(ws: Workspace, ids: list[str]) -> dict[str, list[str]]:
+    """Expand file arguments only from the latest debug run of this tree.
+
+    The record is editable, so its nested evidence and every selected node
+    must pass validation before a base checkout or test process can start.
+    Explicit nodes need no preceding debug run.
+    """
+    root, slug = ws.root, ws.slug
+    modules = [named for named in ids if "::" not in named]
+    for named in modules:
+        path = (root / named).resolve()
+        if (
+            Path(named).is_absolute()
+            or not named.endswith(".py")
+            or not path.is_relative_to(root.resolve())
+            or not path.is_file()
+        ):
+            raise StateError(
+                f"a base run proves named failed cases, and {named} names no case",
+                f"run `./adlc verify {slug} --debug --base <node-id> ...` with each "
+                "failed case as `<repository-relative module>.py::<name>`, or an "
+                "existing ordinary-tier `.py` file with current debug failures",
+            )
+    selected = _group_named_cases(root, ids, slug)
+    if not modules:
+        return selected
+    runs, warning = _load_records(_records_path(root, slug))
+    latest = next(
+        (entry for entry in reversed(runs) if entry.get("scope") == "debug"), {}
+    )
+    suites = latest.get("suites")
+    tree = affected.tree_hash(root, slug)
+    if (
+        warning
+        or not tree
+        or tree == "unknown"
+        or latest.get("tree_before") != tree
+        or latest.get("tree_after") != tree
+        or not isinstance(suites, dict)
+        or not suites
+        or any(
+            not isinstance(evidence, dict)
+            or not any(key in evidence for key in ("cases", "failures"))
+            or any(
+                not isinstance(evidence.get(key, {}), dict)
+                or any(
+                    not isinstance(node, str) or not isinstance(case, dict)
+                    for node, case in evidence.get(key, {}).items()
+                )
+                for key in ("cases", "failures")
+            )
+            for evidence in suites.values()
+        )
+    ):
+        raise StateError(
+            "base module selection needs readable failures from the latest debug run on the current tree",
+            "run the failing selection with --debug, or name its failed node IDs explicitly",
+        )
+    failures = [node for _, node, _ in failed_cases(suites)]
+    expanded: list[str] = []
+    for names in selected.values():
+        for named in names:
+            nodes = (
+                [named]
+                if "::" in named
+                else [node for node in failures if node.split("::", 1)[0] == named]
+            )
+            if not nodes or any(
+                not is_valid_node_id(node) or not node.partition("::")[2]
+                for node in nodes
+            ):
+                raise StateError(
+                    f"{named} has no valid failed cases in the latest current-tree debug run",
+                    "name the failed node IDs explicitly or record current debug failures for this module",
+                )
+            expanded.extend(nodes)
+    return _group_named_cases(root, expanded, slug)
+
+
+def run_base_cases(ws: Workspace, ids: list[str]) -> Report:
+    """Run named cases at the feature's base and record them as one
+    `scope: base` entry, the proof that a failure existed before the feature.
+
+    Each stage that met a failure from the default branch reproduced it again
+    by its own method, and none kept a record: one feature spent four
+    reproductions in four stages on one failure. This run is the one recorded
+    reproduction that later stages cite by its run number.
+
+    The base is the merge base of `HEAD` with the default branch, the same
+    base as the `--feature` selection, because a merge of the default branch
+    moves the code the feature is compared with. The cases run in a detached
+    copy of that commit in a temporary directory, with the feature checkout's
+    `.venv`; the copy holds no local `.env` files, and it is removed after the
+    run, also after a failed or interrupted one. Like a named debug run, the
+    cases run serially and take no heavy-run lock.
+
+    A failed case is the outcome the run exists to record, so only a run that
+    did not complete every named case is unsuccessful. The entry retains no
+    earlier outcome, and no debug retention and no reader of final evidence
+    reads it: a failure at the base is evidence about the base only.
+    """
+    root, slug = ws.root, ws.slug
+    owned_waits = _OwnedWaits(ws)
+    run = lifecycle.open_run(ws.state)
+    if run is None:
+        raise StateError(
+            f"no stage run is open for {slug}: a base run records the stage and "
+            "phase of an open run and its test wait",
+            "outside a stage run, run the case in a checkout of the base commit",
+        )
+    if not ids:
+        raise StateError(
+            "a base run proves named failures and derives no selection",
+            f"run `./adlc verify {slug} --debug --base <node-id> ...` with the "
+            "failed cases",
+        )
+    cases = _base_case_selection(ws, ids)
+    phase = _attributed_phase(ws.state.get("execution") or [], run)
+    try:
+        base = affected.selection_base(root)
+    except ValueError as error:
+        raise StateError(
+            f"the feature has no base: {error}",
+            "fetch the default branch, then run the same command again",
+        ) from None
+    absent = [
+        module
+        for named in cases.values()
+        for module in dict.fromkeys(node.split("::", 1)[0] for node in named)
+        if subprocess.run(
+            ["git", "cat-file", "-e", f"{base}:{module}"],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        ).returncode
+    ]
+    if absent:
+        raise StateError(
+            f"{', '.join(absent)} does not exist at the base {base[:12]}, so no "
+            "failure in it can be pre-existing; nothing is recorded",
+            "repair the failure on the feature branch",
+        )
+    started = state.now()
+    runs, warning = _load_records(_records_path(root, slug))
+    temporary = Path(tempfile.mkdtemp(prefix="adlc-base-")).resolve()
+    checkout = temporary / "checkout"
+    try:
+        added = subprocess.run(
+            ["git", "worktree", "add", "--quiet", "--detach", str(checkout), base],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if added.returncode:
+            raise StateError(
+                f"git could not check out the base {base[:12]}: {added.stderr.strip()}",
+                "repair the named git problem, then run the same command again",
+            )
+        tree_before = affected.tree_hash(checkout, slug)
+        decision = _select_named_cases(cases, base)
+        try:
+            with (
+                _environment(
+                    **{
+                        RECORDED_RUN_VARIABLE: slug,
+                        # The copy has no `.venv`; the Makefile reads this one.
+                        "VENV_BIN": str(root / ".venv/bin"),
+                    }
+                ),
+                heavy_run.owned_processes(),
+            ):
+                owned_waits.open()
+                suites, result, checks = run_selected_cases(
+                    checkout,
+                    slug,
+                    decision,
+                    [],
+                    "reach",
+                    retain_from="base",
+                    cases=cases,
+                )
+        finally:
+            owned_waits.close()
+        tree_after = affected.tree_hash(checkout, slug)
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(checkout)],
+            cwd=root,
+            capture_output=True,
+            check=False,
+        )
+        shutil.rmtree(temporary, ignore_errors=True)
+    report = Report(
+        checks=checks,
+        slug=slug,
+        head=base,
+        started=started,
+        finished=state.now(),
+        dirty=[],
+        tree_before=tree_before,
+        tree_after=tree_after,
+        selection_base=base,
+        selection_baseline=base,
+        selector=decision.selector,
+        test_group=decision.test_group,
+        selected_modules={
+            suite: list(value["modules"]) for suite, value in suites.items()
+        },
+        record_warning=warning,
+        machine=machine(),
+        scope="base",
+        suites=suites,
+        result=result,
+        stage=str(run.get("stage")),
+        phase=phase,
+        stage_run=run.get("seq"),
+        root=root,
+    )
+    _record(ws, report)
+    return report
+
+
+@dataclass(frozen=True)
+class BaseProof:
+    """The latest base run that recorded one case as completed (`base_proof`)."""
+
+    seq: int
+    commit: str
+    case: dict[str, Any]
+    valid: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class BaseInputScope:
+    """Historical reader bounds shared by cases of one proof-to-base span."""
+
+    paths: tuple[str, ...] = ()
+    modules: frozenset[str] = frozenset()
+    source_audits: frozenset[str] = frozenset()
+    problem: str = ""
+
+
+BaseInputScopes = dict[tuple[str, str, str], BaseInputScope]
+
+
+@dataclass(frozen=True)
+class ProofVerdict:
+    """How a current failure compares with its base proof (`proof_verdict`)."""
+
+    #: `matches`, `differs`, `passed-at-base`, `indeterminate`, `no-proof`,
+    #: or `stale`.
+    kind: str
+    #: For `indeterminate`: `base` or `current`, the side whose failure report
+    #: is missing, so the next command is the run that records it.
+    side: str | None = None
+
+
+#: One failed test phase: its name, the first line of its failure message, and
+#: each recorded location as `(label, file, line)`.
+PhaseFailure = tuple[str, str, tuple[tuple[str, str, int], ...]]
+
+#: `moved(commit, file, line)`: the line of the tested tree that holds line
+#: `line` of `file` at `commit`, or `None` when the change edited or removed
+#: that line (`tested_lines`).
+LineMap = Callable[[str, str, int], int | None]
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
+_BARE_EXCEPTION = re.compile(r"[\w.]+:?")
+#: A pytest temporary directory, with the base path and the xdist worker
+#: directory around its counter: `/tmp/pytest-of-user/pytest-1050/popen-gw2`.
+_PYTEST_TMP = re.compile(
+    r"(?:\S*/pytest-of-[^/\s]+/)?pytest-\d+(?:/popen-gw\d+)?|popen-gw\d+"
+)
+#: The counter that pytest appends to a truncated test name to keep the
+#: per-test directory unique: `<pytest-tmp>/test_long_name_refu5/`.
+_PYTEST_TMP_COUNTER = re.compile(r"(<pytest-tmp>/[^/\s]*?)\d+(?=/)")
+#: A request id that an application generates for each request: `req_` and 12
+#: random bytes in hex. An error body in an assertion message holds it, so two
+#: runs of one failure show two ids.
+_REQUEST_ID = re.compile(r"\breq_[0-9a-f]{24}\b")
+#: The commit hash that `git commit` prints after the branch name, as in
+#: `[demo 7f9f158] scope(demo): done`. A test that commits in a repository
+#: shows a new hash in each run.
+_COMMIT_HASH = re.compile(r"(\[[^\]\s]+ )[0-9a-f]{7,40}\]")
+#: The name of the patch file that pre-commit writes when it stashes changes,
+#: `patch<seconds>-<pid>`, as in `<cache>/pre-commit/patch1794539960-11070`.
+_PRE_COMMIT_PATCH = re.compile(r"\bpatch\d+-\d+\b")
+#: The dot padding that pre-commit prints between a hook name and its status
+#: (`hook id....Skipped`). Pytest cuts a long assertion message to a fixed
+#: length with `...`, so a patch name with one digit fewer leaves one more
+#: padding dot visible (`3 de...Skipped` and `3 de....Skipped`). Only dots
+#: before a status word are padding: dots in a compared value are not.
+_HOOK_PADDING = re.compile(r"\.{3,}(?=(?:Passed|Failed|Skipped)\b)")
+
+
+def failure_signature(case: dict[str, Any]) -> tuple[PhaseFailure, ...] | None:
+    """What identifies the failure of one case: each test phase that failed
+    and was not an expected failure, in setup, call, teardown order, with the
+    first line of its failure message (and the next line when the first only
+    names the exception, with a pytest temporary directory and xdist worker
+    name replaced by a placeholder, the counter of the next directory name
+    removed, and a generated request id, a commit hash printed by `git
+    commit`, and a pre-commit patch file name replaced by a placeholder, and the dot padding before a pre-commit hook status
+    shortened to three) and every recorded location.
+
+    Every failed phase counts, because a change that adds a teardown error to
+    an unchanged call failure adds a failure of its own. The location lines
+    separate two assertions in one file whose messages are equal. The whole
+    message is not compared: its later lines can hold a checkout path or a
+    pytest temporary-directory counter, which separate two runs of one
+    failure. `None` when the case did not fail or error, or when a failed
+    phase recorded no failure report or an empty message, so the failure
+    cannot be compared.
+    """
+    if case.get("outcome") not in ("failed", "error"):
+        return None
+    failures: list[PhaseFailure] = []
+    for phase in ("setup", "call", "teardown"):
+        report = (case.get("phases") or {}).get(phase) or {}
+        if report.get("outcome") != "failed" or report.get("xfail"):
+            continue
+        failure = report.get("failure") or {}
+        lines = str(failure.get("message") or "").splitlines()
+        first = lines[0].strip() if lines else ""
+        if not first:
+            return None
+        # A bare exception name, as `AssertionError:` before pytest's
+        # `assert 2 == 0` when the assertion message is empty, identifies no
+        # failure, so the next line is compared with it.
+        if _BARE_EXCEPTION.fullmatch(first) and len(lines) > 1:
+            first = f"{first} {lines[1].strip()}"
+        first = _PYTEST_TMP_COUNTER.sub(r"\1", _PYTEST_TMP.sub("<pytest-tmp>", first))
+        first = _REQUEST_ID.sub("<request-id>", first)
+        first = _COMMIT_HASH.sub(r"\1<commit>]", first)
+        first = _PRE_COMMIT_PATCH.sub("<patch>", first)
+        first = _HOOK_PADDING.sub("...", first)
+        locations = tuple(
+            (str(location["label"]), str(location["file"]), int(location["line"]))
+            for location in failure.get("locations") or []
+        )
+        failures.append((phase, first, locations))
+    return tuple(failures) or None
+
+
+def tested_lines(root: Path, tree: str) -> LineMap:
+    """Map a line of a file at a base commit to the same line in the tested
+    `tree`, through the zero-context diff between them.
+
+    A failure records the line numbers of the tree it ran on, so an edit
+    above an unchanged failure moves its lines away from the base report. A
+    line inside a changed or removed range maps to `None`, and so does every
+    line when git cannot read the diff, for example of an `unknown` tree: the
+    failure then does not match.
+    """
+
+    def moved(commit: str, file: str, line: int) -> int | None:
+        result = subprocess.run(
+            ["git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv"]
+            + ["--no-color", "-U0", commit, tree, "--", file],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            return None
+        offset = 0
+        for first, old_count, new_count in _HUNK.findall(result.stdout):
+            # An omitted count in a hunk header is 1.
+            start, removed = int(first), int(old_count or 1)
+            added = int(new_count or 1)
+            if removed and start <= line < start + removed:
+                return None
+            # A pure insertion (`-start,0`) follows line `start`.
+            if (start + removed <= line) if removed else (start < line):
+                offset += added - removed
+        return line + offset
+
+    return moved
+
+
+def base_proof(
+    runs: list[dict[str, Any]],
+    suite: str,
+    node: str,
+    base: str | None,
+    *,
+    root: Path,
+    input_scopes: BaseInputScopes | None = None,
+) -> BaseProof | None:
+    """Select the newest completed base result before assessing its inputs."""
+    for run in reversed(runs):
+        if run.get("scope") != "base":
+            continue
+        suites = run.get("suites") if isinstance(run.get("suites"), dict) else {}
+        case = ((suites.get(suite) or {}).get("cases") or {}).get(node)
+        if isinstance(case, dict):
+            commit = str(run.get("commit") or "")
+            reason = ""
+            if base is None:
+                reason = "the current base cannot be resolved"
+            elif commit != base:
+                reason = _base_input_problem(
+                    root, suite, node, commit, base, input_scopes
+                )
+            return BaseProof(int(run["seq"]), commit, case, not reason, reason)
+    return None
+
+
+def _base_input_problem(
+    root: Path,
+    suite: str,
+    node: str,
+    commit: str,
+    base: str,
+    input_scopes: BaseInputScopes | None = None,
+) -> str:
+    """Apply the span's shared bounds and each case's audit and body checks."""
+    scopes = input_scopes if input_scopes is not None else {}
+    key = suite, commit, base
+    if key not in scopes:
+        scopes[key] = _base_input_scope(root, suite, commit, base)
+    scope = scopes[key]
+    if scope.problem:
+        return scope.problem
+    if any(_is_case_of(node, named) for named in scope.source_audits):
+        return "source-audit inputs changed: " + ", ".join(scope.paths)
+    try:
+        if node.split("::", 1)[0] in scope.modules and select_changed_test_cases(
+            root, [node], scope.paths, commit, end=base
+        ):
+            return "relevant inputs changed: " + ", ".join(scope.paths)
+    except (OSError, ValueError, SyntaxError, UnicodeError) as error:
+        return f"the proof's relevant inputs cannot be read: {error}"
+    return ""
+
+
+def _base_input_scope(root: Path, suite: str, commit: str, base: str) -> BaseInputScope:
+    """Bound the proof-to-base span using those trees, never feature files."""
+    if not all(affected.is_tree(root, tree) for tree in (commit, base)):
+        return BaseInputScope(problem="the proof or current-base tree is unavailable")
+    try:
+        paths = _observable_changes(root, commit, base)
+        if not paths:
+            return BaseInputScope()
+        owners = {
+            config.CONFIG_PATH.as_posix(),
+            config.TEST_MAP_PATH.as_posix(),
+            "packages/adlc/src/adlc/verify.py",
+            "packages/adlc/src/adlc/affected.py",
+            "packages/adlc/src/adlc/reach.py",
+            "packages/adlc/src/adlc/regression.py",
+            "packages/adlc/src/adlc/resources/references/regression.yml",
+            "src/adlc/verify.py",
+            "src/adlc/affected.py",
+            "src/adlc/reach.py",
+            "src/adlc/regression.py",
+            "src/adlc/resources/references/regression.yml",
+        }
+        if changed := sorted(owners.intersection(paths)):
+            return BaseInputScope(
+                problem=f"proof-validity inputs changed: {', '.join(changed)}"
+            )
+        # No reader bound exists for the ADLC suite, so each path that reaches
+        # it can change the proved case, as it ends a retained ADLC outcome.
+        if suite == "adlc" and (
+            reaching := [p for p in paths if affected.reaches_adlc_suite(p, root=root)]
+        ):
+            return BaseInputScope(problem=f"ADLC inputs changed: {', '.join(reaching)}")
+        modules: set[str] = set()
+        source_audits: set[str] = set()
+        for tree in (commit, base):
+            with _proof_tree(root, tree) as endpoint:
+                from adlc import regression
+
+                audits = regression.load(endpoint).source_audits
+                source_audits.update(
+                    node
+                    for node in audits["all"]
+                    if _module_suite(node.split("::", 1)[0], endpoint) == suite
+                )
+                if any(affected.reaches_adlc_suite(p, root=endpoint) for p in paths):
+                    source_audits.update(
+                        node
+                        for node in audits["adlc"]
+                        if _module_suite(node.split("::", 1)[0], endpoint) == suite
+                    )
+                if suite != "adlc":
+                    # Application readers skip malformed sources. A partial
+                    # index cannot establish an unchanged historical bound.
+                    for path in reach._source_modules(endpoint):
+                        ast.parse(
+                            (endpoint / path).read_text(encoding="utf-8"),
+                            filename=path,
+                        )
+                decision, _ = _bounded_readers_of_paths(endpoint, paths)
+                scope = resolve_suite_scopes(endpoint, decision, "reach")[suite]
+                if scope["status"] != "bounded":
+                    return BaseInputScope(
+                        problem=f"{scope['reason']} ({', '.join(paths)})"
+                    )
+                modules.update(scope["modules"])
+        return BaseInputScope(
+            tuple(paths), frozenset(modules), frozenset(source_audits)
+        )
+    except (
+        OSError,
+        ValueError,
+        StateError,
+        SyntaxError,
+        UnicodeError,
+        subprocess.SubprocessError,
+        tarfile.TarError,
+    ) as error:
+        return BaseInputScope(
+            problem=f"the proof's relevant inputs cannot be read: {error}"
+        )
+
+
+@contextlib.contextmanager
+def _proof_tree(root: Path, tree: str) -> Iterator[Path]:
+    """Supply historical files to the existing filesystem reader analysis."""
+    with tempfile.TemporaryDirectory(prefix="adlc-proof-inputs-") as directory:
+        endpoint = Path(directory)
+        files = affected._git(root, "ls-tree", "-rz", "--name-only", tree)
+        tm = config.load_test_map(root)
+        py_prefixes = tuple(
+            dict.fromkeys(
+                [
+                    *(f"{t.rstrip('/')}/" for t in tm.source_trees if t),
+                    *(f"{t.rstrip('/')}/" for t in tm.test_trees if t),
+                    *(f"{t.rstrip('/')}/" for t in tm.adlc_code_trees if t and not t.endswith(" ")),
+                    *(
+                        [f"{tm.adlc_test_suite.rstrip('/')}/"]
+                        if tm.adlc_test_suite
+                        else []
+                    ),
+                    "packages/adlc/",
+                    "src/adlc/",
+                ]
+            )
+        )
+        smoke_frontend = set(tm.smoke.get("frontend", ()))
+        inputs = [
+            path
+            for path in files
+            if (path.endswith(".py") and path.startswith(py_prefixes))
+            or path in smoke_frontend
+            or path
+            in (
+                "conftest.py",
+                config.CONFIG_PATH.as_posix(),
+                config.TEST_MAP_PATH.as_posix(),
+                "packages/adlc/src/adlc/resources/references/regression.yml",
+                "src/adlc/resources/references/regression.yml",
+            )
+        ]
+        if not inputs:
+            raise ValueError(f"tree {tree[:12]} has no reader-analysis inputs")
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(
+                ["git", "archive", "--format=tar", tree, "--", *inputs],
+                cwd=root,
+                stdout=archive,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            archive.seek(0)
+            with tarfile.open(fileobj=archive) as contents:
+                contents.extractall(endpoint, filter="data")
+        try:
+            recorded = reach.load(root)
+        except reach.ReachError:
+            recorded = None
+        # A feature's later coverage cannot establish historical reader bounds.
+        if recorded is not None and reach.map_inputs_unchanged(root, tree):
+            target = reach.map_path(endpoint)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(reach.map_path(root), target)
+        yield endpoint
+
+
+def proof_verdict(
+    case: dict[str, Any], proof: BaseProof | None, moved: LineMap
+) -> ProofVerdict:
+    """Compare a current failed or erroring case with its base proof.
+
+    Only a valid proof of a base failure with a failure report can prove a
+    pre-existing failure, and only an equal `failure_signature` matches it,
+    after `moved` maps each base location line into the tested tree. An added
+    or removed failed phase, a different failure in the same test phase or
+    at another location, and a failure at a line the change edited are the
+    change's own.
+    """
+    if proof is not None and not proof.valid:
+        return ProofVerdict("stale")
+    outcome = proof.case.get("outcome") if proof is not None else None
+    if proof is None or outcome not in ("failed", "error", "passed"):
+        return ProofVerdict("no-proof")
+    if outcome == "passed":
+        return ProofVerdict("passed-at-base")
+    base = failure_signature(proof.case)
+    if base is None:
+        return ProofVerdict("indeterminate", "base")
+    current = failure_signature(case)
+    if current is None:
+        return ProofVerdict("indeterminate", "current")
+    at_tested_lines = tuple(
+        (
+            phase,
+            message,
+            tuple(
+                (label, file, moved(proof.commit, file, line))
+                for label, file, line in locations
+            ),
+        )
+        for phase, message, locations in base
+    )
+    return ProofVerdict("matches" if current == at_tested_lines else "differs")
+
+
+def proof_lines(
+    root: Path,
+    slug: str,
+    runs: list[dict[str, Any]],
+    suites: dict[str, Any],
+    tree: str,
+) -> list[str]:
+    """One label for each failed case of a debug run of `tree`: whether a
+    valid base proof shows the same failure, with the next command when none
+    does."""
+    failed = failed_cases(suites)
+    if not failed:
+        return []
+    base, unresolved = _current_base(root)
+    moved = tested_lines(root, tree)
+    input_scopes: BaseInputScopes = {}
+    lines: list[str] = []
+    for suite, node, case in failed[:MAX_PRINTED_FAILURES]:
+        proof = base_proof(
+            runs, suite, node, base, root=root, input_scopes=input_scopes
+        )
+        verdict = proof_verdict(case, proof, moved)
+        lines += _proof_label(slug, suite, node, case, proof, verdict, base, unresolved)
+    if len(failed) > MAX_PRINTED_FAILURES:
+        lines.append(f"{len(failed) - MAX_PRINTED_FAILURES} more failed case(s)")
+    return lines
+
+
+def _current_base(root: Path) -> tuple[str | None, str]:
+    """The feature's current base, or `None` and the reason it cannot be
+    resolved, which makes every proof stale."""
+    try:
+        return affected.selection_base(root), ""
+    except ValueError as error:
+        return None, str(error)
+
+
+def _proof_label(
+    slug: str,
+    suite: str,
+    node: str,
+    case: dict[str, Any],
+    proof: BaseProof | None,
+    verdict: ProofVerdict,
+    base: str | None,
+    unresolved: str,
+) -> list[str]:
+    """The printed label of one failed case and its verdict, with both
+    failure lines when the base run recorded a failure or a pass of it."""
+    prove = f"prove it with `./adlc verify {slug} --debug --base {shlex.quote(node)}`"
+    cited = f"base run {proof.seq} at {proof.commit[:12]}" if proof else ""
+    if verdict.kind == "matches":
+        label = f"pre-existing: it failed the same way in {cited}; cite that run"
+    elif verdict.kind == "differs":
+        label = (
+            f"not pre-existing: it fails differently from {cited}, so the "
+            "failure is this change's own"
+        )
+    elif verdict.kind == "passed-at-base":
+        label = (
+            f"not pre-existing: it passed in {cited}, so the failure is this "
+            "change's own"
+        )
+    elif verdict.kind == "indeterminate" and verdict.side == "base":
+        label = f"unproved: {cited} recorded no failure report for it; {prove}"
+    elif verdict.kind == "indeterminate":
+        label = (
+            f"unproved: this run recorded no failure report for it, so it "
+            f"cannot be compared with {cited}; run it again"
+        )
+    elif verdict.kind == "stale":
+        moved = (
+            (proof.reason if proof else "proof inputs are unavailable")
+            if base
+            else f"the current base cannot be resolved: {unresolved}"
+        )
+        label = f"unproved: {cited} is stale, because {moved}; {prove} again"
+    else:
+        recorded = (
+            f"{cited} recorded it {proof.case.get('outcome')}, which proves no failure"
+            if proof
+            else "no base run recorded it"
+        )
+        label = f"unproved: {recorded}; {prove}"
+    lines = [f"{node} ({suite}): {label}"]
+    if proof is not None and verdict.kind in ("matches", "differs", "passed-at-base"):
+        at_base = (
+            "passed"
+            if verdict.kind == "passed-at-base"
+            else _signature_words(failure_signature(proof.case))
+        )
+        lines += [
+            f"  base:    {at_base}",
+            f"  current: {_signature_words(failure_signature(case))}",
+        ]
+    return lines
+
+
+def _signature_words(signature: tuple[PhaseFailure, ...] | None) -> str:
+    if signature is None:
+        return "no failure report"
+    return "; ".join(
+        f"{phase}: {message}"
+        + (
+            " (" + ", ".join(f"{file}:{line}" for _, file, line in locations) + ")"
+            if locations
+            else ""
+        )
+        for phase, message, locations in signature
+    )
+
+
+def _base_outcome_words(case: dict[str, Any], seq: int | None) -> str:
+    """What one case of a base run proves, for the printed block."""
+    outcome = case.get("outcome")
+    if outcome in ("failed", "error"):
+        if failure_signature(case) is None:
+            return (
+                f"{outcome} at the base without a failure report, so it proves "
+                "no pre-existing failure"
+            )
+        return f"{outcome} at the base; cite run {seq} as the proof of this failure"
+    if outcome == "passed":
+        return "passed at the base, so a current failure of it is the feature's own"
+    return f"{outcome} at the base, which proves no pre-existing failure"
+
+
+def _missing_evidence_citations(text: str) -> list[tuple[str, int]]:
+    """Each `Missing test evidence` finding of a review report with the
+    verification run it cites (0 when it cites none)."""
+    text = "\n".join(documents._outside_fences(text))
+    cited = []
+    for block in re.split(r"(?m)(?=^#{1,3}[ \t]+)", text):
+        findings = documents.read_findings(block)
+        if (
+            not findings
+            or not findings[0].id.startswith("F")
+            or "missing test evidence" not in findings[0].title.lower()
+        ):
+            continue
+        citation = re.search(r"\bVerification run: ([1-9][0-9]*)\b", block)
+        cited.append((findings[0].id, int(citation[1]) if citation else 0))
+    return cited
+
+
+def _is_feature_run_of_review(
+    original: dict[str, Any] | None, stage: str, started: str, finished: str
+) -> bool:
+    """A feature-selected debug run of the review's stage, inside its interval."""
+    return (
+        original is not None
+        and original.get("scope") == "debug"
+        and original.get("stage") == stage
+        and isinstance(original.get("feature_reader_modules"), list)
+        and str(started)
+        <= str(original.get("started", ""))
+        <= str(original.get("finished", ""))
+        <= str(finished)
+    )
+
+
+def missing_evidence_citation_problems(
+    ws: Workspace, path: str, stage: str, started: str, finished: str
+) -> list[str]:
+    """Problems of a review report's `Missing test evidence` citations.
+
+    A finding must cite a feature run of this review that failed, or that
+    stopped with an incomplete required selection. A passed run has completed
+    its required selection, so a finding on it would cost the covered resolve
+    a rerun that only confirms the pass.
+    """
+    if stage not in FEATURE_TEST_STAGES or not (ws.root / path).is_file():
+        return []
+    runs, _ = _load_records(_records_path(ws.root, ws.slug))
+    text = (ws.root / path).read_text(encoding="utf-8")
+    problems = []
+    for finding, seq in _missing_evidence_citations(text):
+        original = next((r for r in runs if r.get("seq") == seq), None)
+        if not _is_feature_run_of_review(original, stage, started, finished):
+            problems.append(
+                f"{path}: {finding} must cite a feature-selected {stage} verification run "
+                "inside this review as `Verification run: <n>`"
+            )
+        elif original is not None and not (
+            original.get("result") == "failed"
+            or (
+                original.get("result") == "incomplete"
+                and original.get("required_selection_complete") is not True
+            )
+        ):
+            problems.append(
+                f"{path}: {finding} cites verification run {seq}, which has result "
+                f"{original.get('result')} and required_selection_complete "
+                f"{original.get('required_selection_complete')}: a completed required "
+                "selection is not missing test evidence; delete the finding, or cite "
+                "a run that failed or left its required selection incomplete"
+            )
+    return problems
+
+
+def _fallback_feature_reader_modules(ws: Workspace) -> list[str]:
+    """Compute feature diff reader modules when local verification runs do not
+    cover a cited review run (for example on a clone without local evidence)."""
+    tree = affected.tree_hash(ws.root, ws.slug)
+    decision = _select_cases_of_feature(ws.root, ws.slug, tree)
+    if decision is None:
+        return []
+    scopes = resolve_suite_scopes(ws.root, decision, "reach")
+    modules = [
+        module
+        for suite in SUITES
+        for module in scopes.get(suite, {}).get("modules") or []
+    ]
+    return sorted(dict.fromkeys(modules))
+
+
+def missing_evidence_requirements(
+    ws: Workspace,
+    reviews: list[str],
+    runs: list[dict[str, Any]],
+    *,
+    citations: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Read cited feature runs only from covered open code reviews."""
+    required = []
+    known = {
+        entry.get("review"): entry
+        for entry in workflow_rules.open_reviews(ws.state)
+        if entry.get("stage") in FEATURE_TEST_STAGES
+    }
+    run_seqs = [
+        int(r["seq"]) for r in runs if isinstance(r, dict) and type(r.get("seq")) is int
+    ]
+    for path in reviews:
+        entry = known.get(path)
+        if entry is None:
+            continue
+        text = (ws.root / path).read_text(encoding="utf-8")
+        findings = {
+            finding.id: finding
+            for finding in documents.review_findings(ws.root, ws.state, entry)
+        }
+        rows = documents.finding_decision_rows(
+            text.split(documents.CONFIRMED_HEADING, 1)[-1]
+            if documents.CONFIRMED_HEADING in text
+            else ""
+        )
+        for finding, seq in _missing_evidence_citations(text):
+            decision = documents.closure_decision(
+                ws.state, path, findings[finding], rows.get(finding), entry["stage"]
+            )
+            if decision:
+                if citations is not None:
+                    citations.append(
+                        f"decision {decision} authorizes closing {finding} in {path} without a passed rerun"
+                    )
+                continue
+            original = next((r for r in runs if r.get("seq") == seq), None)
+            if original is None and seq > 0 and (not run_seqs or min(run_seqs) > seq):
+                required.append(
+                    {
+                        "seq": seq,
+                        "feature_reader_modules": _fallback_feature_reader_modules(ws),
+                    }
+                )
+                continue
+            if original is None or not _is_feature_run_of_review(
+                original, entry["stage"], entry["started"], entry["finished"]
+            ):
+                raise StateError(
+                    "missing test evidence must cite a feature run of its review",
+                    "correct the finding's Verification run citation from the local verification record",
+                )
+            required.append(original)
+    return required
+
+
+def _resolve_feature_permission(
+    ws: Workspace,
+    run: dict[str, Any],
+    runs: list[dict[str, Any]],
+    readers: dict[str, list[str]],
+) -> None:
+    required = missing_evidence_requirements(ws, run.get("reviews") or [], runs)
+    original_readers = {
+        module for original in required for module in original["feature_reader_modules"]
+    }
+    supplied = {module for modules in readers.values() for module in modules}
+    if not required or supplied != original_readers:
+        raise StateError(
+            "--feature in resolve requires covered missing test evidence findings and the union of their original reader modules",
+            "cover the cited code reviews and pass exactly the deduplicated union of feature_reader_modules for findings that still need a rerun, excluding findings with operator closure authorization (including an empty union)",
+        )
+
+
+def test_evidence_progress(ws: Workspace, reviews: list[str]) -> dict[str, Any] | None:
+    """Read one partial pass's evidence without changing verification or authority."""
+    progress: dict[str, Any] = dict(
+        status="unavailable",
+        resolve_pass=None,
+        review_runs=None,
+        verification_run=None,
+        result=None,
+        pending_cases=None,
+        total_known=None,
+        reason="no relevant verification attempt is available",
+    )
+    try:
+        covered = [
+            entry
+            for entry in workflow_rules.open_reviews(ws.state)
+            if entry.get("review") in reviews
+        ]
+        passes = {
+            row["seq"]: row
+            for entry in covered
+            for row in entry.get("resolution", [])
+            if row.get("outcome") == "partial"
+        }
+        if not passes:
+            return None
+        latest = passes[max(passes)]
+        progress["resolve_pass"] = latest["seq"]
+        runs, warning = _load_records(_records_path(ws.root, ws.slug))
+        if warning:
+            progress["reason"] = "verification evidence is unreadable or malformed"
+            return progress
+        originals = {
+            path: missing_evidence_requirements(ws, [path], runs) for path in reviews
+        }
+        cited = [run for group in originals.values() for run in group]
+        if not cited:
+            return None
+        if any(
+            not all(isinstance(module, str) for module in run["feature_reader_modules"])
+            for run in cited
+        ):
+            raise ValueError("invalid readers")
+        readers = {module for run in cited for module in run["feature_reader_modules"]}
+        progress["review_runs"] = {
+            path: sorted({run["seq"] for run in group})
+            for path, group in originals.items()
+            if group
+        }
+        attempts = [
+            run
+            for run in runs
+            if run.get("scope") == "debug"
+            and run.get("stage") == "resolve"
+            and isinstance(run.get("feature_reader_modules"), list)
+            and set(run["feature_reader_modules"]) == readers
+            and latest["started"]
+            <= run.get("started", "")
+            <= run.get("finished", "")
+            <= latest["finished"]
+        ]
+        if not attempts:
+            return progress
+        attempt = max(attempts, key=lambda run: run["seq"])
+        suites = attempt["suites"]
+        if (
+            type(attempt["seq"]) is not int
+            or attempt["result"] not in ("passed", "failed", "incomplete")
+            or not isinstance(suites, dict)
+            or set(suites) != set(SUITES)
+        ):
+            raise ValueError("invalid attempt")
+        pending = 0
+        total_known = True
+        for value in suites.values():
+            if not isinstance(value, dict):
+                raise ValueError("invalid suite")
+            for key in ("pending", "missing_required"):
+                if not isinstance(value[key], list) or not all(
+                    isinstance(node, str) for node in value[key]
+                ):
+                    raise ValueError("invalid case list")
+            if not all(is_valid_node_id(node) for node in value["pending"]):
+                raise ValueError("invalid case identity")
+            uncollected = value["uncollected"]
+            if (
+                not isinstance(uncollected, (list, dict))
+                or not all(isinstance(module, str) for module in uncollected)
+                or value["collection"] not in ("complete", "incomplete", "pending")
+            ):
+                raise ValueError("invalid collection evidence")
+            pending += len(set(value["pending"]))
+            total_known &= not (
+                value["missing_required"]
+                or _uncollected_modules(value)
+                or value["collection"] != "complete"
+            )
+        tree = affected.tree_hash(ws.root, ws.slug)
+        before, after = attempt.get("tree_before"), attempt.get("tree_after")
+        current = (
+            isinstance(before, str)
+            and bool(before)
+            and before != "unknown"
+            and before == after == tree
+        )
+        progress.update(
+            status="current" if current else "historical",
+            verification_run=attempt["seq"],
+            result=attempt["result"],
+            pending_cases=pending,
+            total_known=bool(total_known),
+            reason=(
+                "the tested tree matches the checkout"
+                if current
+                else "the tested tree is changed, unknown, or no longer matches the checkout"
+            ),
+        )
+    except (OSError, StateError, ValueError, KeyError, TypeError, AttributeError):
+        progress.update(
+            status="unavailable",
+            verification_run=None,
+            result=None,
+            pending_cases=None,
+            total_known=None,
+            reason="relevant verification evidence is unreadable or malformed",
+        )
+    return progress
+
+
+def require_resolved_test_evidence(
+    ws: Workspace, reviews: tuple[str, ...]
+) -> list[str]:
+    """Require complete current feature evidence and cite each proved failure."""
+    runs, _ = _load_records(_records_path(ws.root, ws.slug))
+    citations: list[str] = []
+    required = missing_evidence_requirements(
+        ws, list(reviews), runs, citations=citations
+    )
+    if not required:
+        return list(dict.fromkeys(citations))
+    run = lifecycle.open_run(ws.state)
+    tree = affected.tree_hash(ws.root, ws.slug)
+    readers = sorted(
+        {
+            module
+            for original in required
+            for module in original["feature_reader_modules"]
+        }
+    )
+    base, _ = _current_base(ws.root)
+    moved = tested_lines(ws.root, tree)
+    input_scopes: BaseInputScopes = {}
+    for candidate in reversed(runs):
+        if not (
+            candidate.get("scope") == "debug"
+            and candidate.get("stage") == "resolve"
+            and candidate.get("result") in ("passed", "failed")
+            and isinstance(candidate.get("feature_reader_modules"), list)
+            and sorted(candidate["feature_reader_modules"]) == readers
+            and candidate.get("tree_before")
+            == candidate.get("tree_after")
+            == tree
+            != "unknown"
+            and str(candidate.get("started", "")) >= str((run or {}).get("started", ""))
+        ):
+            continue
+        suites = candidate.get("suites") or {}
+        matched: set[tuple[str, str]] = set()
+        proofs: list[str] = []
+        for suite, node, case in failed_cases(suites):
+            if node not in (suites[suite].get("cases") or {}):
+                continue
+            proof = base_proof(
+                runs, suite, node, base, root=ws.root, input_scopes=input_scopes
+            )
+            if (
+                proof is not None
+                and proof_verdict(case, proof, moved).kind == "matches"
+            ):
+                matched.add((suite, node))
+                proofs.append(
+                    f"{node} ({suite}): matches base run {proof.seq} at {proof.commit[:12]}"
+                )
+        if not (
+            candidate.get("required_selection_complete") is True
+            and all(
+                (suite, node) in matched
+                or case_outcome(node, case, root=ws.root) == "flaky"
+                for suite, node, case in failed_cases(suites)
+            )
+            and _audits_hold(candidate, ws.root)
+        ):
+            continue
+        citations.extend(
+            f"verification run {candidate['seq']} supplies missing evidence from run {original['seq']}"
+            for original in required
+        )
+        citations.extend(proofs)
+        break
+    else:
+        raise StateError(
+            f"missing test evidence from verification run {required[0]['seq']} remains open",
+            "cite the rerun and record a partial resolve pass, or supply feature-selected evidence with the original readers, a completed required selection, and valid base proof for every failure",
+        )
+    return list(dict.fromkeys(citations))
+
+
+def _tier_roots(root: Path | None = None) -> tuple[str, ...]:
+    """The whole test tiers, which a debug selection never names: the repository
+    root (the empty path), the two suite roots, and each application test tree."""
+    tm = affected._test_map(root)
+    return tuple(
+        item
+        for item in (
+            "",
+            affected.full_suite(root),
+            tm.adlc_test_suite.rstrip("/"),
+            *(tree.rstrip("/") for tree in tm.test_trees),
+        )
+        if item is not None
+    )
+
+#: A dotted module name, such as `backend.tests.test_health`.
+DOTTED_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
+
+#: The selection forms that `--debug` accepts, for each refusal to name.
+SELECTION_FORMS = (
+    "name a node ID `<repository-relative module>.py::<name>`, a "
+    "repository-relative test module path, a dotted module name such as "
+    "`backend.tests.test_health`, or a directory below a tier root"
+)
+
+
+def _group_named_cases(root: Path, ids: list[str], slug: str) -> dict[str, list[str]]:
+    """The named selections by suite, each checked before any process starts.
+
+    A selection is a node ID or a module entry: a test module path, a dotted
+    module name, or a directory below a tier root, each held as the paths of
+    its modules (`_selected_modules`). Workers gave a file to `--debug` in
+    about 19 incidents, and each refusal cost a correction round.
+
+    The module part of each ID takes the spelling the case adapter gives a
+    collected case: the resolved path, relative to the repository. A name with
+    `./` before the module is a valid spelling of the same file; kept as
+    written, it put an ADLC case and an integration case in the unit suite, and
+    no collected identifier matched it. The text after the module stays as the
+    worker wrote it.
+
+    One argument that holds several node IDs is refused: an unquoted shell
+    variable reaches the command as one argument in zsh, and the module check
+    below accepted it, so the collection ran and no collected node matched. A
+    parameter ID can contain a space, so the argument is not split.
+    """
+    repository = root.resolve()
+    cases: dict[str, list[str]] = {}
+    members: dict[str, list[str]] | None = None
+    for named in ids:
+        if "::" not in named:
+            if members is None:
+                members = {
+                    suite: affected.suite_test_modules(root, suite)
+                    for suite in ("adlc", "unit", "integration")
+                }
+            for suite, module in _selected_modules(root, named, members, slug):
+                if module not in cases.setdefault(suite, []):
+                    cases[suite].append(module)
+            continue
+        if not is_valid_node_id(named):
+            raise StateError(
+                f"{named!r} is not a node ID: its module part is no "
+                "repository-relative `.py` path",
+                SELECTION_FORMS,
+            )
+        parts = [part for part in named.split() if is_valid_node_id(part)]
+        if len(parts) > 1:
+            raise StateError(
+                f"one argument holds {len(parts)} node IDs: {named!r}",
+                "pass each node ID as its own argument; zsh does not split an "
+                "unquoted `$VARIABLE`, so write the IDs out or use `${=VARIABLE}`",
+            )
+        written, qualifier = named.split("::", 1)
+        resolved = (root / written).resolve()
+        module = (
+            resolved.relative_to(repository).as_posix()
+            if resolved.is_relative_to(repository)
+            else ""
+        )
+        if not module or reach.is_acceptance(module, root=root) or not resolved.is_file():
+            raise StateError(
+                f"{written} is not a module of an ordinary test tier in this checkout",
+                "name a case of an existing module outside the acceptance tier",
+            )
+        suite = _module_suite(module, root)
+        node = f"{module}::{qualifier}"
+        if node not in cases.setdefault(suite, []):
+            cases[suite].append(node)
+    return cases
+
+
+def _selected_modules(
+    root: Path, named: str, members: dict[str, list[str]], slug: str
+) -> list[tuple[str, str]]:
+    """The suite and path of each test module that one module selection names.
+
+    A dotted name becomes the path of its module, relative to the repository.
+    A directory selects every test module below it. A directory that is or
+    holds a whole tier is refused, because a debug run is bounded and the
+    operator requests a whole tier. `members` holds no acceptance module, so
+    a selection in that tier names no module and is refused.
+    """
+    repository = root.resolve()
+    written = named
+    if DOTTED_MODULE.fullmatch(named) and not named.endswith(".py"):
+        written = named.replace(".", "/") + ".py"
+    resolved = (root / written).resolve()
+    found: list[tuple[str, str]] = []
+    if resolved.is_relative_to(repository):
+        relative = (
+            ""
+            if resolved == repository
+            else resolved.relative_to(repository).as_posix()
+        )
+        if resolved.is_dir():
+            tier_roots = _tier_roots(root)
+            if relative in tier_roots or any(
+                tier.startswith(relative + "/") for tier in tier_roots
+            ):
+                raise StateError(
+                    f"{named} holds a whole test tier, which a debug run never selects",
+                    "name its modules or a directory below the tier root; a "
+                    "whole tier that the operator requests runs with "
+                    f"`./adlc verify {slug} --full`",
+                )
+            found = [
+                (suite, module)
+                for suite, modules in members.items()
+                for module in modules
+                if module.startswith(relative + "/")
+            ]
+        else:
+            found = [
+                (suite, relative)
+                for suite, modules in members.items()
+                if relative in modules
+            ]
+    if not found:
+        raise StateError(
+            f"{named} names no test module of an ordinary tier in this checkout",
+            f"{SELECTION_FORMS}; the acceptance tier never runs in a selection",
+        )
+    return found
+
+
+def _names_cases_only(cases: dict[str, list[str]]) -> bool:
+    """True for a named selection that holds node IDs and no module entry."""
+    return bool(cases) and all(
+        "::" in named for names in cases.values() for named in names
+    )
+
+
+def _select_named_cases(cases: dict[str, list[str]], head: str) -> affected.Decision:
+    """The selection that holds exactly the modules of the named cases."""
+    modules = {
+        suite: tuple(dict.fromkeys(node.split("::", 1)[0] for node in named))
+        for suite, named in cases.items()
+    }
+    return affected.Decision(
+        modules.get("integration", ()),
+        "named cases",
+        modules.get("unit", ()),
+        unit_narrowed=True,
+        integration_narrowed=True,
+        test_group=(
+            "application"
+            if "adlc" not in modules
+            else "adlc" if len(modules) == 1 else "mixed"
+        ),
+        baseline=head,
+        selector="named cases",
+        adlc_selection=modules.get("adlc", ()),
+    )
+
+
+def _group_test_modules(root: Path, paths: list[str]) -> dict[str, list[str]]:
+    """The named whole test modules by suite, each checked before any process
+    starts: a code critic names the readers its search of the changed values
+    found, which no import map reaches."""
+    repository = root.resolve()
+    members = {
+        suite: set(affected.suite_test_modules(root, suite))
+        for suite in ("adlc", "unit", "integration")
+    }
+    modules: dict[str, list[str]] = {}
+    for named in paths:
+        resolved = (root / named).resolve()
+        module = (
+            resolved.relative_to(repository).as_posix()
+            if resolved.is_relative_to(repository)
+            else ""
+        )
+        suite = next((s for s, found in members.items() if module in found), "")
+        if not suite or "::" in named or reach.is_acceptance(module, root=root):
+            raise StateError(
+                f"{named} is not a test module of an ordinary tier in this checkout",
+                "name each reader as its repository-relative test module path",
+            )
+        if module not in modules.setdefault(suite, []):
+            modules[suite].append(module)
+    return modules
+
+
+def _select_cases_of_feature(
+    root: Path, slug: str, tree: str
+) -> affected.Decision | None:
+    """The bounded selection for the feature's own change: from the merge base
+    with the default branch to `tree`, so work that merges of the default
+    branch brought in selects nothing. `run_selected_cases` gives it the
+    delivery check's shape, so no suite is refused for lacking a bound."""
+    if tree == "unknown":
+        raise StateError(
+            "the tested tree is unknown, so no change can be derived: this is "
+            "not a checkout with a commit, or a git command failed",
+            f"name the cases with `./adlc verify {slug} --debug <node-id>`",
+        )
+    base = _merge_base(root)
+    decision, paths = select_bounded_readers_of_change(root, base, tree)
+    return replace(
+        decision,
+        baseline=base,
+        changed=tuple(paths),
+        selector=FEATURE_SELECTOR,
+    )
+
+
+#: The selector of a debug run derived from the change since `HEAD`, the one
+#: run the implement finish check accepts (`phase_test_problems`).
+CHANGE_SELECTOR = "tree diff and bounded readers"
+FEATURE_SELECTOR = "feature change and bounded readers"
+
+
+@dataclass(frozen=True)
+class ChangeSelection:
+    """The bounded selection of the change since `HEAD`
+    (`derive_change_selection`)."""
+
+    #: `selected`; or why no case runs: `unknown-tree`, `empty` (no change
+    #: outside inert paths, or no test module reads it), or `unbounded` (a
+    #: suite has a path no reader rule bounds).
+    kind: str
+    decision: affected.Decision | None = None
+    #: Each suite's modules of a `selected` decision.
+    modules: dict[str, list[str]] = field(default_factory=dict)
+    reason: str = ""
+
+
+def _without_non_pytest_final_deferrals(
+    decision: affected.Decision, root: Path
+) -> affected.Decision:
+    """The decision without pytest suites that only paths covered by a configured
+    non-deferred final command check block."""
+    final_checks = [
+        c
+        for c in config.load_config(root).checks
+        if c.scope == "final" and not c.defer_on_missing_prerequisite and c.paths
+    ]
+    if not final_checks:
+        return decision
+    problems = dict(decision.suite_problems or {})
+    deferring = dict(decision.deferring_paths)
+    narrowed = {
+        "unit": decision.unit_narrowed,
+        "integration": decision.integration_narrowed,
+    }
+    for suite, paths in decision.deferring_paths.items():
+        if (
+            suite in problems
+            and paths
+            and all(
+                any(_path_matches_check(p, cfg_check) for cfg_check in final_checks)
+                for p in paths
+            )
+        ):
+            del problems[suite], deferring[suite]
+            narrowed[suite] = True
+    return replace(
+        decision,
+        suite_problems=problems or None,
+        deferring_paths=deferring,
+        unit_narrowed=narrowed["unit"],
+        integration_narrowed=narrowed["integration"],
+    )
+
+
+def derive_change_selection(root: Path, base: str, tree: str) -> ChangeSelection:
+    """The bounded selection for the change between `base`, the merge base with
+    the default branch, and `tree`, which a derived debug run runs and the
+    implement finish check requires; one derivation, so the check cannot
+    require other cases than the run tested. It selects the ADLC test modules
+    that the change holds: the batch run of the default branch owns the rest of
+    the ADLC suite.
+
+    The change since the merge base covers every phase of the feature, so the
+    one run of an assignment tests the phases that ran none."""
+    if tree == "unknown":
+        return ChangeSelection(
+            "unknown-tree",
+            reason="the tested tree is unknown, so no change can be derived: this "
+            "is not a checkout with a commit, or a git command failed",
+        )
+    decision, paths = select_bounded_readers_of_change(root, base, tree)
+    if not paths:
+        return ChangeSelection(
+            "empty", reason=f"no change since {base} outside inert paths"
+        )
+    decision = _without_non_pytest_final_deferrals(
+        replace(decision, baseline=base, changed=tuple(paths), selector=CHANGE_SELECTOR),
+        root,
+    )
+    scopes = resolve_suite_scopes(root, decision, "reach")
+    unbounded = [
+        f"{suite}: {scope['status']}: {scope['reason']}"
+        for suite, scope in scopes.items()
+        if scope["status"] != "bounded"
+    ]
+    if unbounded:
+        return ChangeSelection(
+            "unbounded",
+            reason=f"the change since {base} has no bounded selection — "
+            + "; ".join(unbounded),
+        )
+    if not any(scope["modules"] for scope in scopes.values()) and not (
+        _selected_final_checks(root, decision, "reach", deferred=False)
+    ):
+        return ChangeSelection(
+            "empty",
+            reason=f"{decision.reason}; no test module reads the change since {base}",
+        )
+    # The run executes the changed test modules, the smoke set, and the source
+    # audits. The changed test modules and the additions of the change set
+    # differ from change to change, so the finish check compares those.
+    fixed = affected.delivery_additions(decision.changed, root=root)
+    return ChangeSelection(
+        "selected",
+        decision,
+        {
+            suite: [
+                module
+                for module in dict.fromkeys(
+                    [
+                        *(
+                            path
+                            for path in decision.changed
+                            if path in set(affected.suite_test_modules(root, suite))
+                        ),
+                        *fixed.get(suite, ()),
+                    ]
+                )
+                if not affected.is_slow_case(root, module)
+            ]
+            for suite in scopes
+        },
+    )
+
+
+def _merge_base(root: Path) -> str:
+    """The merge base of `HEAD` and the default branch, the start of the
+    feature's own change."""
+    try:
+        return affected.selection_base(root)
+    except ValueError as error:
+        raise StateError(
+            f"the feature's change has no base: {error}",
+            "fetch the default branch, then run the same command again",
+        ) from None
+
+
+def _select_cases_of_change(
+    root: Path, slug: str, tree: str
+) -> affected.Decision | None:
+    """The derived debug run's selection (`derive_change_selection`).
+
+    `None`, with the reason printed, when no case can observe the change. A
+    change with no bound is refused before any pytest process starts: a suite
+    that started anyway would repeat cases the change cannot affect.
+    """
+    base = "" if tree == "unknown" else _merge_base(root)
+    selection = derive_change_selection(root, base, tree)
+    if selection.kind == "unknown-tree":
+        raise StateError(
+            selection.reason,
+            f"name the cases with `./adlc verify {slug} --debug <node-id>`",
+        )
+    if selection.kind == "unbounded":
+        raise StateError(
+            f"{selection.reason}; no pytest process started and nothing is recorded",
+            f"name the cases with `./adlc verify {slug} --debug <node-id>`, or "
+            f"request the whole tier with `./adlc verify {slug} --full`",
+        )
+    if selection.kind == "empty":
+        print(f"adlc: {selection.reason}; no case runs and nothing is recorded")
+    return selection.decision
+
+
+@dataclass(frozen=True)
+class PhaseTestCheck:
+    """What the completion of an implement phase reads from its test run
+    (`phase_test_problems`)."""
+
+    #: Why `finish` refuses; empty when it accepts.
+    problems: list[str] = field(default_factory=list)
+    next_command: str = ""
+    #: The lines `finish` prints when it accepts.
+    accepted: list[str] = field(default_factory=list)
+
+
+def phase_run_owed_at(
+    ws: Workspace, phases: list[str], assigned: list[str]
+) -> str | None:
+    """The later phase at which the derived run is owed, or `None` when the
+    run completing `phases` owes it.
+
+    One derived run covers the change since the merge base, so it tests every
+    earlier phase that ran none. The run is owed at the last phase of the
+    frozen inventory that has no `done` implement entry, and at the last phase
+    of the saved driver assignment `assigned`; a record with neither owes it at
+    every phase. A one-phase assignment therefore runs at each phase.
+    """
+    done = {
+        phase
+        for entry in ws.state.get("history") or []
+        if isinstance(entry, dict)
+        and entry.get("stage") == "implement"
+        and entry.get("verdict") == "done"
+        for phase in entry.get("phases") or []
+    }
+    remaining = [
+        str(item["id"])
+        for item in ws.state.get("phases") or []
+        if isinstance(item, dict) and item.get("id") and item["id"] not in done
+    ]
+    owed = [
+        last
+        for last in (
+            max(remaining, key=phase_key) if remaining else None,
+            assigned[-1] if assigned else None,
+        )
+        if last
+    ]
+    if not owed or set(owed) & set(phases):
+        return None
+    return owed[-1]
+
+
+def phase_test_problems(
+    ws: Workspace,
+    run: dict[str, Any],
+    phases: list[str] | None = None,
+    assigned: list[str] | None = None,
+) -> PhaseTestCheck:
+    """Whether the open implement `run` tested the feature's change with one
+    derived debug run of the current tree with complete required evidence, when it completes the phase
+    that owes the run (`phase_run_owed_at`).
+
+    An implement assignment that ran no test left its broken test for a later
+    stage, so the completion reads the latest change-derived debug entry of
+    this run and of the phase it closed last (`_attributed_phase`), without a
+    `-k` or `-m` narrow. That entry tested the current tree from the current
+    `HEAD` and baseline, covered the test modules that the change holds now,
+    and completed its required cases. Each failed case
+    matches a valid base proof (`proof_verdict`). A later named or narrowed
+    run is never that entry, so it cannot hide a failed or unfinished case.
+
+    An empty selection and one without a bound require no run: the delivery
+    check owns those suites. An unknown tree is refused, because no recorded
+    run ever matches it, so no later stage owns that selection either. A phase
+    before the one that owes the run is accepted with a note of where it is owed.
+    """
+    root, slug = ws.root, ws.slug
+    derive = f"./adlc verify {slug} --debug"
+    owed_at = phase_run_owed_at(ws, phases or [], assigned or [])
+    if owed_at is not None:
+        return PhaseTestCheck(
+            accepted=[
+                f"no derived test run is required at {', '.join(phases or [])}: "
+                f"the run is owed at phase {owed_at}, and it tests the change "
+                "of every earlier phase"
+            ]
+        )
+    head = state.head(root)
+    tree = affected.tree_hash(root, slug)
+    try:
+        base = "" if tree == "unknown" else affected.selection_base(root)
+    except ValueError as error:
+        return PhaseTestCheck(
+            [f"the feature's change has no base: {error}"],
+            "fetch the default branch, then run this completion again",
+        )
+    selection = derive_change_selection(root, base, tree)
+    if selection.kind == "unknown-tree":
+        return PhaseTestCheck(
+            [f"{selection.reason}; no recorded run matches an unknown tree"],
+            "run the stage in a checkout with a commit, or repair the git "
+            f"command that failed, then run `{derive}`",
+        )
+    if selection.decision is None:
+        return PhaseTestCheck(
+            accepted=[
+                f"no derived test run is required: {selection.reason}; the "
+                "delivery check owns these suites"
+            ]
+        )
+    phase = _attributed_phase(ws.state.get("execution") or [], run)
+    of_phase = f"phase {phase}" if phase else "this implement run"
+    runs, _ = _load_records(_records_path(root, slug))
+    entry = next(
+        (
+            entry
+            for entry in reversed(runs)
+            if entry.get("scope") == "debug"
+            and entry.get("stage_run") == run.get("seq")
+            and entry.get("phase") == phase
+            and entry.get("selector") == CHANGE_SELECTOR
+            and not entry.get("keyword")
+            and not entry.get("marker")
+        ),
+        None,
+    )
+    if entry is None:
+        return PhaseTestCheck(
+            [
+                f"no change-derived debug run of {of_phase} is recorded; a named "
+                "or narrowed run, and a run of another phase or implement run, "
+                "covers no selection of this change"
+            ],
+            f"run `{derive}`, then run this completion again",
+        )
+    if (
+        entry.get("required_selection_complete") is not None
+        and entry.get("selection_base") != base
+    ):
+        return PhaseTestCheck(
+            ["the bounded derived run used another feature baseline"],
+            f"run `{derive}`, then run this completion again",
+        )
+    required_final_checks = (
+        tuple(
+            c.name
+            for c in _selected_final_checks(
+                root, selection.decision, "reach", deferred=False
+            )
+        )
+        if selection.decision is not None
+        else ()
+    )
+    coverage = _derived_coverage_problems(
+        entry,
+        head,
+        tree,
+        selection.modules,
+        expected_final_checks=required_final_checks,
+        root=root,
+    )
+    if coverage:
+        return PhaseTestCheck(
+            coverage, f"run `{derive}`, then run this completion again"
+        )
+    base, unresolved = _current_base(root)
+    moved = tested_lines(root, tree)
+    accepted = [f"derived debug run {entry['seq']} tested the change of {of_phase}"]
+    labels: list[list[str]] = []
+    own: list[str] = []
+    unproved: list[str] = []
+    rerun = indeterminate = False
+    input_scopes: BaseInputScopes = {}
+    for suite, node, case in failed_cases(entry["suites"]):
+        proof = base_proof(
+            runs, suite, node, base, root=root, input_scopes=input_scopes
+        )
+        verdict = proof_verdict(case, proof, moved)
+        label = _proof_label(slug, suite, node, case, proof, verdict, base, unresolved)
+        if verdict.kind == "matches":
+            accepted.append(label[0])
+            continue
+        labels.append(label)
+        indeterminate = indeterminate or verdict.kind == "indeterminate"
+        if verdict.kind in ("differs", "passed-at-base"):
+            own.append(node)
+        elif verdict.kind == "indeterminate" and verdict.side == "current":
+            rerun = True
+        else:
+            unproved.append(node)
+    if not labels:
+        return PhaseTestCheck(accepted=accepted)
+    problems = [
+        f"derived debug run {entry['seq']} has failed cases that no valid base "
+        "proof matches:",
+        *(line for label in labels[:MAX_PRINTED_FAILURES] for line in label),
+    ]
+    if len(labels) > MAX_PRINTED_FAILURES:
+        problems.append(
+            f"{len(labels) - MAX_PRINTED_FAILURES} more such case(s) in run "
+            f"{entry['seq']} of the local verification record"
+        )
+    if indeterminate:
+        problems.append(
+            "a failure whose message is empty records no failure report in any "
+            "run: when the run named below records it without a report again, "
+            "the case cannot be proved pre-existing, and the phase repairs it"
+        )
+    steps = ["repair each failure marked not pre-existing"] if own else []
+    if unproved:
+        steps.append(
+            f"run `{derive} --base "
+            + " ".join(shlex.quote(node) for node in unproved)
+            + "`"
+        )
+    if own or rerun:
+        steps.append(f"run `{derive}`")
+    return PhaseTestCheck(
+        problems, ", then ".join([*steps, "run this completion again"])
+    )
+
+
+def _derived_coverage_problems(
+    entry: dict[str, Any],
+    head: str,
+    tree: str,
+    modules: dict[str, list[str]],
+    *,
+    expected_final_checks: tuple[str, ...] = (),
+    root: Path | None = None,
+) -> list[str]:
+    """Why a derived debug entry does not cover the current derived selection:
+    another tree or `HEAD`, an `incomplete` result, other modules, a collected
+    required case without a completed outcome, or a required final command
+    check that did not pass."""
+    seq = entry.get("seq")
+    tested = str(entry.get("tree_after"))
+    if entry.get("head") != head or not (entry.get("tree_before") == tested == tree):
+        return [
+            f"derived debug run {seq} tested tree {tested[:12]} from "
+            f"{str(entry.get('head'))[:12]}, not the current tree {tree[:12]} "
+            f"from {head[:12]}: the change moved after that run"
+        ]
+    if entry.get("result") not in ("passed", "failed"):
+        return [
+            f"derived debug run {seq} is {entry.get('result')}, so it proves no "
+            "outcome of its selection"
+        ]
+    selected = entry.get("selected_modules") or {}
+    bounded = entry.get("required_selection_complete") is not None
+    selection_matches = (
+        all(
+            set(names) <= set(selected.get(suite) or [])
+            for suite, names in modules.items()
+        )
+        if bounded
+        else {suite: sorted(names) for suite, names in selected.items() if names}
+        == {suite: sorted(names) for suite, names in modules.items() if names}
+    )
+    if not selection_matches:
+        return [
+            f"derived debug run {seq} selected other test modules than the "
+            "change selects now"
+        ]
+    for check_name in expected_final_checks:
+        check = next(
+            (
+                c
+                for c in entry.get("checks") or []
+                if isinstance(c, dict) and c.get("name") == check_name
+            ),
+            None,
+        )
+        if check is None:
+            return [
+                f"derived debug run {seq} did not run {check_name}, and the "
+                "change selects it"
+            ]
+        if check.get("returncode") != 0 or check.get("stopped"):
+            return [
+                f"derived debug run {seq} has a failed {check_name} check "
+                f"(exit {check.get('returncode')}); the pre-existing proof of a "
+                "base run covers pytest cases only"
+            ]
+    suites = entry.get("suites") if isinstance(entry.get("suites"), dict) else {}
+    if bounded:
+        if entry.get(
+            "required_selection_complete"
+        ) is not True or not required_selection_complete(suites, root=root):
+            return [f"derived debug run {seq} has unfinished required cases"]
+        observed_failures = {
+            (suite, node) for suite, node, _case in failed_cases(suites)
+        }
+        if not has_complete_suite_results(
+            suites, proved_failures=observed_failures, root=root
+        ):
+            return [f"derived debug run {seq} has incomplete case accounting"]
+        return []
+    missing: list[str] = []
+    for suite, value in suites.items():
+        if (
+            value.get("collection") != "complete"
+            or value.get("execution") != "complete"
+        ):
+            missing.append(
+                f"{suite} (collection {value.get('collection')}, execution "
+                f"{value.get('execution')})"
+            )
+            continue
+        cases = value.get("cases") or {}
+        missing += [
+            node
+            for node in value.get("ids") or []
+            if (cases.get(node) or {}).get("outcome")
+            not in (*COMPLETED_OUTCOMES, "failed", "error")
+        ]
+    if missing:
+        more = len(missing) - MAX_PRINTED_FAILURES
+        return [
+            f"derived debug run {seq} has no completed outcome of "
+            + ", ".join(missing[:MAX_PRINTED_FAILURES])
+            + (f", and {more} more" if more > 0 else "")
+        ]
+    return []
+
+
+def _recorded_run(slug: str) -> contextlib.AbstractContextManager[None]:
+    """Mark every process the body starts as one a recording run started."""
+    return _environment(**{RECORDED_RUN_VARIABLE: slug})
+
+
+@contextlib.contextmanager
+def _environment(**values: str) -> Iterator[None]:
+    """Set each variable for every process the body starts.
+
+    The earlier values return afterwards: a test of the recorder calls this
+    inside a recorded pytest process, whose own mark its later tests inherit.
+    """
+    previous = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _record(ws: Workspace, report: Report) -> None:
+    """Append the run as the record's next entry and regenerate the timeline."""
+    with state.record_lock(ws.directory):
+        current = state.load(ws.root, ws.slug)
+        item = timeline.check_locked(ws.root, current.path, current.state)
+        found = timeline.check_problems(item)
+        path = _records_path(ws.root, ws.slug)
+        runs, warning = _load_records(path)
+        if report.record_warning is None:
+            report.record_warning = warning
+        seq = _next_record_seq(runs, current.state)
+        runs.append(_record_entry(report, seq))
+        report.generated_records = _records_text(runs)
+        _save_records(path, runs, text=report.generated_records)
+        report.seq = seq
+        if found:
+            raise StateError(
+                "refusing to record verification: " + "; ".join(found),
+                "correct the record or report named above, then run `./adlc verify` again",
+            )
+    _regenerate(ws, last_verification_seq=seq)
+
+
+def _regenerate(ws: Workspace, *, last_verification_seq: int | None = None) -> None:
+    """Bring `adlc.yml` and the generated timeline up to the verification run
+    just written.
+
+    The timeline reports verification runs and the time they took, reading them
+    from the local verification record, and `adlc.yml` persists
+    `last_verification_seq` so run numbers stay monotonic across clones.
+    """
+    with _record_writer(ws):
+        loaded = state.load(ws.root, ws.slug)
+        if last_verification_seq is not None:
+            prior = loaded.state.get("last_verification_seq")
+            if type(prior) is not int or last_verification_seq > prior:
+                loaded.state["last_verification_seq"] = last_verification_seq
+        state.save(loaded)
+
+
+@contextlib.contextmanager
+def _record_writer(ws: Workspace) -> Iterator[None]:
+    """Hold the lifecycle command lock from a reload to its save, and not
+    around the checks, so a long check does not hold it. Without it, a
+    command that saves between the reload and the save is erased, such as a
+    spending reservation of `./adlc spend start`."""
+    from adlc import coordination
+
+    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+        yield
+
+
+@dataclass
+class _OwnedWaits:
+    ws: Workspace
+    rows: dict[str, tuple[int, int]] = field(default_factory=dict)
+    run_seq: int | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        run = lifecycle.open_run(self.ws.state)
+        self.run_seq = run["seq"] if run else None
+
+    def open(self, reason: str = "tests") -> None:
+        token = _open_wait(self.ws, reason=reason, run_seq=self.run_seq)
+        if token is not None:
+            self.rows[reason] = token
+
+    def close(self, reason: str = "tests") -> None:
+        _close_wait(self.ws, self.rows.pop(reason, None), reason=reason)
+
+    def queue(self, waiting: bool) -> None:
+        if waiting:
+            self.open("queue")
+        else:
+            self.close("queue")
+
+
+def _open_wait(
+    ws: Workspace, *, reason: str = "tests", run_seq: int | None = None
+) -> tuple[int, int] | None:
+    """Open accounting for this invocation's current stage run."""
+    with _record_writer(ws):
+        current = state.load(ws.root, ws.slug)
+        run = lifecycle.open_run(current.state)
+        if run is None or run["seq"] != run_seq:
+            return
+        rows = current.state.setdefault("execution", [])
+        if any(
+            row.get("kind") == "system-wait" and row.get("ended") is None
+            for row in rows
+        ):
+            return
+        from adlc import coordination
+
+        identity = (
+            coordination.queue_wait_identity(current, run)
+            if reason == "queue"
+            else None
+        )
+        seq = state.next_seq(current.state)
+        rows.append(
+            {
+                "seq": seq,
+                "kind": "system-wait",
+                "started": state.now(),
+                "ended": None,
+                "reason": reason,
+                **({"queue": identity} if identity else {}),
+            }
+        )
+        state.save(current)
+        return run["seq"], seq
+
+
+def _close_wait(
+    ws: Workspace, token: tuple[int, int] | None, *, reason: str = "tests"
+) -> None:
+    """End the tests wait on the record as it is on disk now.
+
+    The checks run for minutes, and another `./adlc` command may write the
+    record meanwhile — a close once lost four decisions and a wait row when
+    the state loaded before the checks was saved over them. Reloading applies
+    only this change to whatever is there.
+    """
+    if token is None:
+        return
+    run_seq, wait_seq = token
+    with _record_writer(ws):
+        current = state.load(ws.root, ws.slug)
+        run = lifecycle.open_run(current.state)
+        if run is None or run.get("seq") != run_seq:
+            return
+        open_waits = [
+            row
+            for row in current.state.get("execution") or []
+            if row.get("kind") == "system-wait"
+            and row.get("seq") == wait_seq
+            and row.get("reason") == reason
+            and row.get("ended") is None
+        ]
+        for row in open_waits:
+            row["ended"] = state.now()
+        if open_waits:
+            state.save(current)
+
+
+SUITES = ("adlc", "unit", "integration")
+COMPLETED_OUTCOMES = {"passed", "skipped", "xfailed", "xpassed"}
+#: The marker tiers a case request selects: `ordinary` deselects the opt-in
+#: slow tier, and `slow` selects it alone, for the batch run's second
+#: selection (`regression.run`).
+CASE_TIERS = ("ordinary", "slow")
+
+
+def marker_expression(marker: str | None, tier: str) -> str:
+    """The `-m` expression of a request in `tier`. pytest keeps only the last
+    `-m`, so a marker narrow joins the tier's expression instead of replacing
+    it."""
+    expression = "slow" if tier == "slow" else "not slow"
+    return f"({marker}) and {expression}" if marker else expression
+
+
+def retry_passed(
+    node: str, case: dict[str, Any], *, root: Path | None = None
+) -> bool:
+    """Validate the two ordinary executions before considering an owner."""
+    attempts = case.get("attempts")
+    if not isinstance(attempts, list) or len(attempts) != 2:
+        return False
+    first, retry = attempts
+    if (
+        not isinstance(first, dict)
+        or not isinstance(retry, dict)
+        or not is_valid_node_id(node)
+        or reach.is_acceptance(node.split("::", 1)[0], root=root)
+        or case.get("retry_complete") is not True
+        or first.get("outcome") not in ("failed", "error")
+        or retry.get("outcome") != "passed"
+        or first.get("tree") in (None, "unknown")
+        or first.get("tree") != retry.get("tree")
+        or first.get("invocation") == retry.get("invocation")
+        or not all(isinstance(a.get("invocation"), str) for a in attempts)
+        or not equivalent_execution_profiles(
+            first.get("profile"), retry.get("profile"), node.split("::", 1)[0]
+        )
+    ):
+        return False
+    for attempt in attempts:
+        phases = PytestCaseEvents([node])
+        try:
+            for phase, report in attempt.get("phases", {}).items():
+                phases.accept({"kind": "phase", "id": node, "phase": phase, **report})
+            measured = phases.result(allow_empty=True)["cases"].get(node, {})
+            if measured.get("outcome") != attempt["outcome"] or measured.get(
+                "seconds"
+            ) != attempt.get("seconds"):
+                return False
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    return failure_signature(first) is not None
+
+
+def case_outcome(
+    node: str, case: dict[str, Any], *, root: Path | None = None
+) -> str:
+    """One calculation owns the bounded flaky exception and unresolved attempts."""
+    if "attempts" not in case:
+        return str(case.get("outcome", "incomplete"))
+    if not retry_passed(node, case, root=root):
+        return "failed" if case.get("retry_complete") else "incomplete"
+    from adlc import config, linear
+
+    owner = case.get("owner") or {}
+    if not isinstance(owner, dict):
+        return "incomplete"
+    linear_cfg = (
+        config.load_config(root).linear
+        if root is not None
+        else config.LinearConfig()
+    )
+    if (
+        owner.get("status") != "confirmed"
+        or not re.fullmatch(r"[a-f0-9]{64}", str(owner.get("defect", "")))
+        or not re.fullmatch(r"[a-f0-9]{64}", str(owner.get("occurrence", "")))
+        or not owner.get("workspace")
+        or not owner.get("team")
+        or not linear_cfg.accepts_project(owner.get("project"))
+        or not re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", str(owner.get("identifier", "")))
+        or not str(owner.get("url", "")).startswith("https://linear.app/")
+    ):
+        return "incomplete"
+    try:
+        defect, occurrence, _ = linear.flaky_diagnostic(
+            owner.get("suite"),
+            node,
+            case,
+            owner.get("run"),
+            owner.get("source"),
+            owner.get("target"),
+            root=root,
+        )
+        if (
+            owner["defect"] != defect
+            or owner["occurrence"] != occurrence
+            or linear.identifier_of(owner["url"]) != owner["identifier"]
+        ):
+            return "incomplete"
+    except (StateError, ValueError, TypeError):
+        return "incomplete"
+    return "flaky"
+
+
+#: The suites whose smoke set a delivery check runs, by the change set's test
+#: group. The integration suite has none.
+SMOKE_SUITES: dict[str, tuple[str, ...]] = {
+    "adlc": ("adlc",),
+    "application": ("unit",),
+    "mixed": ("adlc", "unit"),
+}
+
+
+def has_complete_suite_results(
+    suites: dict[str, Any],
+    *,
+    proved_failures: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
+    root: Path | None = None,
+) -> bool:
+    """Require a completed outcome for every selected case of every suite.
+
+    A delivery-shaped entry also names its required subjects: each one is
+    collected and none is missing. An entry of an earlier format that omitted
+    selected cases at a time limit is not complete.
+    """
+    try:
+        if set(suites) != set(SUITES):
+            return False
+        for suite, value in suites.items():
+            if (
+                value["status"] not in ("bounded", "deferred")
+                or value["execution"] != "complete"
+                or value["pending"]
+                or not all(
+                    is_valid_node_id(node)
+                    and (
+                        case_outcome(node, case, root=root)
+                        in (*COMPLETED_OUTCOMES, "flaky")
+                        or (
+                            (suite, node) in proved_failures
+                            and case["outcome"] in ("failed", "error")
+                        )
+                    )
+                    for node, case in value["cases"].items()
+                )
+            ):
+                return False
+            ids, completed = set(value["ids"]), set(value["cases"])
+            if not all(is_valid_node_id(node) for node in ids):
+                return False
+            if "required_subjects" not in value:
+                if value["collection"] != "complete" or ids != completed:
+                    return False
+                continue
+            if (
+                value["missing_required"]
+                or any(
+                    (suite, node) not in proved_failures
+                    and case_outcome(node, value["cases"].get(node, {}), root=root)
+                    != "flaky"
+                    for node in value["failures"]
+                )
+                or value["unfinished"]
+                or set(value["started"]) - completed
+                or value["uncollected"]
+                or value["collection"] != "complete"
+                or value.get("stopped") is not None
+                or not set(value["required_ids"]) <= completed
+                or ids != completed
+            ):
+                return False
+        return True
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def required_selection_complete(
+    suites: dict[str, Any], *, root: Path | None = None
+) -> bool:
+    """Whether every required case of every suite has a recorded outcome.
+
+    A malformed or missing key reads as incomplete.
+    """
+    try:
+        if set(suites) != set(SUITES):
+            return False
+        for value in suites.values():
+            required = set(value["required_ids"])
+            if (
+                value["missing_required"]
+                or _uncollected_modules(value)
+                or required & set(value["unfinished"])
+                or required & set(value["pending"])
+                or not all(
+                    case_outcome(node, value["cases"].get(node, {}), root=root)
+                    in (*COMPLETED_OUTCOMES, "failed", "error", "flaky")
+                    for node in required
+                )
+            ):
+                return False
+        return True
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def _delivery_shaped(suites: dict[str, Any]) -> bool:
+    """Whether a run took the delivery check's required selection."""
+    return any(
+        isinstance(value, dict) and "required_subjects" in value
+        for value in suites.values()
+    )
+
+
+def _uncollected_modules(value: dict[str, Any]) -> list[str]:
+    """The required modules that a suite entry left uncollected.
+
+    An entry of the earlier format maps each module to `required` or
+    `optional`; only its required modules count.
+    """
+    uncollected = value.get("uncollected") or []
+    if isinstance(uncollected, dict):
+        return [module for module, kind in uncollected.items() if kind == "required"]
+    return list(uncollected)
+
+
+def _audits_hold(run: dict[str, Any], root: Path | None = None) -> bool:
+    """The delivery shape and the source audits of a run's suites.
+
+    Merge preparation and the closure of a covered resolve read the same
+    check, so neither can accept a run the other refuses on it.
+    """
+    from adlc import regression
+
+    resolved_root = root or affected.repository_root()
+    try:
+        settings = regression.load(resolved_root)
+    except StateError:
+        return False
+    expected = [*settings.source_audits["all"]]
+    if run.get("test_group") in ("adlc", "mixed"):
+        expected += list(settings.source_audits["adlc"])
+    suites = run.get("suites") or {}
+    return (
+        isinstance(suites, dict)
+        and set(suites) == set(SUITES)
+        and all(
+            isinstance(value, dict) and "required_subjects" in value
+            for value in suites.values()
+        )
+        and all(
+            named in suites[suite_name]["required_subjects"]
+            and any(
+                _is_case_of(node, named) for node in suites[suite_name]["required_ids"]
+            )
+            for named in expected
+            for suite_name in [_module_suite(named.split("::", 1)[0], resolved_root)]
+        )
+    )
+
+
+def has_delivery_policy(
+    run: dict[str, Any],
+    root: Path | None = None,
+    *,
+    proved_failures: frozenset[tuple[str, str]] | set[tuple[str, str]] = frozenset(),
+    decision: affected.Decision | None = None,
+    slug: str | None = None,
+    target: str | None = None,
+) -> bool:
+    """Final evidence proves current content obligations and audits."""
+    if slug is not None and target is not None:
+        if decision is None:
+            decision, _ = _request(slug, "reach", root, target, predict=False)
+        if decision.baseline == "unresolved":
+            return False
+    if decision is not None and isinstance(run.get("delivery_proof"), dict):
+        selection = run["delivery_proof"].get("selection") or {}
+        if not isinstance(selection, dict):
+            return False
+        saved = selection.get("qualified_readers", [])
+        if (
+            not isinstance(saved, list)
+            or not all(isinstance(m, str) for m in saved)
+            or saved != sorted(decision.qualified_readers)
+        ):
+            return False
+    suites = run.get("suites") or {}
+    return (
+        _audits_hold(run, root)
+        and all(
+            module in value.get("required_subjects", [])
+            and any(_is_case_of(node, module) for node in value.get("required_ids", []))
+            for module in (decision.qualified_readers if decision is not None else ())
+            for value in [suites.get(_module_suite(module, root), {})]
+        )
+        and has_complete_suite_results(
+            suites, proved_failures=proved_failures, root=root
+        )
+    )
+
+
+def _module_suite(module: str, root: Path | None = None) -> str:
+    tm = affected._test_map(root)
+    adlc_suite = tm.adlc_test_suite.rstrip("/")
+    return (
+        "adlc"
+        if adlc_suite and module.startswith(adlc_suite + "/")
+        else "integration" if tm.is_integration_module(module) else "unit"
+    )
+
+
+def unfinished_delivery_work(suites: dict[str, Any]) -> list[str]:
+    """Name required subjects even when collection could not count their cases."""
+    lines = []
+    for suite, value in suites.items():
+        completed = set(value.get("cases", {}))
+        missing = sorted(set(value.get("required_ids", [])) - completed)
+        missing += list(value.get("missing_required", []))
+        missing += list(value.get("unfinished", []))
+        if missing:
+            lines.append(
+                f"{suite}: unfinished required or started cases: {', '.join(dict.fromkeys(missing))}"
+            )
+        unknown = _uncollected_modules(value)
+        if unknown:
+            lines.append(
+                f"{suite}: required modules uncollected (case count unknown): {', '.join(unknown)}"
+            )
+    return lines
+
+
+def delivery_next_action(
+    slug: str,
+    suites: dict[str, Any],
+    readers: list[str] | None = None,
+    *,
+    report: Report | None = None,
+) -> str:
+    """Name the confirmation, the repair, or the repeat that the run needs."""
+    report_root = report.root if report is not None else None
+    if any(
+        retry_passed(node, case, root=report_root) and case_outcome(node, case, root=report_root) != "flaky"
+        for value in suites.values()
+        for node, case in value.get("cases", {}).items()
+    ):
+        return f"flaky-test owner publication is unconfirmed; retry `./adlc merge {slug}` to confirm the saved occurrence without repeating its completed retry"
+    repair = ""
+    if report is not None and report.stage == "resolve":
+        repair = "; record a partial resolve pass with the latest verification run and keep the finding open"
+    elif report is not None and report.scope == "final":
+        repair = "; repair the cause and prepare the delivery check again"
+    if report is not None:
+        reason = _unsuccessful_reason(report)
+        if reason:
+            return reason + repair
+    command = (
+        f"./adlc merge {slug}"
+        if readers is None
+        else shlex.join(["./adlc", "verify", slug, "--debug", "--feature", *readers])
+    )
+    return f"an interruption stopped the run; repeat `{command}`; valid completed cases are retained before unfinished required work runs"
+
+
+def _unsuccessful_reason(report: Report) -> str | None:
+    """The cause that a repeat of the same run cannot remove, or `None` when an
+    interruption alone left required work unfinished."""
+    result = report.result if report.scope == "debug" else report.final_result
+    if result != "incomplete":
+        return "verification failed"
+    if not report.one_tree or not report.tree_before:
+        return "the tested tree is unknown or changed during the attempt"
+    if (
+        report.selection_base in ("unknown", "unresolved", "")
+        or set(report.suites) != set(SUITES)
+        or any(
+            value.get("status") not in ("bounded", "deferred")
+            or value.get("missing_required")
+            for value in report.suites.values()
+        )
+    ):
+        return "the required selection is unresolved"
+    if any(
+        value.get("failures")
+        or any(
+            case.get("outcome") not in COMPLETED_OUTCOMES
+            for case in value.get("cases", {}).values()
+        )
+        for value in report.suites.values()
+    ):
+        return "test or phase failures prevent continuation"
+    deferred_names = set(kpi.BROWSER_CHECKS) | (
+        set(deferred_check_names(report.root)) if report.root is not None else set()
+    )
+    if not report.checks or any(
+        (
+            check.skipped
+            and check.name not in deferred_names
+            and not check.skipped.startswith(NO_INPUT_SKIP_PREFIX)
+            and check.skipped != DOCUMENT_ONLY_SKIP
+        )
+        or (not check.passed and not check.stopped)
+        or check.failed_tests
+        or check.failed_tests_more
+        for check in report.checks
+    ):
+        return "an execution error prevents completion"
+    if any(
+        (value.get("stopped") or "").startswith("invalid pytest")
+        for value in report.suites.values()
+    ):
+        return "invalid pytest evidence prevents completion"
+    return None
+
+
+def resolve_suite_scopes(
+    root: Path, decision: affected.Decision, mode: str
+) -> dict[str, Any]:
+    """Freeze one selection before collection or case-result subtraction."""
+    selected = {
+        "adlc": decision.adlc_selection,
+        "unit": decision.unit_selection,
+        "integration": decision.selection,
+    }
+    scopes: dict[str, Any] = {}
+    adlc_units = affected.adlc_unit_modules(root)
+    integ_suite = affected.full_suite(root)
+    for suite in SUITES:
+        answer = selected[suite]
+        whole = (
+            (suite == "adlc" and bool(adlc_units) and answer == adlc_units)
+            or (suite == "unit" and not decision.narrows_unit)
+            or (suite == "integration" and bool(integ_suite) and answer == (integ_suite,))
+        )
+        problem = (decision.suite_problems or {}).get(suite)
+        status = "bounded"
+        reason = decision.reason
+        if problem:
+            status, _, reason = problem.partition(": ")
+        elif whole and mode != "full":
+            status, reason = (
+                "unresolved",
+                "the selector supplied no bounded module list",
+            )
+        modules = list(answer)
+        if mode == "full" and (whole or problem):
+            modules = affected.suite_test_modules(root, suite)
+            status, reason = "bounded", "explicit whole-suite request"
+        scopes[suite] = {
+            "status": status,
+            "reason": reason,
+            "modules": modules,
+            "ids": [],
+            "collection": "pending",
+            "execution": "pending",
+            "cases": {},
+            "pending": [],
+        }
+    return scopes
+
+
+def select_changed_test_cases(
+    root: Path,
+    ids: list[str],
+    changed: tuple[str, ...],
+    start: str,
+    refinements: dict[tuple[str, str], set[str] | None] | None = None,
+    *,
+    end: str | None = None,
+) -> list[str]:
+    """Refine isolated test edits; shared inputs keep their module reader bound."""
+    adlc_suite = affected._test_map(root).adlc_test_suite.rstrip("/")
+    relevant = [path for path in changed if not affected.is_inert(path, root=root)]
+    if not relevant or not all(
+        reach.is_test_module(path, root=root)
+        or (adlc_suite and path.startswith(adlc_suite + "/test_"))
+        for path in relevant
+    ):
+        return ids
+    if refinements is None:
+        refinements = {}
+    for path in relevant:
+        key = start, path
+        if key not in refinements:
+            refinements[key] = affected.find_isolated_test_edits(
+                root, path, start, end=end
+            )
+    return [
+        node
+        for node in ids
+        if (
+            (start, module := node.split("::", 1)[0]) not in refinements
+            or refinements[start, module] is None
+            or node.split("::", 1)[1].split("[", 1)[0]
+            in (refinements[start, module] or set())
+        )
+    ]
+
+
+class PytestCaseEvents:
+    """Validate each flushed event once for progress and for completed case evidence."""
+
+    def __init__(self, expected: list[str] | None = None):
+        self.expected = set(expected) if expected is not None else None
+        self.data: dict[str, Any] = {
+            "ids": [],
+            "unnarrowed": [],
+            "cases": {},
+            "collected": False,
+            "session": False,
+            "valid": True,
+            "started": {},
+        }
+        self.phases: dict[str, dict[str, Any]] = {}
+        self.invalid_nodes: set[str] = set()
+        self.progress_count = 0
+        self.last_event = ""
+        self.last_case_phase = ""
+        self.offset = 0
+        self.pending = b""
+        self.collection_error = False
+
+    def read(self, path: Path, *, limit: int | None = None) -> None:
+        try:
+            with path.open("rb") as stream:
+                stream.seek(self.offset)
+                chunk = (
+                    stream.read()
+                    if limit is None
+                    else stream.read(max(0, limit - self.offset))
+                )
+                self.offset = stream.tell()
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.data["valid"] = False
+            return
+        *lines, self.pending = (self.pending + chunk).split(b"\n")
+        for line in lines:
+            event: Any = None
+            try:
+                event = json.loads(line)
+                self.accept(event)
+            except (ValueError, KeyError, TypeError):
+                self.data["valid"] = False
+                if isinstance(event, dict) and is_valid_node_id(event.get("id")):
+                    self.invalid_nodes.add(event["id"])
+
+    def accept(self, event: Any) -> None:
+        kind = event["kind"]
+        if kind == "execution-profile":
+            if (
+                "profile" in self.data
+                or self.data["session"]
+                or not isinstance(event.get("invocation"), str)
+                or re.fullmatch(r"p[1-9][0-9]*", event["invocation"]) is None
+                or not valid_execution_profile(event.get("profile"))
+            ):
+                raise ValueError("invalid or repeated execution profile")
+            self.data.update(profile=event["profile"], invocation=event["invocation"])
+        elif kind == "collection":
+            ids, unnarrowed = event["ids"], event.get("unnarrowed", [])
+            for value in (ids, unnarrowed):
+                if (
+                    not isinstance(value, list)
+                    or not all(is_valid_node_id(node) for node in value)
+                    or len(set(value)) != len(value)
+                ):
+                    raise ValueError("invalid identifiers")
+            if self.expected is not None and set(ids) != self.expected:
+                raise ValueError("unexpected collection identifiers")
+            if self.data["collected"]:
+                if self.data["ids"] != ids or self.data["unnarrowed"] != unnarrowed:
+                    raise ValueError("different worker collections")
+                return
+            self.data.update(ids=ids, unnarrowed=unnarrowed, collected=True)
+        elif kind == "configuration-complete":
+            if (
+                "profile" not in self.data
+                or self.data.get("configuration_complete")
+                or self.data["collected"]
+                or self.data["started"]
+                or self.data["session"]
+            ):
+                raise ValueError("invalid configuration completion")
+            self.data["configuration_complete"] = True
+        elif kind == "start":
+            node, seconds = event["id"], event["seconds"]
+            if (
+                self.expected is None
+                or node not in self.expected
+                or node in self.data["started"]
+                or node in self.phases
+                or isinstance(seconds, bool)
+                or not isinstance(seconds, (int, float))
+                or not 0 <= seconds < float("inf")
+                or self.data["session"]
+            ):
+                raise ValueError("invalid case start")
+            self.data["started"][node] = seconds
+        elif kind == "phase":
+            node, phase, outcome = event["id"], event["phase"], event["outcome"]
+            if "profile" in self.data and event.get("execution_verified") is not True:
+                raise ValueError("case runtime does not match execution profile")
+            if (
+                not is_valid_node_id(node)
+                or phase not in {"setup", "call", "teardown"}
+                or outcome not in {"passed", "failed", "skipped"}
+            ):
+                raise ValueError("invalid phase")
+            if (
+                self.expected is None
+                or node not in self.expected
+                or phase in self.phases.get(node, {})
+            ):
+                raise ValueError("unexpected or repeated phase")
+            seconds = event["seconds"]
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, (float, int))
+                or not 0 <= seconds < float("inf")
+                or not isinstance(event["xfail"], bool)
+            ):
+                raise ValueError("invalid phase data")
+            report = {"outcome": outcome, "xfail": event["xfail"], "seconds": seconds}
+            if "external_inputs_verified" in event:
+                if type(event["external_inputs_verified"]) is not bool:
+                    raise ValueError("invalid external input proof")
+                if not event["external_inputs_verified"]:
+                    report["external_inputs_verified"] = False
+            if "failure" in event:
+                if outcome != "failed" or not _valid_failure_report(event["failure"]):
+                    raise ValueError("invalid failure report")
+                report["failure"] = event["failure"]
+            self.phases.setdefault(node, {})[phase] = report
+        elif kind == "session":
+            if self.data["session"] or type(event["exit"]) is not int:
+                raise ValueError("invalid or repeated session")
+            self.data.update(session=True, exit=event["exit"])
+        elif kind == "collection-error":
+            self.data["valid"] = False
+            if self.collection_error:
+                return
+            self.collection_error = True
+        else:
+            raise ValueError("unknown event")
+        self.progress_count += 1
+        if kind == "phase":
+            self.last_case_phase = f"{event['id']} {event['phase']}"
+        self.last_event = self.last_case_phase if kind == "phase" else kind
+        if kind != "phase" and self.last_case_phase:
+            self.last_event += f"; last case phase: {self.last_case_phase}"
+
+    def result(self, *, allow_empty: bool = False) -> dict[str, Any]:
+        result = {**self.data, "cases": {}, "failures": {}}
+        for node, reports in self.phases.items():
+            if any(p["outcome"] == "failed" for p in reports.values()):
+                result["failures"][node] = {
+                    "outcome": (
+                        "error"
+                        if any(
+                            p["outcome"] == "failed"
+                            for phase, p in reports.items()
+                            if phase != "call"
+                        )
+                        else "failed"
+                    ),
+                    "phases": reports,
+                    "retained": False,
+                }
+        if self.pending or (not self.offset and not allow_empty):
+            result["valid"] = False
+        for node, reports in self.phases.items():
+            if node in self.invalid_nodes:
+                continue
+            setup, call, teardown = (
+                reports.get(phase) for phase in ("setup", "call", "teardown")
+            )
+            if not setup or not teardown or (setup["outcome"] == "passed" and not call):
+                continue
+            if setup["outcome"] == "failed" or teardown["outcome"] == "failed":
+                outcome = "error"
+            elif setup["outcome"] == "skipped":
+                outcome = "xfailed" if setup["xfail"] else "skipped"
+            elif teardown["outcome"] == "skipped":
+                outcome = "xfailed" if teardown["xfail"] else "skipped"
+            elif call:
+                outcome = (
+                    ("xfailed" if call["outcome"] == "skipped" else "xpassed")
+                    if call["xfail"]
+                    else call["outcome"]
+                )
+            else:
+                continue
+            result["cases"][node] = {
+                "outcome": outcome,
+                "seconds": sum(p["seconds"] for p in reports.values()),
+                "phases": reports,
+                "retained": False,
+                **(
+                    {"invocation": self.data["invocation"]}
+                    if "invocation" in self.data
+                    else {}
+                ),
+            }
+        return result
+
+
+def valid_execution_profile(profile: Any) -> bool:
+    """Accept only the named runtime facts and digests the recorder owns."""
+    if not isinstance(profile, dict) or set(profile) != {
+        "runtime",
+        "options",
+        "configuration",
+        "plugins",
+        "workers",
+        "mode",
+        "distribution",
+        "selection",
+        "runner",
+    }:
+        return False
+    runtime = profile["runtime"]
+    if (
+        not isinstance(runtime, dict)
+        or set(runtime)
+        != {"implementation", "version", "system", "architecture", "distributions"}
+        or not all(isinstance(value, str) and value for value in runtime.values())
+    ):
+        return False
+    if any(
+        not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None
+        for value in (
+            runtime["distributions"],
+            profile["options"],
+            profile["configuration"],
+        )
+    ):
+        return False
+    return (
+        type(profile["workers"]) is int
+        and profile["workers"] >= 0
+        and profile["mode"] == ("parallel" if profile["workers"] else "serial")
+        and isinstance(profile["plugins"], list)
+        and all(isinstance(plugin, str) and plugin for plugin in profile["plugins"])
+        and isinstance(profile["distribution"], str)
+        and bool(profile["distribution"])
+        and isinstance(profile["selection"], dict)
+        and set(profile["selection"]) == {"keyword", "marker"}
+        and all(isinstance(value, str) for value in profile["selection"].values())
+        and isinstance(profile["runner"], dict)
+        and set(profile["runner"]) == {"ENVIRONMENT", "DEBUG"}
+        and all(
+            value is None or isinstance(value, str)
+            for value in profile["runner"].values()
+        )
+    )
+
+
+def _conftest_directory(plugin: str) -> str | None:
+    """The directory whose tests a conftest plugin serves; None for other plugins.
+
+    The recorder names a conftest by its repository path, or by its module name
+    when the path is outside the root; `""` is the root conftest.
+    """
+    if plugin == "conftest.py" or plugin == "conftest":
+        return ""
+    if plugin.endswith("/conftest.py"):
+        return plugin.removesuffix("/conftest.py")
+    if plugin.endswith(".conftest"):
+        return plugin.removesuffix(".conftest").replace(".", "/")
+    return None
+
+
+def _is_adlc_pytest_plugin(plugin: str) -> bool:
+    """Whether `plugin` identifies ADLC's own standalone pytest plugin."""
+    return plugin == "adlc_pytest_plugin" or plugin.startswith("adlc_pytest_plugin.")
+
+
+def _plugins_for(plugins: list[str], module: str, conftests: bool) -> list[str]:
+    """The plugins that can act on the cases of `module`.
+
+    pytest loads a directory's conftest only when it collects that directory,
+    so a run of one module lacks the conftest of an unrelated directory that a
+    collection of the whole suite loaded. Without `conftests`, no conftest
+    remains, the root conftest included, because a run of a sibling test tree
+    loads neither and would confirm unrelated cases it did not run. ADLC's own
+    standalone plugin is transport plumbing and is excluded unconditionally.
+    """
+    kept = []
+    for plugin in plugins:
+        if _is_adlc_pytest_plugin(plugin):
+            continue
+        directory = _conftest_directory(plugin)
+        if directory is None:
+            kept.append(plugin)
+        elif conftests and (
+            not directory or module == directory or module.startswith(directory + "/")
+        ):
+            kept.append(plugin)
+    return sorted(kept)
+
+
+#: The profile fields that record how a run was scheduled. A case computes
+#: the same outcome in a serial and a parallel run, and a run of named cases is
+#: serial while a run of modules is parallel, so without this rule a case that
+#: passed in one mode ran again in the other. The comparison
+#: keeps the interpreter, the installed distributions, the remaining options,
+#: the configuration, the plugins, the selection, and the runner variables.
+RUN_MODE_FIELDS = ("workers", "mode", "distribution")
+
+
+def equivalent_execution_profiles(
+    original: Any, current: Any, module: str = "", *, conftests: bool = True
+) -> bool:
+    """Whether two runs used equivalent settings, for the cases of `module`
+    when it is named; the run mode is not a setting (`RUN_MODE_FIELDS`).
+
+    A new execution confirms retained cases of modules that it did not run, so
+    it cannot hold their directory conftests; that check passes
+    `conftests=False`, and the comparison of a case's original run with the
+    current collection keeps them.
+    """
+    if not (valid_execution_profile(original) and valid_execution_profile(current)):
+        return False
+    original = {k: v for k, v in original.items() if k not in RUN_MODE_FIELDS}
+    current = {k: v for k, v in current.items() if k not in RUN_MODE_FIELDS}
+    if not module:
+        return {
+            **original,
+            "plugins": sorted(
+                plugin
+                for plugin in original["plugins"]
+                if not _is_adlc_pytest_plugin(plugin)
+            ),
+        } == {
+            **current,
+            "plugins": sorted(
+                plugin
+                for plugin in current["plugins"]
+                if not _is_adlc_pytest_plugin(plugin)
+            ),
+        }
+    return {
+        **original,
+        "plugins": _plugins_for(original["plugins"], module, conftests),
+    } == {**current, "plugins": _plugins_for(current["plugins"], module, conftests)}
+
+
+def _discard_unproved_retention(
+    scope: dict[str, Any], collected: dict[str, Any], executed: Any
+) -> list[str]:
+    """New execution must confirm the settings that certified retained cases.
+
+    Returns the discarded cases, which the caller can collect and run again.
+    """
+    retained = [
+        node
+        for node, case in scope["cases"].items()
+        if case.get("retained")
+        and (module := node.split("::", 1)[0]) in collected
+        and not equivalent_execution_profiles(
+            collected[module], executed, module, conftests=False
+        )
+    ]
+    for node in retained:
+        del scope["cases"][node]
+    return retained
+
+
+def read_pytest_case_events(
+    path: Path,
+    expected: list[str] | None = None,
+    *,
+    allow_empty: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Read completed events; unfinished data cannot supply a passing result."""
+    events = PytestCaseEvents(expected)
+    events.read(path, limit=limit)
+    return events.result(allow_empty=allow_empty)
+
+
+def _valid_failure_report(failure: Any) -> bool:
+    """A recorder report: bounded text and repository-relative locations only."""
+    if not isinstance(failure, dict) or set(failure) - {"exception_type", "errno"} != {
+        "message",
+        "truncated",
+        "locations",
+    }:
+        return False
+    if "exception_type" in failure and (
+        not isinstance(failure["exception_type"], str)
+        or not re.fullmatch(
+            r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", failure["exception_type"]
+        )
+    ):
+        return False
+    if "errno" in failure and type(failure["errno"]) is not int:
+        return False
+    message, locations = failure["message"], failure["locations"]
+    if (
+        not isinstance(message, str)
+        or not message
+        or "\x00" in message
+        or len(message.splitlines()) > MAX_TAIL_LINES
+        or len(message.encode("utf-8")) > MAX_TAIL_BYTES
+        or not isinstance(failure["truncated"], bool)
+        or not isinstance(locations, list)
+        or len(locations) > len(FAILURE_LABELS)
+    ):
+        return False
+    labels: set[str] = set()
+    for location in locations:
+        if not isinstance(location, dict) or set(location) != {"label", "file", "line"}:
+            return False
+        label, file, line = location["label"], location["file"], location["line"]
+        if (
+            label not in FAILURE_LABELS
+            or label in labels
+            or not isinstance(file, str)
+            or not file
+            or "\n" in file
+            or "\x00" in file
+            or Path(file).is_absolute()
+            or ".." in Path(file).parts
+            or not isinstance(line, int)
+            or isinstance(line, bool)
+            or line < 1
+        ):
+            return False
+        labels.add(label)
+    return True
+
+
+def is_valid_node_id(node: Any) -> bool:
+    if not isinstance(node, str) or "::" not in node or "\x00" in node or "\n" in node:
+        return False
+    module = Path(node.split("::", 1)[0])
+    return (
+        not module.is_absolute() and ".." not in module.parts and module.suffix == ".py"
+    )
+
+
+def _observable_changes(root: Path, start: str, tree: str) -> list[str]:
+    return [
+        path
+        for path in affected.changed_since(root, start, tree)
+        if not affected.is_inert(path, root=root)
+    ]
+
+
+def _bounded_readers_of_paths(
+    root: Path,
+    paths: list[str],
+    start: str | None = None,
+    *,
+    adlc_only: bool = False,
+) -> tuple[affected.Decision, list[str]]:
+    def endpoint_readers(endpoint: Path) -> affected.Decision:
+        built: list[reach.SourceIndex] = []
+
+        def source_facts(direct_only: bool = False) -> reach.SourceIndex:
+            if not built or (not direct_only and not built[0].complete):
+                previous = built[0] if built else None
+                built[:] = [
+                    reach.source_index(
+                        endpoint, direct_only=direct_only, previous=previous
+                    )
+                ]
+            return built[0]
+
+        return affected.resolve_bounded_selection(
+            (
+                affected.Decision(
+                    (),
+                    "ADLC evidence readers",
+                    (),
+                    adlc_selection=(
+                        affected.adlc_unit_modules(endpoint)
+                        if any(
+                            affected.reaches_adlc_suite(path, root=endpoint)
+                            for path in paths
+                        )
+                        else ()
+                    ),
+                    test_group="adlc",
+                    changed=tuple(paths),
+                )
+                if adlc_only
+                else affected.classify(paths, root=endpoint, source_facts=source_facts)
+            ),
+            paths,
+            root=endpoint,
+        )
+
+    current = endpoint_readers(root)
+    if start is None or not paths:
+        return current, paths
+    try:
+        with _proof_tree(root, start) as endpoint:
+            prior = endpoint_readers(endpoint)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
+        return (
+            replace(
+                current,
+                suite_problems={
+                    suite: "unresolved: historical reader inputs are unavailable"
+                    for suite in SUITES
+                },
+            ),
+            paths,
+        )
+    return (
+        replace(
+            current,
+            selection=tuple(sorted(set(current.selection) | set(prior.selection))),
+            unit_selection=tuple(
+                sorted(set(current.unit_selection) | set(prior.unit_selection))
+            ),
+            adlc_selection=tuple(
+                sorted(set(current.adlc_selection) | set(prior.adlc_selection))
+            ),
+            unit_narrowed=current.narrows_unit and prior.narrows_unit,
+            integration_narrowed=current.integration_narrowed
+            and prior.integration_narrowed,
+            suite_problems={
+                **(current.suite_problems or {}),
+                **(prior.suite_problems or {}),
+            },
+        ),
+        paths,
+    )
+
+
+def select_bounded_readers_of_change(
+    root: Path,
+    start: str,
+    tree: str,
+) -> tuple[affected.Decision, list[str]]:
+    """The paths a check can observe that differ between `start` and `tree`,
+    and the bounded reader selection for them."""
+    return _bounded_readers_of_paths(root, _observable_changes(root, start, tree))
+
+
+def _feature_base(
+    root: Path, origin_run: dict[str, Any] | None, known_trees: dict[str, bool]
+) -> str | None:
+    """The selection base of the debug run that tested the case; `None` when
+    that run is not a debug run with a known base."""
+    if not origin_run or origin_run.get("scope") != "debug":
+        return None
+    base = origin_run.get("selection_base")
+    if not isinstance(base, str) or base in ("unknown", "unresolved", ""):
+        return None
+    if base not in known_trees:
+        known_trees[base] = affected.is_tree(root, base)
+    return base if known_trees[base] else None
+
+
+def _retention_change(
+    root: Path,
+    run: dict[str, Any],
+    tree: str,
+    invalidations: dict[
+        str | tuple[str, str], tuple[affected.Decision, list[str], int]
+    ],
+    known_trees: dict[str, bool],
+    *,
+    scope: str,
+    feature_change: affected.Decision | None,
+    adlc_only: bool = False,
+) -> tuple[affected.Decision, list[str], int]:
+    origin = run["tree_after"]
+    base = (
+        _feature_base(root, run, known_trees)
+        if scope == "debug" and feature_change is not None
+        else None
+    )
+    key = origin if base is None else (origin, base)
+    if adlc_only:
+        key = (origin, "adlc:" + (base or ""))
+    if key not in invalidations:
+        paths = _observable_changes(root, origin, tree)
+        counted = paths
+        if base is not None and feature_change is not None:
+            # The feature changed a path from its merge base to the
+            # tested tree, or from the current merge base to the current tree.
+            feature_paths = set(_observable_changes(root, base, origin)) | set(
+                feature_change.changed
+            )
+            counted = [path for path in paths if path in feature_paths]
+        invalidations[key] = (
+            *_bounded_readers_of_paths(
+                root, counted, origin, **({"adlc_only": True} if adlc_only else {})
+            ),
+            len(paths) - len(counted),
+        )
+    decision, paths, uncounted = invalidations[key]
+    return decision, paths, uncounted
+
+
+class ChangeFacts(Protocol):
+    """The working-tree questions that case retention asks.
+
+    `GitChangeFacts` answers them from Git and the files of a checkout; a test
+    answers each from data, so the record rules of `retain_completed_case` need
+    no repository.
+    """
+
+    def is_tree(self, tree: str) -> bool:
+        """True when the tested tree still exists."""
+
+    def audit_inputs(self, node: str, tree: str) -> dict[str, str] | None:
+        """The content and inventory inputs of a named source audit at `tree`."""
+
+    def inventory_present(self, path: str) -> bool:
+        """True when the file of an `inventory:` audit input exists now."""
+
+    def retention_change(
+        self,
+        run: dict[str, Any],
+        tree: str,
+        *,
+        scope: str,
+        feature_change: affected.Decision | None,
+        adlc_only: bool,
+    ) -> tuple[affected.Decision, list[str], int]:
+        """What changed from the tested tree of `run` to `tree`."""
+
+    def source_audits(self) -> dict[str, tuple[str, ...]]:
+        """The settings' named source audits."""
+
+    def reads_change(
+        self,
+        suite: str,
+        node: str,
+        decision: affected.Decision,
+        paths: tuple[str, ...],
+        origin: str,
+    ) -> bool:
+        """True when `paths` reach `node`: its suite is not bounded, or a
+        changed case of its bounded module reads them."""
+
+
+@dataclass
+class GitChangeFacts:
+    """`ChangeFacts` over a checkout; the caches keep each question lazy and
+    asked once per run."""
+
+    root: Path
+    invalidations: dict[
+        str | tuple[str, str], tuple[affected.Decision, list[str], int]
+    ] = field(default_factory=dict)
+    known_trees: dict[str, bool] = field(default_factory=dict)
+    refinements: dict[tuple[str, str], set[str] | None] = field(default_factory=dict)
+    audit_cache: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def is_tree(self, tree: str) -> bool:
+        if tree not in self.known_trees:
+            self.known_trees[tree] = affected.is_tree(self.root, tree)
+        return self.known_trees[tree]
+
+    def audit_inputs(self, node: str, tree: str) -> dict[str, str] | None:
+        return affected.audit_inputs(self.root, node, tree)
+
+    def inventory_present(self, path: str) -> bool:
+        return (self.root / path).is_file()
+
+    def retention_change(
+        self,
+        run: dict[str, Any],
+        tree: str,
+        *,
+        scope: str,
+        feature_change: affected.Decision | None,
+        adlc_only: bool,
+    ) -> tuple[affected.Decision, list[str], int]:
+        return _retention_change(
+            self.root,
+            run,
+            tree,
+            self.invalidations,
+            self.known_trees,
+            scope=scope,
+            feature_change=feature_change,
+            adlc_only=adlc_only,
+        )
+
+    def source_audits(self) -> dict[str, tuple[str, ...]]:
+        if not self.audit_cache:
+            # Settings validation inventories the suites. Keep that work once
+            # per checked request instead of once per retained case.
+            from adlc import regression
+
+            self.audit_cache.update(regression.load(self.root).source_audits)
+        return self.audit_cache
+
+    def reads_change(
+        self,
+        suite: str,
+        node: str,
+        decision: affected.Decision,
+        paths: tuple[str, ...],
+        origin: str,
+    ) -> bool:
+        suite_scope = resolve_suite_scopes(self.root, decision, "reach")[suite]
+        if suite_scope["status"] != "bounded":
+            return True
+        module = node.split("::", 1)[0]
+        return module in suite_scope["modules"] and node in select_changed_test_cases(
+            self.root, [node], paths, origin, self.refinements
+        )
+
+
+def retain_completed_case(
+    facts: ChangeFacts,
+    suite: str,
+    node: str,
+    runs: list[dict[str, Any]],
+    tree: str,
+    scope: str = "final",
+    feature_change: affected.Decision | None = None,
+    current_profile: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Reassess each original tested tree, including passes from failed checks.
+
+    Debug and final outcomes share the same original execution proof. Base
+    outcomes never supply current execution evidence, and the scope `none` of
+    a forced named debug run retains nothing. A run whose processes had a
+    variable that `--env` set neither supplies nor blocks an outcome: a run
+    without the variable did not repeat it.
+    A `--debug --feature` run gives its `feature_change`: a case that an earlier
+    feature run tested then loses its outcome only to a path that the feature
+    changed, so work merged from the default branch does not count.
+    """
+    for run in reversed(runs):
+        eligible = (
+            scope not in ("base", "none")
+            and run.get("scope") in ("debug", "final")
+            and not run.get("environment")
+        )
+        if eligible:
+            latest = run.get("suites", {}).get(suite, {})
+            failure = latest.get("cases", {}).get(node) or latest.get(
+                "failures", {}
+            ).get(node)
+            if (
+                (
+                    failure
+                    and case_outcome(
+                        node, failure, root=getattr(facts, "root", None)
+                    )
+                    in ("failed", "error", "incomplete")
+                    and not (
+                        scope == "final"
+                        and run.get("scope") == "final"
+                        and retry_passed(
+                            node, failure, root=getattr(facts, "root", None)
+                        )
+                    )
+                )
+                or node in latest.get("unfinished", [])
+                or (
+                    node in latest.get("started", {})
+                    and node not in latest.get("cases", {})
+                )
+            ):
+                return None
+        if (
+            not eligible
+            or run.get("tree_before") != run.get("tree_after")
+            or run.get("tree_after") == "unknown"
+        ):
+            continue
+        value = run.get("suites", {}).get(suite, {}).get("cases", {}).get(node)
+        if not value:
+            continue
+        flaky = (
+            scope == "final"
+            and run.get("scope") == "final"
+            and retry_passed(node, value, root=getattr(facts, "root", None))
+        )
+        if value.get("outcome") not in COMPLETED_OUTCOMES and not flaky:
+            return None
+        origin_run = next(
+            (r for r in runs if r.get("seq") == value.get("origin_run")), None
+        )
+        invocation = value.get("invocation")
+        if (
+            not origin_run
+            or origin_run.get("scope") not in ("debug", "final")
+            or origin_run.get("environment")
+            or not isinstance(invocation, str)
+        ):
+            return None
+        original = (
+            origin_run.get("suites", {}).get(suite, {}).get("cases", {}).get(node, {})
+        )
+        if flaky and (
+            not retry_passed(node, original, root=getattr(facts, "root", None))
+            or original.get("attempts") != value.get("attempts")
+        ):
+            return None
+        profiles = origin_run.get("execution_profiles")
+        if not isinstance(profiles, dict):
+            return None
+        profile = profiles.get(invocation)
+        if (
+            original.get("invocation") != invocation
+            or original.get("outcome") != value.get("outcome")
+            or original.get("retained")
+            or original.get("origin_tree") != value.get("origin_tree")
+            or origin_run.get("tree_before") != origin_run.get("tree_after")
+            or origin_run.get("tree_after") != value.get("origin_tree")
+            or node not in origin_run.get("suites", {}).get(suite, {}).get("ids", [])
+            or not equivalent_execution_profiles(
+                profile, current_profile, node.split("::", 1)[0]
+            )
+        ):
+            return None
+        phases = PytestCaseEvents([node])
+        effective = (
+            original["attempts"][-1]
+            if flaky and retry_passed(node, original, root=getattr(facts, "root", None))
+            else original
+        )
+        try:
+            for phase, report in effective.get("phases", {}).items():
+                if report.get("external_inputs_verified") is False:
+                    return None
+                phases.accept({"kind": "phase", "id": node, "phase": phase, **report})
+        except (ValueError, KeyError, TypeError):
+            return None
+        if phases.result(allow_empty=True)["cases"].get(node, {}).get(
+            "outcome"
+        ) != effective.get("outcome"):
+            return None
+        origin = value.get("origin_tree", "unknown")
+        if origin == "unknown" or tree == "unknown":
+            continue
+        if not facts.is_tree(origin):
+            continue
+        # These audits observe existence even for files the tested tree excludes.
+        if node.split("::", 1)[-1] in {
+            "test_every_proved_safe_root_file_exists_and_is_mapped",
+            "test_every_declared_reader_still_exists",
+        }:
+            head = origin_run.get("head", "unknown")
+            if not isinstance(head, str) or not facts.is_tree(head):
+                return None
+            before = facts.audit_inputs(node, head)
+            after = facts.audit_inputs(node, "HEAD")
+            if before is None or before != after:
+                return None
+            for key, present in after.items():
+                if key.startswith("inventory:") and facts.inventory_present(
+                    key.removeprefix("inventory:")
+                ) != (present == "present"):
+                    return None
+        if origin != tree:
+            decision, paths, _ = facts.retention_change(
+                origin_run,
+                tree,
+                scope=scope,
+                feature_change=feature_change,
+                adlc_only=suite == "adlc",
+            )
+            if paths:
+                audits = facts.source_audits()
+                shared = any(_is_case_of(node, named) for named in audits["all"])
+                refusal = any(_is_case_of(node, named) for named in audits["adlc"])
+                package_scans = affected._test_map(
+                    getattr(facts, "root", None)
+                ).package_scans
+                if shared or refusal or node in package_scans:
+                    before = facts.audit_inputs(node, origin)
+                    after = facts.audit_inputs(node, tree)
+                    if before is None or before != after:
+                        return None
+                    return {**value, "retained": True}
+            if paths and facts.reads_change(
+                suite, node, decision, tuple(paths), origin
+            ):
+                return None
+        return {**value, "retained": True}
+    return None
+
+
+@dataclass(frozen=True)
+class SuiteCases:
+    """The cases that collection found in one suite."""
+
+    ids: tuple[str, ...]
+    complete: bool
+    profiles: Mapping[str, dict[str, Any] | None]  # collection profile per module
+
+
+@dataclass(frozen=True)
+class CaseChange:
+    """The current tree and the change that earlier outcomes meet."""
+
+    tree: str
+    retain_from: str
+    feature_change: affected.Decision | None
+    facts: ChangeFacts
+
+
+@dataclass(frozen=True)
+class CaseDecision:
+    """Per suite, the retained outcomes and the cases left to run; `waits` is
+    true when a suite with complete collection has a case left to run."""
+
+    retained: dict[str, dict[str, dict[str, Any]]]
+    pending: dict[str, list[str]]
+    waits: bool
+
+
+def decide_cases(
+    collected: Mapping[str, SuiteCases],
+    runs: list[dict[str, Any]],
+    change: CaseChange,
+) -> CaseDecision:
+    """Decide what earlier records retain and what must run, from data alone.
+
+    `retain_completed_case` owns every record rule; the change facts answer the
+    questions about the working tree. This function starts no process.
+    """
+    retained: dict[str, dict[str, dict[str, Any]]] = {}
+    pending: dict[str, list[str]] = {}
+    for suite, cases in collected.items():
+        retained[suite] = {}
+        for node in cases.ids:
+            outcome = retain_completed_case(
+                change.facts,
+                suite,
+                node,
+                runs,
+                change.tree,
+                scope=change.retain_from,
+                feature_change=change.feature_change,
+                current_profile=cases.profiles.get(node.split("::", 1)[0]),
+            )
+            if outcome:
+                retained[suite][node] = outcome
+        pending[suite] = [node for node in cases.ids if node not in retained[suite]]
+    waits = any(cases.complete and pending[suite] for suite, cases in collected.items())
+    return CaseDecision(retained, pending, waits)
+
+
+def _is_case_of(node: str, named: str) -> bool:
+    """True when collected `node` is the named case, a parameter case of the
+    named function, or a method of the named class."""
+    return node == named or node.startswith((named + "[", named + "::"))
+
+
+@dataclass
+class PreparedCases:
+    decision: affected.Decision
+    scopes: dict[str, Any]
+    additions: dict[str, list[str]]
+    settings: regression.Settings | None
+    tree: str
+    facts: GitChangeFacts
+    retention_profiles: dict[tuple[str, str], dict[str, Any]] = field(
+        default_factory=dict
+    )
+    selection: dict[str, str] = field(default_factory=dict)
+
+
+def prepare_selected_cases(
+    root: Path,
+    slug: str,
+    decision: affected.Decision,
+    runs: list[dict[str, Any]],
+    mode: str,
+    *,
+    retain_from: str = "final",
+    delivery_shape: bool = False,
+    cases: dict[str, list[str]] | None = None,
+    readers: dict[str, list[str]] | None = None,
+    keyword: str | None = None,
+    marker: str | None = None,
+    tier: str = "ordinary",
+) -> PreparedCases:
+    """Resolve scopes and prepare immutable reader comparisons before admission."""
+    cases = cases or {}
+    readers = readers or {}
+    scopes = resolve_suite_scopes(root, decision, mode)
+    if decision.baseline == "unresolved":
+        for scope in scopes.values():
+            scope.update(
+                status="unresolved",
+                reason="resolve the feature baseline and merge target before collection",
+            )
+    # The required modules of each suite in a delivery-shaped run.
+    additions: dict[str, list[str]] = {}
+    settings = None
+    if (
+        mode == "reach"
+        and (retain_from == "final" or delivery_shape)
+        and decision.baseline != "unresolved"
+    ):
+        # Imported at the call: `regression` imports this module for the
+        # batch run.
+        from adlc import regression
+
+        settings = regression.load(root)
+        fixed = affected.delivery_additions(decision.changed, root=root)
+        for suite, scope in scopes.items():
+            members = set(affected.suite_test_modules(root, suite))
+            smoke = (
+                settings.smoke.get(suite, ())
+                if suite in SMOKE_SUITES[decision.test_group]
+                else ()
+            )
+            additions[suite] = list(
+                dict.fromkeys(
+                    [
+                        *(path for path in decision.changed if path in members),
+                        *readers.get(suite, ()),
+                        *fixed.get(suite, ()),
+                        *smoke,
+                    ]
+                )
+            )
+            # The check runs required work only: no other reader of the
+            # change joins the modules, whatever the selection names.
+            if scope["status"] == "bounded":
+                scope["modules"] = list(additions[suite])
+            else:
+                # A suite with a path no rule can answer for still runs its
+                # required modules; the batch run owns its other readers.
+                _defer(
+                    scope,
+                    f"{scope['status']}: {scope['reason']}",
+                    _deferring_paths(decision, suite, scope["status"], root=root),
+                    list(additions[suite]),
+                )
+            if retain_from == "final":
+                # Readiness and retention preparation see the same final modules
+                # the scheduler will require.
+                scope["modules"] = list(
+                    dict.fromkeys(
+                        [
+                            *scope["modules"],
+                            *(
+                                m
+                                for m in decision.qualified_readers
+                                if _module_suite(m, root) == suite
+                            ),
+                        ]
+                    )
+                )
+    tree = affected.tree_hash(root, slug)
+    # Share immutable-tree and module comparisons across cases, only for this run.
+    prepared = PreparedCases(
+        decision, scopes, additions, settings, tree, GitChangeFacts(root)
+    )
+    prepared.selection = {
+        "keyword": keyword or "",
+        "marker": marker_expression(marker, tier),
+    }
+    prepared.retention_profiles = _retention_profiles(
+        root, prepared, runs, cases, retain_from, delivery_shape
+    )
+    return prepared
+
+
+def _retention_profiles(
+    root: Path,
+    prepared: PreparedCases,
+    runs: list[dict[str, Any]],
+    cases: dict[str, list[str]],
+    retain_from: str,
+    delivery_shape: bool,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Compare potentially reusable work through the ordinary retention assessor.
+
+    Profiles remain conditional on current collection. A duplicate proof changes
+    no pending work when its execution settings are equivalent. A run with
+    `environment` is skipped as the assessor skips it, so it hides no earlier
+    eligible pass.
+    """
+    profiles: dict[tuple[str, str], dict[str, Any]] = {}
+    if retain_from in ("base", "none"):
+        return profiles
+    runtime = _runtime_profile_reader(root)()
+    selected_modules = {
+        module for scope in prepared.scopes.values() for module in scope["modules"]
+    }
+    by_sequence = {run.get("seq"): run for run in runs}
+    visited: set[tuple[str, str]] = set()
+    for run in reversed(runs):
+        if run.get("scope") not in ("debug", "final") or run.get("environment"):
+            continue
+        for suite, value in run.get("suites", {}).items():
+            for node, case in value.get("cases", {}).items():
+                if (
+                    node.split("::", 1)[0] not in selected_modules
+                    or (suite, node) in visited
+                ):
+                    continue
+                if cases.get(suite) and not any(
+                    node.split("::", 1)[0] == named or _is_case_of(node, named)
+                    for named in cases[suite]
+                ):
+                    continue
+                visited.add((suite, node))
+                original = by_sequence.get(case.get("origin_run"), {})
+                profile = original.get("execution_profiles", {}).get(
+                    case.get("invocation")
+                )
+                if (
+                    not valid_execution_profile(profile)
+                    or profile["runtime"] != runtime
+                    or profile["selection"] != prepared.selection
+                ):
+                    continue
+                # Warm the same assessment used after collection. No prepared
+                # outcome certifies retention; current collection still does.
+                retained = retain_completed_case(
+                    prepared.facts,
+                    suite,
+                    node,
+                    runs,
+                    prepared.tree,
+                    scope=retain_from,
+                    feature_change=(
+                        prepared.decision
+                        if delivery_shape
+                        or prepared.decision.selector == CHANGE_SELECTOR
+                        else None
+                    ),
+                    current_profile=profile,
+                )
+                if retained is not None:
+                    profiles[(suite, node)] = profile
+    return profiles
+
+
+def suite_python(root: Path, *, configured: str | None = None) -> str:
+    """Return the checkout's suite Python (configured relative path, defaulting
+    to `root/.venv/bin/python`).
+
+    ADLC runs in its own `pyyaml`-only environment, so probing or executing
+    product/suite tests through ADLC's `sys.executable` would either crash on
+    missing test dependencies or fingerprint the wrong interpreter. Fail
+    closed when the configured interpreter is absent or non-executable, checking
+    `VENV_BIN/python` only when a disposable `--base` worktree explicitly
+    points `VENV_BIN` at the owning checkout's `.venv/bin`.
+    """
+    rel = configured or config.DEFAULT_PYTEST_PYTHON
+    python = root / rel
+    if python.is_file() and os.access(python, os.X_OK):
+        return str(python)
+    venv_bin = os.environ.get("VENV_BIN", "").strip()
+    if venv_bin:
+        candidate = Path(venv_bin) / "python"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise StateError(
+        f"the suite Python interpreter is missing or not executable: {python}",
+        f"create the repository virtual environment at {rel} and run again",
+    )
+
+
+def _pytest_plugin_path(root: Path) -> Path:
+    """Resolve `adlc_pytest_plugin.py`, preferring materialized share with bundled fallback."""
+    materialized = (
+        root
+        / ".adlc"
+        / "local"
+        / "share"
+        / "adlc"
+        / "pytest_plugin"
+        / "adlc_pytest_plugin.py"
+    )
+    if materialized.is_file():
+        return materialized.resolve()
+    try:
+        return resources.pytest_plugin_path()
+    except FileNotFoundError as error:
+        raise StateError(
+            str(error),
+            "run `./adlc sync` to materialize .adlc/local/share/adlc/pytest_plugin/",
+        ) from None
+
+
+@functools.lru_cache(maxsize=8)
+def _runtime_profile_for(python: str, plugin_path: str, cwd: str) -> dict[str, str]:
+    """Read `runtime_profile()` from `adlc_pytest_plugin.py --runtime-profile` under `python`."""
+    try:
+        result = subprocess.run(
+            [python, plugin_path, "--runtime-profile"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise StateError(
+            f"failed to probe suite runtime profile with {python}: {error}",
+            "verify that .venv/bin/python can execute adlc_pytest_plugin.py --runtime-profile",
+        ) from None
+    if result.returncode != 0 or not result.stdout.strip():
+        detail = (result.stderr or result.stdout).strip()
+        raise StateError(
+            f"suite runtime profile probe failed (exit {result.returncode}): {detail}",
+            "verify that .venv/bin/python can run adlc_pytest_plugin.py --runtime-profile",
+        )
+    try:
+        parsed = json.loads(result.stdout.strip().splitlines()[-1])
+    except ValueError as error:
+        raise StateError(
+            f"suite runtime profile probe returned invalid JSON: {error}",
+            "verify adlc_pytest_plugin.py --runtime-profile prints valid JSON",
+        ) from None
+    if not isinstance(parsed, dict):
+        raise StateError(
+            "suite runtime profile probe returned a non-mapping value",
+            "verify adlc_pytest_plugin.py --runtime-profile returns a JSON object",
+        )
+    return {str(k): str(v) for k, v in parsed.items()}
+
+
+def _runtime_profile_reader(root: Path | None = None) -> Callable[[], dict[str, str]]:
+    """Return a zero-arg callable that probes `runtime_profile()` under `suite_python(root)`."""
+    checkout = resolve_repo_root() if root is None else root
+    python = suite_python(checkout)
+    plugin = _pytest_plugin_path(checkout)
+    resolved_plugin = str(plugin.resolve())
+    resolved_cwd = str(checkout.resolve())
+    return lambda: _runtime_profile_for(python, resolved_plugin, resolved_cwd)
+
+
+def _filter_pytest_plugins_env(value: str) -> str:
+    kept = [
+        part.strip()
+        for part in value.split(",")
+        if part.strip() and part.strip() != "adlc_pytest_plugin"
+    ]
+    return ",".join(kept)
+
+
+def _filter_pytest_addopts_env(value: str) -> str:
+    try:
+        tokens = shlex.split(value)
+    except ValueError:
+        tokens = value.split()
+    kept: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (
+            token == "-p"
+            and index + 1 < len(tokens)
+            and tokens[index + 1] == "adlc_pytest_plugin"
+        ):
+            index += 2
+            continue
+        if token in ("-padlc_pytest_plugin", "-p=adlc_pytest_plugin"):
+            index += 1
+            continue
+        kept.append(token)
+        index += 1
+    return shlex.join(kept) if kept else ""
+
+
+def _filter_pythonpath_env(value: str, plugin_dirs: set[Path]) -> str:
+    kept: list[str] = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            resolved = None
+        if resolved is not None and resolved in plugin_dirs:
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
+def _normalized_execution_environment(
+    root: Path, environ: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Extract execution-relevant env vars with ADLC plugin attachment filtered out."""
+    source = os.environ if environ is None else environ
+    plugin_dirs = {
+        (root / ".adlc" / "local" / "share" / "adlc" / "pytest_plugin").resolve(),
+        _pytest_plugin_path(root).parent.resolve(),
+    }
+    normalized: dict[str, str] = {}
+    for key in (
+        "PYTEST_WORKERS",
+        "PYTEST_EXTRA_ARGS",
+        "CASE_WORKERS",
+        "CASE_EXTRA_ARGS",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+    ):
+        if key not in source:
+            continue
+        value = source[key]
+        if key == "PYTEST_PLUGINS":
+            filtered = _filter_pytest_plugins_env(value)
+            if filtered:
+                normalized[key] = filtered
+        elif key == "PYTEST_ADDOPTS":
+            filtered = _filter_pytest_addopts_env(value)
+            if filtered:
+                normalized[key] = filtered
+        elif key == "PYTHONPATH":
+            filtered = _filter_pythonpath_env(value, plugin_dirs)
+            if filtered:
+                normalized[key] = filtered
+        else:
+            normalized[key] = value
+    return normalized
+
+
+def _execution_settings(root: Path) -> str:
+    """Identify settings outside the source tree without starting pytest."""
+    python = suite_python(root)
+    return _fingerprint(
+        {
+            "runtime": _runtime_profile_reader(root)(),
+            "host": socket.gethostname(),
+            "python": python,
+            "environment": _normalized_execution_environment(root),
+        }
+    )
+
+
+def run_selected_cases(
+    root: Path,
+    slug: str,
+    decision: affected.Decision,
+    runs: list[dict[str, Any]],
+    mode: str,
+    *,
+    retain_from: str = "final",
+    cases: dict[str, list[str]] | None = None,
+    keyword: str | None = None,
+    marker: str | None = None,
+    tier: str = "ordinary",
+    continue_after_failure: bool = False,
+    echo: TextIO | None = None,
+    delivery_shape: bool = False,
+    readers: dict[str, list[str]] | None = None,
+    frontend_tests: bool = False,
+    browser_tests: bool = False,
+    prepared: PreparedCases | None = None,
+    execute: bool = True,
+    environment: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], str, list[Check]]:
+    """Collect the complete required selection before executing any selected case.
+
+    `retain_from` is the scope of the earlier runs whose outcomes can be
+    retained: `final`, `debug`, or `base` and `none`, which retain nothing. A
+    debug run names `cases` per suite, node IDs and module paths,
+    which pytest receives as its arguments in place of the modules and executes
+    serially when they are node IDs only, and can narrow the selection with a
+    `keyword` or `marker` expression. The narrow applies to
+    collection and to execution alike, so the collected identifiers are the
+    narrowed set and one execution check serves a debug run and a final run.
+    The named cases execute in the written order: the cases of each named
+    entry, in collection order, before the cases of the next entry.
+
+    `tier` is `ordinary`, which deselects the opt-in slow tier, or `slow`,
+    which selects that tier alone (`CASE_TIERS`).
+
+    `environment` holds the variables that `--env` set; every request of the
+    run carries them, so collection and execution see the same settings, and
+    only the pytest process receives them (`_build_pytest_invocation`).
+
+    A final run in the `reach` mode is the delivery check. Each suite runs its
+    required selection to completion: the changed test modules, the smoke set
+    of `references/regression.yml`, the named source audits, the qualified
+    readers of changed content, and earlier failures. No other reader runs,
+    and no time limit stops the run; unresolved paths and runner inputs keep
+    their separate deferral reasons.
+
+    The delivery check stops at the first suite whose collection or execution
+    is unsuccessful, because one failure already blocks the delivery. The
+    batch run (`regression.run`) sets `continue_after_failure`: every suite
+    whose collection completed is executed, so one run names every failure it
+    can reach, and a suite that is not executed stays incomplete.
+
+    `echo` receives each suite command, named by its suite, and the command's
+    output as it arrives (`run_check`).
+
+    `delivery_shape` gives a debug run the delivery check's selection, and
+    `readers` adds whole test modules to it per suite (`run_debug_cases`).
+
+    With `execute` false the run collects and retains but starts no process
+    that executes a case: the first invocation that would raises
+    `ExecutionRequired` before it writes a request. A selection whose cases
+    all have retained evidence then returns as it does with `execute` true.
+    """
+    cases = cases or {}
+    readers = readers or {}
+    prepared = prepared or prepare_selected_cases(
+        root,
+        slug,
+        decision,
+        runs,
+        mode,
+        retain_from=retain_from,
+        delivery_shape=delivery_shape,
+        cases=cases,
+        readers=readers,
+        keyword=keyword,
+        marker=marker,
+        tier=tier,
+    )
+    scopes, additions, settings, tree = (
+        prepared.scopes,
+        prepared.additions,
+        prepared.settings,
+        prepared.tree,
+    )
+    facts = prepared.facts
+    refinements = facts.refinements
+    checks: list[Check] = []
+    reasons = [
+        f"{suite}: {scope['status']}: {scope['reason']}"
+        for suite, scope in scopes.items()
+        if scope["status"] not in ("bounded", "deferred")
+    ]
+    if reasons:
+        return (
+            scopes,
+            "incomplete",
+            [
+                Check(
+                    "tests",
+                    _TESTS_COMMAND,
+                    returncode=None,
+                    skipped="; ".join(reasons),
+                )
+            ],
+        )
+    # Feature verification runs configured suite readiness commands before
+    # collection, including delivery-shaped debug runs.
+    if slug:
+        for suite_name, scope_data in scopes.items():
+            if not scope_data["modules"]:
+                continue
+            readiness = _suite_readiness_problem(root, suite_name)
+            if readiness is not None:
+                cmd_text, _detail, hint = readiness
+                message = (
+                    f"The {suite_name} suite readiness check failed; no {suite_name} selection was started. "
+                    + (hint if hint else "Restore the test prerequisite and repeat verification.")
+                )
+                return (
+                    scopes,
+                    "incomplete",
+                    [
+                        Check(
+                            f"{suite_name}-readiness",
+                            cmd_text,
+                            returncode=1,
+                            tail=[message],
+                        )
+                    ],
+                )
+    with tempfile.TemporaryDirectory(prefix="adlc-cases-") as temporary:
+        directory = Path(temporary)
+        invocation_number = 0
+        collection_profiles: dict[str, Any] = {}
+        # Worker startup costs more than a handful of named cases.
+        serial = _names_cases_only(cases)
+
+        def invoke(
+            suite: str,
+            ids: list[str] | None,
+            collect: bool,
+            modules: list[str] | None = None,
+        ) -> tuple[Check, dict[str, Any]]:
+            nonlocal invocation_number
+            if not collect and not execute:
+                raise ExecutionRequired
+            invocation_number += 1
+            request, events = directory / "request.json", directory / "events.jsonl"
+            # Each invocation writes the request again, and a reader of the
+            # directory must not meet the file empty.
+            payload = {
+                "suite": suite,
+                "invocation": f"p{invocation_number}",
+                "root": str(root),
+                "modules": (
+                    modules if modules is not None else scopes[suite]["modules"]
+                ),
+                "cases": cases.get(suite),
+                "keyword": keyword,
+                "marker": marker,
+                "tier": tier,
+                "ids": ids,
+                "collect": collect,
+                "ordered": serial,
+                "events": str(events),
+                "environment": environment,
+            }
+            workspace.write_text_atomically(request, json.dumps(payload))
+            built = _build_pytest_invocation(root, payload, request)
+            if built is None:
+                return (
+                    Check("collection" if collect else "tests", _TESTS_COMMAND, returncode=2),
+                    read_pytest_case_events(events),
+                )
+            command, child_env = built
+            name = "collection" if collect else "tests"
+            # A command that never starts writes no events, and the earlier
+            # suite's file must not read as its own.
+            events.unlink(missing_ok=True)
+            if echo is not None:
+                echo.write(f"{suite} {name}: {' '.join(command)}\n")
+                echo.flush()
+            invocation_began = time.monotonic()
+            try:
+                check = run_check(
+                    name,
+                    command,
+                    root,
+                    echo=echo,
+                    events_path=events,
+                    suite=suite,
+                    expected=ids,
+                    env=child_env,
+                )
+            except KeyboardInterrupt:
+                if not heavy_run.stopping():
+                    raise
+                # After a termination signal `heavy_run.start` starts no
+                # command: this suite stays unfinished, and the caller keeps
+                # the outcomes of the earlier ones. The batch run records them.
+                check = Check(
+                    name,
+                    " ".join(command),
+                    returncode=None,
+                    skipped="a termination signal stopped the run first",
+                    stopped="a termination signal stopped the run first",
+                )
+            evidence = read_pytest_case_events(events, ids)
+            if check.signal_events_limit is not None:
+                prefix = read_pytest_case_events(
+                    events, ids, limit=check.signal_events_limit
+                )
+                # Cleanup may reveal failures, but cannot complete a case that
+                # was still active at the first handled signal.
+                evidence["cases"] = prefix["cases"]
+            scopes[suite].setdefault("requests", {})[f"p{invocation_number}"] = {
+                "suite": suite,
+                "modules": modules if modules is not None else scopes[suite]["modules"],
+                "cases": cases.get(suite),
+                "keyword": keyword,
+                "marker": marker,
+                "ids": ids,
+                "collect": collect,
+                "ordered": serial,
+                "collected_ids": evidence["ids"],
+                "elapsed_seconds": time.monotonic() - invocation_began,
+                "complete": (
+                    check.stopped is None
+                    and evidence["valid"]
+                    and evidence["session"]
+                    and evidence.get("exit") in (0, 1, 5)
+                ),
+            }
+            if evidence["valid"] and evidence.get("profile") is not None:
+                scopes[suite].setdefault("execution_profiles", {})[
+                    evidence["invocation"]
+                ] = evidence["profile"]
+            return check, evidence
+
+        if settings is not None:
+            return _run_delivery_cases(
+                root,
+                decision,
+                scopes,
+                additions,
+                readers,
+                settings.source_audits,
+                runs,
+                tree,
+                retain_from,
+                refinements,
+                facts.invalidations,
+                facts.known_trees,
+                decision if delivery_shape and retain_from == "debug" else None,
+                invoke,
+                checks,
+                frontend_tests,
+                slug,
+                browser_tests,
+                continue_after_failure,
+            )
+
+        collection_failed = False
+        for suite, scope in scopes.items():
+            if not scope["modules"]:
+                scope.update(collection="complete", execution="complete")
+                continue
+            check, events = invoke(suite, None, True)
+            checks.append(check)
+            complete = (
+                check.stopped is None
+                and check.returncode in (0, 2, 5)
+                and events["valid"]
+                and events["collected"]
+                and events["session"]
+                and events.get("exit") in (0, 5)
+            )
+            scope["collection"] = "complete" if complete else "incomplete"
+            collection_profiles[suite] = events.get("profile")
+            # A named collection reads whole modules: keep the named cases, in
+            # the order of the first named entry that each one matches.
+            collected = [
+                node
+                for node in events["ids"]
+                if suite not in cases
+                or any(_is_case_of(node, named) for named in cases[suite])
+            ]
+            if suite in cases:
+                collected.sort(
+                    key=lambda node: next(
+                        index
+                        for index, named in enumerate(cases[suite])
+                        if _is_case_of(node, named)
+                    )
+                )
+            scope["ids"] = select_changed_test_cases(
+                root, collected, decision.changed, decision.baseline, refinements
+            )
+            adlc_suite = affected._test_map(root).adlc_test_suite.rstrip("/")
+            shared_modules = [
+                path
+                for path in decision.changed
+                if path in scope["modules"]
+                and (
+                    reach.is_test_module(path, root=root)
+                    or (adlc_suite and path.startswith(adlc_suite + "/test_"))
+                )
+                and affected.find_isolated_test_edits(root, path, decision.baseline)
+                is None
+            ]
+            if shared_modules and scope["status"] == "bounded":
+                scope["reason"] += (
+                    "; isolated test bodies do not account for "
+                    + ", ".join(shared_modules)
+                    + ", so the collected module reader bound remains required"
+                )
+            scope["pending"] = list(scope["ids"])
+            collection_failed |= not complete
+            if check.stopped:
+                scope["stopped"] = check.stopped
+                return scopes, "incomplete", checks
+        # A named case or a narrow that selects nothing would otherwise read as
+        # a pass with no executed case.
+        narrow = " ".join(
+            f"{option} {shlex.quote(expression)}"
+            for option, expression in (("-k", keyword), ("-m", marker))
+            if expression
+        )
+        uncollected = [
+            named
+            for suite, names in cases.items()
+            for named in names
+            if not any(_is_case_of(node, named) for node in scopes[suite]["ids"])
+        ]
+        nothing_collected = ""
+        if (
+            narrow
+            and not collection_failed
+            and not any(scope["ids"] for scope in scopes.values())
+        ):
+            nothing_collected = (
+                f"the narrow {narrow} leaves no case to execute or retain; it "
+                "selects among the named or derived cases, and the slow tier "
+                "stays excluded"
+            )
+        elif uncollected:
+            nothing_collected = (
+                f"pytest collected no case for {', '.join(uncollected)}; a slow "
+                "or acceptance case is never collected, and a keyword or marker "
+                "narrow can exclude a case"
+            )
+        if nothing_collected:
+            checks.append(
+                Check(
+                    "tests",
+                    _TESTS_COMMAND,
+                    returncode=None,
+                    skipped=nothing_collected,
+                )
+            )
+        if (collection_failed and not continue_after_failure) or nothing_collected:
+            return scopes, "incomplete", checks
+        stopped = False
+        for suite, scope in scopes.items():
+            settled = decide_cases(
+                {
+                    suite: SuiteCases(
+                        tuple(scope["ids"]),
+                        scope["collection"] == "complete",
+                        dict.fromkeys(
+                            {node.split("::", 1)[0] for node in scope["ids"]},
+                            collection_profiles.get(suite),
+                        ),
+                    )
+                },
+                runs,
+                CaseChange(
+                    tree,
+                    retain_from,
+                    (
+                        decision
+                        if retain_from == "debug"
+                        and decision.selector == CHANGE_SELECTOR
+                        else None
+                    ),
+                    facts,
+                ),
+            )
+            scope["cases"].update(settled.retained[suite])
+            pending = settled.pending[suite]
+            scope["pending"] = pending
+            if settled.waits and not execute:
+                raise ExecutionRequired
+            if pending and not stopped and scope["collection"] == "complete":
+                check, events = invoke(suite, pending, False)
+                # pytest prints a case below the suite configuration directory
+                # with that directory twice, and `_FAILED` cuts a parameter
+                # identifier at its first space, so the printed line is not the
+                # identifier the case outcomes hold.
+                failed_nodes = [
+                    node
+                    for node, case in events["cases"].items()
+                    if case["outcome"] in ("failed", "error")
+                ]
+                check.failed_tests = failed_nodes[:MAX_FAILED_TESTS]
+                check.failed_tests_more = len(failed_nodes) - len(check.failed_tests)
+                checks.append(check)
+                scope["cases"].update(events["cases"])
+                scope.setdefault("failures", {}).update(events["failures"])
+                scope.setdefault("started", {}).update(events["started"])
+                scope.setdefault("unfinished", []).extend(
+                    sorted(set(events["started"]) - set(events["cases"]))
+                )
+                profile_mismatch = bool(
+                    _discard_unproved_retention(
+                        scope,
+                        dict.fromkeys(scope["modules"], collection_profiles.get(suite)),
+                        events.get("profile"),
+                    )
+                )
+                scope["pending"] = [
+                    node for node in scope["ids"] if node not in scope["cases"]
+                ]
+                scope["execution"] = (
+                    "complete"
+                    if check.stopped is None
+                    and not profile_mismatch
+                    and events["valid"]
+                    and events["session"]
+                    and events.get("exit") in (0, 1, 5)
+                    and ((check.returncode == 0) == (events.get("exit") == 0))
+                    and set(events["ids"]) == set(pending)
+                    and not scope["pending"]
+                    else "incomplete"
+                )
+                if check.stopped:
+                    scope["stopped"] = check.stopped
+                stopped = bool(check.stopped) or (
+                    not continue_after_failure
+                    and (check.returncode != 0 or scope["execution"] != "complete")
+                )
+            elif not pending and scope["collection"] == "complete":
+                scope["execution"] = "complete"
+        incomplete = any(
+            scope["collection"] != "complete" or scope["execution"] != "complete"
+            for scope in scopes.values()
+        )
+        failed = any(
+            case["outcome"] not in COMPLETED_OUTCOMES
+            for scope in scopes.values()
+            for case in scope["cases"].values()
+        )
+        result = "failed" if failed else "passed"
+        if incomplete and not (failed and continue_after_failure):
+            result = "incomplete"
+        return scopes, result, checks
+
+
+def _required_delivery_subjects(
+    root: Path,
+    decision: affected.Decision,
+    scopes: dict[str, Any],
+    additions: dict[str, list[str]],
+    audits: dict[str, tuple[str, ...]],
+    runs: list[dict[str, Any]],
+    retain_from: str = "final",
+) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
+    required = {suite: list(additions[suite]) for suite in SUITES}
+    if retain_from == "final":
+        for module in decision.qualified_readers:
+            required[_module_suite(module, root)].append(module)
+    for node in audits["all"]:
+        required[_module_suite(node.split("::", 1)[0], root)].append(node)
+    if decision.test_group in ("adlc", "mixed"):
+        for node in audits["adlc"]:
+            required[_module_suite(node.split("::", 1)[0], root)].append(node)
+    # The modules that the selection names. The check runs none of them for
+    # that reason alone, but a case that failed in one of them stays required.
+    named = {
+        "adlc": set(decision.adlc_selection),
+        "unit": set(decision.unit_selection),
+        "integration": set(decision.selection),
+    }
+    # A latest observed failure stays required even when its module is not
+    # required. Partial phase failures carry the same obligation.
+    # A delivery check also owes every case that an earlier delivery check
+    # failed, whatever the selection holds: a failed case left out of the next
+    # selection let a merge pass with it failing.
+    owed = _owed_delivery_failures(runs, root=root) if retain_from == "final" else set()
+    seen: set[tuple[str, str]] = set()
+    prior_failures: dict[str, set[str]] = {suite: set() for suite in SUITES}
+    for run in reversed(runs):
+        if (
+            retain_from == "base"
+            or run.get("scope") not in ("debug", "final")
+            or run.get("environment")
+        ):
+            continue
+        for suite, value in (run.get("suites") or {}).items():
+            if suite not in scopes:
+                continue
+            for node, case in {
+                **value.get("cases", {}),
+                **value.get("failures", {}),
+            }.items():
+                key = suite, node
+                if key in seen:
+                    continue
+                seen.add(key)
+                selected = node.split("::", 1)[0] in named[suite] or any(
+                    _is_case_of(node, subject) for subject in required[suite]
+                )
+                if key in owed or (
+                    selected
+                    and case_outcome(
+                        node, value.get("cases", {}).get(node, case), root=root
+                    )
+                    in ("failed", "error", "incomplete")
+                ):
+                    if node not in required[suite]:
+                        prior_failures[suite].add(node)
+                        required[suite].append(node)
+    # A slow-tier case never collects here, so it is never required: it runs
+    # in the batch run (`regression.run`), or by hand with
+    # `make test-adlc-slow` or `make test-slow`.
+    for suite in SUITES:
+        required[suite] = [
+            node for node in required[suite] if not affected.is_slow_case(root, node)
+        ]
+        prior_failures[suite] = {
+            node
+            for node in prior_failures[suite]
+            if not affected.is_slow_case(root, node)
+        }
+    return required, prior_failures
+
+
+def _run_delivery_cases(
+    root: Path,
+    decision: affected.Decision,
+    scopes: dict[str, Any],
+    additions: dict[str, list[str]],
+    readers: dict[str, list[str]],
+    audits: dict[str, tuple[str, ...]],
+    runs: list[dict[str, Any]],
+    tree: str,
+    retain_from: str,
+    refinements: dict[tuple[str, str], set[str] | None],
+    invalidations: dict[
+        str | tuple[str, str], tuple[affected.Decision, list[str], int]
+    ],
+    known_trees: dict[str, bool],
+    feature_change: affected.Decision | None,
+    invoke: Callable[..., tuple[Check, dict[str, Any]]],
+    checks: list[Check],
+    frontend_tests: bool,
+    slug: str = "",
+    browser_tests: bool = False,
+    continue_after_failure: bool = False,
+) -> tuple[dict[str, Any], str, list[Check]]:
+    """Run the required work of each suite to completion.
+
+    The selection holds required subjects only: one collection and one
+    parallel execution per suite. No time limit stops the run, so an
+    unfinished case means an interruption or an execution error.
+    """
+    facts = GitChangeFacts(root, invalidations, known_trees, refinements, audits)
+    required, prior_failures = _required_delivery_subjects(
+        root, decision, scopes, additions, audits, runs, retain_from
+    )
+    for suite, scope in scopes.items():
+        subjects = list(dict.fromkeys(required[suite]))
+        scope["modules"] = sorted({subject.split("::", 1)[0] for subject in subjects})
+        scope.update(
+            required_subjects=subjects,
+            required_ids=[],
+            missing_required=[],
+            unfinished=[],
+            failures={},
+            uncollected=list(scope["modules"]),
+            started={},
+            collection="complete",
+            execution="complete",
+        )
+    collected: dict[tuple[str, str], list[str]] = {}
+    collection_profiles: dict[tuple[str, str], Any] = {}
+    blocked = False
+
+    def collect(suite: str, modules: list[str]) -> bool:
+        scope = scopes[suite]
+        check, events = invoke(suite, None, True, modules)
+        checks.append(check)
+        complete = (
+            check.stopped is None
+            and check.returncode in (0, 2, 5)
+            and events["valid"]
+            and events["collected"]
+            and events["session"]
+            and events.get("exit") in (0, 5)
+        )
+        if not complete:
+            scope.update(collection="incomplete", execution="incomplete")
+            if check.stopped:
+                scope["stopped"] = check.stopped
+            valid_prefix = (
+                events["valid"]
+                and all(node.split("::", 1)[0] in modules for node in events["ids"])
+                and not events["cases"]
+                and not events["started"]
+                and not events["failures"]
+                and (not events["session"] or events.get("exit") in (0, 5))
+            )
+            if not valid_prefix:
+                scope["stopped"] = "invalid pytest collection evidence"
+            return False
+        for module in modules:
+            if module in scope["uncollected"]:
+                scope["uncollected"].remove(module)
+            collected[suite, module] = sorted(
+                node for node in events["ids"] if node.split("::", 1)[0] == module
+            )
+            collection_profiles[suite, module] = events.get("profile")
+        return True
+
+    def execute_once(
+        suite: str, ids: list[str], retain: bool
+    ) -> tuple[bool, list[str]]:
+        """Run the pending `ids` once; also return the retained cases that this
+        execution's settings discarded."""
+        scope = scopes[suite]
+        if retain:
+            unsettled = [node for node in ids if node not in scope["cases"]]
+            scope["cases"].update(
+                decide_cases(
+                    {
+                        suite: SuiteCases(
+                            tuple(unsettled),
+                            True,
+                            {
+                                module: collection_profiles.get((suite, module))
+                                for module in {n.split("::", 1)[0] for n in unsettled}
+                            },
+                        )
+                    },
+                    runs,
+                    CaseChange(tree, retain_from, feature_change, facts),
+                ).retained[suite]
+            )
+        pending = sorted(node for node in ids if node not in scope["cases"])
+        if not pending:
+            return True, []
+        modules = sorted({node.split("::", 1)[0] for node in pending})
+        check, events = invoke(suite, pending, False, modules)
+        checks.append(check)
+        scope["cases"].update(events["cases"])
+        suite_profiles = {
+            module: profile
+            for (collected_suite, module), profile in collection_profiles.items()
+            if collected_suite == suite
+        }
+        discarded = _discard_unproved_retention(
+            scope, suite_profiles, events.get("profile")
+        )
+        scope["failures"].update(events["failures"])
+        scope["started"].update(events["started"])
+        unfinished = set(events["started"]) - set(events["cases"])
+        scope["unfinished"] += sorted(unfinished)
+        failed_nodes = sorted(
+            set(events["failures"])
+            | {
+                node
+                for node, value in events["cases"].items()
+                if value["outcome"] in ("failed", "error")
+            }
+        )
+        check.failed_tests = failed_nodes[:MAX_FAILED_TESTS]
+        check.failed_tests_more = len(failed_nodes) - len(check.failed_tests)
+        remaining = set(pending) - set(events["cases"])
+        valid_selection = (
+            events["valid"]
+            and events["collected"]
+            and set(events["ids"]) == set(pending)
+            and set(events["cases"]) <= set(events["started"])
+        )
+        session = (
+            valid_selection
+            and events["session"]
+            and set(events["started"]) == set(events["cases"])
+            and events.get("exit") in (0, 1, 5)
+            and ((check.returncode == 0) == (events.get("exit") == 0))
+        )
+        complete = session and check.stopped is None and not remaining
+        if (
+            retain_from == "final"
+            and complete
+            and failed_nodes
+            and check.returncode not in (None, 0)
+            and events.get("exit") == 1
+            and all(node in events["cases"] for node in failed_nodes)
+            and tree != "unknown"
+            and affected.tree_hash(root, slug) == tree
+            and valid_execution_profile(events.get("profile"))
+        ):
+            scope.setdefault("retry_commands", []).append(
+                {
+                    "command": check.command,
+                    "returncode": check.returncode,
+                    "failed": failed_nodes,
+                }
+            )
+            for node in failed_nodes:
+                original = copy.deepcopy(events["cases"][node])
+                case = scope["cases"][node]
+                case["attempts"] = [
+                    {**original, "tree": tree, "profile": events["profile"]}
+                ]
+                case["retry_complete"] = False
+                case["classification"] = "incomplete"
+                if affected.tree_hash(root, slug) != tree:
+                    scope.update(
+                        execution="incomplete",
+                        stopped="failed-case retry tree changed",
+                    )
+                    continue
+                retry_check, retried = invoke(
+                    suite, [node], False, [node.split("::", 1)[0]]
+                )
+                retry_failed = sorted(
+                    set(retried["failures"])
+                    | {
+                        name
+                        for name, value in retried["cases"].items()
+                        if value["outcome"] in ("failed", "error")
+                    }
+                )
+                retry_check.failed_tests = retry_failed[:MAX_FAILED_TESTS]
+                retry_check.failed_tests_more = len(retry_failed) - len(
+                    retry_check.failed_tests
+                )
+                checks.append(retry_check)
+                retry_case = retried["cases"].get(node)
+                if retry_case:
+                    case["attempts"].append(
+                        {
+                            **retry_case,
+                            "tree": affected.tree_hash(root, slug),
+                            "profile": retried.get("profile"),
+                        }
+                    )
+                case["retry_complete"] = bool(
+                    retry_check.stopped is None
+                    and retried["valid"]
+                    and retried["collected"]
+                    and retried["session"]
+                    and retried.get("exit") in (0, 1)
+                    and ((retry_check.returncode == 0) == (retried.get("exit") == 0))
+                    and retried["ids"] == [node]
+                    and set(retried["cases"]) == set(retried["started"]) == {node}
+                    and affected.tree_hash(root, slug) == tree
+                    and equivalent_execution_profiles(
+                        events.get("profile"),
+                        retried.get("profile"),
+                        node.split("::", 1)[0],
+                    )
+                )
+                case["classification"] = (
+                    "flaky"
+                    if retry_passed(node, case, root=root)
+                    else ("failed" if case["retry_complete"] else "incomplete")
+                )
+                if not case["retry_complete"]:
+                    scope.update(
+                        execution="incomplete",
+                        stopped=retry_check.stopped
+                        or "incomplete failed-case retry evidence",
+                    )
+            # Publication follows the durable local report, before delivery.
+            return (
+                all(
+                    retry_passed(node, scope["cases"][node], root=root)
+                    for node in failed_nodes
+                ),
+                discarded,
+            )
+        if not complete:
+            scope["execution"] = "incomplete"
+            if check.stopped:
+                scope["stopped"] = check.stopped
+            if not valid_selection or (events["session"] and not session):
+                scope["stopped"] = "invalid pytest execution evidence"
+        # Debug checks still need the other required cases after a
+        # completed failure. Its completion owner checks every failure's base
+        # proof; interrupted or invalid execution never continues here.
+        return complete and (continue_after_failure or not failed_nodes), discarded
+
+    def execute(suite: str, ids: list[str], retain: bool = True) -> bool:
+        """Run `ids`, then collect and run again the retained cases whose proof
+        the execution settings invalidated, without a retention lookup.
+
+        Each repetition turns at least one retained case into a new one, so the
+        repetition ends. A module returns to `uncollected` before collection,
+        so an interrupted collection leaves its cases pending.
+        """
+        done, discarded = execute_once(suite, ids, retain)
+        if not (done and discarded):
+            return done
+        scope = scopes[suite]
+        modules = sorted({node.split("::", 1)[0] for node in discarded})
+        scope["uncollected"] += [m for m in modules if m not in scope["uncollected"]]
+        if not collect(suite, modules):
+            return False
+        # The new collection replaces these modules' membership: a case that it
+        # no longer lists is neither requested nor pending.
+        current = set(modules)
+
+        def in_current(node: str) -> bool:
+            return node.split("::", 1)[0] in current
+
+        scope["required_ids"] = sorted(
+            {
+                *(node for node in scope["required_ids"] if not in_current(node)),
+                *required_cases(suite, current),
+            }
+        )
+        if scope["missing_required"]:
+            return False
+        scope["ids"] = list(scope["required_ids"])
+        again = [node for node in scope["required_ids"] if in_current(node)]
+        return not again or execute(suite, again, retain=False)
+
+    always_whole_cache: dict[str, set[str]] = {}
+
+    def required_cases(suite: str, only: set[str] | None = None) -> list[str]:
+        """The required cases that the current collection lists for the
+        required subjects of `suite`, or of the modules in `only`.
+
+        A named subject that the collection no longer lists is missing, unless
+        an earlier failure already accounts for it.
+        """
+        scope = scopes[suite]
+        if suite not in always_whole_cache:
+            # An isolated test edit can narrow only a module with no
+            # independent requirement to run every case.
+            always_whole_cache[suite] = (
+                set(readers.get(suite, ()))
+                | set(
+                    affected.delivery_additions(decision.changed, root=root).get(
+                        suite, ()
+                    )
+                )
+                | (set(additions[suite]) - set(decision.changed))
+            )
+            if retain_from == "final":
+                always_whole_cache[suite].update(decision.qualified_readers)
+        always_whole = always_whole_cache[suite]
+        found: list[str] = []
+        for subject in list(scope["required_subjects"]):
+            module = subject.split("::", 1)[0]
+            if only is not None and module not in only:
+                continue
+            ids = collected.get((suite, module), [])
+            matches = (
+                ids
+                if "::" not in subject
+                else [node for node in ids if _is_case_of(node, subject)]
+            )
+            if (
+                subject == module
+                and subject not in always_whole
+                and module in decision.changed
+            ):
+                # A source change requires the whole changed test module:
+                # an unchanged case can expose a regression in the source.
+                # Only isolated test-only changes can narrow that obligation.
+                matches = select_changed_test_cases(
+                    root, matches, decision.changed, decision.baseline, refinements
+                )
+                if refinements.get((decision.baseline, module)) is not None:
+                    scope["required_subjects"].remove(subject)
+                    scope["required_subjects"].extend(matches)
+            if "::" in subject and not matches:
+                if subject in prior_failures[suite]:
+                    scope["required_subjects"] = [
+                        name for name in scope["required_subjects"] if name != subject
+                    ]
+                elif subject not in scope["missing_required"]:
+                    scope["missing_required"].append(subject)
+            found += matches
+        return found
+
+    for suite, scope in scopes.items():
+        modules = list(scope["modules"])
+        if modules and not collect(suite, modules):
+            blocked = True
+            break
+        scope["required_ids"] = sorted(set(required_cases(suite)))
+        scope["ids"] = list(scope["required_ids"])
+        if scope["missing_required"] or not execute(suite, scope["required_ids"]):
+            blocked = True
+            break
+    if not blocked and frontend_tests:
+        for cfg_check in _selected_final_checks(
+            root, decision, "reach", deferred=False
+        ):
+            check = _run_configured_command_check(root, cfg_check, owned=True)
+            checks.append(check)
+            if not check.passed:
+                blocked = True
+                break
+    if not blocked and browser_tests:
+        browser = run_browser_suites(root, decision, "reach", owned=True)
+        checks.extend(browser)
+        blocked = any(not check.passed for check in browser)
+    for scope in scopes.values():
+        scope["pending"] = [node for node in scope["ids"] if node not in scope["cases"]]
+        if scope["pending"] or scope["uncollected"] or scope["missing_required"]:
+            scope["execution"] = "incomplete"
+    failed = any(
+        any(
+            case_outcome(node, scope["cases"].get(node, case), root=root)
+            in ("failed", "error")
+            for node, case in {**scope["failures"], **scope["cases"]}.items()
+        )
+        for scope in scopes.values()
+    )
+    final_check_names = _final_command_check_names(root)
+    failed |= any(
+        check.name in final_check_names
+        and check.returncode not in (None, 0)
+        and check.stopped is None
+        for check in checks
+    )
+    result = (
+        "failed"
+        if failed
+        else (
+            "passed"
+            if not blocked and has_complete_suite_results(scopes, root=root)
+            else "incomplete"
+        )
+    )
+    return scopes, result, checks
+
+
+def _defer(
+    scope: dict[str, Any], reason: str, paths: list[str], modules: list[str]
+) -> None:
+    """Defer a suite to the batch run: it names why and which changed paths,
+    and it runs only `modules`, its changed test modules and its smoke set."""
+    scope.update(
+        status="deferred",
+        reason=reason,
+        paths=paths[: affected.REPORTED_PATH_LIMIT],
+        modules=modules,
+    )
+
+
+def _deferring_paths(
+    decision: affected.Decision,
+    suite: str,
+    status: str,
+    *,
+    root: Path | None = None,
+) -> list[str]:
+    """The changed paths that deferred `suite`: the selector's own blocking
+    paths, else every changed path the suite can observe."""
+    named = decision.deferring_paths.get(suite)
+    if named and status != "bounded":
+        return list(named)
+    if suite == "adlc":
+        return [
+            path
+            for path in decision.changed
+            if affected.reaches_adlc_suite(path, root=root)
+        ]
+    return [
+        path
+        for path in decision.changed
+        if not affected.is_adlc_only(path, root=root)
+        and not affected.is_inert(path, root=root)
+    ]
+
+
+def _build_pytest_invocation(
+    root: Path, request: Mapping[str, Any], path: Path
+) -> tuple[tuple[str, ...], dict[str, str]] | None:
+    """Validate a frozen suite request and return `(command, child_env)` for
+    direct pytest execution using `.adlc/config.yml` `checks.pytest` settings."""
+    suite = request.get("suite")
+    modules = request.get("modules")
+    if suite not in SUITES or not isinstance(modules, list) or not modules:
+        return None
+    resolved_root = root.resolve()
+    for module in modules:
+        resolved = (root / module).resolve()
+        if (
+            not resolved.is_relative_to(resolved_root)
+            or reach.is_acceptance(module, root=root)
+            or not resolved.is_file()
+        ):
+            return None
+    cases = request.get("cases") or []
+    if not all(
+        case in modules
+        or (is_valid_node_id(case) and case.split("::", 1)[0] in modules)
+        for case in cases
+    ):
+        return None
+    environment = request.get("environment")
+    if environment is None:
+        environment = {}
+    if not isinstance(environment, dict) or not all(
+        isinstance(name, str) and isinstance(value, str)
+        for name, value in environment.items()
+    ):
+        return None
+    tier = request.get("tier", "ordinary")
+    if tier not in CASE_TIERS:
+        return None
+    suite_cfg = config.load_config(root).pytest_suites.get(suite)
+    try:
+        python = suite_python(root, configured=suite_cfg.python if suite_cfg else None)
+    except StateError:
+        return None
+    plugin_dir = str(_pytest_plugin_path(root).parent)
+    command = [
+        python,
+        "-m",
+        "pytest",
+        "-p",
+        "adlc_pytest_plugin",
+    ]
+    if suite_cfg is not None and suite_cfg.config_file:
+        configuration = root / suite_cfg.config_file
+        if configuration.is_file():
+            command += ["-c", str(configuration)]
+    command += [
+        "-n",
+        ("0" if request.get("ordered") else os.environ.get("CASE_WORKERS", "auto")),
+    ]
+    command += [
+        "--dist=worksteal",
+        *shlex.split(os.environ.get("CASE_EXTRA_ARGS", "")),
+    ]
+    command += [
+        "-m",
+        marker_expression(request.get("marker"), tier),
+    ]
+    if suite_cfg is not None:
+        for ignored in suite_cfg.ignore_paths:
+            command.append(f"--ignore={ignored}")
+    command += [
+        "--case-request",
+        str(path),
+        "--case-events",
+        request["events"],
+    ]
+    if request.get("keyword"):
+        command += ["-k", request["keyword"]]
+    if request["collect"] or request.get("configure_only"):
+        command.append("--collect-only")
+    child_env = {
+        **{
+            name: value
+            for name, value in os.environ.items()
+            if name
+            not in {
+                "MAKEFLAGS",
+                "MAKEOVERRIDES",
+                "MAKELEVEL",
+                "MFLAGS",
+                "CASE_REQUEST",
+            }
+        },
+        **(suite_cfg.env if suite_cfg is not None else {}),
+        "ADLC_REACH_RECORD": "0",
+        **environment,
+    }
+    pythonpath_parts = [
+        part for part in child_env.get("PYTHONPATH", "").split(os.pathsep) if part
+    ]
+    if plugin_dir not in pythonpath_parts:
+        child_env["PYTHONPATH"] = os.pathsep.join([plugin_dir, *pythonpath_parts])
+    child_env = _disable_git_fsmonitor(child_env)
+    targets = modules if request["collect"] else cases or modules
+    return tuple([*command, *targets]), child_env

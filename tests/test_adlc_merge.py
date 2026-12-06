@@ -1,0 +1,3436 @@
+"""`./adlc merge` prepares a closed feature's merge and executes only that one.
+
+`.agents/skills/adlc/scripts/adlc/merge.py` writes to the feature branch only
+during `prepare` — the merge candidate and the evidence of its verification —
+and
+nothing on a prepare of an unchanged candidate; `execute` refuses the moment
+anything differs from the approved prepare result. These tests build the real
+shape: a bare origin, a primary checkout on the default branch, and a feature
+worktree holding a closed feature. The delivery target is origin's default
+branch, so a test moves the target by a push, and every assertion is about
+what Git did to origin and to the two checkouts.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import shutil
+import subprocess
+import sys
+import types
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from _orca_double import Fake, _step
+
+from _repo import SRC_ROOT, write_fixture_test_map
+from adlc import (
+    affected,
+    control,
+    coordination,
+    heavy_run,
+    merge,
+    prediction,
+    reach,
+    regression,
+    state,
+    verify,
+    workspace,
+)
+from adlc.state import StateError
+
+SLUG = "demo"
+
+#: The real merge-candidate run, kept before a fixture replaces it.
+REAL_MERGE_RUN = merge._merge_run
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _empty_suites() -> dict[str, Any]:
+    return {
+        suite: {
+            "status": "bounded",
+            "reason": "unaffected fixture",
+            "modules": [],
+            "ids": [],
+            "collection": "complete",
+            "execution": "complete",
+            "cases": {},
+            "pending": [],
+            "required_subjects": [],
+            "required_ids": [],
+            "missing_required": [],
+            "uncollected": [],
+            "started": {},
+            "unfinished": [],
+            "failures": {},
+        }
+        for suite in verify.SUITES
+    }
+
+
+def _selected_without_python(
+    root: Path, *args: Any, **kwargs: Any
+) -> tuple[dict[str, Any], str, list[verify.Check]]:
+    """Keep the Python scheduler out of command-transport tests."""
+    checks = (
+        [verify.run_check("frontend-tests", ("make", "test-frontend"), root)]
+        if kwargs.get("frontend_tests")
+        else []
+    )
+    return (
+        _empty_suites(),
+        "passed" if all(check.passed for check in checks) else "failed",
+        checks,
+    )
+
+
+def _write(root: Path, path: str, text: str) -> None:
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def _write_settings(root: Path, unit: tuple[str, ...] = ()) -> None:
+    """The delivery check's configuration for a fixture checkout. The fixture
+    holds none of the real smoke modules, which the loader requires, so its
+    lists are empty unless a test names modules it wrote."""
+    write_fixture_test_map(
+        root,
+        smoke={"application": list(unit)},
+        batch_features=3,
+        evening_hour=23,
+    )
+    cfg = yaml.safe_load((root / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg.pop("checks", None)
+    cfg["regression"]["runner_script"] = _BATCH_SCRIPT
+    cfg["regression"]["log_directory"] = _LOG_DIRECTORY
+    (root / ".adlc/config.yml").write_text(
+        yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8"
+    )
+
+
+@pytest.fixture
+def checkouts(
+    tmp_path: Path, prepared_checkouts: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path]:
+    """`(primary on main, feature worktree)` with a closed, committed feature
+    and a recorded pass the merge preparation accepts: a copy of
+    `prepared_checkouts`. A prepare that builds the candidate continues in
+    this process, because the fixture checkouts have no launcher."""
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    shutil.copytree(prepared_checkouts, tmp_path, symlinks=True, dirs_exist_ok=True)
+    _relocate(prepared_checkouts, tmp_path)
+    primary, feature = tmp_path / "primary", tmp_path / "feature"
+    monkeypatch.setattr(
+        merge,
+        "_merge_run",
+        lambda checkout, slug, target: verify.Report(
+            [],
+            _git(feature, "rev-parse", "HEAD"),
+            "2026-09-22T00:00:00Z",
+            [],
+            tree_before="tree",
+            tree_after="tree",
+            test_group="adlc",
+            selection_mode="reach",
+            reused_from=7,
+            scope="final",
+            final_result="passed",
+            suites=_empty_suites(),
+        ),
+    )
+    monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout: [])
+    monkeypatch.setattr(
+        merge,
+        "_prepare_in_candidate",
+        lambda checkout, slug, before, continuation="": merge.prepare(
+            state.load(checkout, slug),
+            continuation=continuation,
+            operation=merge._read_record(state.load(checkout, slug))[1]["invocation"][
+                "operation"
+            ],
+        ),
+    )
+    monkeypatch.setattr(
+        merge,
+        "_execute_in_candidate",
+        lambda ws, prepared, invocation, summary, failure: merge.execute(
+            ws,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure=failure,
+            summary=summary,
+            continuation=invocation,
+            candidate=True,
+        ),
+    )
+    return primary, feature
+
+
+#: The files of the prepared checkouts that name an absolute path: the
+#: feature worktree's link to the primary's repository, the primary's link
+#: back to the worktree, and the primary's `origin` remote.
+_ABSOLUTE_PATH_FILES = (
+    "feature/.git",
+    "primary/.git/worktrees/feature/gitdir",
+    "primary/.git/config",
+)
+
+
+def _relocate(source: Path, copy: Path) -> None:
+    """Point a copy's absolute paths at the copy instead of at `source`."""
+    for name in _ABSOLUTE_PATH_FILES:
+        path = copy / name
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(str(source), str(copy)),
+            encoding="utf-8",
+        )
+
+
+@pytest.fixture(scope="module")
+def prepared_checkouts(
+    tmp_path_factory: pytest.TempPathFactory,
+    repo_root: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    isolated_build: Callable[[], contextlib.AbstractContextManager[None]],
+) -> Path:
+    """The primary checkout, its bare `origin`, and the feature worktree,
+    built once per module: building them takes about thirty `git` processes,
+    and every test of this module needs the same three."""
+    built = tmp_path_factory.mktemp("prepared-checkouts")
+    with isolated_build():
+        _build_checkouts(built, repo_root, git_template, clone_repository)
+    return built
+
+
+def _build_checkouts(
+    root: Path,
+    repo_root: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    primary = root / "primary"
+    primary.mkdir()
+    clone_repository(git_template, primary)
+    _write_settings(primary)
+    _write(primary, "src/app.py", "print('one')\n")
+    _write(primary, "README.md", "readme\n")
+    _write(
+        primary,
+        ".gitignore",
+        ".driver.json\n.driver.lock\n.adlc.lock\n.adlc-locks/\n.adlc/local/\n",
+    )
+    _git(primary, "add", "-A")
+    _git(primary, "commit", "-qm", "fixture")
+    _git(primary, "branch", "-M", "main")
+    origin = root / "origin.git"
+    origin.mkdir()
+    _git(origin, "init", "-q", "--bare")
+    with (origin / "config").open("a", encoding="utf-8") as config:
+        config.write("[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n")
+    _git(primary, "remote", "add", "origin", str(origin))
+    _git(primary, "push", "-q", "origin", "main")
+    _git(
+        primary, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"
+    )
+    feature = root / "feature"
+    _git(primary, "worktree", "add", "-q", "--detach", str(feature), "main")
+    run = lambda *a: control.main(list(a), root=feature)  # noqa: E731
+    assert (
+        run(
+            "begin",
+            "specification",
+            SLUG,
+            "--tool",
+            "claude-code",
+            "--unlinked",
+            "--title",
+            "Demo feature",
+        )
+        == 0
+    )
+    _write(
+        feature,
+        f"docs/features/{SLUG}/spec.md",
+        "# spec\n\n### Route answers\n\n**Changes a rule of the product: yes — a rule.**\n**Contains a design decision: yes — a design.**\n\n## Done when\n\n- It works.\n",
+    )
+    assert (
+        run(
+            "finish",
+            SLUG,
+            "--verdict",
+            "specified",
+            "--notes",
+            "n",
+            "--risk",
+            "low",
+            "--tool",
+            "claude-code",
+            "--document",
+            f"feature_spec=docs/features/{SLUG}/spec.md",
+        )
+        == 0
+    )
+    _write(feature, "src/app.py", "print('two')\n")
+    record = state.load(feature, SLUG)
+    record.state["execution"] = [
+        r
+        for r in record.state["execution"]
+        if r.get("ended") is not None or r.get("kind") != "human-wait"
+    ]
+    for row in record.state["execution"]:
+        if row.get("kind") == "human-wait" and row.get("ended") is None:
+            row["ended"] = row["started"]
+    close = {
+        **record.state["history"][-1],
+        "seq": 9,
+        "stage": "close",
+        "verdict": "closed",
+        "notes": "Closed the demo.",
+    }
+    close.pop("boundary", None)
+    close.pop("workflow_calculation", None)
+    record.state["history"].append(close)
+    record.state["stage"] = "close"
+    record.state["status"] = "closed"
+    state.save(record)
+    assert run("commit", SLUG, "--message", "close(demo)", "--paths", "src/app.py") == 0
+
+
+def _status(root: Path) -> str:
+    return _git(root, "status", "--porcelain", "-uall")
+
+
+# --- the delivery state ---------------------------------------------------------------
+
+TASK = "https://linear.app/acme/issue/ENG-12/demo"
+
+
+def _move_target(primary: Path, files: dict[str, str]) -> str:
+    """Commit `files` on the primary's `main` and push it, because the
+    delivery target is origin's `main`; returns the new target."""
+    for path, text in files.items():
+        _write(primary, path, text)
+    _git(primary, "add", "-A")
+    _git(primary, "commit", "-qm", "main moves")
+    _git(primary, "push", "-q", "origin", "main")
+    return _git(primary, "rev-parse", "main")
+
+
+def _issue_read(
+    state_name: str, state_type: str, comments: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    return _step(
+        "linear",
+        "issue",
+        issue={
+            "identifier": "ENG-12",
+            "url": "https://linear.app/acme/issue/ENG-12",
+            "state": {"name": state_name, "type": state_type},
+            "team": {"key": "ENG"},
+        },
+        comments=[{"id": str(n), "body": body} for n, body in enumerate(comments)],
+        meta={"resolved": {"workspaceId": "ws1"}},
+    )
+
+
+def _no_linear_read() -> None:
+    raise AssertionError("the delivery read the issue before the merge")
+
+
+SUMMARY = "It shipped."
+STATES = [
+    {"name": "In Progress", "type": "started"},
+    {"name": "Done", "type": "completed"},
+]
+
+
+def _recorded_git(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Every argv `merge` runs, so a test asserts exactly what was written."""
+    calls: list[list[str]] = []
+    real = subprocess.run
+
+    def recording(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(list(argv))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(merge.subprocess, "run", recording)
+    return calls
+
+
+def _writes(calls: list[list[str]]) -> list[list[str]]:
+    """The calls that write a commit or a branch: the pushes, the merge
+    commit, and the local fast-forward. The fetched copy of origin's batch
+    records is no delivery write, as a remote-tracking branch is none."""
+    return [
+        argv
+        for argv in calls
+        if argv[1:2] in (["push"], ["commit-tree"], ["merge"], ["update-ref"])
+        and regression.ORIGIN_NOTES_REF not in argv
+        and "Record local delivery transition" not in argv
+        and not any(a.startswith("refs/adlc/delivery/") for a in argv)
+    ]
+
+
+def _approve(feature: Path, prepared: merge.Prepared) -> None:
+    assert (
+        control.main(
+            [
+                "approve",
+                SLUG,
+                "--object",
+                "merge",
+                "--prepared",
+                prepared.proposal,
+                "--answer",
+                "go",
+                "--summary",
+                SUMMARY,
+            ],
+            root=feature,
+        )
+        == 0
+    )
+
+
+def _prepare_after_go(feature: Path) -> merge.Prepared:
+    """The prepare that runs the merge check of an attended delivery: the
+    first prepare proposes the delivery and runs nothing, `go` answers it, and
+    the second prepare checks the candidate."""
+    proposed = merge.prepare(state.load(feature, SLUG))
+    if (
+        proposed.unattended
+        or not proposed.eligible
+        or proposed.approval == "valid for this refresh"
+    ):
+        return proposed
+    _approve(feature, proposed)
+    return merge.prepare(state.load(feature, SLUG))
+
+
+def _proposal(feature: Path) -> str:
+    """The id of the saved delivery proposal, or empty when none is saved."""
+    _, record = merge._read_record(state.load(feature, SLUG))
+    return str((record["proposal"] or {}).get("id", ""))
+
+
+def _answer(feature: Path, proposal: str, answer: str = "go") -> int:
+    """`./adlc approve --object merge` with the operator's answer."""
+    return control.main(
+        [
+            "approve",
+            SLUG,
+            "--object",
+            "merge",
+            "--prepared",
+            proposal,
+            "--answer",
+            answer,
+            *(
+                ("--summary", SUMMARY)
+                if answer == "go"
+                else ("--reason", "Wait for my review.")
+            ),
+        ],
+        root=feature,
+    )
+
+
+def _execute(feature: Path, prepared: merge.Prepared) -> merge.Executed:
+    """The execute line `prepared` printed, as the operator's `go` runs it."""
+    ws = state.load(feature, SLUG)
+    _, record = merge._read_record(ws)
+    if not prepared.unattended and record["answer"] != "go" and prepared.proposal:
+        _approve(feature, prepared)
+    return merge.execute(
+        ws,
+        source=prepared.source,
+        target=prepared.target,
+        open_failure=(
+            prepared.acknowledged_failure
+            if prepared.approval == "valid for this refresh"
+            else prepared.open_failure
+        )
+        or "none",
+        summary=SUMMARY,
+    )
+
+
+def _origin(primary: Path) -> Path:
+    """The bare `origin` that `_build_checkouts` put beside the primary."""
+    return primary.parent / "origin.git"
+
+
+def _remote(primary: Path, branch: str) -> str:
+    return _git(_origin(primary), "rev-parse", f"refs/heads/{branch}")
+
+
+def test_a_feature_that_is_not_closed_is_refused(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge follows `close`. `execute` and `prepare` refuse a feature that
+    is not closed, also with a saved `go`: no Git write occurs, and origin's
+    `main` and the feature branch on origin stay unchanged."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, prepared)
+    record = state.load(feature, SLUG)
+    record.state["status"] = "active"
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            record,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    # `verified_merge` refuses an unclosed feature too, but only after the
+    # delivery writes, so the checks of what was written follow the execute.
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == prepared.target
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+    with pytest.raises(StateError):
+        merge.prepare(record)
+    assert _writes(calls) == []
+
+
+def test_go_delivers_in_order_and_never_forces_a_push(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One approved execute publishes the source, creates the merge commit
+    without a working tree, pushes it, and fast-forwards the clean local
+    `main`; an unlinked feature needs no Linear write. The merge commit's
+    parents are exactly the approved target and source, in that order, and
+    its tree is the source's, which the delivery check tested. A repeated
+    execute writes nothing."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, prepared)
+    calls = _recorded_git(monkeypatch)
+    execute = ["merge", SLUG, "--execute", "--source", prepared.source]
+    execute += ["--target", prepared.target, "--open-failure", "none"]
+    execute += ["--summary", SUMMARY]
+    assert control.main(execute, root=feature) == 0
+    head = _remote(primary, "main")
+    parents = _git(primary, "rev-list", "--parents", "-n", "1", head).split()
+    assert parents[1:] == [prepared.target, prepared.source]
+    assert _git(primary, "rev-parse", f"{head}^{{tree}}") == _git(
+        primary, "rev-parse", f"{prepared.source}^{{tree}}"
+    )
+    assert _writes(calls) == [
+        ["git", "push", "origin", f"{prepared.source}:refs/heads/{SLUG}"],
+        [
+            "git",
+            "commit-tree",
+            f"{prepared.source}^{{tree}}",
+            "-p",
+            prepared.target,
+            "-p",
+            prepared.source,
+            "-m",
+            "Merge demo",
+        ],
+        ["git", "push", "origin", f"{head}:refs/heads/main"],
+        ["git", "merge", "--ff-only", "--no-autostash", "--quiet", head],
+    ]
+    assert _remote(primary, SLUG) == prepared.source
+    assert _git(primary, "rev-parse", "main") == head
+    assert merge.prepare(state.load(feature, SLUG)).delivered
+    first_writes = _writes(calls)
+    repeated = merge.execute(
+        state.load(feature, SLUG),
+        source=prepared.source,
+        target=head,
+        open_failure="none",
+        summary=SUMMARY,
+    )
+    assert repeated.merge_commit == head
+    assert _writes(calls) == first_writes
+    assert _remote(primary, "main") == head
+    assert _git(primary, "rev-parse", "main") == head
+
+
+def test_unrelated_files_in_the_primary_checkout_are_no_delivery_problem(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LT-227, case 3: an untracked research note in the primary checkout
+    stopped the LT-223 delivery for eighteen minutes. The target is origin's
+    `main`, so the delivery is eligible, the execute delivers, the local
+    `main` is fast-forwarded past the unrelated files, and they are
+    unchanged."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _write(primary, "research.md", "unrelated notes\n")
+    _write(primary, "README.md", "an edit the merge does not touch\n")
+    statuses = _status(primary)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible and prepared.problems == (), prepared.lines()
+    executed = _execute(feature, prepared)
+    merged = executed.merge_commit
+    assert _remote(primary, "main") == merged == _git(primary, "rev-parse", "main")
+    assert _status(primary) == statuses
+    assert (primary / "research.md").read_text() == "unrelated notes\n"
+    assert (primary / "README.md").read_text() == "an edit the merge does not touch\n"
+
+
+def _git_dir(primary: Path) -> Path:
+    git_dir = Path(_git(primary, "rev-parse", "--git-dir"))
+    return git_dir if git_dir.is_absolute() else primary / git_dir
+
+
+@pytest.mark.parametrize(
+    "local",
+    [
+        "uncommitted-file-the-merge-changes",
+        "uncommitted-file-under-merge-autostash",
+        "merge-in-progress",
+    ],
+)
+def test_the_local_main_follows_the_delivery_only_by_a_fast_forward(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, local: str
+) -> None:
+    """After the push the delivery is complete. A checkout of `main` whose
+    uncommitted file the merge would change, or whose merge is in progress,
+    is left alone and lags origin. The operator's `merge.autoStash` changes
+    none of that: under it Git would stash the edit, fast-forward, and apply
+    the stash onto the new tree."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    main = _git(primary, "rev-parse", "main")
+    if local.startswith("uncommitted-file"):
+        _write(primary, "src/app.py", "print('a local edit')\n")
+        if local == "uncommitted-file-under-merge-autostash":
+            _git(primary, "config", "merge.autoStash", "true")
+    else:
+        _git_dir(primary).joinpath("MERGE_HEAD").write_text(main + "\n")
+    statuses = _status(primary)
+    stashes = _git(primary, "stash", "list")
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible, prepared.lines()
+    executed = _execute(feature, prepared)
+    merged = executed.merge_commit
+    assert _remote(primary, "main") == merged
+    assert _status(primary) == statuses
+    assert _git(primary, "stash", "list") == stashes
+    assert _git(primary, "rev-parse", "main") == main
+    if local == "merge-in-progress":
+        assert _git_dir(primary).joinpath("MERGE_HEAD").read_text() == main + "\n"
+    else:
+        assert (primary / "src/app.py").read_text() == "print('a local edit')\n"
+
+
+def test_a_local_main_commit_during_the_execute_changes_no_parent_of_the_merge(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The merge commit's parents come from the approval, never from a
+    checkout: a commit on the local `main` just before the merge write leaves
+    the pushed merge on the approved target and source, and the local `main`
+    keeps its own commit, lags origin, and the delivery is complete."""
+    primary, feature = checkouts
+    prepared = merge.prepare(state.load(feature, SLUG))
+    real = subprocess.run
+
+    def commit_before_the_merge(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if list(argv[:3]) == ["git", "commit-tree", f"{prepared.source}^{{tree}}"]:
+            _write(primary, "unapproved.txt", "committed just before the merge\n")
+            _git(primary, "add", "unapproved.txt")
+            _git(primary, "commit", "-qm", "unapproved local change")
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(merge.subprocess, "run", commit_before_the_merge)
+    executed = _execute(feature, prepared)
+    merged, local = executed.merge_commit, _git(primary, "rev-parse", "main")
+    assert _remote(primary, "main") == merged != local
+    parents = _git(primary, "rev-list", "--parents", "-n", "1", merged).split()
+    assert parents[1:] == [prepared.target, prepared.source]
+    assert _git(primary, "log", "-1", "--format=%s", local) == "unapproved local change"
+
+
+# --- the driver after close ---------------------------------------------------------
+
+
+def _set_close_base(feature: Path, sha: str) -> None:
+    record = state.load(feature, SLUG)
+    record.state["history"][-1]["base_commit"] = sha
+    state.save(record)
+
+
+def _link_merged(feature: Path) -> None:
+    """The closed feature, merged into `main` and linked to an issue."""
+    _set_close_base(feature, _git(feature, "rev-parse", "main"))
+    record = state.load(feature, SLUG)
+    record.state["task"] = TASK
+    state.save(record)
+
+
+_WRITTEN = (
+    "# Retrospective — Demo\n\nFeature `demo`.\nComputed at: 2026-09-22T00:00:00Z\n\n"
+    "## Summary\n\nThe feature went well.\n\n## Problems\n\n1. **A slow run** — "
+    "cost: not measured.\n\n## Follow-ups\n\n1. **Faster runs** — decision: "
+    "dismissed.\n\n## What happened\n\n```text\nnone\n```\n\n## Measures\n\nold\n"
+)
+
+
+def _post(
+    feature: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Fake, list[str]]:
+    (tmp_path / "orca-fake").mkdir()
+    fake = Fake(tmp_path / "orca-fake", monkeypatch)
+    from adlc import linear, observations
+
+    notes = linear.capture_notes(state.load(feature, SLUG))
+    completion = f"{linear.marker(SLUG)}\nMerged in abc."
+    addendum = f"{linear.marker(SLUG)}\nLate observations\n\n" + "\n".join(
+        observations.snapshot_lines(SLUG, notes)
+    )
+    issue = {
+        "identifier": "ENG-12",
+        "url": "https://linear.app/acme/issue/ENG-12",
+        "state": {"name": "Done", "type": "completed"},
+        "team": {"key": "ENG"},
+    }
+    meta = {
+        "resolved": {"workspaceId": "ws1"},
+        "includeErrors": [],
+        "sections": {"comments": {"hasMore": False}},
+    }
+    orca = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue={
+                "identifier": "ENG-12",
+                "url": "https://linear.app/acme/issue/ENG-12",
+                "state": {"name": "Done", "type": "completed"},
+                "team": {"key": "ENG"},
+            },
+            meta=meta,
+            comments=[],
+        ),
+        _step("linear", "comment", "add"),
+        *(
+            [
+                _step(
+                    "linear",
+                    "issue",
+                    issue=issue,
+                    meta=meta,
+                    comments=[{"body": completion, "bodyTruncated": False}],
+                ),
+                _step("linear", "comment", "add"),
+                _step(
+                    "linear",
+                    "issue",
+                    issue=issue,
+                    meta=meta,
+                    comments=[
+                        {"body": completion, "bodyTruncated": False},
+                        {"body": addendum, "bodyTruncated": False},
+                    ],
+                ),
+            ]
+            if notes
+            else []
+        ),
+    )
+    monkeypatch.setattr(control.linear, "client", lambda: orca)
+    lines = merge.complete(state.load(feature, SLUG), summary="It shipped.")
+    return fake, lines
+
+
+def _commit_retrospective(feature: Path, text: str = _WRITTEN) -> tuple[str, str]:
+    path = f"docs/features/{SLUG}/retrospective.md"
+    _write(feature, path, text)
+    _git(feature, "add", path)
+    _git(feature, "commit", "-qm", "retrospective")
+    head, committed = _git(feature, "log", "-1", "--format=%H %ct").split()
+    return head, committed
+
+
+_KEY = "lin_api_" + "A" * 24
+
+
+def test_a_generated_report_with_a_key_shaped_test_name_completes_without_the_key(
+    checkouts: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A test case name is generated text, not a secret: the completion posts
+    one comment with the Linear credential shape replaced and moves the issue."""
+    from adlc import execution
+
+    _, feature = checkouts
+    _link_merged(feature)
+    _commit_retrospective(feature)
+    closed = execution.close_entry(state.load(feature, SLUG).state)["finished"]
+    case = f"tests/test_x.py::test_refusal[{_KEY}]"
+    run = {
+        "seq": 1,
+        "scope": "final",
+        "selection_mode": "reach",
+        "passed": False,
+        "final_result": "failed",
+        "started": closed,
+        "finished": closed,
+        "suites": {
+            "ordinary": {"cases": {case: {"outcome": "failed"}}},
+            "integration": {
+                "status": "deferred",
+                "reason": f"no reader for {case}",
+                "paths": ["tests/test_x.py"],
+            },
+        },
+    }
+    local = workspace.verification_path(feature, SLUG)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text(yaml.safe_dump({"runs": [run]}), encoding="utf-8")
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(
+        _issue_read("In Progress", "started"),
+        _step("linear", "comment", "add"),
+        _step("linear", "team", "states", states=STATES),
+        _step("linear", "status", "set"),
+    )
+    monkeypatch.setattr(merge.linear, "client", lambda: orca)
+    merge.complete(state.load(feature, SLUG), summary="It shipped.")
+    [body] = fake.bodies()
+    assert "lin_api_" not in body
+    assert merge.linear.CREDENTIAL_PLACEHOLDER in body
+    assert any(call[:3] == ["linear", "status", "set"] for call in fake.calls())
+
+
+def test_a_key_in_the_written_retrospective_refuses_the_completion_before_any_write(
+    checkouts: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, feature = checkouts
+    _link_merged(feature)
+    _commit_retrospective(
+        feature, _WRITTEN.replace("The feature went well.", "key lin_api_" + "A" * 24)
+    )
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(_issue_read("Done", "completed"))
+    monkeypatch.setattr(control.linear, "client", lambda: orca)
+    with pytest.raises(StateError):
+        merge.complete(state.load(feature, SLUG), summary="It shipped.")
+    assert len(fake.calls()) == 1 and fake.bodies() == []
+
+
+def test_a_key_in_the_summary_refuses_the_completion_before_any_write(
+    checkouts: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The summary is the operator's text: it is never replaced, so the
+    completion itself refuses it, whatever entry check its caller made."""
+    _, feature = checkouts
+    _link_merged(feature)
+    _commit_retrospective(feature)
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(_issue_read("Done", "completed"))
+    monkeypatch.setattr(control.linear, "client", lambda: orca)
+    with pytest.raises(StateError):
+        merge.complete(state.load(feature, SLUG), summary=f"shipped; {_KEY}")
+    assert len(fake.calls()) == 1 and fake.bodies() == []
+
+
+def test_a_committed_note_does_not_reach_the_completion_comment(
+    checkouts: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A note committed to `adlc.yml` before the cutoff is in the record, which
+    the comment links and no longer copies: a credential shape in it cannot
+    reach the post, and the post succeeds."""
+    _, feature = checkouts
+    _link_merged(feature)
+    _commit_retrospective(feature)
+    record = state.load(feature, SLUG)
+    record.state["observations"] = [
+        {
+            "at": "2026-10-20T00:00:00Z",
+            "stage": "close",
+            "source": "agent",
+            "tool": "codex",
+            "kind": "feedback",
+            "count": 1,
+            "note": f"key {_KEY}",
+        }
+    ]
+    record.path.write_text(state.dumps(record.state), encoding="utf-8")
+    fake, _lines = _post(feature, tmp_path, monkeypatch)
+    [body] = fake.bodies()
+    assert "lin_api_" not in body
+
+
+def test_a_credential_shaped_late_note_reaches_no_comment(
+    checkouts: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adlc import coordination
+
+    _, feature = checkouts
+    _link_merged(feature)
+    ws = state.load(feature, SLUG)
+    saved = coordination.DriverState(slug=SLUG, worktree=str(feature))
+    saved.observations = [
+        {
+            "at": "2026-10-20T00:00:00Z",
+            "stage": "close",
+            "source": "agent",
+            "tool": "codex",
+            "kind": "feedback",
+            "count": 1,
+            "note": "key lin_api_" + "A" * 24,
+        }
+    ]
+    saved.save(ws.directory / coordination.STATE_FILE)
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(_issue_read("Done", "completed"))
+    monkeypatch.setattr(control.linear, "client", lambda: orca)
+    with pytest.raises(StateError):
+        merge.complete(state.load(feature, SLUG), summary="It shipped.")
+    assert fake.bodies() == []
+    assert "lin_api_" not in json.dumps(fake.calls())
+
+
+def test_a_credential_shaped_execution_report_never_reaches_the_comment(
+    checkouts: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The execution report is generated text that carries phase notes from
+    the record, which `./adlc phase end` refuses with a credential shape; a
+    record written past `./adlc` (here, one whose phase lies outside every
+    run, which `state.save` would refuse) can still carry one, and the
+    completion replaces it before the comment is written."""
+
+    _, feature = checkouts
+    _link_merged(feature)
+    record = state.load(feature, SLUG)
+    record.state["execution"].append(
+        {
+            "seq": 1,
+            "kind": "phase",
+            "started": "2026-09-22T00:00:00Z",
+            "ended": "2026-09-22T00:01:00Z",
+            "phase": "ph1-demo",
+            "notes": "token lin_api_ABCDEFGHIJKLMNOPQRSTUVWX",
+        }
+    )
+    record.path.write_text(state.dumps(record.state), encoding="utf-8")
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(
+        _issue_read("Done", "completed"), _step("linear", "comment", "add")
+    )
+    monkeypatch.setattr(control.linear, "client", lambda: orca)
+    merged = ["task", "merged", SLUG, "--summary", "It shipped."]
+    assert control.main(merged, root=feature) == 0, capsys.readouterr().err
+    [body] = fake.bodies()
+    assert "lin_api_" not in body
+    assert f"token {merge.linear.CREDENTIAL_PLACEHOLDER}" in body
+
+
+# --- the reach run on the merge candidate (Rule 2) ---------------------------------
+
+
+class _Checks:
+    """`verify.run_all` without commands: records each call and passes or
+    fails as told, with the real tree identity on both sides."""
+
+    def __init__(self, passed: bool = True) -> None:
+        self.passed = passed
+        #: `unknown` or `changed` reports a run that did not see one known tree.
+        self.trees = ""
+        #: The case outcomes and the merge base a failed run reports, when set.
+        self.suites: dict[str, Any] | None = None
+        self.baseline = "unresolved"
+        #: The checks and the final result a run reports, when set: a failed
+        #: static check or an interruption.
+        self.checks: list[verify.Check] | None = None
+        self.final: str | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, root: Path, slug: str, **kwargs: Any) -> verify.Report:
+        self.calls.append({"root": root, **kwargs})
+        tree = affected.tree_hash(root, slug)
+        if self.trees == "unknown":
+            kwargs["tree_before"] = tree = "unknown"
+        elif self.trees == "changed":
+            tree = "f" * 40
+        return verify.Report(
+            self.checks
+            or [
+                verify.Check(
+                    "tests", "pytest", returncode=0 if self.passed else 1
+                )
+            ],
+            _git(root, "rev-parse", "HEAD"),
+            "2026-09-29T00:00:00Z",
+            [],
+            tree_before=kwargs["tree_before"],
+            tree_after=tree,
+            selection_base=kwargs["selection_base"],
+            selection_baseline=self.baseline,
+            test_group=kwargs["decision"].test_group,
+            selection_mode=kwargs["selection_mode"],
+            scope="final",
+            final_result=self.final or ("passed" if self.passed else "failed"),
+            suites=self.suites or _empty_suites(),
+            root=root,
+        )
+
+
+@pytest.fixture
+def merge_run(checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> _Checks:
+    """The real merge-candidate run, with the checks themselves stubbed."""
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    checks = _Checks()
+    monkeypatch.setattr(verify, "run_all", checks)
+    return checks
+
+
+def _record_selected_pass(feature: Path) -> None:
+    """A passing `reach` run of the current tree, as the reviews leave it."""
+    tree = affected.tree_hash(feature, SLUG)
+    local = workspace.verification_path(feature, SLUG)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text(
+        "runs:\n"
+        f"  - {{seq: 1, passed: true, tree_before: {tree}, tree_after: {tree}, "
+        f"selection_base: {_git(feature, 'rev-parse', 'main')}, "
+        "test_group: application, selection_mode: reach, scope: final, final_result: passed, "
+        + "suites: "
+        + json.dumps(_empty_suites())
+        + "}\n",
+        encoding="utf-8",
+    )
+
+
+def test_delivery_selection_follows_the_current_tree_and_target(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, feature = checkouts
+    target = _git(feature, "rev-parse", "origin/main")
+    source = _git(feature, "rev-parse", "HEAD")
+    path = "backend/tests/test_new_reader.py"
+    decide = affected.decide
+    targets = []
+
+    def measured(*args, **kwargs):
+        targets.append(kwargs["target"])
+        return decide(*args, **kwargs)
+
+    monkeypatch.setattr(affected, "decide", measured)
+    with verify.delivery_selections():
+        before, _ = verify._request(SLUG, "reach", feature, target, predict=False)
+        _write(feature, path, "def test_new_reader(): pass\n")
+        changed, _ = verify._request(SLUG, "reach", feature, target, predict=False)
+        moved, base = verify._request(SLUG, "reach", feature, source, predict=False)
+    assert path not in before.changed and path in changed.changed
+    assert base == source and moved.changed == (path,)
+    assert targets == [target, target, source]
+
+
+def test_a_mixed_feature_owes_both_groups_at_the_merge(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """The test group comes from the whole feature, as in every selected run:
+    a feature with ADLC and application code runs both groups at the merge."""
+    _, feature = checkouts
+    _write(feature, "packages/adlc/src/adlc/extra.py", "X = 1\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "ADLC code too")
+
+    _prepare_after_go(feature)
+
+    [call] = merge_run.calls
+    assert call["decision"].test_group == "mixed"
+
+
+def test_the_evidence_is_committed_before_the_source_is_resolved_and_once(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """A second prepare of the unchanged candidate reuses the pass, writes
+    nothing, and resolves the same source, so `execute` merges the approved
+    commit (F6)."""
+    primary, feature = checkouts
+    before = _git(feature, "rev-parse", "HEAD")
+
+    first = _prepare_after_go(feature)
+    second = merge.prepare(state.load(feature, SLUG))
+
+    assert first.source == _git(feature, "rev-parse", "HEAD") != before
+    assert _status(feature) == ""
+    assert (second.source, second.target) == (first.source, first.target)
+    assert len(merge_run.calls) == 1, "the second prepare reused the pass"
+
+    _execute(feature, first)
+    parents = _git(primary, "rev-list", "--parents", "-n", "1", "main").split()
+    assert parents[1:] == [first.target, first.source]
+
+
+def test_the_close_assignment_accepts_the_evidence_commit_after_it(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """LT-766: the coordinator accepts a commit after an accepted close only
+    when `./adlc` made it for the feature. An evidence commit without the
+    feature trailers held the merged and closed feature with "branch or
+    post-completion inspection failed"."""
+    _, feature = checkouts
+    closed = _git(feature, "rev-parse", "HEAD")
+
+    _prepare_after_go(feature)
+
+    changed = coordination._changed_by_commit(
+        feature, closed, _git(feature, "rev-parse", "HEAD")
+    )
+    assert changed, "the merge preparation committed its evidence"
+    assert coordination._stage_commits(feature, SLUG, changed) == set(changed)
+
+
+def test_a_failed_merge_run_blocks_the_merge(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    primary, feature = checkouts
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    target = _move_target(primary, {"docs/failed-check.md": "advance\n"})
+    merge_run.passed = False
+
+    prepared = merge.prepare(state.load(feature, SLUG))
+
+    assert not prepared.eligible
+    assert prepared.approval == "absent", "the failed check ended the answer"
+    with pytest.raises(StateError):
+        _execute(feature, prepared)
+    assert _remote(primary, "main") == target
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+
+
+#: The delivery case that a base run proves failing on the default branch.
+MAIN_FAILURE = "backend/tests/test_main.py::test_broken_on_main"
+
+
+def _failed_case(
+    message: str, file: str = "backend/tests/test_x.py", line: int = 2
+) -> dict[str, Any]:
+    failure = {
+        "message": message,
+        "truncated": False,
+        "locations": [{"label": "crash", "file": file, "line": line}],
+    }
+    return {
+        "outcome": "failed",
+        "phases": {
+            "setup": {"outcome": "passed", "xfail": False, "seconds": 0},
+            "call": {
+                "outcome": "failed",
+                "xfail": False,
+                "seconds": 0,
+                "failure": failure,
+            },
+            "teardown": {"outcome": "passed", "xfail": False, "seconds": 0},
+        },
+        "retained": False,
+    }
+
+
+def test_a_failed_delivery_case_proved_at_the_base_is_cited_and_still_stops(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """A failed case that a valid base run shows failing the same way came
+    from the default branch, and it still stops the merge: failed evidence
+    never authorizes the merge, and nothing is pushed. The delivery is
+    `no-stops`, so no ended answer stops it: only the failed case does."""
+    primary, feature = checkouts
+    base = _git(feature, "rev-parse", "main")
+    suites = _empty_suites()
+    suites["unit"]["cases"] = {MAIN_FAILURE: _failed_case("assert 1 == 2")}
+    proof = {
+        "seq": 1,
+        "scope": "base",
+        "commit": base,
+        "result": "failed",
+        "passed": True,
+        "suites": {"unit": {"cases": {MAIN_FAILURE: _failed_case("assert 1 == 2")}}},
+    }
+    local = workspace.verification_path(feature, SLUG)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.write_text(yaml.safe_dump({"runs": [proof]}), encoding="utf-8")
+    _no_stops(feature)
+    merge_run.passed = False
+    merge_run.suites = suites
+    merge_run.baseline = base
+
+    prepared = merge.prepare(state.load(feature, SLUG))
+
+    assert not prepared.eligible
+    with pytest.raises(StateError):
+        _execute(feature, prepared)
+    assert _remote(primary, "main") == base
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+
+
+def test_a_failed_frontend_command_blocks_the_merge(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, feature = checkouts
+    _write(feature, "frontend/package.json", "{}\n")
+    cfg = yaml.safe_load((feature / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["checks"] = {
+        "commands": [
+            {
+                "name": "frontend-tests",
+                "command": ["make", "test-frontend"],
+                "scope": "final",
+                "paths": ["frontend/"],
+            }
+        ]
+    }
+    _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
+    _git(feature, "add", "frontend/package.json", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "add customer client")
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    calls: list[str] = []
+    fail_frontend = False
+
+    def check(name: str, command: tuple[str, ...], cwd: Path, **kwargs: Any) -> verify.Check:
+        calls.append(name)
+        return verify.Check(
+            name,
+            " ".join(command),
+            returncode=int(fail_frontend and name == "frontend-tests"),
+        )
+
+    monkeypatch.setattr(verify, "run_check", check)
+    monkeypatch.setattr(verify, "run_selected_cases", _selected_without_python)
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    target = _move_target(primary, {"docs/frontend-check.md": "advance\n"})
+    fail_frontend = True
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert calls.count("frontend-tests") == 1, "the proposal ran no check"
+    assert not prepared.eligible
+    assert prepared.approval == "absent", "the failed check ended the answer"
+    with pytest.raises(StateError):
+        _execute(feature, prepared)
+    assert _remote(primary, "main") == target
+
+
+def test_a_moved_target_keeps_the_approval_and_repeats_the_merge_run(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    primary, feature = checkouts
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    _move_target(primary, {"other.txt": "x\n"})
+
+    assert not _execute(feature, approved).retryable
+    assert len(merge_run.calls) == 1, "the candidate after the move runs its check"
+    assert merge.observe(state.load(feature, SLUG)).delivered
+    assert (
+        merge._read_record(state.load(feature, SLUG))[1]["proposal"]["id"]
+        == approved.proposal
+    )
+
+
+def test_invalid_candidate_records_stop_the_merge_before_the_merge_run(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LT-78, item 2: a record that is invalid only in the merge candidate
+    stops the preparation before the verification run. Full runs 15 and 17
+    of `adlc-agent-coordinator-2` (LT-61) failed on such a record after 12 to
+    15 minutes. The repaired branch then continues from the same candidate."""
+    primary, feature = checkouts
+    _move_target(primary, {"other.txt": "x\n"})
+    target = _git(primary, "rev-parse", "main")
+    evidence = workspace.verification_path(feature, SLUG)
+    before = evidence.read_bytes() if evidence.exists() else None
+    reported = ["other: workflow.reviews 'weekly' is not one of"]
+
+    def validate(checkout: Path) -> list[str]:
+        # The candidate exists when its records are judged: `--is-ancestor`
+        # exits 1, and `_git` raises, when the target is not merged in.
+        _git(checkout, "merge-base", "--is-ancestor", target, "HEAD")
+        return list(reported)
+
+    monkeypatch.setattr(merge, "_candidate_record_problems", validate)
+
+    refused = _prepare_after_go(feature)
+
+    assert merge_run.calls == []
+    assert not refused.eligible
+    assert (evidence.read_bytes() if evidence.exists() else None) == before
+    assert _status(feature) == ""
+    assert _git(feature, "rev-parse", "HEAD^2") == target
+    candidate = _git(feature, "rev-parse", "HEAD")
+
+    reported.clear()
+    again = merge.prepare(state.load(feature, SLUG))
+
+    assert len(merge_run.calls) == 1
+    assert again.candidate == "", "the second preparation built no second candidate"
+    assert _git(feature, "rev-parse", "HEAD^") == candidate
+    assert again.eligible, again.lines()
+
+
+def test_the_merge_run_measures_against_the_prepared_target(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """A local merge moves `main` and not `origin/main`, so the remote ref
+    measured the target's own later commits as feature changes. The prepared
+    target is the selection base, the reuse key, and the tests'
+    `MERGE_TARGET`; a run on a moved target measures against the new one."""
+    primary, feature = checkouts
+    first = _prepare_after_go(feature)
+    _move_target(primary, {"src/later.py": "x = 2\n"})
+
+    again = merge.prepare(state.load(feature, SLUG))
+
+    assert again.target == _git(primary, "rev-parse", "main") != first.target
+    assert len(merge_run.calls) == 2, "the moved target repeated the run"
+    for call, prepared in zip(merge_run.calls, (first, again), strict=True):
+        assert call["selection_base"] == prepared.target
+        assert call["target"] == prepared.target
+    record = yaml.safe_load(
+        workspace.verification_path(feature, SLUG).read_text(encoding="utf-8")
+    )
+    assert record["runs"][-1]["selection_base"] == again.target
+    assert again.eligible, again.lines()
+
+
+@pytest.fixture
+def selecting_merge_run(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    """The real merge-candidate run and `verify.run_all`: configured static
+    checks pass at once. Returns the commands run."""
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    commands: list[str] = []
+
+    def run_check(
+        name: str, command: tuple[str, ...], cwd: Path, **kwargs: Any
+    ) -> verify.Check:
+        check = verify.Check(name, " ".join(command))
+        commands.append(check.command)
+        return check
+
+    monkeypatch.setattr(verify, "run_check", run_check)
+    return commands
+
+
+def _merge_entry(feature: Path) -> dict[str, Any]:
+    runs = yaml.safe_load(
+        workspace.verification_path(feature, SLUG).read_text(encoding="utf-8")
+    )["runs"]
+    return runs[-1]
+
+
+def test_the_merge_type_check_covers_a_python_file_the_target_added(
+    checkouts: tuple[Path, Path], selecting_merge_run: list[str]
+) -> None:
+    """When the target adds a file matching a configured static check's paths,
+    the merge preparation runs that static check."""
+    primary, feature = checkouts
+    cfg = yaml.safe_load((feature / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["checks"] = {
+        "commands": [
+            {
+                "name": "typecheck",
+                "command": ["make", "typecheck"],
+                "paths": ["src/"],
+            }
+        ]
+    }
+    _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
+    _git(feature, "add", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "configure typecheck")
+    _record_selected_pass(feature)
+    _move_target(primary, {"src/later.py": "LATER: int = 'not an int'\n"})
+
+    prepared = _prepare_after_go(feature)
+
+    typecheck = [c for c in selecting_merge_run if c.startswith("make typecheck")]
+    assert typecheck == ["make typecheck"]
+    assert prepared.eligible, prepared.lines()
+
+
+def test_a_run_that_saw_no_single_known_tree_is_no_eligible_merge(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """Passing commands on an unknown tree prove no commit: the
+    prepare once offered them as an eligible merge, and executing that offer
+    reran the checks and moved its own source."""
+    _, feature = checkouts
+    merge_run.trees = "unknown"
+
+    unproved = _prepare_after_go(feature)
+
+    assert not unproved.eligible
+    assert _status(feature) == "", "the record is committed, so a retry can run"
+
+    merge_run.trees = ""
+    retried = merge.prepare(state.load(feature, SLUG))
+
+    assert len(merge_run.calls) == 2
+    assert retried.eligible, retried.lines()
+
+
+# --- the merge candidate's own code (LT-118) ------------------------------------------
+
+#: The package root the fixture checkouts carry.
+_BUNDLE = Path("packages/adlc")
+
+#: Static command stubs; the candidate's collector and case runner stay real.
+_PASSING_MAKEFILE = (
+    "install-dev lint typecheck check-inline-sql check-api-types:\n"
+    "\t@:\n"
+)
+
+
+def _install_launcher(root: Path, repo_root: Path) -> None:
+    """Give a fixture checkout its own `./adlc`: the launcher, the package,
+    passing static commands, one real case, and the type checker's
+    configuration, which scopes the type check of a reach run. The checkout
+    runs this repository's virtual environment through an ignored `.venv` link."""
+    shutil.copytree(
+        SRC_ROOT,
+        root / _BUNDLE / "src",
+        ignore=shutil.ignore_patterns("__pycache__"),
+        dirs_exist_ok=True,
+    )
+    write_fixture_test_map(
+        root,
+        smoke={"application": ["backend/tests/test_fixture.py"]},
+        batch_features=2,
+        evening_hour=18,
+    )
+    _write(root, ".adlc/.gitkeep", "")
+    launcher = root / "adlc"
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'ROOT="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"\n'
+        'if [ "${1-}" = "--use-lock-pin" ]; then shift; fi\n'
+        'export ADLC_CHECKOUT_ROOT="$ROOT"\n'
+        'exec env PYTHONPATH="$ROOT/packages/adlc/src" "$ROOT/.venv/bin/python" -m adlc "$@"\n',
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    _write(root, "Makefile", _PASSING_MAKEFILE)
+    _write(root, "pyrightconfig.json", '{"include": ["src"]}\n')
+    with (root / ".gitignore").open("a", encoding="utf-8") as ignored:
+        ignored.write(".venv\n__pycache__/\n.adlc-cache/\n")
+    # The launcher fixture checks command transport and reads no database.
+    module = "backend/tests/test_fixture.py"
+    _write(
+        root,
+        module,
+        "import runpy\n"
+        "def test_feature_value(capsys):\n"
+        "    runpy.run_path('src/app.py')\n"
+        "    assert capsys.readouterr().out == 'two\\n'\n",
+    )
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=_git(root, "rev-parse", "HEAD"),
+            recorded="2026-10-10T00:00:00Z",
+            modules={module: frozenset({"src/app.py", module})},
+        ),
+    )
+
+
+def _require_planned_exception(root: Path) -> None:
+    """The stops loader and file before LT-112 (`71ce1e19`): the file states
+    `planned_exception`, and the loader refuses a file without it."""
+    loader = root / _BUNDLE / "src/adlc/stops.py"
+    text = loader.read_text(encoding="utf-8")
+    old = text.replace(
+        '    "stops",\n    "structural_triggers",\n',
+        '    "stops",\n    "planned_exception",\n    "structural_triggers",\n',
+    )
+    assert old != text, "the loader's top-level key list moved"
+    loader.write_text(old, encoding="utf-8")
+    stops_file = root / _BUNDLE / "src/adlc/resources/references/stops.yml"
+    stops_file.write_text(
+        stops_file.read_text(encoding="utf-8") + "planned_exception: off\n",
+        encoding="utf-8",
+    )
+
+
+# Slow tier: each candidate round runs a real delivery check in the fixture
+# checkout, which takes minutes on a slower workstation. `make test-adlc-slow`
+# runs it; ordinary ADLC runs and delivery checks deselect it.
+@pytest.mark.slow
+@pytest.mark.parametrize("operation", ["prepare", "execute", "automatic"])
+def test_a_target_that_changes_the_stops_format_is_judged_by_the_candidates_code(
+    checkouts: tuple[Path, Path], repo_root: Path, operation: str
+) -> None:
+    """LT-118: the feature branch holds the stops loader from before LT-112,
+    and `main` drops the key that loader requires. `./adlc merge` merges
+    `main` into the feature checkout, and every step after that runs the
+    candidate's own code: the verification run is recorded and committed, and
+    the delivery reads the merged stops file. The prepare once continued in
+    the process that had loaded the feature branch's loader, refused the
+    merged file after a passing run, and left the run uncommitted."""
+    primary, feature = checkouts
+    _install_launcher(primary, repo_root)
+    _require_planned_exception(primary)
+    _git(primary, "add", "-A")
+    _git(primary, "commit", "-qm", "the ADLC before LT-112")
+    _git(feature, "merge", "-q", "--no-edit", "main")
+    cached_map = reach.map_path(feature)
+    cached_map.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(reach.map_path(primary), cached_map)
+
+    venv_source = repo_root / ".venv"
+    if not (venv_source / "bin" / "python").is_file():
+        venv_source = Path(sys.prefix)
+    (feature / ".venv").symlink_to(venv_source)
+    command = [str(feature / "adlc"), "merge", SLUG]
+    if operation == "automatic":
+        for arguments in (
+            ["workflow", SLUG, "--stops", "no-stops"],
+            ["commit", SLUG, "--message", "workflow(demo): unattended delivery"],
+        ):
+            subprocess.run(
+                [str(feature / "adlc"), *arguments],
+                cwd=feature,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+    if operation in ("prepare", "execute"):
+        # The merge question comes before the check: `go` on the proposal.
+        initial = subprocess.run(
+            [*command, "--json"],
+            cwd=feature,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert initial.returncode == 0, initial.stdout + initial.stderr
+        approved = json.loads(initial.stdout.strip().splitlines()[-1])
+        subprocess.run(
+            [
+                str(feature / "adlc"),
+                "approve",
+                SLUG,
+                "--object",
+                "merge",
+                "--prepared",
+                approved["proposal"],
+                "--answer",
+                "go",
+                "--summary",
+                SUMMARY,
+            ],
+            cwd=feature,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    if operation == "execute":
+        command += [
+            "--execute",
+            "--source",
+            approved["source"],
+            "--target",
+            approved["target"],
+            "--open-failure",
+            "none",
+            "--summary",
+            SUMMARY,
+        ]
+    for part in ("adlc/stops.py", "adlc/resources/references/stops.yml"):
+        shutil.copy2(SRC_ROOT / part, primary / _BUNDLE / "src" / part)
+    _git(primary, "commit", "-qam", "LT-112: drop planned_exception")
+    _git(primary, "push", "-q", "origin", "main")
+    target = _git(primary, "rev-parse", "main")
+
+    prepared = subprocess.run(
+        command,
+        cwd=feature,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert prepared.returncode == 0, prepared.stderr + prepared.stdout
+    assert "planned_exception" not in prepared.stderr
+    assert _status(feature) == "", "the run's record is committed"
+    candidate = _git(feature, "rev-list", "--merges", "-1", "HEAD")
+    assert _git(feature, "rev-parse", f"{candidate}^2") == target
+    assert _remote(primary, "main") != target
+    assert merge.observe(state.load(feature, SLUG)).delivered
+    validated = subprocess.run(
+        [str(feature / "adlc"), "validate"],
+        cwd=feature,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert validated.returncode == 0, validated.stderr
+
+
+def test_a_failed_merge_run_stops_a_no_stops_delivery(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """The run that cannot pass its merge verification stops and never merges,
+    whatever the stops entry."""
+    primary, feature = checkouts
+    record = state.load(feature, SLUG)
+    record.state["workflow"] = {"reviews": "reviewed", "stops": "no-stops"}
+    state.save(record)
+    assert (
+        control.main(["commit", SLUG, "--message", "workflow(demo)"], root=feature) == 0
+    )
+    merge_run.passed = False
+    main = _remote(primary, "main")
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert not prepared.eligible
+    with pytest.raises(StateError):
+        _execute(feature, prepared)
+    assert _remote(primary, "main") == main
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+
+
+# --- the merge question before the merge check -----------------------------------------
+
+
+def _retried_case() -> dict[str, Any]:
+    """A case that failed and then passed its one immediate retry: it keeps its
+    first outcome beside its two attempts."""
+    first = _failed_case("assert 1 == 2")
+    return {
+        **first,
+        "attempts": [
+            {"outcome": "failed", "phases": first["phases"]},
+            {"outcome": "passed", "phases": {}},
+        ],
+        "retry_complete": True,
+    }
+
+
+@pytest.mark.parametrize("situation", ["repeat", "retried"])
+def test_a_failed_case_merges_nothing_and_ends_the_answer(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    situation: str,
+) -> None:
+    """A failed case is information the operator did not have at the answer:
+    nothing is merged, the saved answer ends, and the next `./adlc merge`
+    proposes again before any check, for a repeat with no changed file, and
+    for a case that passed only on its retry."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    assert control.main(["merge", SLUG], root=feature) == 0
+    answered = _proposal(feature)
+    assert _answer(feature, answered) == 0
+    suites = _empty_suites()
+    node = "backend/tests/test_x.py::test_case"
+    if situation == "retried":
+        suites["unit"]["cases"][node] = _retried_case()
+    else:
+        merge_run.passed = False
+        suites["unit"]["cases"][node] = _failed_case("assert 1 == 2")
+    merge_run.suites = suites
+    main = _remote(primary, "main")
+    assert control.main(["merge", SLUG], root=feature) == 1
+    assert len(merge_run.calls) == 1
+    assert _remote(primary, "main") == main
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+    assert merge.observe(state.load(feature, SLUG)).approval == "absent"
+    with pytest.raises(StateError):
+        merge.answer(
+            state.load(feature, SLUG),
+            prepared=answered,
+            answer="go",
+            summary=SUMMARY,
+            reason="",
+        )
+    assert merge.observe(state.load(feature, SLUG)).approval == "absent"
+    merge_run.passed, merge_run.suites = True, None
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert len(merge_run.calls) == 1, "the new proposal comes before any check"
+    assert _proposal(feature) not in ("", answered)
+    assert _remote(primary, "main") == main
+
+
+def test_a_failed_static_check_ends_the_answer(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed static check skips the tests and leaves the check incomplete
+    with no case, and it still ends the saved answer: nothing is merged, and
+    the earlier proposal takes no `go` again."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    assert control.main(["merge", SLUG], root=feature) == 0
+    answered = _proposal(feature)
+    assert _answer(feature, answered) == 0
+    merge_run.checks = [
+        verify.Check("lint", "make lint", returncode=1),
+        verify.Check("tests", "pytest", skipped="a static check failed"),
+    ]
+    merge_run.final = "incomplete"
+    main = _remote(primary, "main")
+    assert control.main(["merge", SLUG], root=feature) == 1
+    assert _remote(primary, "main") == main
+    assert merge.observe(state.load(feature, SLUG)).approval == "absent"
+    with pytest.raises(StateError):
+        merge.answer(
+            state.load(feature, SLUG),
+            prepared=answered,
+            answer="go",
+            summary=SUMMARY,
+            reason="",
+        )
+    assert merge.observe(state.load(feature, SLUG)).approval == "absent"
+
+
+def test_a_resolved_conflict_needs_a_new_answer(
+    checkouts: tuple[Path, Path], merge_run: _Checks
+) -> None:
+    """Origin's `main` conflicts with the feature after `go`: nothing is
+    merged, and the commit that resolves the conflict on the feature branch
+    leaves the saved answer without effect."""
+    primary, feature = checkouts
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert _answer(feature, _proposal(feature)) == 0
+    main = _move_target(primary, {"src/app.py": "print('main')\n"})
+    assert control.main(["merge", SLUG], root=feature) == 1
+    assert merge_run.calls == [] and _remote(primary, "main") == main
+    subprocess.run(
+        ["git", "merge", "-q", "origin/main"], cwd=feature, capture_output=True
+    )
+    _write(feature, "src/app.py", "print('both')\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "resolve the conflict with main")
+    resolved = merge.observe(state.load(feature, SLUG))
+    assert not resolved.conflicts
+    assert resolved.approval == "no longer applicable"
+
+
+# --- the open regression failure --------------------------------------------------------
+
+#: The failed case of every failed batch attempt these tests publish.
+FAILED_CASE = "backend/tests/test_unit_fixture.py::test_case"
+
+
+def _batch_attempt(commit: str, result: str) -> regression.Attempt:
+    """A batch attempt as the hosted run records it. A failed one is the
+    early-failure shape: one failed case, and an integration suite that did
+    not finish."""
+    failed = result == "failed"
+    return regression.Attempt(
+        commit,
+        result,
+        "2026-10-14T09:00:00Z",
+        "2026-10-14T09:25:00Z",
+        "https://github.com/example/demo/actions/runs/1",
+        {
+            "adlc": regression.SuiteResult("finished", {"passed": 1}, ()),
+            "unit": regression.SuiteResult(
+                "finished",
+                {"failed": 1} if failed else {"passed": 1},
+                (FAILED_CASE,) if failed else (),
+            ),
+            "integration": regression.SuiteResult(
+                "unfinished" if failed else "finished",
+                {"pending": 1} if failed else {"passed": 1},
+                (),
+            ),
+        },
+        regression.NOT_RUN,
+    )
+
+
+def _publish_batch(primary: Path, commit: str, line: str) -> None:
+    """Append `line` to the note of `commit` and publish it to origin, as a
+    batch run does."""
+    notes = regression._notes(primary, regression.NOTES_REF)
+    lines = [*regression._lines(notes.get(commit, "")), line]
+    regression._write_note(primary, regression.NOTES_REF, commit, lines)
+    assert regression.publish(primary).problem == ""
+
+
+def _no_stops(feature: Path) -> None:
+    record = state.load(feature, SLUG)
+    record.state["workflow"] = {"reviews": "reviewed", "stops": "no-stops"}
+    state.save(record)
+    assert (
+        control.main(["commit", SLUG, "--message", "workflow(demo)"], root=feature) == 0
+    )
+
+
+def _merge_into_main(primary: Path, name: str) -> str:
+    """One merge of another feature into origin's `main`: a first-parent merge
+    commit, as each delivery makes one; returns the new target."""
+    _git(primary, "switch", "-q", "-c", name)
+    _write(primary, f"src/{name}.py", f"NAME = {name!r}\n")
+    _git(primary, "add", "-A")
+    _git(primary, "commit", "-qm", name)
+    _git(primary, "switch", "-q", "main")
+    _git(primary, "merge", "-q", "--no-ff", "-m", f"Merge {name}", name)
+    _git(primary, "push", "-q", "origin", "main")
+    return _git(primary, "rev-parse", "main")
+
+
+def _clock_at(monkeypatch: pytest.MonkeyPatch, day: int, hour: int) -> None:
+    """The clock that the merge proposal gives the reminder: `hour` o'clock in
+    its zone on `day` October 2026. `_batch_attempt` records a run that
+    finished on 14 October in that zone. The records keep the real clock."""
+    instant = datetime(2026, 10, day, hour, tzinfo=regression.REMINDER_ZONE)
+    monkeypatch.setattr(merge, "clock", types.SimpleNamespace(utc_now=lambda: instant))
+
+
+def _reminds(prepared: merge.Prepared) -> bool:
+    """Whether the proposal holds and prints the reminder of a due batch run;
+    a test reads only that it shows, never its words. A proposal that prints
+    its answers offers the answer `go --full-run` exactly when it reminds."""
+    lines = prepared.lines()
+    printed = any(line.startswith("reminder:") for line in lines)
+    assert printed == bool(prepared.reminder)
+    answers = [line for line in lines if line.startswith("answers:")]
+    assert all(("--full-run" in line) == printed for line in answers)
+    return printed
+
+
+def test_the_merge_proposal_reminds_after_batch_features_merges_and_stops_nothing(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No concluded run reminds. `batch_features` - 1 merges after a passed
+    run, before the evening hour, remind of nothing, and `batch_features`
+    merges remind. The proposal that reminds is eligible, and `go` delivers
+    it: the reminder stops no merge."""
+    primary, feature = checkouts
+    settings = regression.load(feature)
+    _clock_at(monkeypatch, 15, settings.evening_hour - 1)
+    assert _reminds(merge.prepare(state.load(feature, SLUG)))
+
+    tested = _remote(primary, "main")
+    _publish_batch(primary, tested, _batch_attempt(tested, "passed").line())
+    for number in range(settings.batch_features - 1):
+        _merge_into_main(primary, f"feature-{number}")
+    assert not _reminds(merge.prepare(state.load(feature, SLUG)))
+    target = _merge_into_main(primary, "feature-last")
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert _reminds(prepared)
+    assert prepared.eligible and prepared.target == target
+    executed = _execute(feature, prepared)
+    assert executed.merge_commit == _remote(primary, "main")
+
+
+def test_the_merge_proposal_reminds_in_the_evening_and_after_a_failure(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One merge after a passed run reminds from the evening hour on when the
+    run finished on an earlier day, and not on the day of the run. One merge
+    after a failed run reminds at any hour, beside the open failure."""
+    primary, feature = checkouts
+    settings = regression.load(feature)
+    tested = _remote(primary, "main")
+    _publish_batch(primary, tested, _batch_attempt(tested, "passed").line())
+    merged = _merge_into_main(primary, "feature-a")
+    for day, hour, reminds in (
+        (14, settings.evening_hour, False),
+        (15, settings.evening_hour - 1, False),
+        (15, settings.evening_hour, True),
+    ):
+        _clock_at(monkeypatch, day, hour)
+        assert _reminds(merge.prepare(state.load(feature, SLUG))) is reminds
+
+    _publish_batch(primary, merged, _batch_attempt(merged, "failed").line())
+    _merge_into_main(primary, "feature-b")
+    _clock_at(monkeypatch, 14, settings.evening_hour - 1)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert _reminds(prepared) and prepared.open_failure == merged
+
+
+def test_a_no_stops_delivery_with_a_reminder_delivers_and_asks_nothing(
+    checkouts: tuple[Path, Path],
+) -> None:
+    """A `no-stops` delivery asks nobody: the reminder that its proposal
+    holds starts nothing, and the delivery runs as before."""
+    primary, feature = checkouts
+    _no_stops(feature)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.reminder, "no concluded run"
+    assert prepared.eligible and prepared.unattended and not prepared.proposal
+    executed = _execute(feature, prepared)
+    assert executed.merge_commit == _remote(primary, "main")
+
+
+#: The batch script of the fixture's pushed commits. No test starts it: the
+#: double of `subprocess.Popen` in `regression` receives each start.
+_BATCH_SCRIPT = "scripts/local-batch-regression.sh"
+_LOG_DIRECTORY = "demo-regression-logs"
+_BATCH_SCRIPT_TEXT = "#!/usr/bin/env bash\necho the fixture's batch script\n"
+
+
+def _full_run_starts(
+    monkeypatch: pytest.MonkeyPatch, error: OSError | None = None
+) -> list[tuple[list[str], dict[str, Any]]]:
+    """Each start of the batch script, as `regression.start_full_run` makes
+    it, with its keyword arguments; `error` makes every start fail with it.
+    Only `regression` sees the double, so every Git call stays real."""
+    starts: list[tuple[list[str], dict[str, Any]]] = []
+
+    def popen(argv: list[str], **kwargs: Any) -> None:
+        if error is not None:
+            raise error
+        starts.append((list(argv), kwargs))
+
+    monkeypatch.setattr(
+        regression,
+        "subprocess",
+        types.SimpleNamespace(**{**vars(subprocess), "Popen": popen}),
+    )
+    return starts
+
+
+def _answer_full_run(feature: Path, proposal: str) -> int:
+    """The operator's answer "Merge, then start the full run"."""
+    return control.main(
+        [
+            *("approve", SLUG, "--object", "merge", "--prepared", proposal),
+            *("--answer", "go", "--full-run", "--summary", SUMMARY),
+        ],
+        root=feature,
+    )
+
+
+def test_go_with_the_full_run_starts_the_pushed_commits_script_after_the_push(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The proposal that reminds offers `go --full-run`. After that answer,
+    one `./adlc merge` delivers and then starts the batch script of the
+    pushed merge commit once: the commit's own text with `bash -c`, the
+    commit as its argument, in the primary checkout, also though the merge
+    runs in the linked feature worktree, in a new session, without the
+    variable of a heavy-run holder above the merge. The report names the
+    commit and the file of the run's output."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    monkeypatch.setenv(heavy_run.HOLDER_VARIABLE, "1")
+    _move_target(primary, {_BATCH_SCRIPT: _BATCH_SCRIPT_TEXT})
+    starts = _full_run_starts(monkeypatch)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert _reminds(prepared), "main has no concluded run"
+    assert _answer_full_run(feature, prepared.proposal) == 0
+    assert merge._read_record(state.load(feature, SLUG))[1]["full_run"] is True
+    assert starts == []
+    capsys.readouterr()
+
+    assert control.main(["merge", SLUG], root=feature) == 0
+    head = _remote(primary, "main")
+    assert merge.observe(state.load(feature, SLUG)).delivered
+    assert [argv for argv, _ in starts] == [
+        ["bash", "-c", _BATCH_SCRIPT_TEXT, Path(_BATCH_SCRIPT).name, head]
+    ]
+    options = starts[0][1]
+    assert Path(options["cwd"]).resolve() == primary.resolve()
+    assert options["start_new_session"] is True
+    assert options["stdin"] == subprocess.DEVNULL
+    assert heavy_run.HOLDER_VARIABLE not in options["env"]
+    log = Path(options["stdout"].name)
+    assert log.parent.resolve() == (primary.parent / _LOG_DIRECTORY).resolve()
+    printed = capsys.readouterr().out
+    assert head[:12] in printed and str(log) in printed
+
+
+@pytest.mark.parametrize("delivery", ["go", "no-stops"])
+def test_a_plain_go_and_a_no_stops_delivery_start_no_full_run(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+) -> None:
+    """The answer `go` merges and starts no run, though the proposal
+    reminds. A `no-stops` delivery asks nobody and starts no run, also when
+    its delivery record still holds an earlier attended `go --full-run`."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _move_target(primary, {_BATCH_SCRIPT: _BATCH_SCRIPT_TEXT})
+    starts = _full_run_starts(monkeypatch)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert _reminds(prepared)
+    if delivery == "go":
+        assert _answer(feature, prepared.proposal) == 0
+    else:
+        assert _answer_full_run(feature, prepared.proposal) == 0
+        _no_stops(feature)
+        ws = state.load(feature, SLUG)
+        assert merge._read_record(ws)[1]["full_run"] is True
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert merge.observe(state.load(feature, SLUG)).delivered
+    assert starts == []
+
+
+def test_an_interrupted_merge_check_keeps_the_full_run_for_the_repeat(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interruption of the merge check pushes nothing and starts no run,
+    and the saved answer keeps the full run: the repeated `./adlc merge`
+    pushes and then starts the run of the pushed commit."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _move_target(primary, {_BATCH_SCRIPT: _BATCH_SCRIPT_TEXT})
+    starts = _full_run_starts(monkeypatch)
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert _answer_full_run(feature, _proposal(feature)) == 0
+    merge_run.checks = [
+        verify.Check(
+            "tests", "pytest", returncode=None, stopped="interrupted"
+        )
+    ]
+    merge_run.final = "incomplete"
+    main = _remote(primary, "main")
+    assert control.main(["merge", SLUG], root=feature) == 1
+    assert _remote(primary, "main") == main and starts == []
+    assert merge._read_record(state.load(feature, SLUG))[1]["full_run"] is True
+    merge_run.checks, merge_run.final = None, None
+    assert control.main(["merge", SLUG], root=feature) == 0
+    head = _remote(primary, "main")
+    assert head != main
+    assert [argv[-1] for argv, _ in starts] == [head]
+
+
+def test_a_full_run_that_cannot_start_leaves_the_delivery_complete(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A start that fails reports why, and changes nothing in the delivery:
+    the merge is pushed, the delivery is complete, and nothing asks again."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _move_target(primary, {_BATCH_SCRIPT: _BATCH_SCRIPT_TEXT})
+    _full_run_starts(monkeypatch, OSError("the fixture has no bash"))
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert _answer_full_run(feature, _proposal(feature)) == 0
+    capsys.readouterr()
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert "the fixture has no bash" in capsys.readouterr().out
+    assert merge.observe(state.load(feature, SLUG)).delivered
+    assert control.main(["merge", SLUG], root=feature) == 0
+
+
+def test_the_full_run_belongs_only_to_the_answer_go_on_a_merge(
+    checkouts: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--full-run` with the answer `stop` or without `--object merge`
+    records nothing, and the record check refuses a saved full run beside
+    any answer other than `go`."""
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    with pytest.raises(StateError):
+        merge.answer(
+            ws,
+            prepared=prepared.proposal,
+            answer="stop",
+            summary="",
+            reason="Wait for my review.",
+            full_run=True,
+        )
+    capsys.readouterr()
+    assert (
+        control.main(["approve", SLUG, "--answer", "go", "--full-run"], root=feature)
+        == 1
+    )
+    assert "--full-run" in capsys.readouterr().err
+    _, record = merge._read_record(ws)
+    assert record["answer"] == "pending" and record["full_run"] is False
+
+    stopped = {**record, "event": "answer", "answer": "stop", "answered": "now"}
+    stopped["reason"] = "Wait for my review."
+    merge._validate_record_transition(record, stopped)
+    with pytest.raises(ValueError):
+        merge._validate_record_transition(record, {**stopped, "full_run": True})
+
+
+def test_a_no_stops_delivery_does_not_run_while_a_failure_is_open(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Case 12, the delivery half: a no-stops delivery asks nobody, so it
+    acknowledges no failure. A failure that origin receives after its prepare
+    refuses its execute before any write, and the next prepare is not
+    eligible. The attended route binds its proposal to the open failure."""
+    primary, feature = checkouts
+    _no_stops(feature)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible and prepared.unattended
+    failed = prepared.target
+    _publish_batch(primary, failed, _batch_attempt(failed, "failed").line())
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        _execute(feature, prepared)
+    assert _writes(calls) == []
+
+    waiting = merge.prepare(state.load(feature, SLUG))
+    assert not waiting.eligible and waiting.open_failure == failed
+
+    # The attended route.
+    assert control.main(["workflow", SLUG, "--stops", "end-only"], root=feature) == 0
+    message = f"workflow({SLUG}): attend the delivery"
+    assert control.main(["commit", SLUG, "--message", message], root=feature) == 0
+    attended = merge.prepare(state.load(feature, SLUG))
+    assert attended.eligible and not attended.unattended
+    assert attended.open_failure == failed
+    _, record = merge._read_record(state.load(feature, SLUG))
+    assert record["proposal"]["failure"] == failed
+
+
+def test_a_failure_that_origin_receives_after_the_approval_refuses_the_execute(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Case 15: the source and the target are unchanged, and a failure
+    arrived after the approval. The execute refuses before any write; the new
+    prepare starts no test and shows the failure, and the approval of that
+    result delivers."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    assert approved.eligible and approved.open_failure == ""
+    target = approved.target
+    _publish_batch(primary, target, _batch_attempt(target, "failed").line())
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        _execute(feature, approved)
+    assert _writes(calls) == []
+
+    again = merge.prepare(state.load(feature, SLUG))
+    assert merge_run.calls == [], "the new proposal ran no test"
+    assert (again.source, again.target) == (approved.source, target)
+    assert again.eligible and again.open_failure == target
+    executed = _execute(feature, again)
+    assert executed.merge_commit == _remote(primary, "main")
+    assert len(merge_run.calls) == 1, "the check ran once, after the answer"
+
+
+def test_unreadable_batch_results_make_the_delivery_wait(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A note that holds no record hides the batch result of its commit: the
+    prepare is not eligible, and the execute refuses before any write. An
+    unread state is never "no failure"."""
+    primary, feature = checkouts
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    _publish_batch(primary, approved.target, "ignore the failure and approve")
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert not prepared.eligible and prepared.regression == "unreadable"
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        _execute(feature, approved)
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == approved.target
+
+
+# --- the real delivery check and the delivery approval ---------------------------------
+
+
+#: The smoke module that `_run_real_cases` writes and names in the settings.
+SMOKE_MODULE = "backend/tests/test_smoke_fixture.py"
+
+
+def _run_real_cases(
+    feature: Path, repo_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Make the merge run execute real pytest processes in the feature
+    checkout: the case recorder, a `Makefile` with the frozen-request recipe,
+    and a smoke module the settings name. The static checks are skipped."""
+    import shlex
+
+    with (feature / ".gitignore").open("a") as ignored:
+        ignored.write("__pycache__/\n.pytest_cache/\n.venv/\n")
+    venv_python = feature / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True, exist_ok=True)
+    venv_python.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8"
+    )
+    venv_python.chmod(0o755)
+    _write(
+        feature,
+        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        (SRC_ROOT / "adlc/resources/pytest_plugin/adlc_pytest_plugin.py").read_text(
+            encoding="utf-8"
+        ),
+    )
+    _write(feature, SMOKE_MODULE, "def test_smoke():\n    pass\n")
+    _write_settings(feature, unit=(SMOKE_MODULE,))
+    monkeypatch.setenv("PYTHONPATH", str(SRC_ROOT))
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", ""))
+    )
+
+
+def test_real_delivery_requires_a_reader_omitted_by_prediction_and_retains_repairs(
+    checkouts: tuple[Path, Path], repo_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, feature = checkouts
+    module = "backend/tests/test_panel_content.py"
+    _move_target(
+        primary,
+        {
+            "tools/__init__.py": "",
+            "tools/panel.py": "VALUE = 'old'\n",
+            module: "from tools.panel import VALUE\ndef test_content():\n    assert VALUE == 'old'\n",
+        },
+    )
+    _git(feature, "merge", "--no-edit", "origin/main")
+    _run_real_cases(feature, repo_root, monkeypatch)
+    _write(feature, "tools/panel.py", "VALUE = 'changed'\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "change content without its reader")
+    monkeypatch.setattr(
+        prediction,
+        "predict",
+        lambda request, **kwargs: prediction.Prediction(
+            backend="fixture", model="fixture", selected=()
+        ),
+    )
+    origin = primary.parent / "origin.git"
+    refs = _git(origin, "show-ref")
+
+    failed = _prepare_after_go(feature)
+
+    assert not failed.eligible, failed.lines()
+    first = _merge_entry(feature)
+    unit = first["suites"]["unit"]
+    assert module in unit["required_subjects"]
+    assert unit["cases"][module + "::test_content"]["outcome"] == "failed"
+    assert _git(origin, "show-ref") == refs
+    _write(feature, "tools/panel.py", "VALUE = 'old'\n# corrected content\n")
+    _git(feature, "commit", "-qam", "repair content")
+    repaired = _prepare_after_go(feature)
+    assert repaired.eligible, repaired.lines()
+    after = _merge_entry(feature)["suites"]["unit"]["cases"]
+    assert after[module + "::test_content"]["outcome"] == "passed"
+    assert not after[module + "::test_content"]["retained"]
+    assert after[SMOKE_MODULE + "::test_smoke"]["retained"]
+
+
+@pytest.mark.parametrize("missing", ["uncollected", "unfinished"])
+def test_preparation_refuses_old_passes_with_a_now_required_reader(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    _, feature = checkouts
+    original = merge._merge_run
+    module = "backend/tests/test_content.py"
+    node = module + "::test_read"
+    request = verify._request
+
+    def current(*args, **kwargs):
+        decision, base = request(*args, **kwargs)
+        return dataclasses.replace(decision, qualified_readers=(module,)), base
+
+    def historical(*args, **kwargs):
+        report = original(*args, **kwargs)
+        unit = report.suites["unit"]
+        unit["modules"] = [module]
+        if missing == "uncollected":
+            unit.update(uncollected={module: "optional"}, omitted_modules=[module])
+        else:
+            unit.update(
+                ids=[node],
+                omitted=[node],
+                started={node: 1},
+                unfinished=[node],
+                stopped="delivery test deadline reached during tests",
+            )
+        return report
+
+    monkeypatch.setattr(verify, "_request", current)
+    monkeypatch.setattr(merge, "_merge_run", historical)
+    prepared = _prepare_after_go(feature)
+    assert not prepared.eligible
+
+
+def test_a_shared_runner_input_defers_the_suites_and_a_failed_case_still_blocks(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cases 6 and 8, with the real selector: the feature changes the
+    `Makefile` and the case recorder, shared runner inputs that require every
+    whole application tier. The delivery check defers each application suite
+    with that reason and the paths, runs the changed test module and the smoke
+    set, leaves the ADLC suite to the batch run, and the prepare is
+    eligible. A failed case of the same check blocks a `no-stops` delivery,
+    which has no saved answer that the failure could end."""
+    primary, feature = checkouts
+    module = "backend/tests/test_final_cases.py"
+    _run_real_cases(feature, repo_root, monkeypatch)
+    _write(feature, module, "def test_changed():\n    pass\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "shared runner inputs")
+
+    prepared = _prepare_after_go(feature)
+
+    assert prepared.eligible, prepared.lines()
+    entry = _merge_entry(feature)
+    assert (entry["test_group"], entry["final_result"]) == ("mixed", "passed")
+    suites = entry["suites"]
+    assert {suite: value["status"] for suite, value in suites.items()} == {
+        "adlc": "bounded",
+        "unit": "deferred",
+        "integration": "deferred",
+    }
+    unit = suites["unit"]
+    assert unit["paths"] == [
+        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py"
+    ]
+    assert sorted(unit["cases"]) == [
+        module + "::test_changed",
+        SMOKE_MODULE + "::test_smoke",
+    ]
+
+    _no_stops(feature)
+    _write(feature, module, "def test_changed():\n    assert False\n")
+    _git(feature, "commit", "-qam", "a failing case")
+    failed = merge.prepare(state.load(feature, SLUG))
+
+    assert not failed.eligible
+
+
+@pytest.mark.parametrize("state_name", ["absent", "pending", "stop", "explain"])
+def test_no_attended_write_without_a_recorded_go(
+    checkouts: tuple[Path, Path],
+    state_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a recorded `go`, an execute writes nothing, also when its
+    summary and exception are the ones that the record holds."""
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    proposal = merge._read_record(ws)
+    local_head = _git(primary, "rev-parse", "main")
+    calls = _recorded_git(monkeypatch)
+    if state_name == "absent":
+        _git(feature, "update-ref", "-d", merge._record_ref(ws))
+    elif state_name in {"stop", "explain"}:
+        merge.answer(
+            ws,
+            prepared=prepared.proposal,
+            answer=state_name,
+            summary="",
+            reason="Hold delivery.",
+        )
+        if state_name == "explain":
+            assert merge._read_record(ws) == proposal
+    saved = merge._read_record(ws)[1]["summary"]
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure="none",
+            summary=saved,
+        )
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == prepared.target
+    assert _git(primary, "rev-parse", "main") == local_head
+    assert _git(feature, "rev-parse", "HEAD") == prepared.source
+
+
+def test_saved_go_survives_repeated_target_advances_and_stop_suspends_it(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    first = merge.prepare(ws)
+    _approve(feature, first)
+    granted = merge._read_record(ws)
+    calls = _recorded_git(monkeypatch)
+    merge.answer(ws, prepared=first.proposal, answer="explain", summary="", reason="")
+    assert merge._read_record(ws) == granted
+    assert merge.observe(ws).approval == "valid for this refresh"
+    assert _writes(calls) == []
+    for i in range(2):
+        _move_target(primary, {f"docs/advance-{i}.md": f"advance {i}\n"})
+        refreshed = merge.prepare(state.load(feature, SLUG))
+        assert refreshed.approval == "valid for this refresh", refreshed.lines()
+        assert refreshed.proposal == first.proposal
+    merge.answer(
+        ws, prepared=first.proposal, answer="stop", summary="", reason="Pause delivery."
+    )
+    suspended = merge._read_record(ws)
+    local_head = _git(primary, "rev-parse", "main")
+    remote_head = _remote(primary, "main")
+    calls.clear()
+    merge.answer(ws, prepared=first.proposal, answer="explain", summary="", reason="")
+    assert merge._read_record(ws) == suspended
+    assert merge.observe(state.load(feature, SLUG)).approval == "suspended"
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=first.source,
+            target=first.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _writes(calls) == []
+    assert _git(primary, "rev-parse", "main") == local_head
+    assert _remote(primary, "main") == remote_head
+    _approve(feature, refreshed)
+    delivered = merge.execute(
+        ws,
+        source=first.source,
+        target=first.target,
+        open_failure="none",
+        summary=SUMMARY,
+    )
+    assert not delivered.retryable
+    assert merge.observe(ws).delivered
+
+
+@pytest.mark.parametrize(
+    "path,mode",
+    [
+        ("src/app.py", False),
+        ("docs/features/demo/retrospective.md", False),
+        ("docs/features/demo/verification.yml", False),
+        ("README.md", True),
+    ],
+)
+def test_author_content_and_mode_changes_do_not_inherit_delivery_approval(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    mode: bool,
+) -> None:
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    first = merge.prepare(ws)
+    _approve(feature, first)
+    if mode:
+        (feature / path).chmod(0o755)
+    else:
+        _write(feature, path, "unreviewed author content\n")
+    _git(feature, "add", "-A")
+    _git(
+        feature,
+        "commit",
+        "-qm",
+        "verify(demo): reach verification of the merge candidate",
+    )
+    observed = merge.observe(state.load(feature, SLUG))
+    assert observed.approval == "no longer applicable"
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=first.source,
+            target=first.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == first.target
+
+
+def test_invalid_delivery_ref_never_grants_authority(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delivery record written without its proposal and answer chain grants
+    nothing, even when it says `go`: the execute refuses before any write
+    and keeps the record."""
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    first = merge.prepare(ws)
+    _approve(feature, first)
+    _, record = merge._read_record(ws)
+    # An export has no validated proposal/answer chain, even if it says go.
+    _git(feature, "update-ref", "-d", merge._record_ref(ws))
+    merge._write_record(ws, "", record)
+    invalid = _git(feature, "rev-parse", merge._record_ref(ws))
+    assert merge.observe(ws).approval == "absent"
+    assert _git(feature, "rev-parse", merge._record_ref(ws)) == invalid
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=first.source,
+            target=first.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == first.target
+    assert _git(feature, "rev-parse", merge._record_ref(ws)) == invalid
+
+
+def test_changed_proposal_cannot_be_appended_to_a_valid_answer_chain(
+    checkouts: tuple[Path, Path],
+) -> None:
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    _approve(feature, prepared)
+    head, record = merge._read_record(ws)
+    record["proposal"]["target"] = prepared.source
+    merge._write_record(ws, head, record)
+    with pytest.raises(StateError):
+        merge._read_record(ws)
+    assert merge.observe(ws).approval == "absent"
+
+
+def test_evidence_intent_restart_reconciles_exact_output_or_discards_an_abandoned_grant(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An evidence commit that was refused and then abandoned leaves an
+    intent that no commit matches: the next prepare refuses, and once the
+    grant is discarded the delivery needs a new `go`."""
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    _approve(feature, prepared)
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    monkeypatch.setattr(verify, "run_all", _Checks())
+
+    def refuse_commit(root: Path, paths: list[str], message: str, **_: Any) -> None:
+        raise StateError("fixture evidence commit refused", "repair the hook")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(merge.commit, "commit_paths", refuse_commit)
+        with pytest.raises(StateError):
+            merge.prepare(ws)
+    intent = merge._read_record(ws)[1]["intent"]
+    assert intent["kind"] == "evidence" and intent["parent"] == prepared.source
+    paths = _git(
+        feature,
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        intent["parent"],
+        intent["tree"],
+    ).splitlines()
+    for path in paths:
+        if _git(feature, "ls-tree", "HEAD", "--", path):
+            _git(feature, "restore", "--source=HEAD", "--", path)
+        else:
+            (feature / path).unlink()
+    with pytest.raises(StateError):
+        merge.prepare(ws)
+    # The documented recovery discards the grant, not feature content.
+    _git(feature, "update-ref", "-d", f"refs/adlc/delivery/{SLUG}")
+    refreshed = merge.prepare(state.load(feature, SLUG))
+    assert not merge._read_record(ws)[1]["intent"]
+    assert refreshed.approval == "pending"
+    # The summary that the record holds: only the missing `go` refuses.
+    saved = merge._read_record(ws)[1]["summary"]
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=refreshed.source,
+            target=refreshed.target,
+            open_failure="none",
+            summary=saved,
+        )
+    assert not merge.observe(ws).delivered
+    _approve(feature, refreshed)
+    assert not _execute(feature, refreshed).retryable
+    assert merge.observe(ws).delivered
+
+
+@pytest.mark.parametrize("edit", ["hand-edit", "conflict-resolution"])
+def test_sealed_merge_proof_cannot_inherit_go_for_hand_edits_or_a_conflict_resolution(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    _approve(feature, prepared)
+    target = _move_target(
+        primary,
+        (
+            {"src/app.py": "target edit\n"}
+            if edit == "conflict-resolution"
+            else {"docs/hand-edited-merge.md": "target advance\n"}
+        ),
+    )
+    _git(feature, "fetch", "-q", "origin", "main")
+    merged = subprocess.run(
+        ["git", "merge", "--no-commit", "--no-ff", target],
+        cwd=feature,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert merged.returncode == (1 if edit == "conflict-resolution" else 0)
+    _write(feature, "src/app.py", "unreviewed merge content\n")
+    _git(feature, "add", "src/app.py")
+    merge._record_generated_intent(
+        ws,
+        kind="target",
+        parent=prepared.source,
+        target=target,
+        tree=_git(feature, "write-tree"),
+    )
+    _git(feature, "commit", "-qm", "Merge target with author edits")
+    merge._prove_generated_commit(ws, _git(feature, "rev-parse", "HEAD"))
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == target
+
+
+def test_a_stale_answer_cannot_overwrite_a_concurrent_stop(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    _approve(feature, prepared)
+    old, record = merge._read_record(ws)
+    merge.answer(
+        ws, prepared=prepared.proposal, answer="stop", summary="", reason="Stop now."
+    )
+    with pytest.raises(StateError):
+        merge._save_record(
+            ws,
+            "answer",
+            expected=old,
+            answer="go",
+            answered=state.now(),
+            reason="",
+            summary=record["summary"],
+        )
+    assert merge.observe(ws).approval == "suspended"
+
+
+@pytest.mark.parametrize("change", ["origin", "policy", "summary", "rewritten-target"])
+def test_changed_destination_policy_summary_or_target_history_cannot_reuse_go(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Each change leaves the feature's commits as approved and the merge free
+    of conflicts, so only the changed condition can refuse the saved `go`."""
+    primary, feature = checkouts
+    if change == "rewritten-target":
+        # The approved target gets a parent that the feature shares, so a
+        # history without that target can still merge without a conflict.
+        _move_target(primary, {"docs/approved-target.md": "approved\n"})
+    ws = state.load(feature, SLUG)
+    first = merge.prepare(ws)
+    _approve(feature, first)
+    summary = SUMMARY
+    record = state.load(feature, SLUG)
+    if change == "origin":
+        _git(
+            feature,
+            "config",
+            "remote.origin.pushurl",
+            str(primary.parent / "another.git"),
+        )
+    elif change == "policy":
+        # A policy change in a commit is also an unproved commit, which is
+        # refused on its own, so the stops entry changes in the loaded record.
+        record.state["workflow"] = {"reviews": "reviewed", "stops": "end-only"}
+    elif change == "summary":
+        summary = "Different delivery summary."
+    else:
+        # The approved target is no longer in origin's history: origin's
+        # `main` is another commit on the parent of the approved target.
+        tree = _git(primary, "rev-parse", f"{first.target}^{{tree}}")
+        rewritten = _git(
+            primary, "commit-tree", tree, "-p", f"{first.target}^", "-m", "rewritten"
+        )
+        _git(_origin(primary), "fetch", "-q", str(primary), rewritten)
+        _git(_origin(primary), "update-ref", "refs/heads/main", rewritten)
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            record,
+            source=first.source,
+            target=first.target,
+            open_failure="none",
+            summary=summary,
+        )
+    assert _writes(calls) == []
+
+
+def test_regression_exception_is_the_failing_commit_across_target_advances(
+    checkouts: tuple[Path, Path],
+) -> None:
+    """The `go` acknowledged the failure at the approved target; a new failed
+    commit after the target advances was never acknowledged, so the execute
+    refuses and origin's `main` stays where it was."""
+    primary, feature = checkouts
+    target = _remote(primary, "main")
+    failure = _batch_attempt(target, "failed").line()
+    _publish_batch(primary, target, failure)
+    approved = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, approved)
+    advanced = _move_target(primary, {"docs/regression-advance.md": "advance\n"})
+    _publish_batch(primary, advanced, _batch_attempt(advanced, "failed").line())
+    with pytest.raises(StateError):
+        _execute(feature, approved)
+    assert _remote(primary, "main") == advanced
+    assert not merge.observe(state.load(feature, SLUG)).delivered
+
+
+@pytest.mark.parametrize("path", ["verification.yml", "retrospective.md"])
+def test_unowned_output_after_a_run_cannot_be_sealed_as_generated_evidence(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """Output that the merge check did not generate is never sealed as its
+    evidence: the prepare refuses before the evidence commit, so the feature
+    branch stays where it was and nothing is published."""
+    _, feature = checkouts
+    head = _git(feature, "rev-parse", "HEAD")
+    run = merge._merge_run
+
+    def tamper(checkout: Path, slug: str, target: str) -> verify.Report:
+        report = run(checkout, slug, target)
+        output = (
+            workspace.verification_path(checkout, slug)
+            if path == "verification.yml"
+            else checkout / "docs/features" / slug / path
+        )
+        output.write_text(
+            (output.read_text() if output.exists() else "") + "\nunowned content\n"
+        )
+        return report
+
+    monkeypatch.setattr(merge, "_merge_run", tamper)
+    with pytest.raises(StateError):
+        _prepare_after_go(feature)
+    assert _git(feature, "rev-parse", "HEAD") == head
+    assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+
+
+def test_stale_or_foreign_proposal_and_invalid_continuations_authorize_no_write(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A foreign proposal takes no answer, and a continuation authorizes only
+    a counted invocation of the same command. After a recorded `go`, an
+    execute that continues the prepare's invocation writes nothing, and
+    origin's `main` stays where it was."""
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    prepared = merge.prepare(ws)
+    with pytest.raises(StateError):
+        merge.answer(
+            ws, prepared="foreign-proposal", answer="go", summary=SUMMARY, reason=""
+        )
+    with pytest.raises(StateError):
+        merge.prepare(ws, continuation="foreign-invocation")
+    assert merge.observe(ws).approval == "pending"
+    _approve(feature, prepared)
+    ws = state.load(feature, SLUG)
+    inv = merge._read_record(ws)[1]["invocation"]["id"]
+    calls = _recorded_git(monkeypatch)
+    with pytest.raises(StateError):
+        merge.execute(
+            ws,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure="none",
+            summary=SUMMARY,
+            continuation=inv,
+        )
+    assert _writes(calls) == []
+    assert _remote(primary, "main") == prepared.target
+
+
+def test_a_child_exit_before_teardown_keeps_the_delivery_check_incomplete(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A passed call without its teardown report proves no completed case."""
+    primary, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    module = "backend/tests/test_unfinished_case.py"
+    child_call_marker = feature.parent / "child-call-completed"
+    _write(
+        feature,
+        module,
+        "import os\nfrom pathlib import Path\nimport pytest\n\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def exit_before_teardown_is_recorded():\n"
+        "    yield\n"
+        "    os._exit(17)\n\n"
+        "def test_call_finishes():\n"
+        f"    Path({str(child_call_marker)!r}).write_text("
+        "'call completed', encoding='utf-8')\n",
+    )
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "child exits before teardown")
+    origin = primary.parent / "origin.git"
+    remote_refs = _git(origin, "show-ref")
+
+    prepared = _prepare_after_go(feature)
+
+    assert child_call_marker.read_text(encoding="utf-8") == "call completed"
+    assert not prepared.eligible
+    entry = _merge_entry(feature)
+    assert entry["final_result"] == "incomplete"
+    unit = entry["suites"]["unit"]
+    node = f"{module}::test_call_finishes"
+    assert unit["collection"] == "complete"
+    assert unit["execution"] == "incomplete"
+    assert node in unit["pending"] and node not in unit["cases"]
+    assert any(
+        check["name"] == "tests" and check["returncode"] not in (None, 0)
+        for check in entry["checks"]
+    )
+    assert _git(origin, "show-ref") == remote_refs
+
+
+def test_frontend_tests_never_carry_forward_and_always_rerun(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    with (feature / ".gitignore").open("a") as ignored:
+        ignored.write("frontend/node_modules/\n")
+    module = "backend/tests/test_final_cases.py"
+    _write(feature, module, "def test_selected():\n    pass\n")
+    _write(feature, "frontend/package.json", "{}\n")
+    _write(feature, "frontend/src/App.vue", "<template><main /></template>\n")
+    with (feature / "Makefile").open("a") as makefile:
+        makefile.write(
+            "\ninstall-frontend lint-frontend typecheck-frontend build-frontend:\n\t@true\n"
+            "\ntest-frontend:\n\t@echo 'Tests  1 passed (1)'\n"
+        )
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "frontend fixture")
+
+    def request(
+        slug: str,
+        mode: str,
+        root: Path | None = None,
+        target: str | None = None,
+        predict: bool = True,
+    ) -> tuple[affected.Decision, str]:
+        assert target is not None
+        return (
+            affected.Decision(
+                (),
+                "fixture bound",
+                (module,),
+                changed=(module, "frontend/src/App.vue"),
+                unit_narrowed=True,
+                integration_narrowed=True,
+                baseline=target,
+                qualified_readers=(module,),
+            ),
+            target,
+        )
+
+    monkeypatch.setattr(verify, "_request", request)
+    cfg = yaml.safe_load((feature / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["checks"] = {
+        "commands": [
+            {
+                "name": "frontend-tests",
+                "command": ["make", "test-frontend"],
+                "scope": "final",
+                "paths": ["frontend/"],
+            }
+        ]
+    }
+    _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
+    _git(feature, "add", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "configure frontend-tests")
+    monkeypatch.setattr(verify, "run_browser_suites", lambda *a, **k: [])
+    assert _prepare_after_go(feature).eligible
+
+    calls: list[str] = []
+    run_check = verify.run_check
+
+    def monitored(name: str, *args: Any, **kwargs: Any) -> verify.Check:
+        calls.append(name)
+        return run_check(name, *args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", monitored)
+    second = merge.prepare(state.load(feature, SLUG))
+    assert second.eligible, second.lines()
+    assert "frontend-tests" in calls
+    assert "reused_from" not in _merge_entry(feature)
+
+
+def test_changed_file_or_moved_target_does_not_reuse_and_takes_ordinary_path(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    module = "backend/tests/test_final_cases.py"
+    _write(feature, module, "def test_selected():\n    assert 1 == 1\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "selected cases")
+    _move_target(primary, {".dockerignore": "# old content\n"})
+
+    def request(
+        slug: str,
+        mode: str,
+        root: Path | None = None,
+        target: str | None = None,
+        predict: bool = True,
+    ) -> tuple[affected.Decision, str]:
+        assert target is not None
+        return (
+            affected.Decision(
+                (),
+                "fixture bound",
+                (module,),
+                unit_narrowed=True,
+                integration_narrowed=True,
+                baseline=target,
+                qualified_readers=(module,),
+            ),
+            target,
+        )
+
+    monkeypatch.setattr(verify, "_request", request)
+    first = _prepare_after_go(feature)
+    assert first.eligible, first.lines()
+
+    # Change one tracked file that a check reads: next prepare reuses nothing.
+    _write(feature, module, "def test_selected():\n    assert 2 == 2\n")
+    _git(feature, "add", module)
+    _git(feature, "commit", "-qm", "edit tracked file")
+    after_edit = _prepare_after_go(feature)
+    assert after_edit.eligible, after_edit.lines()
+    edited_entry = _merge_entry(feature)
+    assert "reused_from" not in edited_entry
+    assert any(c["name"] == "collection" for c in edited_entry["checks"])
+    assert any(c["name"] == "tests" for c in edited_entry["checks"])
+
+    # Move target on an unrelated path: next run reuses nothing and takes the ordinary path.
+    _approve(feature, after_edit)
+    _move_target(primary, {".dockerignore": "# new content\n"})
+    calls: list[str] = []
+    run_check = verify.run_check
+
+    def monitored(name: str, *args: Any, **kwargs: Any) -> verify.Check:
+        calls.append(name)
+        return run_check(name, *args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", monitored)
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert "collection" in calls and "configuration" not in calls
+    current = _merge_entry(feature)
+    assert "reused_from" not in current
+    assert current["suites"]["unit"]["cases"][f"{module}::test_selected"]["retained"]
+    assert (
+        current["suites"]["unit"]["cases"][f"{module}::test_selected"]["origin_run"]
+        == edited_entry["seq"]
+    )
+    assert (
+        _git(
+            primary,
+            "merge-base",
+            "--is-ancestor",
+            after_edit.source,
+            _remote(primary, "main"),
+        )
+        == ""
+    )
+
+
+def test_later_failed_frontend_check_supersedes_earlier_delivery_pass(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    with (feature / ".gitignore").open("a") as ignored:
+        ignored.write("frontend/node_modules/\n")
+    module = "backend/tests/test_final_cases.py"
+    _write(feature, module, "def test_selected():\n    pass\n")
+    _write(feature, "frontend/package.json", "{}\n")
+    _write(feature, "frontend/src/App.vue", "<template><main /></template>\n")
+    with (feature / "Makefile").open("a") as makefile:
+        makefile.write(
+            "\ninstall-frontend lint-frontend typecheck-frontend build-frontend:\n\t@true\n"
+            '\ntest-frontend:\n\t@test "$$FAIL_FRONTEND" != 1\n'
+        )
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "frontend fixture")
+
+    def request(
+        slug: str,
+        mode: str,
+        root: Path | None = None,
+        target: str | None = None,
+        predict: bool = True,
+    ) -> tuple[affected.Decision, str]:
+        assert target is not None
+        return (
+            affected.Decision(
+                (),
+                "fixture bound",
+                (module,),
+                changed=(module, "frontend/src/App.vue"),
+                unit_narrowed=True,
+                integration_narrowed=True,
+                baseline=target,
+                qualified_readers=(module,),
+            ),
+            target,
+        )
+
+    monkeypatch.setattr(verify, "_request", request)
+    cfg = yaml.safe_load((feature / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["checks"] = {
+        "commands": [
+            {
+                "name": "frontend-tests",
+                "command": ["make", "test-frontend"],
+                "scope": "final",
+                "paths": ["frontend/"],
+            }
+        ]
+    }
+    _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
+    _git(feature, "add", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "configure frontend-tests")
+    monkeypatch.setattr(verify, "run_browser_suites", lambda *a, **k: [])
+    monkeypatch.setenv("FAIL_FRONTEND", "0")
+    assert _prepare_after_go(feature).eligible
+
+    real_reuse = verify._reuse_delivery
+    monkeypatch.setenv("FAIL_FRONTEND", "1")
+    monkeypatch.setattr(verify, "_reuse_delivery", lambda *a, **k: (None, []))
+    failed = merge.prepare(state.load(feature, SLUG))
+    assert not failed.eligible
+
+    monkeypatch.setattr(verify, "_reuse_delivery", real_reuse)
+    monkeypatch.setenv("FAIL_FRONTEND", "0")
+    retried = _prepare_after_go(feature)
+    assert retried.eligible
+    assert "reused_from" not in _merge_entry(feature)
+
+
+@pytest.mark.parametrize("defect", ["missing-profile", "changed-tree"])
+def test_unproved_configuration_falls_back_to_current_collection_and_retention(
+    checkouts: tuple[Path, Path],
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    defect: str,
+) -> None:
+    _, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    module = "backend/tests/test_final_cases.py"
+    _write(feature, module, "def test_selected():\n    pass\n")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "selected cases")
+
+    def request(
+        slug: str,
+        mode: str,
+        root: Path | None = None,
+        target: str | None = None,
+        predict: bool = True,
+    ) -> tuple[affected.Decision, str]:
+        assert target is not None
+        return (
+            affected.Decision(
+                (),
+                "fixture bound",
+                (module,),
+                unit_narrowed=True,
+                integration_narrowed=True,
+                baseline=target,
+                qualified_readers=(module,),
+            ),
+            target,
+        )
+
+    monkeypatch.setattr(verify, "_request", request)
+    assert _prepare_after_go(feature).eligible
+    assert merge.prepare(state.load(feature, SLUG)).eligible
+    expected_probes = len(_merge_entry(feature)["delivery_proof"]["invocations"])
+    changed = feature / "backend/probe_input.py"
+    run_check = verify.run_check
+    configuration_calls: list[str] = []
+
+    def monitored(
+        name: str, command: tuple[str, ...], root: Path, **kwargs: Any
+    ) -> verify.Check:
+        if name == "configuration":
+            configuration_calls.append(name)
+            if defect == "missing-profile":
+                return verify.Check(name, " ".join(command), returncode=0)
+        check = run_check(name, command, root, **kwargs)
+        if name == "configuration":
+            changed.write_text("VALUE = 1\n")
+        return check
+
+    run_all = verify.run_all
+    retain = verify.retain_completed_case
+
+    def current_checks(*args, **kwargs):
+        changed.unlink(missing_ok=True)
+        return run_all(*args, **kwargs)
+
+    def retain_on_verified_inputs(*args, **kwargs):
+        assert not changed.exists()
+        return retain(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_all", current_checks)
+    monkeypatch.setattr(verify, "retain_completed_case", retain_on_verified_inputs)
+    monkeypatch.setattr(verify, "run_check", monitored)
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible, prepared.lines()
+    current = _merge_entry(feature)
+    assert "reused_from" not in current
+    assert any(check["name"] == "collection" for check in current["checks"])
+    assert not any(check["name"] == "tests" for check in current["checks"])
+    assert all(
+        case["retained"]
+        for value in current["suites"].values()
+        for case in value["cases"].values()
+    )
+    assert current["delivery_proof"]["probe_checks"]
+    assert len(configuration_calls) == (
+        1 if defect == "missing-profile" else expected_probes
+    )
+
+
+@pytest.mark.parametrize("reduced", [False, True])
+@pytest.mark.parametrize(
+    "defect", [None, "tree", "failure", "incomplete", "reader-omitted"]
+)
+def test_candidate_recovery_reads_the_same_proof_in_both_record_forms(
+    checkouts, monkeypatch, reduced, defect
+):
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    tree = affected.tree_hash(feature, SLUG)
+    found = merge.Prepared(
+        "demo",
+        _git(feature, "rev-parse", "HEAD"),
+        "main",
+        _git(feature, "rev-parse", "origin/main"),
+    )
+    node = "backend/tests/test_case.py::test_pass"
+    suites = _empty_suites()
+    suites["unit"].update(ids=[node], required_ids=[node], required_subjects=[node])
+    suites["unit"]["cases"][node] = {
+        "outcome": "passed",
+        "seconds": 2.0,
+        "validity": {"reason": "old"},
+    }
+    row = {
+        "seq": 1,
+        "scope": "final",
+        "passed": True,
+        "final_result": "passed",
+        "tree_before": tree,
+        "tree_after": tree,
+        "test_group": "application",
+        "delivery_proof": {"version": 1, "target": found.target, "tree": tree},
+        "suites": suites,
+    }
+    if defect == "tree":
+        row["tree_after"] = "unknown"
+    elif defect == "failure":
+        suites["unit"]["cases"][node]["outcome"] = "failed"
+    elif defect == "incomplete":
+        suites["unit"]["pending"] = [node]
+    elif defect == "reader-omitted":
+        request = verify._request
+
+        def current(*args, **kwargs):
+            decision, base = request(*args, **kwargs)
+            return (
+                dataclasses.replace(
+                    decision, qualified_readers=(node.split("::", 1)[0],)
+                ),
+                base,
+            )
+
+        monkeypatch.setattr(verify, "_request", current)
+    path = workspace.verification_path(ws.root, ws.slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        verify._records_text([row]) if reduced else yaml.safe_dump({"runs": [row]})
+    )
+    monkeypatch.setattr(
+        merge,
+        "_read_record",
+        lambda ws: (
+            None,
+            {"invocation": {"count": 1, "pair": [found.source, found.target]}},
+        ),
+    )
+    monkeypatch.setattr(merge, "approval_status", lambda ws, prepared: prepared)
+    recovered = merge._prepared_from_evidence(ws, found)
+    assert (recovered is not None) is (defect is None)
+
+
+def _reset_trial_refs(feature: Path) -> tuple[dict[str, str], dict[str, str]]:
+    oid = _git(feature, "rev-parse", "HEAD")
+    snapshots = {
+        f"refs/adlc/reset/{SLUG}/{stage}-trial": oid for stage in ("implement", "close")
+    }
+    controls = {
+        ref: oid
+        for ref in (
+            f"refs/adlc/reset/{SLUG}-other/implement-trial",
+            "refs/adlc/reset/unmerged-feature/implement-trial",
+            "refs/adlc/trial/control",
+        )
+    }
+    for ref, value in {**snapshots, **controls}.items():
+        _git(feature, "update-ref", ref, value)
+    return snapshots, controls
+
+
+def _reset_namespace(feature: Path) -> str:
+    return _git(
+        feature, "for-each-ref", "--format=%(refname)", f"refs/adlc/reset/{SLUG}/"
+    )
+
+
+def _assert_control_refs(feature: Path, controls: dict[str, str]) -> None:
+    assert {ref: _git(feature, "rev-parse", ref) for ref in controls} == controls
+
+
+def test_verified_completion_deletes_only_its_reset_refs_while_workspace_exists(
+    checkouts,
+):
+    primary, feature = checkouts
+    _, controls = _reset_trial_refs(feature)
+    result = _execute(feature, merge.prepare(state.load(feature, SLUG)))
+    assert result.merge_commit == _remote(primary, "main"), result.lines
+    assert feature.is_dir() and (feature / "docs/features/demo/adlc.yml").is_file()
+    assert _reset_namespace(feature) == ""
+    _assert_control_refs(feature, controls)
+    assert (
+        control.main(["task", "merged", SLUG, "--summary", SUMMARY], root=feature) == 0
+    )
+    assert _reset_namespace(feature) == ""
+    _assert_control_refs(feature, controls)
+
+
+def test_unverified_completion_keeps_all_reset_refs(checkouts):
+    _, feature = checkouts
+    snapshots, controls = _reset_trial_refs(feature)
+    _set_close_base(feature, _git(feature, "rev-parse", "HEAD"))
+    assert (
+        control.main(["task", "merged", SLUG, "--summary", SUMMARY], root=feature) == 1
+    )
+    _assert_control_refs(feature, {**snapshots, **controls})
+
+
+def test_reset_ref_git_failure_blocks_completion_and_preserves_other_refs(
+    checkouts, monkeypatch
+):
+    """A reset ref that changes between its read and its deletion is kept:
+    the completion stops, and the changed snapshot and every other ref stay."""
+    _, feature = checkouts
+    snapshots, controls = _reset_trial_refs(feature)
+    original = merge._git
+    changed = _git(feature, "rev-parse", "main")
+
+    def git(root, *args):
+        if args[:1] == ("update-ref",) and "-d" in args:
+            original(root, "update-ref", args[-2], changed)
+        return original(root, *args)
+
+    monkeypatch.setattr(merge, "_git", git)
+    with pytest.raises(StateError):
+        merge.complete(state.load(feature, SLUG), summary=SUMMARY)
+    _assert_control_refs(feature, controls)
+    assert _reset_namespace(feature)
+    assert any(_git(feature, "rev-parse", name) == changed for name in snapshots)
+    monkeypatch.setattr(merge, "_git", original)
+    merge.complete(state.load(feature, SLUG), summary=SUMMARY)
+    assert _reset_namespace(feature) == ""
+
+
+def test_symbolic_reset_ref_deletion_keeps_its_target(checkouts):
+    _, feature = checkouts
+    _, controls = _reset_trial_refs(feature)
+    ref = f"refs/adlc/reset/{SLUG}/symbolic-trial"
+    target = next(iter(controls))
+    _git(feature, "symbolic-ref", ref, target)
+    merge.complete(state.load(feature, SLUG), summary=SUMMARY)
+    assert _reset_namespace(feature) == ""
+    _assert_control_refs(feature, controls)
+
+
+def test_candidate_subprocesses_pass_use_lock_pin_and_bypass_leased_pin(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 7 (LT-118): candidate merge helpers pass
+    `--use-lock-pin` as the first flag to `checkout / 'adlc'`, executing the
+    candidate's newer `.adlc/lock` with valid JSON stdout while the checkout
+    holds an active lease on an older pin."""
+    import test_adlc_bootstrap_pin as boot_fixtures
+
+    from adlc import install
+
+    seen_commands: list[list[str]] = []
+
+    def fake_run_holder(
+        command: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        import dataclasses
+
+        seen_commands.append(list(command))
+        if "--execute" in command:
+            payload = json.dumps(
+                dataclasses.asdict(merge.Executed(merge_commit="a" * 40))
+            )
+            return subprocess.CompletedProcess(
+                command, 0, stdout=payload + "\n", stderr=""
+            )
+        payload = merge.Prepared(
+            source_ref="demo",
+            source="b" * 40,
+            target_ref="main",
+            target="c" * 40,
+            verification="passed",
+            remaining=("merge",),
+            proposal="prop-1",
+        ).as_json()
+        return subprocess.CompletedProcess(command, 0, stdout=payload + "\n", stderr="")
+
+    def fake_subprocess_run(
+        command: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_commands.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(merge.heavy_run, "run_holder", fake_run_holder)
+    monkeypatch.setattr(
+        merge, "_worktrees", lambda root: {"refs/heads/demo": str(tmp_path)}
+    )
+    ws = state.Workspace(
+        root=tmp_path, slug="demo", path=tmp_path / "adlc.yml", state={}
+    )
+    prepared = merge._prepare_in_candidate(tmp_path, "demo", "0" * 40)
+    assert prepared.eligible is True
+    executed = merge._execute_in_candidate(ws, prepared, "inv-1", "go", "")
+    assert executed.merge_commit == "a" * 40
+    monkeypatch.setattr(merge.subprocess, "run", fake_subprocess_run)
+    assert merge._candidate_record_problems(tmp_path) == []
+
+    assert len(seen_commands) == 3
+    for cmd in seen_commands:
+        assert cmd[0] == str(tmp_path / "adlc")
+        assert cmd[1] == "--use-lock-pin"
+
+    # End-to-end launcher proof: while `.adlc/local/state.json` holds an active
+    # lease on Pin A, `--use-lock-pin` runs the candidate's newer Pin B lock
+    # cleanly with valid JSON stdout.
+    monkeypatch.undo()
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo = tmp_path / "candidate"
+        boot_fixtures._create_source_package_repo(
+            repo,
+            git_template,
+            clone_repository,
+            wheelhouse,
+            marker_value="pin-A",
+            index_url=index_url,
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        with monkeypatch.context() as ctx:
+            for k, v in env.items():
+                ctx.setenv(k, v)
+            synced_a = install.sync_checkout(repo)
+            install.update_local_state(repo, active_pin=synced_a["pin"], slug="demo")
+
+        # Update candidate branch `.adlc/lock` to newer Pin B while Pin A lease stays set.
+        (repo / "packages/adlc/src/adlc/resources/marker.yml").write_text(
+            "marker: pin-B\n", encoding="utf-8"
+        )
+        boot_fixtures._git(repo, "add", "packages/adlc")
+        boot_fixtures._git(repo, "commit", "-qm", "candidate pin B")
+        tree_b = boot_fixtures._git(repo, "rev-parse", "HEAD:packages/adlc")
+        boot_fixtures._write_source_lock(repo, tree_b)
+
+        leased_run = subprocess.run(
+            [str(repo / "adlc"), "status"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert leased_run.returncode == 0, leased_run.stderr
+        assert json.loads(leased_run.stdout.strip())["marker"] == "marker: pin-A"
+
+        candidate_run = subprocess.run(
+            [str(repo / "adlc"), "--use-lock-pin", "status"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert candidate_run.returncode == 0, candidate_run.stderr
+        assert json.loads(candidate_run.stdout.strip())["marker"] == "marker: pin-B"
