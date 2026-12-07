@@ -12,12 +12,14 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -260,6 +262,65 @@ def load_bootstrap_module(root: Path) -> Any:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _load_bootstrap_bytes(bootstrap_bytes: bytes, directory: Path) -> Any:
+    """Load a bootstrap module from `bootstrap_bytes` written into `directory`."""
+    path = directory / "bootstrap.py"
+    path.write_bytes(bootstrap_bytes)
+    spec = importlib.util.spec_from_file_location("_adlc_target_bootstrap", path)
+    if spec is None or spec.loader is None:
+        raise StateError("cannot load the bundled bootstrap module")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+#: The ADLC wheel that a release requirements file pins, as `/adlc-<version>-py3-none-any.whl`.
+_RELEASE_WHEEL_RE = re.compile(r"/adlc-([^/\s-]+)-py3-none-any\.whl")
+
+
+def release_version_from_requirements(text: str) -> str:
+    """Return the ADLC version that a release requirements file pins."""
+    versions = set(_RELEASE_WHEEL_RE.findall(text))
+    if len(versions) != 1:
+        raise StateError(
+            f"the requirements file names {len(versions)} ADLC wheel versions; expected one",
+            "pass the requirements file of one ADLC release",
+        )
+    return versions.pop()
+
+
+def _release_version(
+    bootstrap_bytes: bytes, requirements_url: str, requirements_sha256: str
+) -> str:
+    """Download and verify the release requirements, and read the ADLC version from them."""
+    with tempfile.TemporaryDirectory(prefix="adlc-release-version-") as tmp_dir:
+        boot_mod = _load_bootstrap_bytes(bootstrap_bytes, Path(tmp_dir))
+        try:
+            data = boot_mod._download_release_requirements(
+                requirements_url, requirements_sha256
+            )
+        except boot_mod.BootstrapError as error:
+            raise StateError(
+                str(error), "check the requirements URL and its SHA-256, then retry"
+            ) from None
+    return release_version_from_requirements(data.decode("utf-8"))
+
+
+def _source_version(root: Path, subpath: str) -> str:
+    """Read `[project].version` from the source package at `subpath`."""
+    path = root / subpath / "pyproject.toml"
+    try:
+        version = tomllib.loads(path.read_text(encoding="utf-8"))["project"]["version"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        version = None
+    if not isinstance(version, str) or not version:
+        raise StateError(
+            f"cannot read `[project].version` from {path}",
+            "pass the `--subpath` of the ADLC source package",
+        )
+    return version
 
 
 def _wrapper_bytes() -> tuple[bytes, bytes]:
@@ -1352,7 +1413,6 @@ def _build_target_lock(
     *,
     self_mode: bool,
     subpath: str,
-    version: str,
     requirements_url: str,
     requirements_sha256: str,
     adlc_bytes: bytes,
@@ -1366,6 +1426,12 @@ def _build_target_lock(
                 "--self cannot be combined with --requirements-url or --requirements-sha256",
                 "choose either --self or --requirements-url + --requirements-sha256",
             )
+        if not subpath.strip("/"):
+            raise StateError(
+                "--self needs --subpath, the directory of the ADLC source package",
+                "pass `--subpath <directory>` and run the command again",
+            )
+        version = _source_version(root, subpath)
         tree = _compute_self_tree(root, subpath)
         source = f"self:{subpath.strip('/')}"
         text = format_lock_content(
@@ -1390,6 +1456,7 @@ def _build_target_lock(
             "pass either --self or both --requirements-url and --requirements-sha256",
             "supply the target pin source and run the command again",
         )
+    version = _release_version(bootstrap_bytes, requirements_url, requirements_sha256)
     text = format_lock_content(
         mode="release",
         version=version,
@@ -1413,8 +1480,7 @@ def init_checkout(
     root: Path,
     *,
     self_mode: bool = False,
-    subpath: str = "packages/adlc",
-    version: str = "0.1.0",
+    subpath: str = "",
     requirements_url: str = "",
     requirements_sha256: str = "",
 ) -> dict[str, Any]:
@@ -1424,7 +1490,6 @@ def init_checkout(
         root,
         self_mode=self_mode,
         subpath=subpath,
-        version=version,
         requirements_url=requirements_url,
         requirements_sha256=requirements_sha256,
         adlc_bytes=adlc_bytes,
@@ -1460,8 +1525,7 @@ def upgrade_checkout(
     root: Path,
     *,
     self_mode: bool = False,
-    subpath: str = "packages/adlc",
-    version: str = "0.1.0",
+    subpath: str = "",
     requirements_url: str = "",
     requirements_sha256: str = "",
     update_hooks: bool = False,
@@ -1483,7 +1547,6 @@ def upgrade_checkout(
         root,
         self_mode=self_mode,
         subpath=subpath,
-        version=version,
         requirements_url=requirements_url,
         requirements_sha256=requirements_sha256,
         adlc_bytes=adlc_bytes,

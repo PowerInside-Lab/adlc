@@ -518,8 +518,8 @@ def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_leas
             assigned_tool="antigravity",
         )
 
-        # `control.main(["upgrade", "--self"])` must stage Pin B rather than switching.
-        assert control.main(["upgrade", "--self"], root=repo) == 0
+        # `control.main(["upgrade", "--self", ...])` must stage Pin B rather than switching.
+        assert control.main(["upgrade", "--self", "--subpath", "packages/adlc"], root=repo) == 0
         assert _FakeOrca.calls >= 1
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
         after_upgrade = install.read_local_state(repo)

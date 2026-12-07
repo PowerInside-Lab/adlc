@@ -5422,8 +5422,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     init_parser = commands.add_parser("init", help="Initialize ADLC in a Git checkout.")
     init_parser.add_argument("--self", dest="self_mode", action="store_true")
-    init_parser.add_argument("--subpath", default="packages/adlc")
-    init_parser.add_argument("--version", default="0.1.0")
+    init_parser.add_argument("--subpath", default="")
     init_parser.add_argument("--requirements-url", default="")
     init_parser.add_argument("--requirements-sha256", default="")
 
@@ -5436,8 +5435,7 @@ def build_parser() -> argparse.ArgumentParser:
         "upgrade", help="Upgrade `.adlc/lock` and wrappers safely."
     )
     upgrade_parser.add_argument("--self", dest="self_mode", action="store_true")
-    upgrade_parser.add_argument("--subpath", default="packages/adlc")
-    upgrade_parser.add_argument("--version", default="0.1.0")
+    upgrade_parser.add_argument("--subpath", default="")
     upgrade_parser.add_argument("--requirements-url", default="")
     upgrade_parser.add_argument("--requirements-sha256", default="")
     upgrade_parser.add_argument("--update-hooks", action="store_true")
@@ -5636,7 +5634,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             root,
             self_mode=args.self_mode,
             subpath=args.subpath,
-            version=args.version,
             requirements_url=args.requirements_url,
             requirements_sha256=args.requirements_sha256,
         )
@@ -5667,7 +5664,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             root,
             self_mode=args.self_mode,
             subpath=args.subpath,
-            version=args.version,
             requirements_url=args.requirements_url,
             requirements_sha256=args.requirements_sha256,
             update_hooks=args.update_hooks,

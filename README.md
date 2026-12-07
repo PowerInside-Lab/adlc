@@ -17,7 +17,7 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.1.1`)
+## Prerequisites (`v0.1.2`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12â€“3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
@@ -26,15 +26,15 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Direct push permission on the default branch:** `v0.1` delivers verified merge commits by direct push.
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.1.1`)
+## Quick Start (`v0.1.2`)
 
 Initialize a Git repository on the pinned release wheel:
 
 ```sh
-uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-py3-none-any.whl \
+uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.2/adlc-0.1.2-py3-none-any.whl \
   adlc init \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-requirements.txt \
-  --requirements-sha256 12353c3e5b39623427d0d2b8175e4518662fc4c433a5e9592b5ea3c45e1d88d5
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.2/adlc-0.1.2-requirements.txt \
+  --requirements-sha256 c2f7b207a8b165eb8a7b783445e9def008833768555f1fb22f261332319a9fe3
 ./adlc validate
 ```
 
@@ -42,8 +42,8 @@ To upgrade an existing ADLC repository to a later release:
 
 ```sh
 ./adlc upgrade \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-requirements.txt \
-  --requirements-sha256 12353c3e5b39623427d0d2b8175e4518662fc4c433a5e9592b5ea3c45e1d88d5
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.2/adlc-0.1.2-requirements.txt \
+  --requirements-sha256 c2f7b207a8b165eb8a7b783445e9def008833768555f1fb22f261332319a9fe3
 ./adlc sync
 ```
 
