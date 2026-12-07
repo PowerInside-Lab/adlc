@@ -8,7 +8,8 @@ You work in plain language — you never type stage or CLI commands yourself.
 
 - **Working only in Linear (without opening Orca or the repository)?** Read [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md) (2 minutes) and stop there.
 - **Want the conceptual and architectural overview of ADLC?** Read [ADLC overview](ADLC%20-%20overview.md).
-- **Need one-time machine or repository setup (Orca, harness hooks, Codex settings, Linear connection, or the budget file)?** See [ADLC setup](ADLC%20-%20setup.md).
+- **Need one-time machine or repository setup (Orca, harness hooks, Codex settings, Linear connection, or the budget file)?** See [ADLC setup](ADLC%20-%20setup.md); it also states how to upgrade ADLC.
+  [ADLC configuration](ADLC%20-%20configuration.md) states the repository configuration.
 
 The executable contract for agents is the `adlc` skill: [SKILL.md](../src/adlc/resources/SKILL.md) and its [references](../src/adlc/resources/references/).
 `./adlc sync` installs it into `.adlc/local/share/adlc/` of each repository, and the tracked `.agents/skills/adlc/SKILL.md` and `.claude/skills/adlc/SKILL.md` files only point the harnesses there.
@@ -350,7 +351,8 @@ The coordinator handles routine failures on its own and never asks you to run re
 | Need | Document |
 | --- | --- |
 | Conceptual and architectural overview of ADLC | [ADLC overview](ADLC%20-%20overview.md) |
-| One-time machine and repository setup | [ADLC setup](ADLC%20-%20setup.md) |
+| One-time machine and repository setup, and upgrades | [ADLC setup](ADLC%20-%20setup.md) |
+| Repository configuration (`.adlc/config.yml`, `.adlc/test-map.yml`, stage rules) | [ADLC configuration](ADLC%20-%20configuration.md) |
 | Orca worktrees, coordinator, agent terminals, and the finish of a feature | [ADLC in Orca](ADLC%20-%20Orca.md) |
 | Working from Linear only (co-founder or product) | [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md) |
 | Workspace files (`adlc.yml`, `timeline.md`, local verification storage) and archives | [feature-workspaces.md](../src/adlc/resources/references/feature-workspaces.md) |

@@ -675,7 +675,13 @@ class PytestCaseRecorder:
             # pytest's public nodeid has no setter. Set its backing field at
             # collection so reports and xdist share one unambiguous identity:
             # files outside the configuration root can have an empty module id.
-            item._nodeid = self.identifier(item)
+            # pytest 9.2 reads it from a structured `_id`, earlier pytest from
+            # the string `_nodeid`.
+            identifier = self.identifier(item)
+            if hasattr(item, "_id"):
+                item._id = type(item._id).parse(identifier)
+            else:
+                item._nodeid = identifier
         selected = self.request.get("ids")
         if selected is None:
             return

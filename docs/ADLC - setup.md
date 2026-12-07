@@ -2,8 +2,8 @@
 
 *Last updated: 2026-12-06*
 
-This document states the one-time setup of a repository and a workstation for the Agent-Driven Development Lifecycle (ADLC).
-Do these steps once for each repository and once for each machine.
+This document states the one-time setup of a repository and a workstation for the Agent-Driven Development Lifecycle (ADLC), and how to upgrade ADLC later.
+Do the setup steps once for each repository and once for each machine.
 After the setup, the Product Owner works only in plain language, as the [ADLC guide](ADLC%20-%20guide.md) describes.
 [ADLC in Orca](ADLC%20-%20Orca.md) states how features run in Orca after the setup.
 
@@ -12,6 +12,7 @@ The [README](../README.md) lists the supported operating systems, tools, and ver
 **Contents**
 
 - [Install ADLC in a repository](#install-adlc-in-a-repository)
+- [Configure the repository](#configure-the-repository)
 - [Configure the Orca worktree scripts](#configure-the-orca-worktree-scripts)
 - [Configure Orca](#configure-orca)
 - [Connect Linear](#connect-linear)
@@ -21,32 +22,64 @@ The [README](../README.md) lists the supported operating systems, tools, and ver
 - [Allow ADLC commands in manual Codex sessions](#allow-adlc-commands-in-manual-codex-sessions)
 - [Set the feature budget](#set-the-feature-budget)
 - [Verify the setup](#verify-the-setup)
+- [Upgrade ADLC](#upgrade-adlc)
 
 ---
 
 ## Install ADLC in a repository
 
-Run `adlc init` once from the root of the repository with the command in the Quick Start section of the [README](../README.md).
-The command writes these files:
+1. Open the [latest release](https://github.com/PowerInside-Lab/adlc/releases/latest).
+   Its README states the `adlc init` command with three values of that release: the wheel URL, the requirements URL, and the SHA-256 digest of the requirements file.
+   The digest is also in the `SHA256SUMS` file of the release.
+2. Start on an up-to-date default branch with no uncommitted changes, and run the command from the root of the repository:
+
+   ```sh
+   uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-py3-none-any.whl \
+     adlc init \
+     --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-requirements.txt \
+     --requirements-sha256 <sha256>
+   ```
+
+   The command downloads the requirements file, compares its digest, installs the release, and writes the files below.
+   It reads the version from the release, and records it in `.adlc/lock`.
+3. Edit `.adlc/config.yml` and `.adlc/test-map.yml` ([Configure the repository](#configure-the-repository)).
+4. Run `./adlc validate`; it must exit `0`.
+5. Commit the files and push the default branch.
+   Each feature worktree that starts from the default branch then uses the same release.
+
+`adlc init` writes these files:
 
 | File | Purpose | Commit it? |
 | --- | --- | --- |
 | `adlc` and `.adlc/bootstrap.py` | The wrapper that every agent and person runs as `./adlc`; it installs the pinned release on first use. | Yes |
-| `.adlc/lock` | The pinned release: the requirements URL and its SHA-256 digest. | Yes |
-| `.adlc/config.yml` | Repository paths, checks, Linear team, and regression settings. | Yes |
-| `.adlc/test-map.yml` | The map from changed files to the test suites that a change selects. | Yes |
+| `.adlc/lock` | The pinned release: its version, the requirements URL, and its SHA-256 digest. | Yes |
+| `.adlc/config.yml` | Repository paths, checks, the Linear team, and the full test run. `adlc init` keeps an existing file. | Yes |
+| `.adlc/test-map.yml` | The map from changed files to the tests that a change selects. `adlc init` keeps an existing file. | Yes |
 | `.agents/skills/adlc/SKILL.md` and `.claude/skills/adlc/SKILL.md` | 12-line stubs that point each harness to the installed skill. | Yes |
 | `.claude/settings.json`, `.claude/adlc-coordinator.settings.json`, `.codex/adlc-worker.hooks.json`, `.codex/adlc-coordinator.hooks.json` | Harness hooks ([Harness hooks](#harness-hooks)). `adlc init` keeps the settings that are not ADLC hooks. | Yes |
 | `.adlc/local/` | The installed release, the skill, its references, and templates. | No; `adlc init` adds it to `.gitignore`. |
 
-Put repository-specific stage rules in `.adlc/rules/`.
-The repository code contains no ADLC code; the release lives only in `.adlc/local/`.
+The repository code contains no ADLC code; the release lives only in `.adlc/local/` and in the user state directory (`~/.local/state/adlc/envs/`), which all checkouts of the machine share.
 
-After the first commit, these commands keep a checkout current:
+These commands keep a checkout current:
 
 - `./adlc sync` installs the pinned release into `.adlc/local/` again, for example after a new clone or after `.adlc/lock` changes.
 - `./adlc validate` checks the configuration and every feature record.
-- `./adlc upgrade --requirements-url <url> --requirements-sha256 <sha256>` pins a later release; commit the changed `.adlc/lock`.
+- `./adlc upgrade` pins a later release ([Upgrade ADLC](#upgrade-adlc)).
+
+## Configure the repository
+
+[ADLC configuration](ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`, with a first configuration to copy.
+Before the first feature, set at least:
+
+- `paths`: where the feature workspaces and the decision log live.
+- `checks.commands`: the linters, type checkers, and builds that `./adlc verify` runs.
+- `checks.pytest`: the interpreter and the prerequisite of each test suite.
+- `test-map.yml` `source_trees`, `test_trees`, `always_full`, and `safe_trees`: without them, ADLC selects no test before a merge.
+- `regression`: the script of the full test run after a merge.
+- `linear.team`, when you use Linear.
+
+Put the project rules of a stage in `.adlc/rules/<stage>.md`, and the facts that every agent needs, such as the test commands, in `AGENTS.md`.
 
 ## Configure the Orca worktree scripts
 
@@ -253,3 +286,68 @@ Zero is a valid limit.
 2. Ask an agent in Orca *"start ADLC feature: <a small change>"*.
 3. Confirm that Orca creates a worktree on the branch `<slug>`, runs the setup script, and opens a coordinator.
 4. Confirm that `./adlc status <slug>` in the feature worktree shows the feature and, with Linear, the linked issue.
+
+## Upgrade ADLC
+
+ADLC releases are immutable: a fix ships as the next version, and `.adlc/lock` pins one version for each branch.
+A feature branch keeps the release of its own `.adlc/lock` until it takes the default branch.
+
+### Pin a later release on the default branch
+
+1. Open the release on the [releases page](https://github.com/PowerInside-Lab/adlc/releases), and read its notes.
+   Its README states the `./adlc upgrade` command with the requirements URL and its SHA-256 digest.
+2. In the primary checkout, on an up-to-date default branch with no uncommitted changes, run:
+
+   ```sh
+   ./adlc upgrade \
+     --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-requirements.txt \
+     --requirements-sha256 <sha256> \
+     --update-hooks
+   ```
+
+   The command builds and verifies the new release before it changes a file; when the build fails, the checkout stays unchanged.
+   Then it rewrites `adlc`, `.adlc/bootstrap.py`, `.adlc/lock`, and the skill stubs, and synchronizes `.adlc/local/`.
+   `--update-hooks` also rewrites the ADLC harness hooks of the release; without it, the hook files of an earlier release stay, and a hook that the new release added is missing.
+   `.claude/settings.json` keeps its settings that are not ADLC hooks.
+3. Check the result:
+
+   ```sh
+   head -1 .adlc/lock   # version=<version>
+   ./adlc validate
+   git status --short
+   ```
+
+4. Commit the changed files, for example `chore(adlc): pin ADLC v<version>`, and push the default branch.
+
+Do not edit `.adlc/lock` by hand: the wrapper refuses a lock whose digests do not match the wrapper files.
+`.adlc/config.yml` and `.adlc/test-map.yml` do not change at an upgrade.
+When a release note names a new or changed key, edit the file in the same commit.
+
+Up to version 0.1.1, `./adlc upgrade` did not read the version from the release.
+When you upgrade from one of these versions, `.adlc/lock` shows the old version after the first run; run the same command a second time to record the new version.
+
+### Move running features to the new release
+
+A feature worktree uses the release of its own branch.
+Each new feature that starts from the updated default branch uses the new release.
+To move a running feature, give its coordinator this text:
+
+```text
+ADLC v<version> is now pinned in .adlc/lock on origin/main.
+Move this feature to it at the next point where no worker runs: after you accept a completion and before the next launch.
+Do not stop or interrupt a running worker for this.
+1. git fetch origin && git merge --no-edit origin/main
+2. ./adlc sync
+3. head -1 .adlc/lock must print version=<version>.
+If the merge has a conflict, abort it with `git merge --abort` and report the conflicting paths to me.
+Resolve no conflicts yourself.
+Then continue the feature as usual.
+```
+
+While a stage holds the feature, `./adlc sync` stages the new release and changes to it at the next stage boundary.
+A running harness session keeps the hooks that it loaded at its start; the next session of the feature loads the new hooks.
+
+### Return to an earlier release
+
+Revert the commit that pinned the release with `git revert <commit>`, push the default branch, and run `./adlc sync`.
+The revert restores `.adlc/lock`, the wrapper, and the hooks of the earlier release together; the earlier release stays available on the releases page.

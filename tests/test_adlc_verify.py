@@ -1171,6 +1171,56 @@ def test_direct_pytest_execution_uses_configured_suite_and_cleaned_env_without_m
     ]["outcome"] == "failed"
 
 
+def test_a_suite_configured_in_a_subdirectory_runs_its_cases_by_repository_path(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (web-cancel-active-run, 2026-12-07): with
+    the pytest configuration in `backend/`, pytest 9.2 names a case from
+    `backend/` and ignored the plugin's renamed identity, so no requested
+    case was selected and the verification stayed incomplete."""
+    import shlex
+
+    clone_repository(git_template, tmp_path)
+    write_fixture_test_map(tmp_path)
+    _write(
+        tmp_path,
+        {
+            "backend/pyproject.toml": "[tool.pytest.ini_options]\n",
+            "backend/tests/test_sub.py": "def test_case():\n    pass\n",
+            ".gitignore": "__pycache__/\n.pytest_cache/\n.venv/\n",
+        },
+    )
+    _write_checks_config(
+        tmp_path, pytest_suites={"unit": {"config_file": "backend/pyproject.toml"}}
+    )
+    venv_python = tmp_path / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8"
+    )
+    venv_python.chmod(0o755)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp_path, check=True)
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    decision = affected.Decision(
+        (),
+        "unit",
+        ("backend/tests/test_sub.py",),
+        unit_narrowed=True,
+        baseline=state.head(tmp_path),
+    )
+    suites, outcome, _ = verify.run_selected_cases(
+        tmp_path, "demo", decision, [], "reach", retain_from="none"
+    )
+    assert outcome == "passed"
+    assert suites["unit"]["cases"]["backend/tests/test_sub.py::test_case"][
+        "outcome"
+    ] == "passed"
+
+
 def test_run_check_disables_inherited_core_fsmonitor_while_preserving_git_config_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
