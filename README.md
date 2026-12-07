@@ -17,7 +17,7 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.1.6`)
+## Prerequisites (`v0.1.7`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12â€“3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
@@ -26,26 +26,23 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Direct push permission on the default branch:** `v0.1` delivers verified merge commits by direct push.
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.1.6`)
+## Quick Start (`v0.1.7`)
 
 Initialize a Git repository on the pinned release wheel:
 
 ```sh
-uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.6/adlc-0.1.6-py3-none-any.whl \
-  adlc init \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.6/adlc-0.1.6-requirements.txt \
-  --requirements-sha256 a952062a478b45398837e3e4a0658e98e680723b0ff78157ff2ae54000468379
+uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.7/adlc-0.1.7-py3-none-any.whl adlc init
 ./adlc validate
 ```
 
-To upgrade an existing ADLC repository to a later release:
+To upgrade an existing ADLC repository to a later release, read the entries of [CHANGELOG.md](CHANGELOG.md) since the pinned release, then run:
 
 ```sh
-./adlc upgrade \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.6/adlc-0.1.6-requirements.txt \
-  --requirements-sha256 a952062a478b45398837e3e4a0658e98e680723b0ff78157ff2ae54000468379 \
-  --update-hooks
+./adlc upgrade --version 0.1.7
 ```
+
+`./adlc upgrade` without `--version` pins the latest release.
+The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.7/adlc-0.1.7-requirements.txt, with SHA-256 `15f7ca0d1ed01f20eb6fc950e1cae294559d497c3d1e4de5a334f5c314f6d5a7`.
 
 [ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps (harness hooks, Codex settings, the Linear connection, and the feature budget file) and the upgrade procedure, also for features that already run.
 [ADLC configuration](docs/ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`.

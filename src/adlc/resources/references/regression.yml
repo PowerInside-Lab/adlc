@@ -8,7 +8,6 @@ evening_hour: 23
 smoke:
   adlc: []
   application: []
-  frontend: []
 
 source_audits:
   adlc: []

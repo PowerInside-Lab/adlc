@@ -4174,12 +4174,10 @@ def _proof_tree(root: Path, tree: str) -> Iterator[Path]:
                 ]
             )
         )
-        smoke_frontend = set(tm.smoke.get("frontend", ()))
         inputs = [
             path
             for path in files
             if (path.endswith(".py") and path.startswith(py_prefixes))
-            or path in smoke_frontend
             or path
             in (
                 "conftest.py",
@@ -8563,7 +8561,14 @@ def _build_pytest_invocation(
                 "CASE_REQUEST",
             }
         },
-        **(suite_cfg.env if suite_cfg is not None else {}),
+        **(
+            {
+                key: value.replace("{root}", str(root.resolve()))
+                for key, value in suite_cfg.env.items()
+            }
+            if suite_cfg is not None
+            else {}
+        ),
         "ADLC_REACH_RECORD": "0",
         **environment,
     }

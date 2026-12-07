@@ -164,8 +164,10 @@ Existing routes retain their current review counts and security criteria.
 This selection precedes rotation and must remain in the configured reviewer list, installed, permitted, headless-capable, and independent of every known author provider.
 An ineligible selection holds with its reason and starts nothing; it cannot clear exclusions or expand the reviewer list.
 `--clear-review-model` clears only this pair and retains the list and exclusions.
-A stronger model rank or effort rank than that harness's stage default requires `--review-reason` to name the unresolved reasoning need.
-`meets_class` separately compares both ranks with that stage default, even for a saved explicit selection.
+A stronger model rank or effort rank than that harness's stage default requires `--review-reason` to name the unresolved reasoning need when both models have the same known provider.
+`meets_class` compares both ranks with that stage default within one provider, even for a saved explicit selection.
+An explicit critic from a different provider uses its saved pair as the audit requirement and needs no cross-provider strength reason.
+The actual run must use that saved provider.
 The selected pair remains the pair shown in selection and advice.
 The current critic stage, or the derived next critic stage, selects that default; other stages retain the ordinary review comparison.
 An explicit-only harness with no default has no stronger-choice comparison.
@@ -248,6 +250,8 @@ Start also accepts `--spec-model MODEL [--spec-effort EFFORT]`.
 `runners` accepts those options, `--plan-model MODEL [--plan-effort EFFORT]`, `--light-model MODEL [--light-effort EFFORT]`, `--review-model MODEL [--review-effort EFFORT] [--review-reason TEXT]`, and `--clear-review-model`.
 Each override stores `{tool, model, effort}`.
 The longest matching policy family across harnesses determines the tool; an unknown or ambiguous match is refused.
+Unqualified Claude Opus 5.5 and Sonnet 5.5 select Claude Code, including when exclusions or the reviewer list make that harness ineligible.
+They never infer an Antigravity subscription choice.
 For the specification model, harnesses that tie at that family yield to the one `build_harness` entry among them.
 An explicit specification model reads `specification_default_effort` when set; Codex and Claude retain xhigh independently of critic defaults.
 Other harnesses retain their complex review effort as the fallback.
@@ -294,6 +298,36 @@ When the selection names a need, it reads a run on another harness against that 
 A run on a harness without that candidate, and a run on another harness under an eligible operator selection, keep the `review` cell.
 
 A start without `--spec-model` and `--spec-effort` saves no selection, and the coordinator then judges the need once, before the first specification dispatch (section "Specification need").
+
+### Select one executable stage
+
+The operator can select Claude Opus 5.5 or Sonnet 5.5 through Antigravity for one stage of one feature, including implementation.
+These Antigravity Claude models require an explicit harness choice because the approved scope excludes automatic selection.
+Automatic policy candidates, chooser executors, and prediction executors keep their existing choices.
+For a new feature, use `./adlc orca start <slug> --title TITLE --description TEXT --spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high`.
+`--spec-harness` requires `--spec-model` and saves only `runners.stages.specification`, without a specification-need assessment.
+The startup request carries the resolved triple before the first dispatch; first `begin` imports it without replacing an existing stage choice.
+
+For an existing feature, use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`.
+`--stage` accepts one executable lifecycle stage, including `resolve`, and the choice persists across retries until changed or cleared.
+`--harness`, `--model`, and `--effort` belong to this form; a new selection requires a model.
+An effort-only update retains that stage's saved harness and model.
+The stage form cannot mix broad model or harness settings; `--review-reason` is accepted only for critic stages.
+Use `./adlc runners <slug> --stage implement --clear-stage` to return that stage to its existing defaults.
+
+The CLI takes the base model and a separate effort; both Antigravity Claude families support Low, Medium, and High.
+An omitted effort retains a supported stage default, else uses the family's High default.
+Explicit unsupported efforts and suffixed model input are refused before writing or launching.
+The launch paths append one effort suffix, such as `claude-sonnet-5-5-medium`.
+
+An exact-stage setting precedes broad model settings and does not select the model for another stage, feature, delivery worker, or approval presentation.
+An exact-stage specification or plan choice does not propagate into a writing resolve; choose `--stage resolve` separately when needed.
+An `accept` choice controls the worker that prepares the trial.
+Author exclusions retain their existing fallback; critic eligibility retains its existing refusal.
+Reviews still require a different provider from every known producer: Claude through Antigravity is Anthropic, regardless of the Google subscription.
+The new families are ordered Sonnet before Opus after the existing Gemini entries, but strength comparisons and retry promotion operate only within one known provider.
+An open session can take an exact-stage request only with the exact requested model and effort; a provider change starts a new session through the existing ownership checks.
+Requested identity does not establish a served model when the stream supplies no served-model evidence.
 
 `runners.excluded` contains unique recorded harness ids.
 Exclusion applies after the author, producer, and explicit model choices.

@@ -83,6 +83,7 @@ REPAIR_FORM = "run <seq>: <repair>[, commit <sha>]: <your words>"
 COMMAND_KINDS: tuple[str, ...] = (
     "held",
     "failed-report",
+    "unknown-report",
     "retry",
     "lost-wait",
     "release-pending",

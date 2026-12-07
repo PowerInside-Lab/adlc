@@ -143,19 +143,12 @@ def verdict_of(
             }
             if tool == selected.tool or (selected.need and tool in needed):
                 cells, label = {**needed, selected.tool: chosen}, selected.label
-        if (
-            selected.tool in cells
-            or stage_class == "plan"
-            or (stage in workflow_rules.CRITIC_STAGES and selected.label)
-        ):
+        if selected.tool in cells or stage_class == "plan" or selected.label:
             cells[selected.tool] = chosen
-            if tool == selected.tool and (
-                stage_class == "plan"
-                or (stage in workflow_rules.CRITIC_STAGES and selected.label)
-            ):
+            if tool == selected.tool and (stage_class == "plan" or selected.label):
                 label = selected.cell
     wanted = cells.get(tool)
-    explicit_critic = policy.runners_of(state).review_model
+    explicit_critic = policy.runners_of(state).stage_selection(stage)
     if (
         stage in workflow_rules.CRITIC_STAGES
         and explicit_critic
@@ -164,9 +157,17 @@ def verdict_of(
         cells[tool] = policy.Candidate(explicit_critic.model, explicit_critic.effort)
         # Advice names the selected pair; compliance keeps the stage default.
         # A saved weaker pair must not lower its own audit requirement.
-        wanted = (
+        default = (
             harness.candidate(stage_class, complexity)
             if harness is not None and harness.candidates
+            else None
+        )
+        wanted = (
+            default
+            if default
+            and table.provider_of(tool, default.model)
+            == table.provider_of(tool, explicit_critic.model)
+            != policy.UNKNOWN
             else cells[tool]
         )
         label = f"{stage_class} × operator"
@@ -197,6 +198,14 @@ def verdict_of(
     return Verdict(
         stage_class=stage_class,
         meets_class=classifiable
+        and effective_provider == table.provider_of(tool, wanted.model)
+        and effective_provider != policy.UNKNOWN
+        and (
+            explicit_critic is None
+            or stage not in workflow_rules.CRITIC_STAGES
+            or effective_provider
+            == table.provider_of(explicit_critic.tool, explicit_critic.model)
+        )
         and (
             (model == wanted.model and effort == wanted.effort)
             if not harness.candidates
@@ -409,6 +418,8 @@ def select_stage(
         return None
     if stage in workflow_rules.CRITIC_STAGES:
         return _select_reviewer(table, state, stage, phases, target, runners)
+    if stage in runners.stages:
+        return _at(table, state, stage, STAGE_CLASSES.get(stage, "build"), build)
     if stage == workflow_rules.ACCEPT:
         # The operator reviews; a light worker prepares it, on the harness of
         # the code's author.
@@ -655,8 +666,7 @@ def _select_reviewer(
     producers = {p for _t, p in runs if p != policy.UNKNOWN}
     unproved = not runs or any(p == policy.UNKNOWN for _t, p in runs)
 
-    if runners.review_model:
-        selected = runners.review_model
+    if selected := runners.stage_selection(stage):
         candidate = policy.Candidate(selected.model, selected.effort)
         reason = _reviewer_refusal(table, runners, selected.tool, candidate, producers)
         if reason:
@@ -720,11 +730,11 @@ def selection_hold_reason(
     if not policy.effective_build(table, policy.runners_of(state)):
         return "usage-limit: every build harness is excluded"
     runners = policy.runners_of(state)
-    selected = runners.review_model
-    if selected:
-        if not stage:
-            following = workflow_rules.derive_next_stage(state)
-            stage, phases = following.stage, following.phases
+    if not stage:
+        following = workflow_rules.derive_next_stage(state)
+        stage, phases = following.stage, following.phases
+    selected = runners.stage_selection(stage)
+    if selected and stage in workflow_rules.CRITIC_STAGES:
         reason = _reviewer_refusal(
             table,
             runners,
@@ -754,10 +764,11 @@ def _at(
     build = policy.effective_build(table, runners)
     if not build:
         return None
-    if stage_class == "light" and runners.light:
+    if override is None and stage_class == "light" and runners.light:
         override = runners.light
-    if stage_class == "plan" and runners.plan:
+    if override is None and stage_class == "plan" and runners.plan:
         override = runners.plan
+    override = runners.stages.get(stage) or override
     if override:
         tool = override.tool
     if tool in runners.excluded:
@@ -794,9 +805,12 @@ def _at(
         complexity=complexity,
         excluded=runners.excluded,
         label=(
-            f"{stage_class} × operator"
+            f"{'specification' if stage == stops.SPECIFICATION else stage_class} × operator"
             if override
-            and stage_class in ("plan", "review", "spec-review", "plan-review")
+            and (
+                stage in runners.stages
+                or stage_class in ("plan", "review", "spec-review", "plan-review")
+            )
             else ""
         ),
     )

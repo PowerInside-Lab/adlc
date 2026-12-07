@@ -789,7 +789,7 @@ def _selected_cell(
     from adlc.state import StateError
 
     try:
-        explicit = policy.runners_of(state).review_model
+        explicit = policy.runners_of(state).stage_selection(stage)
         if stage in workflow_rules.CRITIC_STAGES:
             # A saved run's label cannot depend on the rendering machine's PATH.
             return (
@@ -847,9 +847,9 @@ def _display_instant(instant: str) -> str:
 
 def _rows(state: dict[str, Any]) -> list[tuple[str, str, str]]:
     """(at, event, outcome) rows; the first stage's start first, then `seq` order."""
-    events: list[tuple[int, int, str, str, str]] = (
-        []
-    )  # seq, order, finished, event, outcome
+    events: list[
+        tuple[int, int, str, str, str]
+    ] = []  # seq, order, finished, event, outcome
     passes: dict[int, list[tuple[str, dict[str, Any]]]] = {}
     order = 0
     for entry in state.get("history") or []:

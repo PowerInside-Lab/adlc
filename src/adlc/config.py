@@ -146,7 +146,6 @@ class PytestSuiteConfig:
     name: str
     python: str = DEFAULT_PYTEST_PYTHON
     config_file: str = ""
-    paths: tuple[str, ...] = ()
     ignore_paths: tuple[str, ...] = ()
     prerequisite: tuple[str, ...] = ()
     prerequisite_env: dict[str, str] = field(default_factory=dict)
@@ -502,8 +501,12 @@ def _parse_linear(raw: Any, source: str) -> LinearConfig:
         if "team" in data and data["team"] is not None
         else ""
     )
+    # An empty `project_id` is no project, as an absent one.
     project_id = (
-        _require_string(data["project_id"], source, "linear.project_id")
+        _require_string(
+            data["project_id"], source, "linear.project_id", allow_empty=True
+        ).strip()
+        or None
         if data.get("project_id") is not None
         else None
     )
@@ -660,6 +663,21 @@ def _parse_check_item(
         if data.get("required_env") is not None
         else ()
     )
+    conditions = [
+        key
+        for key, value in (
+            ("require_primary_checkout", require_primary_checkout),
+            ("required_urls", required_urls),
+            ("required_env", required_env),
+        )
+        if value
+    ]
+    if conditions and not defer_on_missing_prerequisite:
+        raise _fail(
+            source,
+            f"`{field_name}` sets {', '.join(conditions)}, which apply only with "
+            "`defer_on_missing_prerequisite: true`",
+        )
     redact_output = (
         _require_bool(data["redact_output"], source, f"{field_name}.redact_output")
         if "redact_output" in data
@@ -702,7 +720,6 @@ def _parse_pytest_suite(
     allowed = {
         "python",
         "config_file",
-        "paths",
         "ignore_paths",
         "prerequisite",
         "prerequisite_env",
@@ -710,6 +727,12 @@ def _parse_pytest_suite(
         "readiness_hint",
         "env",
     }
+    if "paths" in data:
+        raise _fail(
+            source,
+            f"`{field_name}.paths` is no longer read, because ADLC passes the "
+            "selected tests to pytest; delete the key",
+        )
     unknown = sorted(set(data) - allowed)
     if unknown:
         raise _fail(source, f"unknown `{field_name}` key(s): {', '.join(unknown)}")
@@ -734,13 +757,6 @@ def _parse_pytest_suite(
         )
         if data.get("config_file") is not None
         else ""
-    )
-    paths = (
-        _validate_rel_path_list(
-            data["paths"], source, f"{field_name}.paths", root=root
-        )
-        if data.get("paths") is not None
-        else ()
     )
     ignore_paths = (
         _validate_rel_path_list(
@@ -796,7 +812,6 @@ def _parse_pytest_suite(
         name=name,
         python=python,
         config_file=config_file,
-        paths=paths,
         ignore_paths=ignore_paths,
         prerequisite=prerequisite,
         prerequisite_env=prerequisite_env,
@@ -1241,6 +1256,25 @@ def _parse_schema_trees(
     )
 
 
+def _known_smoke(raw: Any, source: str) -> Any:
+    """The `smoke` mapping, refused when it names files that ADLC does not run.
+
+    Releases up to 0.1.4 required an empty `frontend` list, so it stays valid."""
+    if isinstance(raw, dict) and "frontend" in raw:
+        if raw["frontend"] in (None, []):
+            raw = {key: value for key, value in raw.items() if key != "frontend"}
+        else:
+            raise _fail(
+            source,
+                "`smoke.frontend` is no longer read; delete it, and run the frontend "
+                "tests with an entry of `checks.commands` in `.adlc/config.yml`",
+            )
+    unknown = sorted(set(raw) - {"adlc", "application"}) if isinstance(raw, dict) else []
+    if unknown:
+        raise _fail(source, f"unknown `smoke` key(s): {', '.join(map(str, unknown))}")
+    return raw
+
+
 def _parse_path_list_map(
     raw: Any,
     source: str,
@@ -1455,7 +1489,7 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             validate_values_as_paths=True,
         ),
         smoke=_parse_path_list_map(
-            data.get("smoke"),
+            _known_smoke(data.get("smoke"), source),
             source,
             "smoke",
             root=root,

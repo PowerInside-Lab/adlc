@@ -264,7 +264,10 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   In our production setup, ADLC runs across four harnesses:
   - **Claude Code** (Anthropic: Claude Sonnet 5.5, Opus 5.5, Fable 5.2) is a default for the specification, planning, build, review, and light stages.
   - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6 Astra) covers build, specification, planning, and review, and is the default coordinator.
-  - **Antigravity** (Google: Gemini 4 Neon, Gemini 4 Carbon) supplies Neon as a headless critic in the ordinary pool and as an option for build and specification; Carbon is an option for specification only.
+  - **Antigravity** supplies Google's Gemini 4 Carbon for specifications and plans, and Gemini 4 Neon for code and light work, including their critics.
+    An explicit choice can run Anthropic's Claude Opus 5.5 or Sonnet 5.5 through Antigravity for one executable stage of one feature, including code writing.
+    These Claude choices support Low, Medium, and High effort and do not enter automatic selection.
+    Unqualified Claude model options still select Claude Code, and reviews still require a different provider from the producer.
   - **Grok** (xAI: Grok 4.7) is a headless critic in the ordinary pool and an option for the coordinator.
 
   A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.

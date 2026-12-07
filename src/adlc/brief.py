@@ -759,6 +759,10 @@ def restriction_lines(
         lines.append(
             f"  Assigned executor: {selection.tool} {selection.model} effort {selection.effort} ({selection.cell})."
         )
+    for selected_stage, override in sorted(runners.stages.items()):
+        lines.append(
+            f"  {selected_stage} stage model: {override.tool} {override.model} effort {override.effort} (feature stage setting)."
+        )
     for name in ("specification", "plan", "light", "review_model"):
         override = getattr(runners, name)
         setting = "feature setting"

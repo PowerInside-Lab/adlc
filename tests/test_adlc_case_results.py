@@ -112,7 +112,6 @@ def write_settings(
     root: Path,
     unit: tuple[str, ...] = (),
     adlc: tuple[str, ...] = (),
-    frontend: tuple[str, ...] = (),
 ) -> None:
     """The delivery check's configuration of a fixture repository; its smoke
     lists are empty unless a test names modules it wrote."""
@@ -121,7 +120,6 @@ def write_settings(
         smoke={
             "adlc": list(adlc),
             "application": list(unit),
-            "frontend": list(frontend),
         },
         batch_features=3,
         evening_hour=23,
@@ -4202,10 +4200,9 @@ def _frontend_change(ws: Workspace, monkeypatch: pytest.MonkeyPatch) -> list[tup
     """A feature that changes one frontend source file and nothing else, with a
     fake Vitest: the listing selects one file and the check records its command."""
     root = ws.root
-    smoke = "frontend/src/App.test.ts"
     (root / "frontend/src").mkdir(parents=True)
-    (root / smoke).write_text("// smoke\n", encoding="utf-8")
-    write_settings(root, frontend=(smoke,))
+    (root / "frontend/src/App.test.ts").write_text("// test\n", encoding="utf-8")
+    write_settings(root)
     tm = yaml.safe_load((root / ".adlc/test-map.yml").read_text(encoding="utf-8"))
     tm["safe_trees"] = ["docs/", "frontend/"]
     (root / ".adlc/test-map.yml").write_text(

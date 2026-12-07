@@ -67,6 +67,13 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   A resolve pass whose usage is unavailable has a row without `usage` when its assignment saved a start.
 - A `tool-failure` observation's optional `subject` is one of `observations.SUBJECTS`; an entry without it states no subject, which is not `other`.
 - The optional `runners` key stores this feature's selections: `build: <tool>`, `review: [<tool>, ...]`, `specification: {tool, model, effort}`, `plan: {tool, model, effort}`, `light: {tool, model, effort}`, `review_model: {tool, model, effort}`, and `excluded: [<tool>, ...]`.
+  `stages: {<executable-stage>: {tool, model, effort}}` optionally stores exact-stage choices; an absent or empty map inherits existing behavior.
+  Stage keys include `resolve` and exclude `next`, classes, and presentation roles.
+  `./adlc runners <slug> --stage STAGE [--harness TOOL] --model MODEL [--effort EFFORT] [--review-reason TEXT]` writes one stage choice; an effort-only update retains its existing pair.
+  `./adlc runners <slug> --stage STAGE --clear-stage` removes only that stage choice.
+  These options do not mix with the broad runner options, and `--review-reason` applies only to critics.
+  Start with `--spec-harness TOOL --spec-model MODEL [--spec-effort EFFORT]` to save the resolved specification triple in the startup stage map.
+  Temporary records and first `begin` merge those stage choices while preserving each already saved stage key; this explicit selection needs no specification assessment.
   Every key is optional; harness ids belong to `.adlc/local/share/adlc/references/model-policy.yml`.
   `specification` can also state `source` (`operator`, `assessment`, or `fallback`) and `need` (`bounded`, `ordinary`, `substantial`, or `exceptional`).
   A `need` exists exactly for an `assessment` or `fallback` source, so a usage-limit replacement can select the same need on another harness.

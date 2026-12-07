@@ -81,7 +81,11 @@ Method
    An `S` finding keeps the severity standard: lowering its classified action needs the operator's written acceptance.
    `Missing test evidence` findings (step 3), `Scope revision` findings (step 1), and paid-work stops (step 3) keep their own routes.
 2. Execute only the agreed finding decisions.
-   Fix the root cause, not the symptom.
+   When fixing an `F<n>` or `S<n>` code finding, inspect all files and functions added or modified in `base_commit...HEAD` and fix every matching occurrence of the root cause within that feature diff as part of the same finding's fix, even when the critic reviewed a smaller phase target.
+   A repair of only the cited location can leave identical defects for a later cycle.
+   Do not extend this occurrence repair to matching patterns in unchanged repository code outside the feature diff, so the repair does not include unrelated changes.
+   If a matching pre-existing defect appears outside the feature diff, leave that code untouched here and note it in the pass summary instead of expanding the fix.
+   Edit an unchanged file only when the finding's agreed fix or a required test update under step 2 or step 5 needs it.
    Before a repair changes product code, or text that a customer's assistant reads, to make a failing test pass, name in that finding's decision row — or in the pass summary when a verification run found the failure — the customer behavior that the test protects.
    When the failure exists only under a test-only configuration, or checks a detail that protects no customer behavior, change the test instead;
    when you cannot tell whether the test protects a customer behavior, open a `product` question with `./adlc question add`, show it in your terminal, record the operator's answer with `./adlc question answer --by user`, and continue the pass after the answer.

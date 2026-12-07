@@ -280,7 +280,12 @@ ADLC treats an agent as **Model + Harness** and selects the model, the effort, a
 
 - **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — a default for the specification, planning, build, review, and lightweight stages; Codex is the default coordinator.
 - **Codex** (GPT-6.1 Sol, GPT-6 Astra) — build, specification, planning, and review; an option for the coordinator.
-- **Antigravity** (Gemini 4 Neon, Gemini 4 Carbon) — Neon is a headless cross-provider critic in the ordinary pool and an option for the build, lightweight, and specification stages; Carbon is an option for specification only.
+- **Antigravity** (Gemini 4 Neon, Gemini 4 Carbon; explicitly selected Claude Opus 5.5 and Sonnet 5.5) — Carbon writes and reviews specifications and plans; Neon writes and reviews code and does light work.
+  Claude through Antigravity is available only by an explicit harness and model choice for one executable stage of one feature, including implementation.
+  Use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`, or add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` at feature start.
+  Both Claude families support Low, Medium, and High; an unqualified Claude model still selects Claude Code.
+  Reviews must use a provider different from the producer; Claude through Antigravity remains Anthropic.
+  `./adlc runners <slug> --stage implement --clear-stage` restores that stage's defaults.
 - **Grok** (Grok 4.7) — a headless cross-provider critic in the ordinary pool; an option for the coordinator.
 
 A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.

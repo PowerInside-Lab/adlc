@@ -221,6 +221,44 @@ def test_the_matcher_covers_exactly_the_tools_the_hook_denies() -> None:
                 assert parser.parse_args(arguments).event.startswith("coordinator-")
 
 
+def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list item 7 (2026-12-06): the hook check missed the
+    quoted launcher of ADLC's own commands, so `--update-hooks` appended a
+    second set, and `stop`, `operator-answer`, and the event record ran twice."""
+    launcher = '"$CLAUDE_PROJECT_DIR/.adlc/local/bin/adlc"'
+    earlier = f'if [ -x {launcher} ]; then exec {launcher} hook stop; fi'
+    project = "make format-check"
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps(
+            {
+                "model": "opus",
+                "hooks": {
+                    "Stop": [
+                        {"hooks": [{"type": "command", "command": earlier}]},
+                        {"hooks": [{"type": "command", "command": project}]},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    install.merge_claude_settings(tmp_path)
+    install.merge_claude_settings(tmp_path)
+    merged = json.loads(settings.read_text(encoding="utf-8"))
+    assert merged["model"] == "opus"
+    assert merged["hooks"] == {
+        **install._default_claude_hooks(),
+        "Stop": [
+            {"hooks": [{"type": "command", "command": project}]},
+            *install._default_claude_hooks()["Stop"],
+        ],
+    }
+
+
 def test_the_registered_commands_run_from_any_directory(tmp_path: Path) -> None:
     """ADLC keep-list item 2: checkout-anchored Claude hooks executed from
     `backend/` and `frontend/` subdirectories exit `2` on protected `adlc.yml`

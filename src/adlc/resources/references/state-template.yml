@@ -122,7 +122,7 @@ observations: []
 #     stage: implement # the stage id the event belongs to, `resolve` included
 #     source: agent # agent | coordinator | operator | command | backfill
 #     tool: claude-code # the harness that recorded it
-#     kind: blocked # note kinds: blocked | unclear | repeated | tool-failure | test-failure | feedback | assessment; command kinds: held | failed-report | retry | lost-wait | release-pending | question | orca-error | delivery-attempt | restart | recording-started
+#     kind: blocked # note kinds: blocked | unclear | repeated | tool-failure | test-failure | feedback | assessment; command kinds: held | failed-report | unknown-report | retry | lost-wait | release-pending | question | orca-error | delivery-attempt | restart | recording-started
 #     count: 1 # an equal entry right after this one raises the count instead of adding an entry
 #     note: "" # note kinds only: one line, any length
 #     code: "" # orca-error only: the stable error code, never the message

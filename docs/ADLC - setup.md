@@ -28,20 +28,15 @@ The [README](../README.md) lists the supported operating systems, tools, and ver
 
 ## Install ADLC in a repository
 
-1. Open the [latest release](https://github.com/PowerInside-Lab/adlc/releases/latest).
-   Its README states the `adlc init` command with three values of that release: the wheel URL, the requirements URL, and the SHA-256 digest of the requirements file.
-   The digest is also in the `SHA256SUMS` file of the release.
-2. Start on an up-to-date default branch with no uncommitted changes, and run the command from the root of the repository:
+1. Open the [latest release](https://github.com/PowerInside-Lab/adlc/releases/latest); its README states the wheel URL of the release.
+2. Start on an up-to-date default branch with no uncommitted changes, and run from the root of the repository:
 
    ```sh
-   uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-py3-none-any.whl \
-     adlc init \
-     --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-requirements.txt \
-     --requirements-sha256 <sha256>
+   uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-py3-none-any.whl adlc init
    ```
 
-   The command downloads the requirements file, compares its digest, installs the release, and writes the files below.
-   It reads the version from the release, and records it in `.adlc/lock`.
+   The command pins the release of the wheel: it reads the digest of the release's requirements file from the `SHA256SUMS` file of the release, installs the release, and writes the files below.
+   `.adlc/lock` records the version, the requirements URL, and the digest, so every later install on any machine takes the same bytes.
 3. Edit `.adlc/config.yml` and `.adlc/test-map.yml` ([Configure the repository](#configure-the-repository)).
 4. Run `./adlc validate`; it must exit `0`.
 5. Commit the files and push the default branch.
@@ -294,20 +289,17 @@ A feature branch keeps the release of its own `.adlc/lock` until it takes the de
 
 ### Pin a later release on the default branch
 
-1. Open the release on the [releases page](https://github.com/PowerInside-Lab/adlc/releases), and read its notes.
-   Its README states the `./adlc upgrade` command with the requirements URL and its SHA-256 digest.
+1. Read the notes of the release on the [releases page](https://github.com/PowerInside-Lab/adlc/releases).
 2. In the primary checkout, on an up-to-date default branch with no uncommitted changes, run:
 
    ```sh
-   ./adlc upgrade \
-     --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v<version>/adlc-<version>-requirements.txt \
-     --requirements-sha256 <sha256> \
-     --update-hooks
+   ./adlc upgrade                    # the latest release
+   ./adlc upgrade --version <version>  # one release
    ```
 
-   The command builds and verifies the new release before it changes a file; when the build fails, the checkout stays unchanged.
-   Then it rewrites `adlc`, `.adlc/bootstrap.py`, `.adlc/lock`, and the skill stubs, and synchronizes `.adlc/local/`.
-   `--update-hooks` also rewrites the ADLC harness hooks of the release; without it, the hook files of an earlier release stay, and a hook that the new release added is missing.
+   The command reads the digest of the release's requirements file from the `SHA256SUMS` file of the release.
+   It builds and verifies the new release before it changes a file; when the build fails, the checkout stays unchanged.
+   Then it rewrites `adlc`, `.adlc/bootstrap.py`, `.adlc/lock`, the skill stubs, and the ADLC harness hooks, and synchronizes `.adlc/local/`.
    `.claude/settings.json` keeps its settings that are not ADLC hooks.
 3. Check the result:
 
@@ -323,8 +315,12 @@ Do not edit `.adlc/lock` by hand: the wrapper refuses a lock whose digests do no
 `.adlc/config.yml` and `.adlc/test-map.yml` do not change at an upgrade.
 When a release note names a new or changed key, edit the file in the same commit.
 
-Up to version 0.1.1, `./adlc upgrade` did not read the version from the release.
-When you upgrade from one of these versions, `.adlc/lock` shows the old version after the first run; run the same command a second time to record the new version.
+An upgrade runs the code of the release that the checkout has before the upgrade.
+From 0.1.6 or an earlier release, which has no `--version`, upgrade in two runs:
+
+1. `./adlc upgrade --requirements-url <url> --requirements-sha256 <sha256>`, with the requirements URL and its digest from the README of the new release.
+   Do not pass `--update-hooks`: these releases add a second set of hooks to `.claude/settings.json`.
+2. `./adlc upgrade --version <version>`: the new release now runs, records its version in `.adlc/lock`, and rewrites the hooks.
 
 ### Move running features to the new release
 

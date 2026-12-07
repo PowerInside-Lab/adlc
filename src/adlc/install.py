@@ -9,6 +9,7 @@ commands `init`, `install`, `sync`, `upgrade`, `worktree setup`, and
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -20,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +108,7 @@ paths:
 
 # linear:
 #   team: ENG
-#   project_id: ""
+#   project_id: ""  # empty: no project
 #   area_projects: {}
 #   suite_projects: {}
 #   areas: []
@@ -143,7 +146,6 @@ static_check_python_trees: []
 smoke:
   adlc: []
   application: []
-  frontend: []
 source_audits:
   adlc: []
   all: []
@@ -306,6 +308,80 @@ def _release_version(
                 str(error), "check the requirements URL and its SHA-256, then retry"
             ) from None
     return release_version_from_requirements(data.decode("utf-8"))
+
+
+#: The public repository whose GitHub Releases publish ADLC.
+RELEASE_REPOSITORY = "https://github.com/PowerInside-Lab/adlc"
+
+
+def _release_requirements_url(version: str) -> str:
+    return (
+        f"{RELEASE_REPOSITORY}/releases/download/"
+        f"v{version}/adlc-{version}-requirements.txt"
+    )
+
+
+def _fetch(url: str, *, head: bool = False) -> tuple[str, bytes]:
+    """The final URL after redirects and the body of an HTTPS `url`."""
+    request = urllib.request.Request(url, method="HEAD" if head else "GET")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            return response.geturl(), b"" if head else response.read()
+    except (OSError, urllib.error.URLError) as error:
+        raise StateError(
+            f"cannot read {url}: {error}",
+            "check the network and the version, or pass --requirements-url and "
+            "--requirements-sha256 of the release",
+        ) from None
+
+
+def _latest_release_version() -> str:
+    """The version of the latest release: GitHub redirects `releases/latest`
+    to the page of its tag."""
+    final, _ = _fetch(f"{RELEASE_REPOSITORY}/releases/latest", head=True)
+    tag = final.rstrip("/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+        raise StateError(
+            f"cannot find the latest ADLC release at {final}",
+            "pass --version <version> of the release",
+        )
+    return tag[1:]
+
+
+def _published_sha256(requirements_url: str) -> str:
+    """The digest that the release's `SHA256SUMS` states for its requirements
+    file. The lock records it, so every later install takes the same bytes."""
+    directory, _, name = requirements_url.rpartition("/")
+    _, sums = _fetch(f"{directory}/SHA256SUMS")
+    for line in sums.decode("utf-8", "replace").splitlines():
+        digest, _, file_name = line.partition("  ")
+        if file_name.strip() == name and re.fullmatch(r"[0-9a-f]{64}", digest):
+            return digest
+    raise StateError(
+        f"the SHA256SUMS of the release names no digest for {name}",
+        "pass --requirements-url and --requirements-sha256 of the release",
+    )
+
+
+def resolve_release(
+    version: str, requirements_url: str, requirements_sha256: str
+) -> tuple[str, str]:
+    """The requirements URL and digest to pin: the explicit pair, else the
+    release `version` (the latest when empty) with its published digest."""
+    if requirements_url or requirements_sha256:
+        if version:
+            raise StateError(
+                "--version cannot be combined with --requirements-url or --requirements-sha256",
+                "pass either --version or the requirements URL and its digest",
+            )
+        if not (requirements_url and requirements_sha256):
+            raise StateError(
+                "--requirements-url and --requirements-sha256 go together",
+                "pass both, or pass --version instead",
+            )
+        return requirements_url, requirements_sha256
+    url = _release_requirements_url(version or _latest_release_version())
+    return url, _published_sha256(url)
 
 
 def _source_version(root: Path, subpath: str) -> str:
@@ -682,6 +758,10 @@ def _default_codex_coordinator_hooks() -> dict[str, Any]:
     }
 
 
+#: An ADLC hook command: the launcher, quoted or not, followed by `hook`.
+_ADLC_HOOK_COMMAND = re.compile(r"""(?:^|[\s/])adlc["']?\s+hook\s""")
+
+
 def _is_adlc_hook_group(group: Any) -> bool:
     if not isinstance(group, dict):
         return False
@@ -691,7 +771,7 @@ def _is_adlc_hook_group(group: Any) -> bool:
     return any(
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
-        and ("adlc hook " in item["command"] or "/adlc hook " in item["command"])
+        and _ADLC_HOOK_COMMAND.search(item["command"]) is not None
         for item in hooks
     )
 
@@ -1481,10 +1561,20 @@ def init_checkout(
     *,
     self_mode: bool = False,
     subpath: str = "",
+    version: str = "",
     requirements_url: str = "",
     requirements_sha256: str = "",
 ) -> dict[str, Any]:
-    """Initialize ADLC in a Git checkout: wrappers, lock, stubs, hooks, `.gitignore`, sync."""
+    """Initialize ADLC in a Git checkout: wrappers, lock, stubs, hooks, `.gitignore`, sync.
+
+    Without a source, it pins the release of the running package."""
+    if not self_mode:
+        explicit = bool(requirements_url or requirements_sha256)
+        requirements_url, requirements_sha256 = resolve_release(
+            version or ("" if explicit else importlib.metadata.version("adlc")),
+            requirements_url,
+            requirements_sha256,
+        )
     adlc_bytes, bootstrap_bytes = _wrapper_bytes()
     lock_text, _lock_dict = _build_target_lock(
         root,
@@ -1526,12 +1616,17 @@ def upgrade_checkout(
     *,
     self_mode: bool = False,
     subpath: str = "",
+    version: str = "",
     requirements_url: str = "",
     requirements_sha256: str = "",
-    update_hooks: bool = False,
     orca: Any = None,
 ) -> dict[str, Any]:
-    """Pre-build and verify target pin before updating wrappers, `.adlc/lock`, and `.gitignore`."""
+    """Pre-build and verify target pin before updating wrappers, `.adlc/lock`,
+    hooks, and `.gitignore`. Without a source, it pins the latest release."""
+    if not self_mode:
+        requirements_url, requirements_sha256 = resolve_release(
+            version, requirements_url, requirements_sha256
+        )
     if self_mode:
         target_wrappers = root / subpath / "src" / "adlc" / "resources" / "wrappers"
         if (target_wrappers / "adlc").is_file() and (
@@ -1579,8 +1674,8 @@ def upgrade_checkout(
     _atomic_write_bytes(root / ".adlc" / "bootstrap.py", bootstrap_bytes, mode=0o755)
     _atomic_write_text(root / ".adlc" / "lock", lock_text)
     _write_skill_stubs(root)
-    if update_hooks:
-        _write_hook_files(root)
+    # The hooks belong to the release; the project's own settings stay.
+    _write_hook_files(root)
     update_gitignore(root)
     sync_result = sync_checkout(root, orca=orca)
     return {"upgraded": env_dir.name, "sync": sync_result}

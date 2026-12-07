@@ -46,6 +46,8 @@ Output
 - Verdict: security-approved / must-fix / do-not-ship. A verdict that blocks security approval is legal only while at least one **act** finding is open; with no act finding open, the verdict is security-approved.
 - Threat mitigation trace: threat → mitigation → code location → verified?
 - Unmitigated threats list, each classified by the standard; only an unexecuted `act` or `attend` action needs the user's explicit acceptance as a recorded decision.
+  After identifying a security defect, inspect the rest of the reviewed diff (the full implementation since `base_commit` or the assigned target phases) and list every matching `file:line` location in the same `S<n>` finding, with its security classification unchanged.
+  A report that cites only the first location can leave identical defects for a later review or repair.
 
 Boundaries
 

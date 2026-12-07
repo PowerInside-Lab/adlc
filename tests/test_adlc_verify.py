@@ -1104,7 +1104,6 @@ def test_direct_pytest_execution_uses_configured_suite_and_cleaned_env_without_m
             "unit": {
                 "python": ".venv/bin/python",
                 "config_file": "custom_pytest.ini",
-                "paths": ["backend/tests/"],
                 "ignore_paths": ["backend/tests/acceptance"],
                 "env": {"CUSTOM_SUITE_VAR": "from-config"},
             }

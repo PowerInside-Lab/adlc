@@ -29,6 +29,19 @@ The Details column links to the section or owning reference that explains the co
 Command-specific sections follow the table; shared protocols and tool setup have separate sections.
 
 `--build antigravity` selects Antigravity for one feature through `orca start` or `runners`.
+For one executable stage, use `./adlc runners <slug> --stage STAGE [--harness TOOL] --model MODEL [--effort EFFORT] [--review-reason TEXT]`.
+For example, `./adlc runners <slug> --stage plan-review --harness antigravity --model claude-opus-5-5 --effort high` selects only that critic, subject to reviewer eligibility and provider independence.
+A new stage choice requires a model; an effort-only update reuses that stage's saved pair.
+Use `./adlc runners <slug> --stage STAGE --clear-stage` to restore its defaults.
+The stage form refuses broad setting options, and `--review-reason` belongs only to critic stages.
+The reason is required for a stronger critic only within the same known provider; a cross-provider explicit critic is audited against its saved pair.
+An exact-stage choice persists across retries but does not affect another feature, stage, delivery worker, or approval presentation.
+For a new specification, `orca start` also accepts `--spec-harness TOOL` with required `--spec-model MODEL` and optional `--spec-effort EFFORT`.
+It saves an exact specification choice before dispatch and imports it at first `begin`, preserving existing stage choices and skipping the specification-need assessment.
+Antigravity Claude Opus 5.5 and Sonnet 5.5 require this explicit harness input because the requested feature excludes automatic subscription selection.
+Omitting the harness retains Claude Code for unqualified Claude model options.
+Both Antigravity Claude models take a base model and Low, Medium, or High effort; launch appends the suffix once.
+An omitted effort uses a supported stage default or the family's High default; explicit unsupported efforts and suffixed model input are refused.
 It does not change automatic author rotation.
 The selected harness must have complete specification, plan, and ordinary author candidates in the model policy.
 
@@ -1286,6 +1299,7 @@ Run `./adlc orca plan <slug> --json` and act on its answer:
 - Unknown attention: inspect `./adlc orca intake <slug> --json`, then account for one inspected non-completion message with `--message <id> --inspected`.
   The fixed disposition grants no completion or resource authority and executes no message text.
   A refused completion remains saved for proof repair.
+- An unknown report, a `worker_done` of a Dispatch that no saved assignment names: `after-wake` accounts for it as `unknown-report`, records an `unknown-report` observation, and lists the Dispatch in `unknown_reports`; read it with `orca orchestration worker-show --dispatch <id> --json` and stop a live one. It never completes work, and it holds nothing, because no later proof can make it this feature's report; an earlier report of the current Dispatch in the same batch is accounted as `superseded-report` the same way.
 - `held`: repair the reason as the list below states, or reset the stage; only a hold whose `actor` is `operator` goes to the operator, with the saved reason, the terminal that needs attention, and the decision its `operator_item` names.
 - `done`: report the result, the terminals left open for the operator, and the retrospective `<features_dir>/<slug>/retrospective.md`, whose computed sections `./adlc retrospective <slug>` prints.
 
@@ -1300,6 +1314,7 @@ The hook permits `after-wake`, whose adapter consumes only after saving the requ
 `after-wake` recovers the original caller-scoped mutation receipt before creating another consume request.
 It saves the batch and each message's processing result in ignored `.driver.json` before lifecycle effects.
 A refused completion remains pending for repair; neither Task settlement nor automatic closure proves completion.
+A pending report never waits for an inspection: it waits for its own Dispatch's verdict, and `after-wake` names that verdict's next action. Only a report that a later verdict can still judge stays pending, because one that no proof can judge held the feature with no permitted action: `after-wake` kept it, `--inspected` refused it, and `launch` and `reset` waited for it.
 Inspect unknown attention with `./adlc orca intake <slug> --json`.
 After inspection, account for one non-completion message with `./adlc orca intake <slug> --message <id> --inspected`.
 This records a fixed disposition, executes no message text, and grants no completion or resource authority.
@@ -1538,7 +1553,7 @@ A saved terminal handle, an absent pane, or a retention label alone grants no cl
 For an interrupted intake, reconcile its original saved request before another read; preserve an unavailable receipt for coordinator/reset recovery.
 The third failure in a row stops the coordinator and is reported to the operator as the `outside-service` item of the closed operator list.
 A `PostToolUseFailure` hook of the coordinator settings records each failed `orca orchestration check` in `.driver.json`: `lost-wait` when the call was a wait, and `orca-error` with Orca's stable `error.code`, or `unreadable` when the output holds none, and never the message text. No ADLC process observes the coordinator's own wait, and a record that depended on the model passing a flag was never written; an interrupted call records nothing.
-`.driver.json` keeps a pending `observations` list in the record's entry shape, each with a `copied` flag: command-written kinds such as `held`, `failed-report`, `retry`, `lost-wait`, `release-pending`, `question`, `delivery-attempt`, `start-hold`, and `removed-outside-adlc`, with the stage, the source `command`, the coordinator's tool, a count, and the instant, written by the command that observes it before an assignment is replaced or dropped; it holds no reason text or report body, because the record and the retrospective read it.
+`.driver.json` keeps a pending `observations` list in the record's entry shape, each with a `copied` flag: command-written kinds such as `held`, `failed-report`, `unknown-report`, `retry`, `lost-wait`, `release-pending`, `question`, `delivery-attempt`, `start-hold`, and `removed-outside-adlc`, with the stage, the source `command`, the coordinator's tool, a count, and the instant, written by the command that observes it before an assignment is replaced or dropped; it holds no reason text or report body, because the record and the retrospective read it.
 The start hold measures the time a start waits before its dispatch, which every retrospective otherwise reports as unclassified time.
 Each held answer before a dispatch, of any coordinator command, opens or extends `start_hold` in `.driver.json`: the `stage`, the `request` once an assignment exists, and `since`, the first held answer, which repeated held answers and a new coordinator session keep.
 A held answer for a dispatched assignment, during the recovery of one, for a presentation, or for a closed record opens no hold, because no stage start waits then.

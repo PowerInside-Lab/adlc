@@ -171,14 +171,13 @@ def write_fixture_test_map(
             "frontend/",
         ],
         "static_check_python_trees": ["backend/", "worker/", "tools/", "scripts/"],
-        "smoke": {"adlc": [], "application": [], "frontend": []},
+        "smoke": {"adlc": [], "application": []},
         "source_audits": {"adlc": [], "all": []},
     }
     if smoke is not None:
         test_map["smoke"] = {
             "adlc": list(smoke.get("adlc", [])),
             "application": list(smoke.get("application", [])),
-            "frontend": list(smoke.get("frontend", [])),
         }
     if source_audits is not None:
         test_map["source_audits"] = {

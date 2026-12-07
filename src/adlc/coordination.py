@@ -1946,7 +1946,13 @@ class WorkerCoordinator:
         if terminal and harness:
             model = str(author.get("model") or "")
             effort = str(author.get("effort") or "")
-            if _session_meets(harness, model, effort, chosen):
+            if _session_meets(
+                harness,
+                model,
+                effort,
+                chosen,
+                exact=chosen.stage in policy.runners_of(ws.state).stages,
+            ):
                 chosen = replace(chosen, model=model, effort=effort)
             else:
                 terminal, session = "", ""
@@ -2225,7 +2231,7 @@ class WorkerCoordinator:
         listed = policy.runners_of(ws.state).review or self.policy.reviewers
         remaining = [tool for tool in listed if tool != failed.tool]
         chosen = None
-        if policy.runners_of(ws.state).review_model:
+        if policy.runners_of(ws.state).stage_selection(following.stage):
             lines.append(
                 "the explicit critic selection prevents replacement; change or clear it with runners"
             )
@@ -2250,7 +2256,7 @@ class WorkerCoordinator:
                 f"{chosen.effort} ({chosen.cell}){shared}; to use it, run `./adlc runners "
                 f"{self.slug} --review {','.join(remaining)}` before the reset"
             )
-        elif not policy.runners_of(ws.state).review_model:
+        elif not policy.runners_of(ws.state).stage_selection(following.stage):
             lines.append(f"no other reviewer is listed besides {failed.tool}")
         lines.append(
             "reset the stage with `"
@@ -3388,6 +3394,8 @@ def apply_start_selection(record: dict[str, Any], request: dict[str, Any]) -> No
         runners["build"] = request["build"]
     if request.get("specification") and "specification" not in runners:
         runners["specification"] = request["specification"]
+    if request.get("stages"):
+        runners["stages"] = {**request["stages"], **(runners.get("stages") or {})}
     if "review" in request and "review" not in runners:
         runners["review"] = list(request["review"])
     if runners:
@@ -3431,6 +3439,7 @@ def start_feature(
     build: str | None = None,
     review: tuple[str, ...] | None = None,
     spec_model: str | None = None,
+    spec_harness: str | None = None,
     spec_effort: str | None = None,
     out: TextIO | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -3448,6 +3457,10 @@ def start_feature(
     never asks again.
     """
     requested = bool(linear_issue or title or description)
+    if spec_harness is not None and spec_model is None:
+        raise StateError(
+            "spec-harness requires spec-model", "pass --spec-model with --spec-harness"
+        )
     stops_option = ("--stops", stops_entry) if stops_entry else ()
     review_option = ("--review", ",".join(review)) if review is not None else ()
     if review is not None:
@@ -3610,6 +3623,7 @@ def start_feature(
                     policy.resolve_model_selection(
                         table,
                         model=spec_model,
+                        harness=spec_harness,
                         effort=spec_effort,
                         stage_class="specification",
                         complexity="complex",
@@ -3632,6 +3646,12 @@ def start_feature(
                     **({"review": list(review)} if review is not None else {}),
                     **(
                         {
+                            "stages": {
+                                "specification": policy.selection_record(specification)
+                            }
+                        }
+                        if specification and spec_harness is not None
+                        else {
                             "specification": policy.selection_record(
                                 replace(specification, source="operator")
                             )
@@ -4211,7 +4231,12 @@ def _resolve_key(reviews: Iterable[str], position: int) -> str:
 
 
 def _session_meets(
-    harness: policy.Harness, model: str, effort: str, wanted: stage_selection.Selection
+    harness: policy.Harness,
+    model: str,
+    effort: str,
+    wanted: stage_selection.Selection,
+    *,
+    exact: bool = False,
 ) -> bool:
     """Whether an open session at `model` and `effort` meets the cell `wanted`.
 
@@ -4220,7 +4245,16 @@ def _session_meets(
     """
     if not harness.supports(model, effort):
         return False
-    if not harness.candidates:
+    actual_family = harness.family_of(model)
+    wanted_family = harness.family_of(wanted.model)
+    if (
+        actual_family is None
+        or wanted_family is None
+        or actual_family.provider == policy.UNKNOWN
+        or actual_family.provider != wanted_family.provider
+    ):
+        return False
+    if exact or not harness.candidates:
         return (model, effort) == (wanted.model, wanted.effort)
     return 0 <= harness.model_rank(wanted.model) <= harness.model_rank(
         model
@@ -6133,6 +6167,7 @@ def next_assignment(
         and saved.start
         and not ws.state.get("history")
         and policy.runners_of(ws.state).specification is None
+        and "specification" not in policy.runners_of(ws.state).stages
     ):
         # No selection exists before the first specification, so no start is
         # answered: a launch that took the fallback for a skipped judgment
@@ -6410,8 +6445,7 @@ def save_specification_selection(
         table = policy.load(root)
         runners = policy.runners_of(ws.state)
         following = f"./adlc orca plan {slug}"
-        if runners.specification is not None:
-            existing = runners.specification
+        if existing := runners.stages.get("specification") or runners.specification:
             return {
                 "action": "unchanged",
                 "reason": "the feature holds a specification selection; nothing saved",
@@ -7760,6 +7794,22 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 override = policy.ModelSelection(
                     chosen_plan.tool, chosen_plan.model, chosen_plan.effort
                 )
+        if (
+            existing.phases != [DELIVERY]
+            and existing.kind != "present"
+            and existing.stage in runners.stages
+        ):
+            chosen_stage = stage_selection.selection_at(
+                ctx.policy,
+                ws.state,
+                existing.stage,
+                existing.cell.partition(" × ")[0],
+                existing.tool,
+            )
+            if chosen_stage:
+                override = policy.ModelSelection(
+                    chosen_stage.tool, chosen_stage.model, chosen_stage.effort
+                )
         if override:
             # The third attempt of a reset chain runs on a stronger executor
             # than the setting names, also when a lost reply resumes its start.
@@ -7807,7 +7857,13 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 label=(
                     existing.cell
                     if stage_class
-                    in (stops.SPECIFICATION, "plan", "review", "spec-review", "plan-review")
+                    in (
+                        stops.SPECIFICATION,
+                        "plan",
+                        "review",
+                        "spec-review",
+                        "plan-review",
+                    )
                     else ""
                 ),
             )
@@ -7842,7 +7898,13 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 label=(
                     existing.cell
                     if existing.cell.partition(" × ")[0]
-                    in (stops.SPECIFICATION, "plan", "review", "spec-review", "plan-review")
+                    in (
+                        stops.SPECIFICATION,
+                        "plan",
+                        "review",
+                        "spec-review",
+                        "plan-review",
+                    )
                     else ""
                 ),
             )
@@ -8252,7 +8314,9 @@ def _save_delivery(ctx: WorkerCoordinator) -> None:
     tool = str(close.get("tool") or "") or policy.effective_build(
         ctx.policy, policy.runners_of(ws.state)
     )
-    chosen = stage_selection.selection_at(ctx.policy, ws.state, "close", "build", tool)
+    chosen = stage_selection.selection_at(
+        ctx.policy, ws.state, "delivery", "build", tool
+    )
     if chosen is None:
         raise Stop(
             stage_selection.selection_hold_reason(ctx.policy, ws.state),
@@ -8871,7 +8935,14 @@ def _stronger(
         for candidate in cells.values()
     }
     above = sorted(
-        (m for m in named if harness.model_rank(m) > rank),
+        (
+            m
+            for m in named
+            if harness.model_rank(m) > rank
+            and table.provider_of(tool, m)
+            == table.provider_of(tool, model)
+            != policy.UNKNOWN
+        ),
         key=lambda m: (harness.model_rank(m), m),
     )
     if above and harness.supports(above[0], effort):
@@ -10113,7 +10184,7 @@ def _account_intake(
     if not pending:
         return []
     results = pending["results"]
-    report, stale, _ = _classify_reports(ctx.driver, delivery.messages)
+    report, stale, unknown = _classify_reports(ctx.driver, delivery.messages)
     for message in delivery.messages:
         if message.type == "heartbeat":
             results[message.id] = "heartbeat"
@@ -10145,6 +10216,17 @@ def _account_intake(
                 pending["effects"]["refused_assignment"] = _assignment_identity(
                     ctx.driver.assignment
                 )
+            elif report is not None and message.dispatch_id == report.dispatch_id:
+                # An earlier report of the current Dispatch in the same batch:
+                # the latest one is its report.
+                results[message.id] = "superseded-report"
+            elif message.dispatch_id in unknown:
+                # No saved assignment names this Dispatch, so its report can
+                # never complete this feature's work; held, it would hold the
+                # feature for good. The record keeps the event.
+                if results.get(message.id) != "unknown-report":
+                    record_observation(ctx.driver, "unknown-report", ctx.clock())
+                results[message.id] = "unknown-report"
             else:
                 # A prior inspection never accounts for a refused completion.
                 results.pop(message.id, None)
@@ -11051,7 +11133,13 @@ def after_wake(root: Path, slug: str, *, orca: Any) -> dict[str, Any]:
                 break
             if pending:
                 stopped = "delivery"
-                next_text = f"coordinator: inspect ./adlc orca intake {slug} --json; account for inspected attention with --message <id> --inspected, then run {again}"
+                # Only attention can be inspected; a pending report waits for
+                # its own Dispatch's verdict.
+                next_text = (
+                    f"coordinator: inspect ./adlc orca intake {slug} --json; account for inspected attention with --message <id> --inspected, then run {again}"
+                    if any(message.type != "worker_done" for message in pending)
+                    else verdict.next or again
+                )
                 break
             if verdict.state == "failed":
                 stopped, next_text = (
@@ -11780,9 +11868,9 @@ def record_recovery_refusal(root: Path, slug: str, command: str) -> None:
         saved = DriverState.load(path, slug, str(root.resolve()))
         fingerprint = _recovery_evidence(root, slug, saved)
         if fingerprint:
-            saved.coordinator.setdefault("recovery_refusals", {})[
-                operation
-            ] = fingerprint
+            saved.coordinator.setdefault("recovery_refusals", {})[operation] = (
+                fingerprint
+            )
             saved.save(path)
 
 

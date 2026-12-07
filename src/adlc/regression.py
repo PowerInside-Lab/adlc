@@ -52,10 +52,6 @@ REGRESSION_PATH = config.TEST_MAP_PATH.as_posix()
 #: group word `application` names the unit suite.
 SMOKE_SUITES: dict[str, str] = {"adlc": "adlc", "application": "unit"}
 
-#: The key of the frontend unit smoke list. It names files of the frontend
-#: suite, not a pytest suite, so it stays outside `SMOKE_SUITES`.
-FRONTEND_SMOKE_KEY = "frontend"
-FRONTEND_TEST_SUFFIX = ".test.ts"
 
 _NUMBERS = ("batch_features",)
 #: The setting of the evening condition of `reminder`: an hour of the day.
@@ -144,9 +140,6 @@ class Settings:
     evening_hour: int
     #: The smoke modules by suite: `adlc` and `unit`.
     smoke: dict[str, tuple[str, ...]]
-    #: The Vitest files that every frontend delivery check runs, as paths from
-    #: the repository root.
-    frontend_smoke: tuple[str, ...]
     source_audits: dict[str, tuple[str, ...]]
 
 
@@ -186,7 +179,6 @@ def load(root: Path) -> Settings:
         "smoke": {
             "adlc": list(tm.smoke.get("adlc", ())),
             "application": list(tm.smoke.get("application", ())),
-            "frontend": list(tm.smoke.get("frontend", ())),
         },
         "source_audits": {
             "adlc": list(tm.source_audits.get("adlc", ())),
@@ -207,7 +199,6 @@ def load(root: Path) -> Settings:
             key: tuple(nodes) for key, nodes in body["source_audits"].items()
         },
         smoke={SMOKE_SUITES[key]: tuple(body["smoke"][key]) for key in SMOKE_SUITES},
-        frontend_smoke=tuple(body["smoke"][FRONTEND_SMOKE_KEY]),
     )
 
 
@@ -264,13 +255,12 @@ def _problems(root: Path, body: Any) -> list[str]:
     smoke = body.get("smoke")
     if "smoke" not in body:
         return problems
-    keys = (*SMOKE_SUITES, FRONTEND_SMOKE_KEY)
+    keys = tuple(SMOKE_SUITES)
     if not isinstance(smoke, dict) or set(smoke) != set(keys):
         return [
             *problems,
             "`smoke` must map exactly " + " and ".join(f"`{k}`" for k in keys),
         ]
-    problems += _frontend_smoke_problems(root, smoke[FRONTEND_SMOKE_KEY])
     for key, suite in SMOKE_SUITES.items():
         modules = smoke[key]
         if not isinstance(modules, list) or not all(
@@ -287,25 +277,6 @@ def _problems(root: Path, body: Any) -> list[str]:
         ]
         if len(set(modules)) != len(modules):
             problems.append(f"`smoke.{key}` names a module twice")
-    return problems
-
-
-def _frontend_smoke_problems(root: Path, files: Any) -> list[str]:
-    """Why `smoke.frontend` is not a list of existing test files of this checkout."""
-    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-        return ["`smoke.frontend` must be a list of test file paths"]
-    problems = [
-        f"`smoke.frontend` names {path}, which is not an existing "
-        f"{FRONTEND_TEST_SUFFIX} file in this checkout"
-        for path in files
-        if not path
-        or path.startswith("/")
-        or not path.endswith(FRONTEND_TEST_SUFFIX)
-        or ".." in Path(path).parts
-        or not (root / path).is_file()
-    ]
-    if len(set(files)) != len(files):
-        problems.append("`smoke.frontend` names a file twice")
     return problems
 
 

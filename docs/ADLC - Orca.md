@@ -21,10 +21,18 @@ The agent runs one command, which you can also type yourself:
 ./adlc orca start <slug> --linear-issue <key>
 ```
 
-For one feature, `--build antigravity` selects Gemini 4 Neon for specification, plan, and implementation without adding Antigravity to automatic author rotation.
+For one feature, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
 Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--review codex` to select Codex as its critic.
 For an existing feature, `./adlc runners <slug> --build antigravity` changes its build choice and preserves explicit model overrides.
 Orca launches an Antigravity author as a native agent with one suffixed model ID and no separate effort option.
+To select Claude through that subscription for a new specification, add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` to `./adlc orca start`.
+For one stage of an existing feature, use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`.
+Both Claude families support Low, Medium, and High; pass the base model separately from effort.
+The explicit stage choice persists across retries and applies only to its named feature and stage, including an individually selected critic.
+Other stages, delivery, and approval presentations keep their own selections.
+Use `./adlc runners <slug> --stage implement --clear-stage` to return to defaults.
+Without the harness input, a Claude model option still selects Claude Code; automatic selection never chooses Claude through Antigravity.
+Claude remains Anthropic for provider independence, so it cannot review an object written by another Anthropic model.
 Orca owns workspace trust, the agent listing, and task delivery.
 
 A first start from an issue reads the issues that block it, and refuses before it creates or saves anything while a blocker is neither done nor canceled; run it again with `--despite-blockers '<your reason>'` only when the feature does not need that work, because a phase started beside unmerged work waits for an answer nobody sees.

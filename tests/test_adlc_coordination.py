@@ -3033,11 +3033,15 @@ def test_headless_grok_completion_requires_client_exit_and_result(
         ("success", "exit"),
     ],
 )
+@pytest.mark.parametrize(
+    "model", ["gemini-4-neon", "claude-opus-5-5", "claude-sonnet-5-5"]
+)
 def test_antigravity_requires_stream_and_lifecycle_commit(
     repo: Path,
     monkeypatch: pytest.MonkeyPatch,
     stream: str,
     missing: str | None,
+    model: str,
 ) -> None:
     """An Antigravity critic is accepted only with a complete successful
     stream of its own model and effort, its committed review, and its exited
@@ -3045,10 +3049,23 @@ def test_antigravity_requires_stream_and_lifecycle_commit(
     import _coordination_double as workers
     from _coordination_double import _plan_worker, _review_worker
 
-    model, effort = "gemini-4-neon", "high"
+    effort = "high"
     assert _adlc(repo, "approve", SLUG, "--answer", "go") == 0
     ctx = context(repo)
-    _plan_worker(repo)(ctx.orca)
+    _plan_worker(repo, tool="codex" if model.startswith("claude-") else "claude-code")(
+        ctx.orca
+    )
+    if model.startswith("claude-"):
+        ws = state.load(repo, SLUG)
+        control.set_runners(
+            ws,
+            state.now(),
+            stage="plan-review",
+            harness="antigravity",
+            model=model,
+            effort=effort,
+        )
+        state.save(ws)
     monkeypatch.setitem(
         workers.IDENTITY, "antigravity", ("--model", model, "--effort", effort)
     )
@@ -3094,9 +3111,20 @@ def test_antigravity_requires_stream_and_lifecycle_commit(
         lambda pid: "the critic" if missing == "exit" else "",
     )
     verdict = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert verdict.accepted is (
-        missing is None and stream == "success"
-    ), verdict.reasons
+    assert verdict.accepted is (missing is None and stream == "success"), (
+        verdict.reasons
+    )
+    if verdict.accepted and model.startswith("claude-"):
+        recorded = state.load(repo, SLUG).state
+        assert recorded["history"][-1]["provider"] == "anthropic"
+        usage = [
+            entry["usage"]
+            for entry in recorded.get("execution") or []
+            if entry.get("source") == "antigravity" and entry.get("usage")
+        ]
+        assert usage and all(
+            row["served_model"] is None and row["provider"] is None for row in usage
+        )
     if missing in ("commit", "lifecycle"):
         assert verdict.state == "refused"
     elif missing == "exit":
@@ -3160,6 +3188,58 @@ def test_headless_status_accounts_attention_without_accepting_completion(
         assert result["stopped_at"] == "delivery"
     else:
         assert result["action"]["action"] == "await"
+
+
+def test_an_unknown_report_is_accounted_and_holds_no_later_command(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 7 (a product feature, 2026-12-07): a coordinator
+    dispatched a diagnostic worker of its own. `after-wake` kept its report
+    pending, `intake --inspected` refused a report, and `launch` and `reset`
+    waited for the intake, so the feature had no permitted action."""
+    from _coordination_double import _done
+
+    ctx = _awaited_plan(repo)
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_coordinator")
+    ctx.driver.run_id = "run_fixture"
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.current = orca_cli.Run(
+        "run_fixture", coordinator_handle="term_coordinator"
+    )
+    ctx.orca.inbox.append(
+        _done("ctx_stranger", "commit: HEAD", message_id="msg_stranger")
+    )
+    result = _after_wake(repo, ctx)
+    assert result.get("stopped_at") != "delivery"
+    assert result["verdict"]["unknown_reports"] == "ctx_stranger"
+    saved = _saved(ctx, repo)
+    assert saved.intake == {}
+    assert saved.assignment is not None and saved.assignment.report is None
+    kinds = [entry["kind"] for entry in saved.observations]
+    assert kinds.count("unknown-report") == 1
+
+
+def test_an_earlier_report_of_the_dispatch_in_the_same_batch_is_superseded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the latest report of a Dispatch is its report; the earlier one in
+    the same batch stayed pending, where no command could account for it."""
+    from _coordination_double import _done
+
+    ctx = _awaited_plan(repo)
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_coordinator")
+    ctx.driver.run_id = "run_fixture"
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.current = orca_cli.Run(
+        "run_fixture", coordinator_handle="term_coordinator"
+    )
+    [first] = _done("ctx_plan", "first", message_id="msg_first").messages
+    [last] = _done("ctx_plan", "last", "failed", message_id="msg_last").messages
+    ctx.orca.inbox.append(orca_cli.Delivery("d_two", (first, last)))
+    result = _after_wake(repo, ctx)
+    assert result["stopped_at"] == "report"
+    results = _saved(ctx, repo).intake["results"]
+    assert results == {"msg_first": "superseded-report", "msg_last": "failed-report"}
 
 
 def _ps_start(instant: str) -> str:

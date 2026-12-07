@@ -85,6 +85,8 @@ Output
 - Findings, proposed decisions, security fields, pre-filter routing, and the `Simplicity result` section follow `templates/review.md` and `references/security-severity.md`; resolve nothing in this stage.
 - Verdict: ship / ship with fixes / do not ship.
 - Findings with `file:line` evidence and a concrete fix each.
+  After identifying a code or security defect, inspect the rest of the reviewed diff (`git diff <default>...HEAD` or the assigned target phases) and list every matching `file:line` location in the same `F<n>` or `S<n>` finding.
+  A report that cites only the first location can leave identical defects for a later review or repair.
 - Reproduce Blocking findings yourself, or mark them explicitly as not reproduced.
 
 Boundaries

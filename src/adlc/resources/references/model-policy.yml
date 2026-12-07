@@ -214,6 +214,8 @@ harnesses:
     models:
       - {family: gemini-4-neon, provider: google, exact: true, efforts: [low, medium, high, xhigh], default_effort: high}
       - {family: gemini-4-carbon, provider: google, exact: true, efforts: [low, medium, high], default_effort: high}
+      - {family: claude-sonnet-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
+      - {family: claude-opus-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
     efforts: [low, medium, high, xhigh]
     candidates:
       light:

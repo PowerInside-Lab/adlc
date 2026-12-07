@@ -13,6 +13,492 @@ import pytest
 from test_adlc_coordination import _limited_worker
 
 from adlc import control, coordination, orca_cli, policy, stage_selection, state
+from adlc.state import StateError
+
+
+def _stage_choice(repo: Path, stage: str, **options: object) -> None:
+    ws = state.load(repo, "demo")
+    control.set_runners(ws, state.now(), stage=stage, **options)
+    state.save(ws)
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+def test_explicit_claude_subscription_launches_only_its_stage(
+    repo: Path, model: str
+) -> None:
+    """Keep-list 3: a stored stage choice authorizes only its own provider call."""
+    from _coordination_double import FakeOrca, _adlc, _plan_worker, _review_worker
+    from test_adlc_coordination import context
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    ws = state.load(repo, "demo")
+    ws.state["workflow"] = {"reviews": "reviewed", "stops": "start-and-end"}
+    state.save(ws)
+    _plan_worker(repo, tool="codex")(FakeOrca())
+    _review_worker(repo, tool="claude-code")(FakeOrca())
+    _stage_choice(
+        repo, "implement", harness="antigravity", model=model, effort="medium"
+    )
+    ctx = context(repo)
+    launched = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
+    assert launched["action"] == "await", launched
+    call = next(c for c in ctx.orca.calls if c[0] == "worker_start")
+    assert call[5:8] == ("antigravity", model, "medium")
+    assignment = ctx.driver.assignment
+    assert assignment and (assignment.tool, assignment.model, assignment.effort) == (
+        "antigravity",
+        model,
+        "medium",
+    )
+    reloaded = coordination.WorkerCoordinator(repo, "demo", orca=ctx.orca)
+    record = state.load(repo, "demo").state
+    for stage in ("plan", "resolve", "close", "accept"):
+        selected = stage_selection.select_stage(reloaded.policy, record, stage)
+        assert selected and not (
+            selected.tool == "antigravity" and selected.model == model
+        )
+    other = state.create(repo, "other", state.now()).state
+    selected = stage_selection.select_stage(ctx.policy, other, "implement")
+    assert selected and (selected.tool, selected.model) != ("antigravity", model)
+    _stage_choice(repo, "implement", clear_stage=True)
+    cleared = stage_selection.select_stage(
+        ctx.policy, state.load(repo, "demo").state, "implement"
+    )
+    assert cleared and (cleared.tool, cleared.model) != ("antigravity", model)
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_claude_native_and_headless_launch_arguments(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, model: str, effort: str
+) -> None:
+    """Keep-list 3: both launch boundaries use the authorized subscription pair."""
+    table = policy.load(repo)
+    selected = policy.resolve_model_selection(
+        table,
+        harness="antigravity",
+        model=model,
+        effort=effort,
+        stage_class="build",
+        complexity="standard",
+    )
+    harness = table.harness(selected.tool)
+    assert harness
+    argv = harness.headless_argv(selected.model, selected.effort, "Review the object.")
+    assert argv[argv.index("--model") + 1] == f"{model}-{effort}"
+    captured = []
+    client = orca_cli.Orca()
+
+    def call(*args):
+        captured.extend(args)
+        return {
+            "dispatchId": "dispatch",
+            "taskId": "task",
+            "runId": "run",
+            "state": "running",
+            "effects": [],
+        }
+
+    monkeypatch.setattr(client, "_call", call)
+    client.worker_start(
+        "Write the object.",
+        "Author",
+        worktree="path:fixture",
+        timeout_ms=1000,
+        agent=selected.tool,
+        model=selected.model,
+        effort=selected.effort,
+    )
+    assert captured[captured.index("--model") + 1] == f"{model}-{effort}"
+    assert "--effort" not in captured
+
+
+def test_stage_unsupported_effort_preserves_record_and_starts_nothing(
+    repo: Path,
+) -> None:
+    """Keep-list 3: refusal prevents an unsupported provider call; supported control writes and launches."""
+    from _coordination_double import _adlc
+    from test_adlc_coordination import context
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    ws = state.load(repo, "demo")
+    before = ws.path.read_bytes()
+    ctx = context(repo)
+    with pytest.raises(StateError):
+        control.set_runners(
+            ws,
+            state.now(),
+            stage="plan",
+            harness="antigravity",
+            model="claude-opus-5-5",
+            effort="xhigh",
+        )
+    assert ws.path.read_bytes() == before
+    assert not ctx.orca.calls
+    _stage_choice(
+        repo, "plan", harness="antigravity", model="claude-opus-5-5", effort="high"
+    )
+    result = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
+    assert result["action"] == "await", result
+    assert any(
+        c[0] == "worker_start" and c[5:8] == ("antigravity", "claude-opus-5-5", "high")
+        for c in ctx.orca.calls
+    )
+
+
+@pytest.mark.parametrize("setting", ["specification", "plan", "light", "review_model"])
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+def test_unqualified_claude_never_redirects_to_antigravity(
+    repo: Path, setting: str, model: str
+) -> None:
+    """Keep-list 3: exclusions or reviewer restrictions grant no subscription switch."""
+    from _coordination_double import _adlc
+    from test_adlc_coordination import context
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    ws = state.load(repo, "demo")
+    ws.state["runners"] = {"excluded": ["claude-code"], "review": ["antigravity"]}
+    argument = (
+        "spec_model"
+        if setting == "specification"
+        else f"{setting}_model"
+        if setting != "review_model"
+        else setting
+    )
+    control.set_runners(
+        ws,
+        state.now(),
+        **{argument: model},
+        **(
+            {
+                "review_reason": "Inspect unresolved reasoning.",
+                "review_effort": "medium",
+            }
+            if setting == "review_model"
+            else {}
+        ),
+    )
+    assert ws.state["runners"][setting]["tool"] == "claude-code"
+    state.save(ws)
+    ctx = context(repo)
+    stage = {
+        "specification": "specification",
+        "plan": "plan",
+        "light": "close",
+        "review_model": "plan-review",
+    }[setting]
+    chosen = stage_selection.select_stage(ctx.policy, ws.state, stage)
+    assert chosen is None or not (
+        chosen.tool == "antigravity" and chosen.model.startswith("claude-")
+    )
+    # Positive launch control for unqualified models, including the empty light tie list.
+    ws.state["runners"].pop("excluded")
+    ws.state["runners"]["review"] = ["claude-code"]
+    ws.state["history"] = [{"stage": "plan", "tool": "codex", "provider": "openai"}]
+    selected = stage_selection.select_stage(ctx.policy, ws.state, stage)
+    assert selected and selected.tool == "claude-code"
+    assert (
+        ctx.policy.harness(selected.tool).launch_argv(selected.model, selected.effort)[
+            0
+        ]
+        == "claude"
+    )
+
+
+def test_explicit_reviewer_independence_and_provider_audit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-lists 2 and 3: producer identity blocks the call and wrong-provider execution cannot pass."""
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    _stage_choice(
+        repo,
+        "plan-review",
+        harness="antigravity",
+        model="claude-opus-5-5",
+        effort="medium",
+    )
+    record = state.load(repo, "demo").state
+    table = policy.load(repo)
+    record["history"] = [
+        {"stage": "plan", "tool": "antigravity", "provider": "anthropic"}
+    ]
+    assert stage_selection.select_stage(table, record, "plan-review") is None
+    # Only the producer provider changes, so this proves the independence refusal.
+    record["history"][0]["provider"] = "openai"
+    chosen = stage_selection.select_stage(table, record, "plan-review")
+    assert chosen
+    assert "claude-opus-5-5-medium" in table.harness(chosen.tool).headless_argv(
+        chosen.model, chosen.effort, "Review."
+    )
+    good = stage_selection.verdict_of(
+        table,
+        record,
+        "plan-review",
+        tool=chosen.tool,
+        model=chosen.model,
+        effort=chosen.effort,
+    )
+    assert good.matches_policy and good.provider == "anthropic"
+    wrong_provider = stage_selection.verdict_of(
+        table,
+        record,
+        "plan-review",
+        tool="antigravity",
+        model="gemini-4-carbon",
+        effort="high",
+    )
+    assert wrong_provider.proved_mismatch
+    wrong_harness = stage_selection.verdict_of(
+        table, record, "plan-review", tool="codex", model="gpt-6.1-sol", effort="high"
+    )
+    assert wrong_harness.proved_mismatch
+    record["runners"]["stages"]["plan-review"] = {
+        "tool": "antigravity",
+        "model": "claude-sonnet-5-5",
+        "effort": "low",
+    }
+    weaker = stage_selection.verdict_of(
+        table,
+        record,
+        "plan-review",
+        tool="antigravity",
+        model="claude-sonnet-5-5",
+        effort="low",
+    )
+    assert weaker.matches_policy  # The cross-provider default has no strength order.
+    record["runners"]["stages"]["plan-review"] = {
+        "tool": "claude-code",
+        "model": "claude-sonnet-5-5",
+        "effort": "low",
+    }
+    weaker = stage_selection.verdict_of(
+        table,
+        record,
+        "plan-review",
+        tool="claude-code",
+        model="claude-sonnet-5-5",
+        effort="low",
+    )
+    assert weaker.proved_mismatch  # The same-provider default still applies.
+
+
+@pytest.mark.parametrize(
+    "actual,wanted,exact,reusable",
+    [
+        (("gemini-4-carbon", "high"), ("claude-opus-5-5", "high"), True, False),
+        (("claude-opus-5-5", "high"), ("gemini-4-neon", "medium"), False, False),
+        (("claude-opus-5-5", "high"), ("claude-sonnet-5-5", "medium"), True, False),
+        (("claude-opus-5-5", "high"), ("claude-opus-5-5", "medium"), True, False),
+        (("claude-opus-5-5", "medium"), ("claude-opus-5-5", "medium"), True, True),
+    ],
+)
+def test_author_continuation_honors_provider_and_exact_choice(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    actual: tuple[str, str],
+    wanted: tuple[str, str],
+    exact: bool,
+    reusable: bool,
+) -> None:
+    """Keep-list 3: an open worker cannot absorb another provider or exact pair."""
+    from test_adlc_coordination import context
+
+    ctx = context(repo)
+    ws = state.load(repo, "demo")
+    if exact:
+        control.set_runners(
+            ws,
+            state.now(),
+            stage="resolve",
+            harness="antigravity",
+            model=wanted[0],
+            effort=wanted[1],
+        )
+    chosen = stage_selection.Selection(
+        stage="resolve" if exact else "present",
+        stage_class="light",
+        tool="antigravity",
+        model=wanted[0],
+        effort=wanted[1],
+    )
+    ctx.driver.authors["plan"] = {
+        "tool": "antigravity",
+        "model": actual[0],
+        "effort": actual[1],
+        "session": "term_author",
+        "terminal": "term_author",
+    }
+    checked = []
+    monkeypatch.setattr(
+        ctx,
+        "open_author_terminal",
+        lambda author: checked.append(author) or "term_author",
+    )
+    selected, _argv, terminal, reason = ctx.author_launch(
+        ws, "plan", resolve=(chosen, "resolve-key")
+    )
+    assert checked
+    assert bool(terminal) is reusable
+    assert (selected.model, selected.effort) == wanted
+    if not reusable:
+        assert reason == "ineligible-open-model-or-effort"
+
+
+def test_claude_replacement_never_promotes_to_gemini(repo: Path) -> None:
+    """Keep-list 3: retries retain the explicit provider; automatic retries cannot enter it."""
+    table = policy.load(repo)
+    for model in ("claude-sonnet-5-5", "claude-opus-5-5"):
+        assert coordination._stronger(table, "antigravity", model, "medium") == (
+            model,
+            "high",
+        )
+        assert coordination._stronger(table, "antigravity", model, "high") is None
+    default = stage_selection.select_stage(
+        table, {"runners": {"build": "antigravity"}}, "implement"
+    )
+    assert default and default.model.startswith("gemini-")
+    promoted = coordination._stronger(
+        table, default.tool, default.model, default.effort
+    )
+    assert promoted is None or promoted[0].startswith("gemini-")
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
+def test_startup_choice_dispatches_before_record_and_survives_import(
+    repo: Path, model: str
+) -> None:
+    """Keep-list 3: the saved startup subscription owns the very first launch."""
+    import shutil
+
+    from test_adlc_coordination import context
+
+    shutil.rmtree(repo / "docs/features/demo")
+    (repo / "docs/features/demo").mkdir()
+    ctx = context(repo)
+    choice = {"tool": "antigravity", "model": model, "effort": "medium"}
+    ctx.driver.start = {
+        "title": "Demo",
+        "description": "Write a small specification.",
+        "build": "codex",
+        "stages": {"specification": choice},
+    }
+    ctx.driver.save(ctx.state_path)
+    assert not (repo / "docs/features/demo/adlc.yml").exists()
+    temporary = coordination._feature_record(repo, "demo", ctx.driver.start)
+    assert temporary.state["runners"]["stages"]["specification"] == choice
+    plan = coordination.next_assignment(repo, "demo", context=ctx)
+    assert plan["action"] == "start" and plan["stage"] == "specification", plan
+    launched = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
+    assert launched["action"] == "await", launched
+    assert any(
+        c[0] == "worker_start" and c[5:8] == ("antigravity", model, "medium")
+        for c in ctx.orca.calls
+    )
+    # First begin calls this importer; it must keep the already resolved triple.
+    imported = state.create(repo, "demo", state.now())
+    control._import_start_selection(imported, "specification", state.now())
+    assert imported.state["runners"]["stages"]["specification"] == choice
+    assert "specification" not in {
+        k for k in imported.state["runners"] if k != "stages"
+    }
+    later = {**choice, "effort": "low"}
+    imported.state["runners"]["stages"]["specification"] = later
+    coordination.apply_start_selection(imported.state, ctx.driver.start)
+    control._import_start_selection(imported, "specification", state.now())
+    assert imported.state["runners"]["stages"]["specification"] == later
+
+
+def test_excluded_stage_recovery_keeps_effective_fallback(repo: Path) -> None:
+    """Keep-list 3: recovering an excluded explicit author starts no duplicate."""
+    from _coordination_double import _adlc
+    from test_adlc_coordination import context
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    _stage_choice(
+        repo, "plan", harness="antigravity", model="claude-opus-5-5", effort="medium"
+    )
+    ws = state.load(repo, "demo")
+    ws.state["runners"]["excluded"] = ["antigravity"]
+    state.save(ws)
+    ctx = context(repo)
+    ctx.orca.fail_start = orca_cli.OrcaError(
+        ("worker-start",), exit_code=1, code="unavailable"
+    )
+    coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
+    assignment = ctx.driver.assignment
+    assert assignment and assignment.tool != "antigravity"
+    ctx.orca.fail_start = None
+    recovered = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
+    assert recovered["action"] == "await", recovered
+    assert (
+        state.load(repo, "demo").state["runners"]["stages"]["plan"]["tool"]
+        == "antigravity"
+    )
+    assert len([c for c in ctx.orca.calls if c[0] == "worker_start"]) <= 2
+
+
+def test_close_stage_choice_does_not_select_delivery_or_presentation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 3: close's exact subscription cannot authorize another role."""
+    from test_adlc_coordination import context
+
+    _write_antigravity_close_record(repo)
+    _stage_choice(
+        repo, "close", harness="antigravity", model="claude-opus-5-5", effort="high"
+    )
+    ctx = context(repo)
+    monkeypatch.setattr("adlc.merge.observe", ctx.orca.observe)
+    coordination._save_delivery(ctx)
+    assignment = ctx.driver.assignment
+    assert assignment and assignment.phases == [coordination.DELIVERY]
+    assert assignment.model.startswith("gemini-")
+    selected, _argv, _terminal, _reason = ctx.author_launch(
+        state.load(repo, "demo"), "close", presenting=True
+    )
+    assert not (selected.tool == "antigravity" and selected.model.startswith("claude-"))
+
+
+def test_committed_claude_antigravity_author_keeps_anthropic_identity(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-lists 2 and 3: committed provider identity prevents a later self-review."""
+    import _coordination_double as workers
+    import yaml
+    from _coordination_double import FakeOrca, _adlc, _git, _plan_worker
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    _stage_choice(
+        repo, "plan", harness="antigravity", model="claude-opus-5-5", effort="high"
+    )
+    monkeypatch.setitem(
+        workers.IDENTITY,
+        "antigravity",
+        ("--model", "claude-opus-5-5", "--effort", "high"),
+    )
+    _plan_worker(repo, tool="antigravity")(FakeOrca())
+    committed = yaml.safe_load(_git(repo, "show", "HEAD:docs/features/demo/adlc.yml"))
+    author = committed["history"][-1]
+    assert (author["tool"], author["model"], author["effort"], author["provider"]) == (
+        "antigravity",
+        "claude-opus-5-5",
+        "high",
+        "anthropic",
+    )
+    _stage_choice(
+        repo,
+        "plan-review",
+        harness="antigravity",
+        model="claude-sonnet-5-5",
+        effort="medium",
+    )
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    assert (
+        stage_selection.select_stage(
+            policy.load(repo), state.load(repo, "demo").state, "plan-review"
+        )
+        is None
+    )
 
 
 def test_lt973_completion_requires_the_assigned_terminal(

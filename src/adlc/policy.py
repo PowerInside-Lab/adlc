@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from adlc import execution, resources, workspace
+from adlc import execution, resources, workflow_rules, workspace
 from adlc.state import StateError
 
 #: Materialized path for the model policy reference.
@@ -790,7 +790,14 @@ class Runners:
     plan: ModelSelection | None = None
     light: ModelSelection | None = None
     review_model: ModelSelection | None = None
+    stages: dict[str, ModelSelection] = field(default_factory=dict)
     excluded: tuple[str, ...] = ()
+
+    def stage_selection(self, stage: str) -> ModelSelection | None:
+        """The exact-stage choice, or the existing broad critic choice."""
+        return self.stages.get(stage) or (
+            self.review_model if stage in workflow_rules.CRITIC_STAGES else None
+        )
 
 
 def runners_of(state: dict[str, Any]) -> Runners:
@@ -815,6 +822,10 @@ def runners_of(state: dict[str, Any]) -> Runners:
         plan=_model_selection(override.get("plan")),
         light=_model_selection(override.get("light")),
         review_model=_model_selection(override.get("review_model")),
+        stages={
+            stage: ModelSelection(**selection)
+            for stage, selection in (override.get("stages") or {}).items()
+        },
         excluded=tuple(override.get("excluded") or ()),
     )
 
@@ -847,6 +858,7 @@ def resolve_model_selection(
     complexity: str,
     existing: ModelSelection | None = None,
     tie_harnesses: tuple[str, ...] = (),
+    harness: str | None = None,
 ) -> ModelSelection:
     """Resolve the longest family across harnesses and validate its effort.
 
@@ -857,11 +869,17 @@ def resolve_model_selection(
     those two models for a specification.
     """
     effort_only = model is None
+    requested_harness = harness
     if model is None:
         if existing is None:
             raise StateError(
                 "an effort alone needs an existing model override",
                 "pass a model with the effort",
+            )
+        if requested_harness is not None and requested_harness != existing.tool:
+            raise StateError(
+                "an effort-only update retains the existing harness",
+                "pass a model to select another harness",
             )
         harness = table.harness(existing.tool)
         model = existing.model
@@ -870,7 +888,10 @@ def resolve_model_selection(
         matches = [
             (len(family.family), harness)
             for harness in table.harnesses.values()
+            if requested_harness is None or harness.tool == requested_harness
             if (family := harness.family_of(model)) is not None
+            if requested_harness is not None
+            or not (harness.tool == "antigravity" and family.provider == "anthropic")
         ]
         longest = max((length for length, _ in matches), default=0)
         winners = [harness for length, harness in matches if length == longest]
@@ -901,6 +922,8 @@ def resolve_model_selection(
         if effort is not None
         else (existing.effort if effort_only and existing else default_effort)
     )
+    if effort is None and family and not harness.supports(model, selected_effort):
+        selected_effort = family.default_effort or selected_effort
     if not execution.MODEL_TOKEN.fullmatch(model) or not harness.supports(
         model, selected_effort
     ):
@@ -950,6 +973,7 @@ def runners_problems(override: Any) -> list[str]:
             "plan",
             "light",
             "review_model",
+            "stages",
             "excluded",
         }
     ):
@@ -978,15 +1002,25 @@ def runners_problems(override: Any) -> list[str]:
             "runners.excluded", override["excluded"], execution.TOOLS
         )
     required = {"tool", "model", "effort"}
-    for name, optional in (
-        ("specification", {"need", "source"}),
-        ("plan", set()),
-        ("light", set()),
-        ("review_model", set()),
-    ):
-        if name not in override:
-            continue
-        selection = override[name]
+    selections = [
+        (name, override[name], optional)
+        for name, optional in (
+            ("specification", {"need", "source"}),
+            ("plan", set()),
+            ("light", set()),
+            ("review_model", set()),
+        )
+        if name in override
+    ]
+    stages = override.get("stages", {})
+    if not isinstance(stages, dict):
+        problems.append("runners.stages must be a map")
+    else:
+        for stage, selection in stages.items():
+            if stage not in workflow_rules.STAGE_IDS:
+                problems.append(f"runners.stages.{stage} is not an executable stage")
+            selections.append((f"stages.{stage}", selection, set()))
+    for name, selection, optional in selections:
         if (
             not isinstance(selection, dict)
             or not required <= set(selection)

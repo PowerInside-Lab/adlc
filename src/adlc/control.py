@@ -67,6 +67,9 @@ from adlc import (
 from adlc import (
     commit as commit_operation,
 )
+from adlc import (
+    config as adlc_config,
+)
 from adlc.state import StateError, Workspace
 
 if TYPE_CHECKING:
@@ -3653,6 +3656,11 @@ def set_runners(
     light_model: str | None = None,
     light_effort: str | None = None,
     specification: policy.ModelSelection | None = None,
+    stage: str | None = None,
+    harness: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    clear_stage: bool = False,
     source: str = "operator runners command",
     by: str = "user",
 ) -> list[str]:
@@ -3666,6 +3674,48 @@ def set_runners(
     operator's default effort and state no need.
     """
     table = policy.load(ws.root)
+    stage_form = stage is not None
+    if stage_form:
+        if (
+            stage not in workflow_rules.STAGE_IDS
+            or any(
+                value is not None
+                for value in (
+                    build,
+                    review,
+                    spec_model,
+                    spec_effort,
+                    plan_model,
+                    plan_effort,
+                    review_model,
+                    review_effort,
+                    light_model,
+                    light_effort,
+                    specification,
+                )
+            )
+            or clear_review_model
+        ):
+            raise StateError(
+                "a stage selection needs an executable stage and cannot mix class options",
+                "pass --stage with --harness, --model, --effort, or --clear-stage",
+            )
+        if clear_stage and any(
+            value is not None for value in (harness, model, effort, review_reason)
+        ):
+            raise StateError(
+                "clear-stage conflicts with a stage selection",
+                "pass only --stage and --clear-stage",
+            )
+        if review_reason is not None and stage not in workflow_rules.CRITIC_STAGES:
+            raise StateError(
+                "review-reason belongs to a critic stage",
+                "omit --review-reason for an author",
+            )
+    elif clear_stage or any(value is not None for value in (harness, model, effort)):
+        raise StateError(
+            "stage model options require --stage", "name the executable stage"
+        )
     override: dict[str, Any] = dict(ws.state.get("runners") or {})
     changed: list[str] = []
     if build is not None:
@@ -3686,7 +3736,9 @@ def set_runners(
     current = policy.runners_of(ws.state)
     current_stage = str(ws.state.get("stage") or "")
     critic_stage = (
-        current_stage
+        stage
+        if stage in workflow_rules.CRITIC_STAGES
+        else current_stage
         if current_stage in workflow_rules.CRITIC_STAGES
         else workflow_rules.derive_next_stage(ws.state).stage
     )
@@ -3705,6 +3757,11 @@ def set_runners(
             )
         override.pop("review_model", None)
         changed.append("review_model cleared")
+    if clear_stage:
+        stages = dict(override.get("stages") or {})
+        stages.pop(stage, None)
+        override["stages"] = stages
+        changed.append(f"stage {stage} cleared")
     if review_reason is not None and (
         not review_reason.strip() or "\0" in review_reason
     ):
@@ -3712,30 +3769,55 @@ def set_runners(
             "review-reason must be non-empty text without NUL bytes",
             "state the unresolved reasoning need",
         )
-    if review_reason is not None and review_model is None and review_effort is None:
+    if (
+        review_reason is not None
+        and review_model is None
+        and review_effort is None
+        and not stage_form
+    ):
         raise StateError(
             "review-reason needs a review selection",
             "pass --review-model or --review-effort",
         )
-    for name, model, effort, existing in (
-        ("specification", spec_model, spec_effort, current.specification),
-        ("plan", plan_model, plan_effort, current.plan),
-        ("light", light_model, light_effort, current.light),
-        ("review_model", review_model, review_effort, current.review_model),
-    ):
+    selections = (
+        (
+            ("specification", spec_model, spec_effort, current.specification),
+            ("plan", plan_model, plan_effort, current.plan),
+            ("light", light_model, light_effort, current.light),
+            ("review_model", review_model, review_effort, current.review_model),
+        )
+        if not stage_form
+        else ((f"stages.{stage}", model, effort, current.stages.get(stage)),)
+        if not clear_stage
+        else ()
+    )
+    for name, model, effort, existing in selections:
         if model is None and effort is None:
             continue
         selection = policy.resolve_model_selection(
             table,
             model=model,
             effort=effort,
-            stage_class=critic_class if name == "review_model" else name,
+            stage_class=(
+                "specification"
+                if stage == "specification"
+                else stage_selection.STAGE_CLASSES.get(stage, "build")
+            )
+            if stage_form
+            else critic_class
+            if name == "review_model"
+            else name,
             complexity=(
                 "complex" if name == "specification" else policy.complexity_of(ws.state)
             ),
             existing=existing,
+            harness=harness if stage_form else None,
             tie_harnesses=(
-                tuple(
+                tuple(override.get("review") or table.reviewers)
+                if stage in workflow_rules.CRITIC_STAGES
+                else table.build_harness
+                if stage_form
+                else tuple(
                     tool
                     for tool in table.build_harness
                     if tool not in (override.get("excluded") or [])
@@ -3752,7 +3834,7 @@ def set_runners(
                 )
             ),
         )
-        if name == "review_model":
+        if name == "review_model" or stage in workflow_rules.CRITIC_STAGES:
             harness = table.harness(selection.tool)
             default = table.candidate(
                 selection.tool, critic_class, policy.complexity_of(ws.state)
@@ -3760,6 +3842,9 @@ def set_runners(
             if (
                 harness
                 and default
+                and table.provider_of(selection.tool, selection.model)
+                == table.provider_of(selection.tool, default.model)
+                != policy.UNKNOWN
                 and (
                     harness.model_rank(selection.model)
                     > harness.model_rank(default.model)
@@ -3776,8 +3861,12 @@ def set_runners(
             # An explicit model or effort is the operator's selection; it
             # states no need, so it also replaces a judged one.
             selection = replace(selection, source="operator")
-        override[name] = policy.selection_record(selection)
-        changed.append(f"{name}={override[name]!r}")
+        saved = policy.selection_record(selection)
+        if stage_form:
+            override["stages"] = {**(override.get("stages") or {}), stage: saved}
+        else:
+            override[name] = saved
+        changed.append(f"{name}={saved!r}")
     if review_reason:
         changed.append(f"review reason: {review_reason.strip()}")
     if specification is not None:
@@ -4975,6 +5064,11 @@ def build_parser() -> argparse.ArgumentParser:
         runners_command.add_argument(f"--{option}", default=None)
 
     runners_command.add_argument("--clear-review-model", action="store_true")
+    runners_command.add_argument("--stage", choices=workflow_rules.STAGE_IDS)
+    runners_command.add_argument("--harness")
+    runners_command.add_argument("--model")
+    runners_command.add_argument("--effort")
+    runners_command.add_argument("--clear-stage", action="store_true")
 
     complexity_command = commands.add_parser(
         "complexity", help="set or confirm this feature's complexity"
@@ -5219,6 +5313,7 @@ def build_parser() -> argparse.ArgumentParser:
     orca_start.add_argument("--build", default=None)
     orca_start.add_argument("--review", default=None)
     orca_start.add_argument("--spec-model", default=None)
+    orca_start.add_argument("--spec-harness", default=None)
     orca_start.add_argument("--spec-effort", default=None)
     orca_start.add_argument(
         "--despite-blockers",
@@ -5425,6 +5520,9 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser = commands.add_parser("init", help="Initialize ADLC in a Git checkout.")
     init_parser.add_argument("--self", dest="self_mode", action="store_true")
     init_parser.add_argument("--subpath", default="")
+    init_parser.add_argument(
+        "--version", default="", help="the release to pin; default: this package's"
+    )
     init_parser.add_argument("--requirements-url", default="")
     init_parser.add_argument("--requirements-sha256", default="")
 
@@ -5438,9 +5536,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upgrade_parser.add_argument("--self", dest="self_mode", action="store_true")
     upgrade_parser.add_argument("--subpath", default="")
+    upgrade_parser.add_argument(
+        "--version", default="", help="the release to pin; default: the latest"
+    )
     upgrade_parser.add_argument("--requirements-url", default="")
     upgrade_parser.add_argument("--requirements-sha256", default="")
-    upgrade_parser.add_argument("--update-hooks", action="store_true")
 
     worktree_parser = commands.add_parser(
         "worktree", help="Orca worktree lifecycle helpers."
@@ -5636,6 +5736,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             root,
             self_mode=args.self_mode,
             subpath=args.subpath,
+            version=args.version,
             requirements_url=args.requirements_url,
             requirements_sha256=args.requirements_sha256,
         )
@@ -5666,9 +5767,9 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             root,
             self_mode=args.self_mode,
             subpath=args.subpath,
+            version=args.version,
             requirements_url=args.requirements_url,
             requirements_sha256=args.requirements_sha256,
-            update_hooks=args.update_hooks,
             orca=orca_cli.Orca(),
         )
         print(json.dumps(result, indent=2))
@@ -5707,6 +5808,14 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             print(problem, file=sys.stderr)
         if found:
             return 1
+        # A test map error otherwise surfaces only at the first record save or
+        # verification of a feature.
+        if not adlc_config.load_test_map(root).test_trees:
+            print(
+                "adlc: note: .adlc/test-map.yml names no `test_trees`, so no "
+                "application test runs before a merge; see the ADLC configuration guide.",
+                file=sys.stderr,
+            )
         print("adlc: the records on disk are valid.")
         return 0
 
@@ -5976,6 +6085,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 build=args.build,
                 review=_optional_list(args.review),
                 spec_model=args.spec_model,
+                spec_harness=args.spec_harness,
                 spec_effort=args.spec_effort,
             )
 
@@ -6354,6 +6464,11 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             clear_review_model=args.clear_review_model,
             light_model=args.light_model,
             light_effort=args.light_effort,
+            stage=args.stage,
+            harness=args.harness,
+            model=args.model,
+            effort=args.effort,
+            clear_stage=args.clear_stage,
         )
     elif args.command == "complexity":
         applied = set_complexity(ws, instant, args.value)
@@ -6888,6 +7003,17 @@ def _import_start_selection(ws: Workspace, stage: str, instant: str) -> list[str
     ).start
     applied: list[str] = []
     current = policy.runners_of(ws.state)
+    for selected_stage, value in (request.get("stages") or {}).items():
+        if selected_stage not in current.stages:
+            applied += set_runners(
+                ws,
+                instant,
+                stage=selected_stage,
+                harness=value["tool"],
+                model=value["model"],
+                effort=value["effort"],
+                source="explicit start --spec-harness",
+            )
     if "review" in request and "review" not in (ws.state.get("runners") or {}):
         applied += set_runners(
             ws,

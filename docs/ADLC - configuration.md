@@ -148,7 +148,7 @@ Without `linear`, ADLC works without Linear.
 | Key | Default | What it does |
 | --- | --- | --- |
 | `team` | `""` | The team key for new issues. When it is empty, ADLC uses the one team that Orca connects. |
-| `project_id` | none | The default project for new issues and follow-ups. When you set it, the value must not be empty: delete the key to have no project. |
+| `project_id` | none | The default project for new issues and follow-ups. An empty value is no project. |
 | `area_projects` | `{}` | A project for each area; it overrides `project_id`. |
 | `suite_projects` | `{}` | A project for each test suite (`unit`, `integration`) for the issues that own flaky tests. |
 | `started_state`, `completed_state` | `""` | The state names, when the team has more than one state of the `started` or `completed` type. |
@@ -176,8 +176,7 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `redact_output` | `false` | The record keeps the exit code and the counts, but not the output. Use it for a check whose output can contain secrets. |
 | `results_json` | none | A file with `{"cases": [{"status": ...}]}` that the command writes; ADLC deletes it before the run and reads the counts from it. |
 
-`require_primary_checkout`, `required_urls`, and `required_env` apply only together with `defer_on_missing_prerequisite: true`.
-Without it, ADLC ignores them.
+`require_primary_checkout`, `required_urls`, and `required_env` apply only together with `defer_on_missing_prerequisite: true`; without it, the configuration is an error.
 `{root}` is not replaced in `command`; use a path relative to the repository root.
 
 ### `checks.pytest`
@@ -193,7 +192,7 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 | `prerequisite`, `prerequisite_env` | none | As for `checks.commands`. |
 | `readiness_command` | none | A command that must succeed before the suite starts, for example a database connection test. The token `{python}` becomes the suite interpreter. |
 | `readiness_hint` | `""` | The text that ADLC shows when the readiness command fails, for example how to start the database. |
-| `env` | `{}` | Environment variables for pytest. `{root}` is not replaced here. |
+| `env` | `{}` | Environment variables for pytest and for the readiness command. `{root}` in a value becomes the absolute repository root. |
 
 `./adlc verify` starts pytest with the ADLC plugin (`-p adlc_pytest_plugin`); the pytest configuration of the repository needs no change for it.
 
@@ -279,8 +278,6 @@ State the project facts that every agent needs, such as how to run the tests, in
 ## Check the configuration
 
 1. Run `./adlc validate`.
-   It reads all of `config.yml` and refuses an error in it.
-   It does not read `test-map.yml`.
-2. Start a small feature.
-   Its first record save and its first `./adlc verify` read `test-map.yml`, and an error in the test map stops them with the key and the reason.
+   It refuses an error in `config.yml` or `test-map.yml`, and it notes a test map that names no `test_trees`.
+2. Start a small feature, and read the tests that its first `./adlc verify` selects.
 3. Commit `.adlc/config.yml`, `.adlc/test-map.yml`, `.adlc/rules/`, and `.adlc/templates/`.
