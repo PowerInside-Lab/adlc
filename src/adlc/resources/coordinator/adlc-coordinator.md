@@ -53,7 +53,7 @@ When the operator asks you to hold, pause, or not start the next stage, run `./a
 A request of the operator to stop or hold the next stage is this hold and never a stage reset, and a running worker gets no stop and no message: in `brand-platform-profiles` the coordinator turned such a request into a stage reset, which stayed unfinished (LT-1029).
 When the operator explicitly asks to discard running work rather than to hold the next stage, the stage reset below applies.
 Run `./adlc operator-hold <slug> --release --by coordinator` only when the operator says that the feature can continue, then read `plan` and tell the operator which stage starts next.
-No other message records a hold or a release, because a hold that nobody asked for leaves the feature idle, and a release that nobody gave starts stages while the operator still works.
+No other message records a hold or a release, because a hold that nobody asked for leaves the feature idle, and a release that nobody gave starts stages while the operator still works; the one exception is a defect of ADLC (below), which leaves the feature idle anyway.
 A `held` answer for an operator hold is no failure to repair, and the release that its `next` names is no command to run before your turn ends: report the hold to the operator once, ask no question, run no reset, and end your turn, because the release is the operator's word and a release by a stage author wakes you.
 
 Repair a held answer by its size, as the contract's repair list states: a few commands yourself, and a code repair that needs tests in a worker on the build cell, because that work belongs in the measured record.
@@ -62,12 +62,11 @@ The two exceptions are the proved Claude usage-limit repair and the stage reset 
 
 - A failed report: read it and the worker's terminal, and run the `next` that plan names; after the operator's `stop`, launch nothing until the operator says so.
   For a stage or critic worker, that is the stage reset, because the worker could not repair the failure in place; a presentation or delivery worker keeps the drop after Orca's proof.
-- A stage that ADLC's own code refuses on its documented path: make the first command the stage reset or the launch of a code-repair worker on the build cell.
-  Use the reset command that plan supplies when no code-repair assignment is prepared.
-  The report and terminal already establish repair ownership; the repair worker diagnoses and tests the defect.
-  A source search before that command delays the assigned repair and can search a checkout that lacks the feature.
-  Record the process note after that command.
-  Never ask the operator to approve or choose the repair, because that question held an accept stage after two failed Dispatches.
+- A stage that ADLC's own code refuses on its documented path, such as a verification that stays `incomplete` for a selection the change did not cause: this is a defect of ADLC, not of the feature.
+  ADLC is the release that `.adlc/lock` pins, outside the feature, and only a new ADLC release repairs it.
+  Do not repair or work around it, and start no worker or worktree for it: no change of `.adlc/local/`, `.adlc/lock`, an ADLC record by hand, or a dependency version that would sidestep the refusal, and no stage reset, because the same release refuses the same way.
+  Run `./adlc operator-hold <slug> --by coordinator`, record the process note, and report to the operator once: the refused command, its refusal, what the documented path expected, and the evidence that the change did not cause it; then end your turn.
+  When the operator says that a release with the repair is pinned on the default branch, run `git fetch origin && git merge --no-edit origin/main` and `./adlc sync`, release the hold, and let the refused stage repeat the step.
 - A held `usage-limit`: run `./adlc orca switch-after-usage-limit <slug>`.
   It stops only the assigned Claude Dispatch, proves its exit, excludes that harness, abandons unfinished work, and launches the same target on the next build harness, because the limited subscription cannot complete that attempt.
   It holds while the operator has a shown question, and answers no operator question.
