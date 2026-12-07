@@ -17,7 +17,7 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.1.0`)
+## Prerequisites (`v0.1.1`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12–3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
@@ -26,15 +26,15 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
 - **Direct push permission on the default branch:** `v0.1` delivers verified merge commits by direct push.
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.1.0`)
+## Quick Start (`v0.1.1`)
 
 Initialize a Git repository on the pinned release wheel:
 
 ```sh
-uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-py3-none-any.whl \
+uvx --from https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-py3-none-any.whl \
   adlc init \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-requirements.txt \
-  --requirements-sha256 2d44e2612ae745bc713fdce9411c77b279f2e6d818e5c0ba39cc860923885014
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-requirements.txt \
+  --requirements-sha256 12353c3e5b39623427d0d2b8175e4518662fc4c433a5e9592b5ea3c45e1d88d5
 ./adlc validate
 ```
 
@@ -42,13 +42,19 @@ To upgrade an existing ADLC repository to a later release:
 
 ```sh
 ./adlc upgrade \
-  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.0/adlc-0.1.0-requirements.txt \
-  --requirements-sha256 2d44e2612ae745bc713fdce9411c77b279f2e6d818e5c0ba39cc860923885014
+  --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.1/adlc-0.1.1-requirements.txt \
+  --requirements-sha256 12353c3e5b39623427d0d2b8175e4518662fc4c433a5e9592b5ea3c45e1d88d5
 ./adlc sync
 ```
+
+[ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps: harness hooks, Codex settings, the Linear connection, and the feature budget file.
 
 ## Documentation
 
 - [ADLC Overview](docs/ADLC%20-%20overview.md) — why ADLC exists, how a feature flows from plain-language intent to verified merge, architecture, guardrails, KPIs, and the full 10-stage reference map.
+- [ADLC setup](docs/ADLC%20-%20setup.md) — one-time machine and repository setup for Orca, the agent harnesses, and Linear.
+- [ADLC in Orca](docs/ADLC%20-%20Orca.md) — how a feature starts, runs, recovers, and finishes in Orca, and the Orca behaviors that matter to ADLC.
 - [ADLC Operator Guide](docs/ADLC%20-%20guide.md) — daily Product Owner handbook for launching, steering, overriding, and delivering features in Orca.
 - [Working with ADLC from Linear](docs/ADLC%20-%20Linear%20guide.md) — two-minute guide for requesting work, giving feedback, triaging, and following delivery purely from Linear.
+- [Feature workspaces](src/adlc/resources/references/feature-workspaces.md) — the files that each feature keeps in Git, local verification storage, and archives.
+- [Stage instructions and command reference](src/adlc/resources/) — `SKILL.md` and `references/` are the executable contract that agents follow; they win when a guide disagrees.

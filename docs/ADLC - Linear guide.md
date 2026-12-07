@@ -1,6 +1,6 @@
 # Working with ADLC from Linear
 
-*Last updated: 2026-12-02*
+*Last updated: 2026-12-06*
 
 This one-page guide is for anyone who works only in Linear — a co-founder, stakeholder, or product teammate — without opening Orca or the repository.
 If you launch and steer features yourself in Orca as the **Product Owner**, read the [ADLC guide](ADLC%20-%20guide.md).
@@ -30,11 +30,12 @@ It refuses to start while a blocking issue is unfinished, unless the Product Own
 
 ### Classify when the choice is clear
 
-In our setup, every issue carries one `Area` label, one `Kind` label, a priority, and the milestone whose exit it serves.
+Every issue carries one `Area` label, one `Kind` label, a priority, and the milestone whose exit it serves.
+The repository lists its `Area` and `Kind` values in `linear.areas` and `linear.kinds` of `.adlc/config.yml`; the values below are an example.
 
 | Field | Values |
 | --- | --- |
-| `Area` | `Backend`, `API`, `MCP`, `Frontend`, `Infra`, `Tooling`, `Tests`, `Docs`, or `ADLC` |
+| `Area` | `Backend`, `API`, `Frontend`, `Infra`, `Tooling`, `Tests`, or `Docs` |
 | `Kind` | `Bug`, `Feature`, `Improvement`, `Chore`, `Acceptance`, or `Research` |
 | Priority | `Urgent` — blocks a running feature or the current milestone today. `High` — needed for the current milestone's exit. `Medium` — a later milestone, or a bug with a workaround. `Low` — unscheduled, no milestone. |
 
@@ -48,6 +49,8 @@ Four optional flags mark special attention:
 - `Security` — changes or reports on a security mechanism.
 - `Payments` — changes or reports on payment, subscription, allowance, or ledger rules.
 - `Super admin` — touches administrator surfaces, tools, or their security.
+
+Full label definitions: [Linear through Orca](../src/adlc/resources/references/linear.md#the-classification).
 
 ### Comment when you have feedback
 
@@ -110,6 +113,5 @@ Any other change of status, priority, duplicate mark, cancellation, or milestone
 | --- | --- |
 | Untriaged | Backlog or Todo; missing `Area`, missing `Kind`, or No priority |
 | Waiting on operator | Backlog, Todo, or In Progress; label `Needs operator` |
-| Product backlog | Backlog or Todo; `Area` is not `ADLC`; grouped by milestone, ordered by priority |
-| ADLC backlog | Backlog or Todo; `Area` is `ADLC`; ordered by priority |
+| Product backlog | Backlog or Todo; grouped by milestone, ordered by priority |
 | By area | Backlog, Todo, or In Progress; grouped by `Area` |

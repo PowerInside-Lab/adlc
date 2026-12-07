@@ -1057,7 +1057,7 @@ class Orca:
         if min(versions) < (1, 4, 246):
             raise StateError(
                 f"Orca CLI {cli}, connected runtime {app}; minimum 1.4.246",
-                "operator (stop-or-resume): use the prepared upgrade/restart decision in docs/operations/orca-ade.md before V3 coordination",
+                "operator (stop-or-resume): upgrade Orca to 1.4.246 or later and restart it before V3 coordination",
                 operator_item="stop-or-resume",
             )
         self._version_runtime = runtime_id

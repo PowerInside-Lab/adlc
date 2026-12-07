@@ -1350,8 +1350,7 @@ def _run_slow_suites(
     root: Path, commit: str, ordinary: dict[str, Any]
 ) -> tuple[dict[str, Any], list[verify.Check]]:
     """Run the slow tier after the ordinary suites, as its own selection: the
-    ADLC and integration suites with `-m slow`, which `make test-adlc-slow`
-    and `make test-slow` select, and no unit module.
+    ADLC and integration suites with `-m slow`, and no unit module.
 
     Returns the scopes by `SLOW_SUITES` name, and the checks for the log. A
     termination signal or an inactivity stall in an ordinary suite starts no

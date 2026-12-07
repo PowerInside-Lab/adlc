@@ -262,8 +262,8 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   For `specification`, ADLC first rates how demanding the request is, from `bounded` to `exceptional`, and the table names a candidate for each level.
 
   In our production setup, ADLC runs across four harnesses:
-  - **Claude Code** (Anthropic: Claude Sonnet 5.5, Opus 5.5, Fable 5.2) is the default for the coordinator and for the specification, planning, build, review, and light stages.
-  - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6 Astra) covers build, specification, planning, and review, and is an option for the coordinator.
+  - **Claude Code** (Anthropic: Claude Sonnet 5.5, Opus 5.5, Fable 5.2) is a default for the specification, planning, build, review, and light stages.
+  - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6 Astra) covers build, specification, planning, and review, and is the default coordinator.
   - **Antigravity** (Google: Gemini 4 Neon, Gemini 4 Carbon) supplies Neon as a headless critic in the ordinary pool and as an option for build and specification; Carbon is an option for specification only.
   - **Grok** (xAI: Grok 4.7) is a headless critic in the ordinary pool and an option for the coordinator.
 
@@ -282,14 +282,15 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
 
 - **Git-backed shared memory.**
   An agent's **context window** is short-term working memory for one run.
-  Durable **memory** lives in Git, in the feature's workspace directory: state, verification evidence, decisions, review reports, observations, the delivery note, the retrospective, and a generated single-page timeline.
+  Durable **memory** lives in Git, in the feature's workspace directory: state, decisions, review reports, observations, the delivery note, the retrospective, and a generated single-page timeline.
+  Full verification logs stay in local storage on the workstation that recorded them, and the workspace keeps only the sequence number of the last verification.
   Choices that outlive one feature go into an append-only decision log for the whole repository.
   A harness's private memory may hold only pointers to these records, and session transcripts are archives, not the source of truth.
   Any harness can therefore resume a feature cleanly.
   When a feature is finished, its whole workspace folder can move to a read-only archive, so the complete record of the feature stays in one place.
   A feature's name (its slug) stays unique across active and archived features, so a name always points to exactly one feature.
 - **Skills for progressive disclosure.**
-  Stage instructions, templates, and standing rules are packaged as **agent skills** inside the repository.
+  Stage instructions, templates, and standing rules ship in the ADLC release as **agent skills**; `./adlc sync` installs them into the repository's local skill directory.
   Every harness loads the same instructions, and loads them only when a stage needs them.
   The static system prompt stays small, which avoids context rot.
 

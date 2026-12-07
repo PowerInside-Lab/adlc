@@ -1,6 +1,6 @@
 # ADLC Operator Guide
 
-*Last updated: 2026-12-02*
+*Last updated: 2026-12-06*
 
 This is the daily handbook for the **Product Owner** who runs features with the Agent-Driven Development Lifecycle (ADLC) through Orca.
 ADLC records call the Product Owner the `operator`.
@@ -8,8 +8,11 @@ You work in plain language — you never type stage or CLI commands yourself.
 
 - **Working only in Linear (without opening Orca or the repository)?** Read [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md) (2 minutes) and stop there.
 - **Want the conceptual and architectural overview of ADLC?** Read [ADLC overview](ADLC%20-%20overview.md).
+- **Need one-time machine or repository setup (Orca, harness hooks, Codex settings, Linear connection, or the budget file)?** See [ADLC setup](ADLC%20-%20setup.md).
 
-The executable contract for agents lives in the repository's `adlc` skill (`.agents/skills/adlc/SKILL.md`); whenever a human guide disagrees with the skill on execution, the skill wins.
+The executable contract for agents is the `adlc` skill: [SKILL.md](../src/adlc/resources/SKILL.md) and its [references](../src/adlc/resources/references/).
+`./adlc sync` installs it into `.adlc/local/share/adlc/` of each repository, and the tracked `.agents/skills/adlc/SKILL.md` and `.claude/skills/adlc/SKILL.md` files only point the harnesses there.
+Whenever a human guide disagrees with the skill on execution, the skill wins.
 
 **Contents**
 
@@ -19,6 +22,7 @@ The executable contract for agents lives in the repository's `adlc` skill (`.age
 - [Steering by hand and common scenarios](#steering-by-hand-and-common-scenarios) — [Everyday prompts](#everyday-things-you-can-ask-an-agent) · [7 common scenarios](#common-scenarios--automatic-defaults-vs-manual-overrides)
 - [Operator controls](#operator-controls) — [Spending budget](#feature-spending-budget) · [Models & critics](#models-harnesses-and-critics) · [Visual UI loop](#visual-ui-design-loop) · [Verification & regression](#verification-delivery-and-batch-regression) · [KPIs](#kpis-and-telemetry)
 - [Troubleshooting](#troubleshooting)
+- [Document map](#document-map)
 
 ---
 
@@ -58,7 +62,7 @@ Five words appear throughout this guide:
 - **Harness** — the program that runs a model as a coding agent, such as Claude Code or Codex.
 
 **Planning a larger initiative across many features.**
-ADLC delivers one feature per workspace (`docs/features/<slug>/`).
+ADLC delivers one feature per workspace (`docs/features/<slug>/` by default; `paths.features_dir` in `.adlc/config.yml` changes it).
 For anything larger, talk to a dedicated planning agent outside any single feature worktree.
 It breaks a big initiative into sequenced Linear issues, maps dependencies and critical paths, and draws schedules or charts.
 It estimates timelines and token budgets from real ADLC delivery history rather than pre-AI human weeks.
@@ -198,8 +202,8 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 #### 2. Customer UI screen or redesign
 
 - **Automatic default:** `planned` or `reviewed` + a mandatory visual design stop.
-  Phase 1 builds a working prototype in `/dev/ui`.
-  An independent cross-provider design critic then runs in Playwright for up to 5 rounds and measures layout, contrast, responsiveness, and keyboard flow.
+  Phase 1 builds a working prototype at the development route that the repository's UI rules name.
+  An independent cross-provider design critic then runs in a browser for up to 5 rounds and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
   Only then does the run pause for your visual review in **Orca Design Mode** or browser annotations — even if the rest of the feature runs with minimal stops.
   Later phases finish the screen, and `code-review` checks it against your approved design.
 - **Optional manual overrides:** if an issue only tweaks copy or an existing control and already references an approved screen contract, describe the exact change in the issue, so that the rest of the run uses `end-only`.
@@ -220,7 +224,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 - **Automatic default:** `planned` + `end-only` when the request is exact (1 stop), or `reviewed` + `start-and-end` when it is open-ended (3 stops).
   Even on a fully specified ticket with one stop at `Merge`, ADLC detects the design decision and routes the feature through planning and cross-provider plan review.
-  It also tests reversible migrations against **populated tables** (protecting live data), verifies API/MCP contract rules and read performance, and syncs generated client types.
+  It also tests reversible migrations against **populated tables** (protecting live data), verifies the API and tool contract rules that the repository defines, and syncs generated client types.
 - **Optional manual overrides:**
   - *"start ADLC feature from Linear issue PROJ-… with no stops"* — when the contract in the Linear issue is completely settled and the risk is low or medium; the feature then plans, reviews, migrates, tests, and merges zero-touch;
   - *"hold before `implement`"* — when you want to read the migration plan first without turning on `every-stop`.
@@ -258,11 +262,11 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 ### Feature spending budget
 
-In our default setup, every feature has a **USD 50** budget for metered evaluation runs, such as live acceptance scenarios or quality evaluations.
+Every feature has a default **USD 50** budget for metered evaluation runs: runs that spend paid provider calls, such as live acceptance scenarios or quality evaluations.
 Paid runs within that budget proceed without interrupting you.
 If a feature reaches its limit, the worker pauses and asks once whether to add budget; the default answer is *no*.
 
-To change the default per-feature budget on your machine, edit `~/.config/adlc/budget.toml`.
+To change the default per-feature budget on your machine, edit `$XDG_CONFIG_HOME/adlc/budget.toml` (`~/.config/adlc/budget.toml` when `XDG_CONFIG_HOME` is not set).
 The change takes effect on the next run, with no restart:
 
 ```toml
@@ -273,7 +277,7 @@ feature_budget_usd = 50.00
 
 ADLC treats an agent as **Model + Harness** and selects the model, the effort, and the cross-provider critic for each stage automatically:
 
-- **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — the default for the coordinator and for the specification, planning, build, review, and lightweight stages.
+- **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — a default for the specification, planning, build, review, and lightweight stages; Codex is the default coordinator.
 - **Codex** (GPT-6.1 Sol, GPT-6 Astra) — build, specification, planning, and review; an option for the coordinator.
 - **Antigravity** (Gemini 4 Neon, Gemini 4 Carbon) — Neon is a headless cross-provider critic in the ordinary pool and an option for the build, lightweight, and specification stages; Carbon is an option for specification only.
 - **Grok** (Grok 4.7) — a headless cross-provider critic in the ordinary pool; an option for the coordinator.
@@ -288,8 +292,8 @@ To override any harness or model on a feature, ask an agent: for example, *"revi
 When a feature adds or changes a customer screen, ADLC runs a dedicated visual loop, even under `no-stops`:
 
 - **Browser-measured critic first.**
-  The agent builds a live prototype at `/dev/ui` across all screen states, light and dark themes, and desktop and mobile widths.
-  An independent cross-provider design critic then runs in Playwright for up to 5 rounds, so obvious layout, contrast, and interaction defects are fixed before you look.
+  The agent builds a live prototype at the repository's prototype route across all screen states, light and dark themes, and desktop and mobile widths.
+  An independent cross-provider design critic then runs in a browser for up to 5 rounds, so obvious layout, contrast, and interaction defects are fixed before you look.
 - **Interactive browser review.**
   You inspect only passing candidates, clicking and commenting directly on elements in **Orca Design Mode** (or in interactive browser annotations that the agent opens).
   Your verdicts calibrate the critic rubric over time, and the approved prototype becomes the contract checked during `code-review`.
@@ -305,9 +309,13 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
   Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against `origin/main` without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes `main`, and marks the Linear issue **Done**.
   If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue and asks again.
 - **Full repository regression.**
-  Full repository regression runs locally in batches, after a group of merged features.
-  Visual gallery baselines are checked on demand.
-  Ask an agent *"is ADLC batch regression due?"* or *"check ADLC batch regression status"* at any time.
+  Feature checks run only the tests that the change can affect.
+  The full repository regression, the slow tests included, runs locally in batches, after a group of merged features.
+  The repository names its regression script in `regression.runner_script` of `.adlc/config.yml`.
+  The merge question reminds you when a full run is due: after `regression.batch_features` merges since the last one (30 by default), after a failed run and one merge, or from `regression.evening_hour` (23 by default) after a run of an earlier day.
+  It then offers `Merge, then start the full run`: after the push, the full run of `main` starts on this machine and continues after the feature closes, and the close worker tells you where to read its output.
+  `Merge` starts no run, and you can always start the repository's regression script by hand.
+  Ask an agent *"check ADLC batch regression status"* at any time; the status shows the same reminder.
   While a batch failure is open on `main`, every merge prompt highlights it, and zero-touch `no-stops` merges pause until `main` is green again.
 
 ### KPIs and telemetry
@@ -333,4 +341,23 @@ The coordinator handles routine failures on its own and never asks you to run re
 | The coordinator reports `held` | Pauses cleanly and states the exact human item it is waiting on (for example, an external service outage or exhausted retries). | Resolve or answer the stated item, then tell the coordinator in its tab to continue. |
 | Start refuses because of open Linear blockers | Lists the unfinished blocking issues before creating a worktree. | Finish the blockers first, or tell the agent *"start anyway because `<reason>`"* if they are independent. |
 | A review flags a product spec as contradicted | Treats undeclared changes to product/API/MCP specs as defects until declared as intended spec amendments. | Tell the agent the spec change is intentional so it declares the amendment. |
-| A feature folder isn't in `docs/features/` | Active records live on the feature's own branch until merge; closed records move to `docs/features/archive/<slug>/`. | Look in the feature's own Orca worktree, or check `docs/features/archive/<slug>/`. |
+| A feature folder is not in `docs/features/` | Active records live on the feature's own branch until merge; closed records move to `docs/features/archive/<slug>/`. | Look in the feature's own Orca worktree, or check `docs/features/archive/<slug>/`. |
+
+---
+
+## Document map
+
+| Need | Document |
+| --- | --- |
+| Conceptual and architectural overview of ADLC | [ADLC overview](ADLC%20-%20overview.md) |
+| One-time machine and repository setup | [ADLC setup](ADLC%20-%20setup.md) |
+| Orca worktrees, coordinator, agent terminals, and the finish of a feature | [ADLC in Orca](ADLC%20-%20Orca.md) |
+| Working from Linear only (co-founder or product) | [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md) |
+| Workspace files (`adlc.yml`, `timeline.md`, local verification storage) and archives | [feature-workspaces.md](../src/adlc/resources/references/feature-workspaces.md) |
+| Executable ADLC contract and stage instructions (for agents) | [SKILL.md](../src/adlc/resources/SKILL.md) and [references](../src/adlc/resources/references/) |
+| Exact `./adlc` CLI reference, verification, spending, and coordinator rules | [commands.md](../src/adlc/resources/references/commands.md) |
+| Workflows (`reviews` and `stops`) and routing rules | [stops.yml](../src/adlc/resources/references/stops.yml) and [workflow.md](../src/adlc/resources/references/workflow.md) |
+| Model and harness policy (Claude Code, Codex, Grok, Antigravity) | [model-policy.md](../src/adlc/resources/references/model-policy.md) and [model-policy.yml](../src/adlc/resources/references/model-policy.yml) |
+| Security severity, simplicity criteria, and question-writing rules | [security-severity.md](../src/adlc/resources/references/security-severity.md), [simplicity.md](../src/adlc/resources/references/simplicity.md), [question-writing.md](../src/adlc/resources/references/question-writing.md) |
+| Linear labels, statuses, and triage rules | [linear.md](../src/adlc/resources/references/linear.md) |
+| Repository-specific rules, labels, and test selection | `.adlc/config.yml`, `.adlc/test-map.yml`, and `.adlc/rules/` in your repository |

@@ -59,8 +59,7 @@ def is_slow_case(root: Path, node: str) -> bool:
     Every case run of a feature deselects that tier with `-m "not slow"`, so a
     slow case never collects there; a delivery check that required it would
     stay incomplete at every attempt. The batch run (`regression.run`) runs
-    the tier as its own selection, and `make test-adlc-slow` and
-    `make test-slow` run it by hand.
+    the tier as its own selection, and `-m slow` runs it by hand.
     """
     module, _, case = node.partition("::")
     path = root / module

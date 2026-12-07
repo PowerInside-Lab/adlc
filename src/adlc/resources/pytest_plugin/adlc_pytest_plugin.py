@@ -447,7 +447,7 @@ def refusal_message(context: WorkerContext, start: DelegatedStart) -> str:
         f"at the base commit with `{verify} --debug --base <node-id> ...`, "
         "and later stages cite that run; a whole tier that the operator "
         f"requests runs with `{verify} --full`. The slow tier "
-        "(`make test-slow`), direct-start opt-in runs "
+        "(`-m slow`), direct-start opt-in runs "
         f"({env_hint}), and the pytest processes "
         "of a recorded run start pytest unchanged"
     )

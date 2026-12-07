@@ -3186,8 +3186,7 @@ def run_debug_cases(
         raise StateError(
             f"no stage run is open for {slug}: a debug run records the stage and "
             "phase of an open run and its test wait",
-            "outside a stage run, start the cases with `make test-focus "
-            "SELECTION=<node-id>` or `.venv/bin/pytest <node-id>`",
+            "outside a stage run, start the cases with `.venv/bin/pytest <node-id>`",
         )
     if feature and run.get("stage") not in (*FEATURE_TEST_STAGES, "resolve"):
         raise StateError(
@@ -8014,8 +8013,7 @@ def _required_delivery_subjects(
                         prior_failures[suite].add(node)
                         required[suite].append(node)
     # A slow-tier case never collects here, so it is never required: it runs
-    # in the batch run (`regression.run`), or by hand with
-    # `make test-adlc-slow` or `make test-slow`.
+    # in the batch run (`regression.run`), or by hand with `-m slow`.
     for suite in SUITES:
         required[suite] = [
             node for node in required[suite] if not affected.is_slow_case(root, node)

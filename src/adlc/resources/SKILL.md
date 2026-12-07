@@ -145,6 +145,6 @@ Only the verified collector writes `agent` usage rows (`finish`, `resolve-pass`,
 `./adlc verify` runs `./adlc validate` and the commit hooks do not, so a record hand-edited past `./adlc` surfaces at local verification.
 
 - **The mechanics are `references/commands.md`:** every command, the `next` derivation, the state and decision protocol, and the execution record.
-- **The workspace layout is `<features_dir>/README.md`:** one directory per feature, the `adlc.yml` key list, the archive rules, and the frozen-schema legend.
+- **The workspace layout is `references/feature-workspaces.md`:** one directory per feature, the `adlc.yml` key list, the archive rules, and the frozen-schema legend.
 - **`workflow` names one reviews and one stops entry** of `references/stops.yml`: the stages that run and where the run waits for the operator; `./adlc` calculates both (`references/workflow.md`), and the direction check confirms them.
 - **An empty `task` means only that the feature has no Linear issue** (`references/linear.md`, "The link"); it blocks no later stage.

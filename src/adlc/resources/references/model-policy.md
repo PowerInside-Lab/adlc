@@ -104,7 +104,7 @@ A transcript with an automatic compaction uses that compaction's point instead, 
 The check estimates the next phase from the largest phase this session measured; it does not guarantee that every next phase fits.
 `.agents/skills/adlc/scripts/adlc/policy.py` is its only reader; the brief, the completion advice, the KPI audit, and the driver all classify a run from it.
 
-A cell is one stage class crossed with one feature complexity — `trivial`, `standard`, or `complex`, the record's `complexity` key (`<features_dir>/README.md`).
+A cell is one stage class crossed with one feature complexity — `trivial`, `standard`, or `complex`, the record's `complexity` key ([feature-workspaces.md](feature-workspaces.md)).
 Every harness with ordinary candidates states all nine ordinary cells and all three `spec_review` cells explicitly, because a lighter cell derived by formula cannot express a model change, such as the trivial review running on a lighter model than the complex one.
 An explicit-only harness can state `candidates: {}` only outside automatic build, chooser, coordinator, and ordinary-review selections.
 Its unrelated models have no ranking; the audit requires the exact selected model and effort.
@@ -202,7 +202,7 @@ The rank also applies to an explicit Carbon critic: every effort needs a reason,
 Supplying a reason does not change the class result.
 
 Catalog metadata and deterministic fixtures do not establish live qualification.
-In the [study of 2026-12-01](../../../../docs/adlc-audits/2026-12-01-adlc-process-and-plan-critique.md), outside ADLC, Neon ran only as a plan critic, at high effort, in 25 complete runs.
+In a study of 2026-12-01, outside ADLC, Neon ran only as a plan critic, at high effort, in 25 complete runs.
 The sample of known problems is small.
 Neon was not tested in specification or code review, and Carbon was not tested as a specification author.
 

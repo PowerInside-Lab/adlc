@@ -1,5 +1,5 @@
 # ADLC feature state. Machine-updated by ADLC stages; humans may read and correct it.
-# Contract: .agents/skills/adlc/SKILL.md, <features_dir>/README.md.
+# Contract: .agents/skills/adlc/SKILL.md, .adlc/local/share/adlc/references/feature-workspaces.md.
 # This file is bookkeeping, not evidence: the `verify-dont-trust` ADLC rule applies to it in full.
 schema: 4 # record shape; the only shape the ADLC tooling reads. Schema 1, 2, and 3 workspaces are frozen history: never validated, never rendered, never rewritten.
 slug: example-feature # names the workspace; its operator note is operator-note.md inside it

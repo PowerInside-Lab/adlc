@@ -35,7 +35,7 @@ Review criteria (address each explicitly)
     State your judgment of the literal result under `Steps` as a real person in its situation reads it, and of each case under `## Evaluation cases` with its criterion against what a real person in that case's situation wants.
     Report a finding for each result, case, or criterion that fails, with the readable form or the correct criterion.
     The reason: a result that nobody judged as its reader reads it reached the operator for the first time at the acceptance.
-9. Operator path — walk what the operator does for the feature to work after delivery: deployment and configuration, setup commands, the procedures in `docs/operations/` in their order, and the notices the operator needs. A missing or unreachable step is a finding. The reason: the user path covered only the customer's side, and acceptance found the deployment and procedure steps missing.
+9. Operator path — walk what the operator does for the feature to work after delivery: deployment and configuration, setup commands, the repository's operating procedures in their order, and the notices the operator needs. A missing or unreachable step is a finding. The reason: the user path covered only the customer's side, and acceptance found the deployment and procedure steps missing.
 10. Model output evaluation — select evidence for the changed behavior, because deterministic code and variable model output need different checks.
     An example copied into an instruction supplies no independent evidence.
     - **ADLC code:** choose pytest or a recorded command run by [tests.md](tests.md).
