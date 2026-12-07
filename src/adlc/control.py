@@ -5803,7 +5803,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             )
         if args.slug:
             state.load(root, args.slug)
-        found = validate_all(root, slug="" if args.all_features else args.slug)
+        found = [
+            *validate_all(root, slug="" if args.all_features else args.slug),
+            *adlc_config.retired_keys(root),
+        ]
         for problem in found:
             print(problem, file=sys.stderr)
         if found:

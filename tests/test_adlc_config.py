@@ -120,3 +120,30 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
     assert loaded_map.source_trees == ("src/",)
     assert loaded_map.test_trees == ("tests/",)
     assert loaded_map.reverse_map == {"src/app.py": ("tests/test_app.py",)}
+
+
+def test_a_retired_key_is_read_from_an_earlier_commit_and_refused_by_validate(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list item 7 (a product feature, 2026-12-07): every parse
+    refused a non-empty `smoke.frontend`, and the merge verification parses the
+    test map of the commit the feature started from, which kept it, so no
+    feature started before the release could merge."""
+    (tmp_path / ".adlc").mkdir()
+    (tmp_path / ".adlc" / "test-map.yml").write_text(
+        "version: 1\nsmoke:\n  application: []\n  frontend:\n  - web/app.test.ts\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".adlc" / "config.yml").write_text(
+        "version: 1\nchecks:\n  pytest:\n    unit:\n      paths: [tests/]\n",
+        encoding="utf-8",
+    )
+    assert config.load_test_map(tmp_path).smoke == {"application": ()}
+    assert "unit" in config.load_config(tmp_path).pytest_suites
+    found = config.retired_keys(tmp_path)
+    assert [problem.split(":")[0] for problem in found] == [
+        ".adlc/config.yml",
+        ".adlc/test-map.yml",
+    ]
+    assert "`checks.pytest.unit.paths`" in found[0]
+    assert "`smoke.frontend`" in found[1]

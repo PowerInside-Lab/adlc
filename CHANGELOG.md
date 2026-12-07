@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.8 — 2026-12-07
+
+### Fixed
+
+- `./adlc merge` no longer stops with "`smoke.frontend` is no longer read" or "`checks.pytest.<suite>.paths` is no longer read" for a feature that started before 0.1.7.
+  The merge verification also reads the configuration of the commit the feature started from, which still holds those keys; every read now ignores them.
+  `./adlc validate` still refuses them in the checkout, so delete them there as the 0.1.7 entry states.
+
 ## 0.1.7 — 2026-12-07
 
 ### Action needed

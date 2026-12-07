@@ -727,13 +727,8 @@ def _parse_pytest_suite(
         "readiness_hint",
         "env",
     }
-    if "paths" in data:
-        raise _fail(
-            source,
-            f"`{field_name}.paths` is no longer read, because ADLC passes the "
-            "selected tests to pytest; delete the key",
-        )
-    unknown = sorted(set(data) - allowed)
+    # `paths` is retired (`retired_keys`).
+    unknown = sorted(set(data) - allowed - {"paths"})
     if unknown:
         raise _fail(source, f"unknown `{field_name}` key(s): {', '.join(unknown)}")
     python = (
@@ -1257,18 +1252,9 @@ def _parse_schema_trees(
 
 
 def _known_smoke(raw: Any, source: str) -> Any:
-    """The `smoke` mapping, refused when it names files that ADLC does not run.
-
-    Releases up to 0.1.4 required an empty `frontend` list, so it stays valid."""
-    if isinstance(raw, dict) and "frontend" in raw:
-        if raw["frontend"] in (None, []):
-            raw = {key: value for key, value in raw.items() if key != "frontend"}
-        else:
-            raise _fail(
-            source,
-                "`smoke.frontend` is no longer read; delete it, and run the frontend "
-                "tests with an entry of `checks.commands` in `.adlc/config.yml`",
-            )
+    """The `smoke` mapping without the retired `frontend` list (`retired_keys`)."""
+    if isinstance(raw, dict):
+        raw = {key: value for key, value in raw.items() if key != "frontend"}
     unknown = sorted(set(raw) - {"adlc", "application"}) if isinstance(raw, dict) else []
     if unknown:
         raise _fail(source, f"unknown `smoke` key(s): {', '.join(map(str, unknown))}")
@@ -1505,6 +1491,42 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             validate_values_as_paths=False,
         ),
     )
+
+
+def retired_keys(root: Path) -> list[str]:
+    """The keys of the checkout's configuration that ADLC no longer reads.
+
+    Every parse ignores them, because a verification also reads the files of
+    an earlier commit, which keeps them; `./adlc validate` refuses them in the
+    checkout, so its owner deletes them."""
+    found: list[str] = []
+    data = _raw_mapping(root / CONFIG_PATH)
+    checks = data.get("checks")
+    suites = checks.get("pytest") if isinstance(checks, dict) else None
+    for name, suite in (suites or {}).items() if isinstance(suites, dict) else ():
+        if isinstance(suite, dict) and "paths" in suite:
+            found.append(
+                f"{CONFIG_PATH.as_posix()}: `checks.pytest.{name}.paths` is no longer "
+                "read, because ADLC passes the selected tests to pytest; delete the key"
+            )
+    smoke = _raw_mapping(root / TEST_MAP_PATH).get("smoke")
+    if isinstance(smoke, dict) and smoke.get("frontend") not in (None, []):
+        found.append(
+            f"{TEST_MAP_PATH.as_posix()}: `smoke.frontend` is no longer read; delete "
+            "it, and run the frontend tests with an entry of `checks.commands` in "
+            f"`{CONFIG_PATH.as_posix()}`"
+        )
+    return found
+
+
+def _raw_mapping(path: Path) -> dict[Any, Any]:
+    """The YAML mapping of `path`; `{}` for a missing file or another shape,
+    which the full parse reports."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def load_test_map(root: Path) -> TestMapConfig:
