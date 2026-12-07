@@ -2696,9 +2696,8 @@ def delivery_clock(
             calls.append({"frontend": True})
             clock[0] += costs.get("frontend", 1)
             return verify.Check(name, " ".join(argv))
-        request = json.loads(
-            Path(argv[argv.index("--case-request") + 1]).read_text()
-        )
+        option = next(arg for arg in argv if arg.startswith("--case-request="))
+        request = json.loads(Path(option.partition("=")[2]).read_text())
         calls.append(request)
         nodes = request["ids"]
         found = (

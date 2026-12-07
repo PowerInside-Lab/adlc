@@ -8540,11 +8540,11 @@ def _build_pytest_invocation(
     if suite_cfg is not None:
         for ignored in suite_cfg.ignore_paths:
             command.append(f"--ignore={ignored}")
+    # One argument each: pytest 9 counts a separate option value that names an
+    # existing path when it chooses the root directory, and so the case IDs.
     command += [
-        "--case-request",
-        str(path),
-        "--case-events",
-        request["events"],
+        f"--case-request={path}",
+        f"--case-events={request['events']}",
     ]
     if request.get("keyword"):
         command += ["-k", request["keyword"]]

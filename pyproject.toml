@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adlc"
-version = "0.1.2"
+version = "0.1.3"
 description = "Agent-Driven Development Lifecycle control plane"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -19,7 +19,7 @@ adlc = "adlc.control:main"
 [dependency-groups]
 dev = [
   "coverage==7.13.0",
-  "pytest~=8.4.0",
+  "pytest~=9.2",
   "pytest-xdist==3.8.0",
   "ruff",
 ]

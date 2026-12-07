@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import types
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -549,6 +550,10 @@ def execution_profile(config: pytest.Config) -> dict[str, Any]:
             )
         plugins.append(identity)
     workers = len(config.getoption("tx", []) or [])
+    # pytest 9 deprecates `config.inicfg` and offers no public list of the read values.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        configuration = dict(config.inicfg)
     return {
         "runtime": runtime_profile(),
         "options": _digest(
@@ -558,7 +563,7 @@ def execution_profile(config: pytest.Config) -> dict[str, Any]:
                 if key not in transport
             }
         ),
-        "configuration": _digest(dict(config.inicfg)),
+        "configuration": _digest(configuration),
         "plugins": sorted(plugins),
         "workers": workers,
         "mode": "parallel" if workers else "serial",
