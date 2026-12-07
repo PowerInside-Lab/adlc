@@ -23,12 +23,13 @@ The brief prints which source supplied the identity.
 | Class | Stages | Need |
 | --- | --- | --- |
 | `spec-review` | spec-review | The specification critic uses its separate complexity map. |
-| `review` | specification, plan-review, plan-security-review, code-review, code-security-review | Plan and code critics use ordinary review candidates. The specification author uses its separate specification selection (section "Build selection and model overrides"). |
+| `plan-review` | plan-review, plan-security-review | The plan critic uses its separate complexity map, or the harness's ordinary review candidates when the harness states no such map. |
+| `review` | specification, code-review, code-security-review | Code critics use ordinary review candidates. The specification author uses its separate specification selection (section "Build selection and model overrides"). |
 | `plan` | plan | The plan author uses its separate complexity map or saved operator selection. |
 | `build` | implement | Deep reasoning across the code and requirements. |
 | `light` | close, accept | Structured work over the feature and its records: `accept` prepares the operator's trial and records the answer, as a new worker on the code author's harness. |
 
-The `plan` and `spec-review` rows use separate complexity maps, `plan` and `spec_review`.
+The `plan`, `spec-review`, and `plan-review` rows use separate complexity maps, `plan`, `spec_review`, and `plan_review`.
 Each harness's ordinary `candidates` map keeps the three classes `light`, `build`, and `review`.
 
 A `resolve` is the author's return, so it runs at the class of the object's author stage — review for the specification, plan for the plan, build for the code — on the harness that produced the object.
@@ -97,7 +98,6 @@ The completion prints the recorded value and its reason with the workflow; the o
 Each `build_harness` entry also states its `plan` candidates, one per complexity, and its `specification` candidates, one per specification need, and the file states one `specification_fallback` need (section "Build selection and model overrides").
 An explicit `--build` can select any harness with complete specification, plan, and ordinary author candidates.
 The `build_harness` list alone controls automatic author rotation and automatic replacement after a usage limit.
-Antigravity is an explicit author choice and does not join that rotation.
 A harness whose session log states no context window states `context_limit`, the context in tokens at which `./adlc phase end` hands an implementation assignment to a new session (`references/implement.md`).
 Claude Code states 180,000: 90% of the lowest of 25 automatic compaction points counted from local `compact_boundary` records (203,553 tokens; the same model compacted as late as 786,217), so it is a tunable estimate, not a property of the model.
 A transcript with an automatic compaction uses that compaction's point instead, and a Codex rollout states its window, so Codex needs no value.
@@ -109,11 +109,14 @@ Every harness with ordinary candidates states all nine ordinary cells and all th
 An explicit-only harness can state `candidates: {}` only outside automatic build, chooser, coordinator, and ordinary-review selections.
 Its unrelated models have no ranking; the audit requires the exact selected model and effort.
 A record without the key, or with `""`, reads as `complex`.
-Specification critics read `spec_review`; plan-review, plan-security-review, code-review, and code-security-review read ordinary `review` candidates.
+Specification critics read `spec_review`.
+Plan-review and plan-security-review read `plan_review` when the harness states it, and ordinary `review` candidates otherwise.
+Code-review and code-security-review read ordinary `review` candidates.
 The YAML file owns the exact model and effort choices for both maps.
-Ordinary critics use Sonnet 5.5 and GPT-6.1 Sol at medium effort for trivial and standard work, and high for complex work.
-Gemini 4 Neon fills every automatic Antigravity cell and uses high effort for every ordinary and specification review.
-Gemini 4 Carbon fills no cell: it is only an option for writing a specification, with `--spec-model gemini-4-carbon`.
+Code critics use Sonnet 5.5 and GPT-6.1 Sol at medium effort for trivial and standard work, and high for complex work.
+Plan critics are stronger: Claude uses Sonnet 5.5 medium for trivial work and Opus 5.5 at medium and high for standard and complex work, and Codex uses GPT-6.1 Sol at medium, high, and high.
+On Antigravity, Gemini 4 Carbon writes and reviews specifications and plans, and Gemini 4 Neon writes and reviews code and does the light work (operator decision, 2026-12-06).
+Every Antigravity review cell uses high effort.
 These cells are an initial operating policy, not measured quality equivalence.
 A run meets a cell only when both its model and its effort rank at or above the cell's.
 Where a cell moved to a cheaper model at a higher effort — Sonnet 5.5 for Opus 5.5, GPT-6.1 Sol for GPT-6 Astra — an earlier run on the stronger model at the lower effort now audits as a deviation, so a table change can turn an archived verdict from met to deviated.
@@ -151,13 +154,13 @@ It stores each override in the feature record; the brief, the completion advice,
 ## Explicit critics and admission
 
 The ordinary pool is `antigravity,codex,claude-code,grok`, in that tie order.
-Thus Antigravity (Gemini 4 Neon) normally makes the first review of a feature, and the critics then alternate.
+Thus Antigravity normally makes the first review of a feature, and the critics then alternate.
 When a Google model wrote the reviewed object, the provider filter skips Antigravity, and the least-used eligible critic of another provider reviews it.
-`./adlc runners <slug> --review antigravity` gives every review of one feature to Neon.
+`./adlc runners <slug> --review antigravity` gives every review of one feature to Antigravity: Carbon for the specification and the plan, Neon for the code.
 With that list, ADLC holds the review of an object that a Google model wrote and starts nothing.
 Existing routes retain their current review counts and security criteria.
 
-`./adlc runners <slug> --review-model MODEL [--review-effort EFFORT] [--review-reason TEXT]` saves `runners.review_model` and reports `spec-review × operator` for a specification critic and `review × operator` for a plan or code critic.
+`./adlc runners <slug> --review-model MODEL [--review-effort EFFORT] [--review-reason TEXT]` saves `runners.review_model` and reports `spec-review × operator` for a specification critic, `plan-review × operator` for a plan critic, and `review × operator` for a code critic.
 This selection precedes rotation and must remain in the configured reviewer list, installed, permitted, headless-capable, and independent of every known author provider.
 An ineligible selection holds with its reason and starts nothing; it cannot clear exclusions or expand the reviewer list.
 `--clear-review-model` clears only this pair and retains the list and exclusions.
@@ -191,20 +194,21 @@ The policy stores the exact base families `gemini-4-neon` and `gemini-4-carbon`,
 Argv joins the saved base and effort once to produce those exact selectors.
 Already-suffixed bases, unknown variants, and unsupported efforts are refused before critic launch.
 An explicit Neon critic selection without an effort defaults to High.
+An explicit Carbon critic selection without an effort also defaults to High.
 A `--spec-model gemini-4-carbon` selection without an effort uses High, from the Antigravity complex review cell.
-Carbon states no critic default, because it is not an option for reviews.
-This is a rule of use: the code has no separate refusal for Carbon.
 The model list puts Carbon after Neon for operational rank; this order asserts no measured quality superiority.
 
-For every review complexity, explicit Neon Low and Medium need no reason but do not meet the class.
+For a code critic, explicit Neon Low and Medium need no reason but do not meet the class.
 Neon High needs no reason and meets it; Neon XHigh needs a reason and meets it.
-The rank also applies to an explicit Carbon critic: every effort needs a reason, and only High meets the class.
+For a specification or plan critic, Neon ranks below the Carbon default and never meets the class: Neon Low, Medium, and High need no reason, and Neon XHigh needs a reason because its effort ranks above High.
+For a specification or plan critic, explicit Carbon Low and Medium need no reason but do not meet the class, and Carbon High needs no reason and meets it.
+For a code critic, every explicit Carbon effort needs a reason, and only High meets the class.
 Supplying a reason does not change the class result.
 
 Catalog metadata and deterministic fixtures do not establish live qualification.
 In a study of 2026-12-01, outside ADLC, Neon ran only as a plan critic, at high effort, in 25 complete runs.
 The sample of known problems is small.
-Neon was not tested in specification or code review, and Carbon was not tested as a specification author.
+Later use in many runs showed that Neon writes good code, and the operator decided on 2026-12-06 that Carbon and Neon join the automatic rotation without more trials.
 
 The existing headless template uses the selected pair.
 It passes `--print TASK --print-timeout 0 --input-format text --output-format stream-json --dangerously-skip-permissions` with one task argument and closed stdin.
@@ -228,7 +232,7 @@ The worker's effective identity retains the separately recorded launch pair and 
 
 ## Build selection and model overrides
 
-`build_harness` is an ordered list, currently `[codex, claude-code]`.
+`build_harness` is an ordered list, currently `[codex, claude-code, antigravity]`.
 An empty list, duplicate or unknown entries, and the scalar form are refused.
 At a new `./adlc orca start`, count the last ten other feature records by their parsed `created` instant, active and archived together.
 Equal instants sort by slug.

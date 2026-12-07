@@ -31,7 +31,7 @@ coordinator:
   model: gpt-6.1-sol
   effort: medium
 
-build_harness: [codex, claude-code]
+build_harness: [codex, claude-code, antigravity]
 # The need a specification without a saved selection takes. Each harness in
 # `build_harness` states one `specification` candidate per need (`bounded`,
 # `ordinary`, `substantial`, `exceptional`): the model and effort of the
@@ -69,8 +69,8 @@ chooser:
   - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
   - {tool: jev, model: jev-1.13.0}
 # Ordered; rotate over the least-used installed independent critic, and a tie
-# goes to the first in the list. Thus Antigravity (Gemini 4 Neon) normally
-# makes the first review of a feature.
+# goes to the first in the list. Thus Antigravity normally makes the first
+# review of a feature.
 reviewers: [antigravity, codex, claude-code, grok]
 
 harnesses:
@@ -109,15 +109,19 @@ harnesses:
       trivial: {model: claude-opus-5-5, effort: low}
       standard: {model: claude-opus-5-5, effort: medium}
       complex: {model: claude-opus-5-5, effort: high}
+    plan_review:
+      trivial: {model: claude-sonnet-5-5, effort: medium}
+      standard: {model: claude-opus-5-5, effort: medium}
+      complex: {model: claude-opus-5-5, effort: high}
     specification:
       bounded: {model: claude-sonnet-5-5, effort: high}
-      ordinary: {model: claude-opus-5-5, effort: medium}
+      ordinary: {model: claude-fable-5-2, effort: medium}
       substantial: {model: claude-fable-5-2, effort: high}
       exceptional: {model: claude-fable-5-2, effort: max}
     plan:
       trivial: {model: claude-sonnet-5-5, effort: medium}
-      standard: {model: claude-opus-5-5, effort: medium}
-      complex: {model: claude-opus-5-5, effort: high}
+      standard: {model: claude-opus-5-5, effort: high}
+      complex: {model: claude-opus-5-5, effort: xhigh}
   codex:
     specification_default_effort: xhigh
     coordinator_launch: ["-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]
@@ -147,6 +151,10 @@ harnesses:
       trivial: {model: gpt-6.1-sol, effort: medium}
       standard: {model: gpt-6.1-sol, effort: xhigh}
       complex: {model: gpt-6-astra, effort: xhigh}
+    plan_review:
+      trivial: {model: gpt-6.1-sol, effort: medium}
+      standard: {model: gpt-6.1-sol, effort: high}
+      complex: {model: gpt-6.1-sol, effort: high}
     specification:
       bounded: {model: gpt-6.1-sol, effort: medium}
       ordinary: {model: gpt-6.1-sol, effort: ultra}
@@ -185,42 +193,48 @@ harnesses:
   antigravity:
     # Google's Antigravity agent CLI. Its model ids carry the effort as a
     # suffix, so the launch joins the base and effort once. Each model states
-    # the efforts that `agy models` lists for it. Neon fills every cell; each
-    # review cell uses high, the effort of the plan-critique study. Carbon is
-    # only an option for writing a specification (`--spec-model
-    # gemini-4-carbon`), so no cell names it and it states no critic default.
-    # Carbon follows Neon in operational rank, not measured quality.
+    # the efforts that `agy models` lists for it. Gemini 4 Carbon writes and
+    # reviews specifications and plans; Gemini 4 Neon writes and reviews code
+    # and does the light work (operator decision, 2026-12-06). Each review
+    # cell uses high. Carbon follows Neon in operational rank, not measured
+    # quality.
     command: agy
     orca_agent: antigravity
     headless: ["--print", "{prompt}", "--print-timeout", "0", "--input-format", "text", "--output-format", "stream-json", "--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     launch: ["--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     specification:
-      bounded: {model: gemini-4-neon, effort: high}
-      ordinary: {model: gemini-4-neon, effort: high}
-      substantial: {model: gemini-4-neon, effort: xhigh}
-      exceptional: {model: gemini-4-neon, effort: xhigh}
+      bounded: {model: gemini-4-carbon, effort: medium}
+      ordinary: {model: gemini-4-carbon, effort: high}
+      substantial: {model: gemini-4-carbon, effort: high}
+      exceptional: {model: gemini-4-carbon, effort: high}
     plan:
-      trivial: {model: gemini-4-neon, effort: medium}
-      standard: {model: gemini-4-neon, effort: high}
-      complex: {model: gemini-4-neon, effort: high}
+      trivial: {model: gemini-4-carbon, effort: medium}
+      standard: {model: gemini-4-carbon, effort: high}
+      complex: {model: gemini-4-carbon, effort: high}
     models:
       - {family: gemini-4-neon, provider: google, exact: true, efforts: [low, medium, high, xhigh], default_effort: high}
-      - {family: gemini-4-carbon, provider: google, exact: true, efforts: [low, medium, high]}
+      - {family: gemini-4-carbon, provider: google, exact: true, efforts: [low, medium, high], default_effort: high}
     efforts: [low, medium, high, xhigh]
     candidates:
       light:
-        trivial: {model: gemini-4-neon, effort: low}
-        standard: {model: gemini-4-neon, effort: low}
-        complex: {model: gemini-4-neon, effort: medium}
-      build:
-        trivial: {model: gemini-4-neon, effort: low}
+        trivial: {model: gemini-4-neon, effort: medium}
         standard: {model: gemini-4-neon, effort: medium}
         complex: {model: gemini-4-neon, effort: high}
+      build:
+        trivial: {model: gemini-4-neon, effort: medium}
+        standard: {model: gemini-4-neon, effort: high}
+        complex: {model: gemini-4-neon, effort: xhigh}
       review:
         trivial: {model: gemini-4-neon, effort: high}
         standard: {model: gemini-4-neon, effort: high}
         complex: {model: gemini-4-neon, effort: high}
     spec_review:
-      trivial: {model: gemini-4-neon, effort: high}
-      standard: {model: gemini-4-neon, effort: high}
-      complex: {model: gemini-4-neon, effort: high}
+      trivial: {model: gemini-4-carbon, effort: high}
+      standard: {model: gemini-4-carbon, effort: high}
+      complex: {model: gemini-4-carbon, effort: high}
+    # Plan critics; a harness without this map reviews plans at its review
+    # cells.
+    plan_review:
+      trivial: {model: gemini-4-carbon, effort: high}
+      standard: {model: gemini-4-carbon, effort: high}
+      complex: {model: gemini-4-carbon, effort: high}

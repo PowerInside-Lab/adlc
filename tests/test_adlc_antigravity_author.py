@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_adlc_coordination import StartOrca, _limited_worker, start_fixture
+from test_adlc_coordination import _limited_worker
 
 from adlc import control, coordination, orca_cli, policy, stage_selection, state
 
@@ -160,44 +160,10 @@ def test_lt973_unknown_native_wait_releases_after_terminal_closure(
     assert coordination._shown_question(ctx, assignment) is None
 
 
-@pytest.mark.parametrize("build", [None, "antigravity"])
-def test_lt973_only_an_explicit_start_selects_a_gemini_author(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: str | None
-) -> None:
-    """Keep-list 3: explicit permission must not enable automatic Gemini calls."""
-    fake = StartOrca(tmp_path)
-    for tool in ("codex", "claude-code"):
-        record = fake.path / f"docs/features/earlier-{tool}/adlc.yml"
-        record.parent.mkdir(parents=True)
-        record.write_text(
-            json.dumps(
-                {
-                    "slug": f"earlier-{tool}",
-                    "created": "2026-12-01T12:00:00Z",
-                    "runners": {"build": tool},
-                }
-            )
-        )
-    monkeypatch.setattr(
-        coordination,
-        "_coordinator",
-        lambda *args, **kwargs: {"action": "found", "terminal": "term_coordinator"},
-    )
-    code, _output = start_fixture(
-        fake, title="Small correction", description="Correct one parser", build=build
-    )
-    assert code == 0
-    saved = coordination.DriverState.load(
-        fake.path / "docs/features/new-thing/.driver.json", "new-thing", str(fake.path)
-    )
-    selected = saved.start["build"]
-    assert selected == "antigravity" if build else selected in ("codex", "claude-code")
-
-
 def test_lt973_explicit_author_survives_exhausted_rotation(repo: Path) -> None:
     """Keep-list 3: another pool's exclusions cannot authorize a substitute."""
     ws = state.load(repo, "demo")
-    ws.state["runners"] = {"excluded": ["codex", "claude-code"]}
+    ws.state["runners"] = {"excluded": ["codex", "claude-code", "antigravity"]}
     table = policy.load(repo)
     assert stage_selection.select_stage(table, ws.state, "implement") is None
     control.set_runners(ws, state.now(), build="antigravity")
@@ -206,9 +172,6 @@ def test_lt973_explicit_author_survives_exhausted_rotation(repo: Path) -> None:
     table = policy.load(repo)
     selected = stage_selection.select_stage(table, reloaded.state, "implement")
     assert selected is not None and selected.tool == "antigravity"
-    # The explicit feature does not become an automatic author candidate.
-    automatic, _counts = coordination.choose_start_build(repo, "next-feature", table)
-    assert automatic in ("codex", "claude-code")
 
 
 @pytest.mark.parametrize("codex_excluded", [False, True])

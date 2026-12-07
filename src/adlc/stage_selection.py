@@ -17,6 +17,8 @@ STAGE_CLASSES: dict[str, str] = {
     "plan": "plan",
     **{stage: "review" for stage in sorted(workflow_rules.CRITIC_STAGES)},
     "spec-review": "spec-review",
+    "plan-review": "plan-review",
+    "plan-security-review": "plan-review",
     # A new worker on the code author's harness prepares the operator's trial
     # and records the answer: structured work, not a rewrite of the code.
     workflow_rules.ACCEPT: "light",
@@ -793,7 +795,8 @@ def _at(
         excluded=runners.excluded,
         label=(
             f"{stage_class} × operator"
-            if override and stage_class in ("plan", "review", "spec-review")
+            if override
+            and stage_class in ("plan", "review", "spec-review", "plan-review")
             else ""
         ),
     )

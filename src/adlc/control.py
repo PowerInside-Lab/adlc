@@ -3690,7 +3690,9 @@ def set_runners(
         if current_stage in workflow_rules.CRITIC_STAGES
         else workflow_rules.derive_next_stage(ws.state).stage
     )
-    critic_class = "spec-review" if critic_stage == "spec-review" else "review"
+    critic_class = stage_selection.STAGE_CLASSES.get(critic_stage, "review")
+    if critic_class not in ("spec-review", "plan-review"):
+        critic_class = "review"
     if clear_review_model:
         if (
             review_model is not None

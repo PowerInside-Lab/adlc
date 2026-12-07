@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -3767,6 +3768,33 @@ def test_a_hold_waits_for_a_locked_command(repo: Path) -> None:
     record = state.load(repo, SLUG).state
     assert _hold_decisions(record) == ["hold"]
     assert any(d["decision"] == "Keep the scope." for d in record["decisions"])
+
+
+def test_the_stop_hook_ends_a_turn_while_the_new_worker_holds_the_lock(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 7 (web-screen-urls-and-ga4, 2026-12-06): right after
+    `launch`, the new worker's `./adlc begin` held `.driver.lock` for 27
+    seconds; the coordinator's stop hook waited 5, refused the turn as
+    unavailable evidence, and its `after-wake` waited for the same lock."""
+    ctx = _accepted_plan(repo)
+    assert _launch_once(repo, ctx.orca)["action"] == "await"
+    monkeypatch.setattr(coordination, "_hook_orca", lambda root: ctx.orca)
+    held, release = threading.Event(), threading.Event()
+
+    def begin() -> None:
+        with coordination.coordination_lock(ctx.state_path):
+            held.set()
+            release.wait(timeout=60)
+
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(begin)
+        assert held.wait(timeout=30)
+        try:
+            assert coordination.coordinator_stop({}, repo) == (0, "")
+        finally:
+            release.set()
+        worker.result(timeout=30)
 
 
 def test_an_operator_hold_while_a_stage_runs_lets_it_finish(repo: Path) -> None:

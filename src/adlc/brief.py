@@ -779,6 +779,7 @@ def restriction_lines(
         ("build", (build,) if build else ()),
         ("plan", (build,) if build else ()),
         ("review", reviewers),
+        ("plan-review", reviewers),
         ("spec-review", reviewers),
     ):
         cells = [

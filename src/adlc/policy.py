@@ -90,7 +90,9 @@ class Harness:
     candidate of that cell. `specification` maps a specification need to the
     specification author's candidate. `plan` maps complexity to the plan
     author's candidate. `spec_review` maps complexity to the specification
-    critic's candidate. Build harnesses must state both author maps.
+    critic's candidate. `plan_review` maps complexity to the plan critic's
+    candidate; a harness without it reviews plans at its ordinary review
+    cells. Build harnesses must state both author maps.
     """
 
     tool: str
@@ -102,6 +104,7 @@ class Harness:
     specification: dict[str, Candidate] = field(default_factory=dict)
     plan: dict[str, Candidate] = field(default_factory=dict)
     spec_review: dict[str, Candidate] = field(default_factory=dict)
+    plan_review: dict[str, Candidate] = field(default_factory=dict)
     headless: tuple[str, ...] = ()
     resume: tuple[str, ...] = ()
     orca_agent: str = ""
@@ -117,6 +120,10 @@ class Harness:
             return self.plan.get(complexity)
         if stage_class == "spec-review":
             return self.spec_review.get(complexity)
+        if stage_class == "plan-review" and self.plan_review:
+            return self.plan_review.get(complexity)
+        if stage_class == "plan-review":
+            stage_class = "review"
         return self.candidates.get(stage_class, {}).get(complexity)
 
     def family_of(self, model: str) -> ModelFamily | None:
@@ -551,6 +558,7 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
         ("specification", SPECIFICATION_NEEDS),
         ("plan", COMPLEXITY_ORDER),
         ("spec_review", COMPLEXITY_ORDER),
+        ("plan_review", COMPLEXITY_ORDER),
     ):
         if name not in spec:
             if name == "spec_review" and spec.get("candidates"):
@@ -566,9 +574,9 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
                     f"{at}.{key}", candidate, families, efforts
                 )
     candidates = spec.get("candidates")
-    if candidates == {}:
-        return problems
-    if not isinstance(candidates, dict) or sorted(candidates) != sorted(CLASS_ORDER):
+    if candidates != {} and (
+        not isinstance(candidates, dict) or sorted(candidates) != sorted(CLASS_ORDER)
+    ):
         problems.append(f"{where}.candidates must state exactly {list(CLASS_ORDER)}")
         return problems
     for stage_class, cells in candidates.items():
@@ -581,7 +589,10 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
                 f"{at}.{complexity}", candidate, families, efforts
             )
     for cells in [
-        *(spec.get(name) or {} for name in ("specification", "plan", "spec_review")),
+        *(
+            spec.get(name) or {}
+            for name in ("specification", "plan", "spec_review", "plan_review")
+        ),
         *candidates.values(),
     ]:
         if not isinstance(cells, dict):
@@ -695,6 +706,10 @@ def _parsed(body: dict[str, Any]) -> Policy:
             spec_review={
                 str(complexity): _candidate(cell)
                 for complexity, cell in (spec.get("spec_review") or {}).items()
+            },
+            plan_review={
+                str(complexity): _candidate(cell)
+                for complexity, cell in (spec.get("plan_review") or {}).items()
             },
             headless=tuple(str(item) for item in spec.get("headless") or ()),
             resume=tuple(str(item) for item in spec.get("resume") or ()),
@@ -877,7 +892,7 @@ def resolve_model_selection(
     )
     family = harness.family_of(model)
     default_effort = candidate.effort if candidate else ""
-    if stage_class in ("review", "spec-review"):
+    if stage_class in ("review", "spec-review", "plan-review"):
         default_effort = family.default_effort if family else ""
     elif stage_class == "specification":
         default_effort = harness.specification_default_effort or default_effort

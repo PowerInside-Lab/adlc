@@ -23,6 +23,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -3366,7 +3367,14 @@ def choose_start_build(
             )
         if build in counts:
             counts[build] += 1
-    return min(table.build_harness, key=lambda tool: counts[tool]), counts
+    # An optional harness whose executable is missing is not a candidate;
+    # with none installed, the policy order still decides.
+    installed = [
+        tool
+        for tool in table.build_harness
+        if (harness := table.harness(tool)) and shutil.which(harness.command)
+    ] or list(table.build_harness)
+    return min(installed, key=lambda tool: counts[tool]), counts
 
 
 def apply_start_selection(record: dict[str, Any], request: dict[str, Any]) -> None:
@@ -6860,6 +6868,10 @@ def coordination_lock(
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+class CoordinationLockBusy(StateError):
+    """Another process held the coordination lock for the whole wait."""
+
+
 def _take_lock(
     stream: TextIO, lock: Path, *, wait_seconds: float | None = None
 ) -> None:
@@ -6876,7 +6888,7 @@ def _take_lock(
             time.sleep(LOCK_PAUSE_SECONDS)
     stream.seek(0)
     holder = stream.read().strip() or "unknown"
-    raise StateError(
+    raise CoordinationLockBusy(
         f"the coordination lock {lock} is still held by process {holder} after "
         f"{wait_seconds:g} seconds",
         f"check the holder with `ps -o pid,etime,command -p {holder}`; when it is "
@@ -7795,7 +7807,7 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 label=(
                     existing.cell
                     if stage_class
-                    in (stops.SPECIFICATION, "plan", "review", "spec-review")
+                    in (stops.SPECIFICATION, "plan", "review", "spec-review", "plan-review")
                     else ""
                 ),
             )
@@ -7830,7 +7842,7 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 label=(
                     existing.cell
                     if existing.cell.partition(" × ")[0]
-                    in (stops.SPECIFICATION, "plan", "review", "spec-review")
+                    in (stops.SPECIFICATION, "plan", "review", "spec-review", "plan-review")
                     else ""
                 ),
             )
@@ -8849,7 +8861,13 @@ def _stronger(
     rank = harness.model_rank(model)
     named = {
         candidate.model
-        for cells in (*harness.candidates.values(), harness.specification, harness.plan)
+        for cells in (
+            *harness.candidates.values(),
+            harness.specification,
+            harness.plan,
+            harness.spec_review,
+            harness.plan_review,
+        )
         for candidate in cells.values()
     }
     above = sorted(
@@ -11855,8 +11873,17 @@ def coordinator_stop(payload: dict[str, Any], root: Path) -> tuple[int, str]:
     intake = {"action": "intake", "next": f"./adlc orca after-wake {slug} --json"}
     try:
         found = hook_answer(root, slug, _hook_orca(root))
-    except Exception:
-        return _refuse_stop(payload, root, slug, saved, intake, unavailable[1])
+    except CoordinationLockBusy:
+        # A coordinator ends its turn after its own commands return, so the
+        # holder is another party: the worker that `launch` just started runs
+        # `./adlc begin` under the lock for half a minute. Its result reaches
+        # the coordinator through Orca's wake, and an `after-wake` now would
+        # only wait for the same lock.
+        return 0, ""
+    except Exception as error:
+        return _refuse_stop(
+            payload, root, slug, saved, intake, f"{unavailable[1]} Cause: {error}"
+        )
     if found is None:
         return _refuse_stop(
             payload,
