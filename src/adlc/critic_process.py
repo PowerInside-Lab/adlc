@@ -16,7 +16,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from adlc import orca_cli
+from adlc import orca_cli, runtime_identity
 
 SEND_ATTEMPTS = 2
 SEND_TIMEOUT = 10.0
@@ -133,6 +133,7 @@ def main() -> int:
         os.execvpe(argv[0], argv, os.environ)
     child = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--child", *sys.argv[1:]],
+        env={**os.environ, runtime_identity.ANCESTOR_BOUNDARY_PID: str(os.getpid())},
         stdin=subprocess.DEVNULL,
         start_new_session=True,
         pass_fds=(() if args.ready_fd is None else (args.ready_fd,)),

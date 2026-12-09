@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from adlc import resources, workspace
+from adlc import git_common_dir, resources, workspace
 from adlc.state import StateError
 
 #: Closed metadata fields persisted in gitignored `.adlc/local/state.json`.
@@ -42,7 +42,14 @@ STATE_FIELDS: tuple[str, ...] = (
     "open_stage",
     "open_tool",
     "pytest_direct_opt_ins",
-    "reach_source_trees",
+    "source_trees",
+    "manual_run_seq",
+    "manual_run_started",
+    "manual_terminal",
+    "manual_session",
+    "manual_tool",
+    "manual_pid",
+    "manual_pid_started",
 )
 
 #: Managed `.gitignore` markers and entries.
@@ -55,7 +62,6 @@ MANAGED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     "# never a lifecycle record.",
     ".driver.json",
     ".driver.lock",
-    ".worker-observer.lock",
     ".adlc.lock",
     ".adlc-locks/",
     ".critic-*.log",
@@ -99,18 +105,12 @@ STARTER_CONFIG_YML = """# Project configuration for ADLC.
 version: 1
 
 paths:
-  features_dir: docs/features
-  archive_dir: docs/features/archive
   # decisions_dir: docs/decisions
-  agent_instructions:
-    - AGENTS.md
   specifications: []
 
 # linear:
 #   team: ENG
 #   project_id: ""  # empty: no project
-#   area_projects: {}
-#   suite_projects: {}
 #   areas: []
 #   kinds: []
 #   flaky_labels: []
@@ -135,19 +135,13 @@ version: 1
 source_trees: []
 test_trees: []
 excluded_test_trees: []
-reach_source_trees: []
 always_full: []
 reverse_map: {}
 safe_trees: []
 safe_root_files: []
-declared_reader_files: []
-static_check_files: []
-static_check_python_trees: []
 smoke:
-  adlc: []
   application: []
 source_audits:
-  adlc: []
   all: []
 """
 
@@ -170,6 +164,300 @@ def local_share_dir(root: Path) -> Path:
 
 def pin_stamp_path(root: Path) -> Path:
     return local_dir(root) / "pin-stamp"
+
+
+def _validate_destination(root: Path, path: Path) -> Path:
+    """Keep installer writes within their owner and reject symlink traversal."""
+    base = root.resolve(strict=True)
+    try:
+        relative = path.absolute().relative_to(root.absolute())
+        destination = base / relative
+        destination.resolve().relative_to(base)
+    except (OSError, ValueError, RuntimeError):
+        raise StateError(f"installer destination escapes its owner: {path}") from None
+    current = base
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise StateError(f"installer destination is a symlink: {current}")
+    return destination
+
+
+def _json_settings(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("expected a JSON object")
+        return value
+    except (OSError, ValueError):
+        raise StateError(f"invalid JSON settings: {path}") from None
+
+
+def _orca_settings(root: Path) -> dict[str, Any]:
+    path = root / "orca.yaml"
+    try:
+        value = workspace.parse_yaml(path.read_text()) if path.exists() else {}
+        if not isinstance(value, dict):
+            raise ValueError("expected a YAML map")
+        scripts = value.get("scripts", {})
+        if not isinstance(scripts, dict) or any(
+            not isinstance(scripts.get(name, ""), str) for name in ("setup", "archive")
+        ):
+            raise ValueError("expected setup and archive script strings")
+        return value
+    except (OSError, ValueError, workspace.yaml.YAMLError):
+        raise StateError(f"invalid Orca settings: {path}") from None
+
+
+def _codex_settings_text(root: Path) -> str:
+    path = root / ".codex" / "config.toml"
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    try:
+        parsed = tomllib.loads(text)
+        if not isinstance(parsed.get("features", {}), dict):
+            raise ValueError("features must be a table")
+    except ValueError:
+        raise StateError(f"invalid Codex settings: {path}") from None
+    expected = {
+        **parsed,
+        "include_collaboration_mode_instructions": False,
+        "features": {**parsed.get("features", {}), "default_mode_request_user_input": False},
+    }
+    # These two scalar edits retain comments and all unrelated TOML values.
+    for section, key in (
+        ("", "include_collaboration_mode_instructions"),
+        ("features", "default_mode_request_user_input"),
+    ):
+        current = parsed.get(section, {}) if section else parsed
+        if current.get(key) is False:
+            continue
+        lines = text.splitlines(keepends=True)
+        active = ""
+        found = False
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("["):
+                active = line.split("#", 1)[0].strip()
+                active = active[1:-1].strip() if active.endswith("]") else active
+            pattern = (
+                key
+                if active == section
+                else (f"{section}.{key}" if section and active == "" else "")
+            )
+            if pattern and re.match(rf"^\s*{re.escape(pattern)}\s*=", line):
+                prefix = line.split("=", 1)[0]
+                comment = " #" + line.split("#", 1)[1].rstrip() if "#" in line else ""
+                lines[index] = f"{prefix}= false{comment}\n"
+                found = True
+                break
+        if not found:
+            current = parsed.get(section, {}) if section else parsed
+            if key in current:
+                raise StateError(
+                    f"unsupported Codex key representation: {section}.{key}"
+                )
+            if section and section not in parsed:
+                text = text.rstrip() + f"\n\n[{section}]\n{key} = false\n"
+                parsed = tomllib.loads(text)
+                continue
+            # An inline or quoted table needs a deliberate edit by the setup agent.
+            if section and not any(line.split("#", 1)[0].strip() == f"[{section}]" for line in lines):
+                raise StateError(f"unsupported Codex table representation: {section}")
+            insert = (
+                next(
+                    (
+                        i + 1
+                        for i, line in enumerate(lines)
+                        if line.split("#", 1)[0].strip() == f"[{section}]"
+                    ),
+                    0,
+                )
+                if section
+                else 0
+            )
+            lines.insert(insert, f"{key} = false\n")
+        text = "".join(lines)
+        parsed = tomllib.loads(text)
+    if parsed != expected:
+        raise StateError(f"unsupported Codex settings representation: {path}")
+    return text
+
+
+def _validate_install_targets(root: Path) -> None:
+    """Preflight every managed destination before an installer starts writing."""
+    for name in (
+        "orca.yaml",
+        ".gitignore",
+        "adlc",
+        ".adlc",
+        ".adlc-cache",
+        ".adlc/bootstrap.py",
+        ".adlc/lock",
+        ".adlc/config.yml",
+        ".adlc/test-map.yml",
+        ".adlc/local/state.json",
+        ".adlc/local/bin/adlc",
+        ".adlc/local/pin-stamp",
+        ".adlc/local/share/adlc",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/adlc-coordinator.settings.json",
+        ".claude/agents/adlc-coordinator.md",
+        ".claude/skills/adlc/SKILL.md",
+        ".agents/skills/adlc/SKILL.md",
+        ".codex/config.toml",
+        ".codex/rules/adlc.rules",
+        ".codex/adlc-worker.hooks.json",
+        ".codex/adlc-coordinator.hooks.json",
+    ):
+        _validate_destination(root, root / name)
+    if not (root / ".venv").is_symlink():
+        for path in (root / ".venv" / "lib").glob("python*/site-packages"):
+            _validate_destination(root, path / "_adlc_pytest_plugin.pth")
+    for name in (
+        ".adlc/local/state.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude/adlc-coordinator.settings.json",
+        ".codex/adlc-worker.hooks.json",
+        ".codex/adlc-coordinator.hooks.json",
+    ):
+        _json_settings(root / name)
+    for name in (".adlc/config.yml", ".adlc/test-map.yml"):
+        path = root / name
+        if path.exists():
+            try:
+                parsed = workspace.parse_yaml(path.read_text())
+                if not isinstance(parsed, dict) and not (
+                    name == ".adlc/test-map.yml" and parsed is None
+                ):
+                    raise ValueError("expected a YAML map")
+            except (OSError, ValueError, workspace.yaml.YAMLError):
+                raise StateError(f"invalid YAML settings: {path}") from None
+    _orca_settings(root)
+    _codex_settings_text(root)
+
+
+def merge_repository_settings(root: Path) -> None:
+    """Append managed actions after project prerequisites and preserve settings."""
+    import yaml
+
+    _validate_install_targets(root)
+    settings = _orca_settings(root)
+    changed = settings.get("setupAgentStartupPolicy") != "wait-for-setup"
+    scripts = settings.setdefault("scripts", {})
+    for name in ("setup", "archive"):
+        action = f'"$ORCA_WORKTREE_PATH/adlc" worktree {name}'
+        existing = scripts.get(name, "")
+        if not any(line.strip() == action for line in existing.splitlines()):
+            changed = True
+            scripts[name] = (
+                existing.rstrip() + ("\n" if existing else "") + action + "\n"
+            )
+    settings["setupAgentStartupPolicy"] = "wait-for-setup"
+    if changed:
+        class ScriptDumper(yaml.SafeDumper):
+            pass
+
+        def represent_string(dumper: Any, value: str) -> Any:
+            return dumper.represent_scalar(
+                "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None
+            )
+
+        ScriptDumper.add_representer(str, represent_string)
+        _atomic_write_text(
+            root / "orca.yaml", yaml.dump(settings, Dumper=ScriptDumper, sort_keys=False)
+        )
+    codex_path = root / ".codex" / "config.toml"
+    rendered = _codex_settings_text(root)
+    if not codex_path.exists() or codex_path.read_text() != rendered:
+        _atomic_write_text(codex_path, rendered)
+
+
+_CODEX_RULE_BUNDLE = (
+    'prefix_rule(pattern=["./adlc"], decision="allow")\n'
+    'prefix_rule(pattern=["./adlc", "heavy-run"], decision="prompt")\n'
+    'prefix_rule(pattern=["./adlc", "--use-lock-pin", "heavy-run"], decision="prompt")\n'
+)
+
+
+def _codex_rule_decision_path(root: Path) -> tuple[Path, Path]:
+    """Keep the answer in Codex's protected user directory, shared by worktrees."""
+    try:
+        if not (root / ".git").exists():
+            raise ValueError("no Git metadata")
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in workspace._GIT_COMMON_DIR_ENV_STRIP
+        }
+        common = git_common_dir(root, env).resolve(strict=True)
+        owner = Path.home().resolve(strict=True)
+        repository_key = _sha256_bytes(str(common).encode())
+        destination = owner / ".codex" / "adlc" / "consent" / f"{repository_key}.json"
+        _validate_destination(owner, destination)
+        return owner, destination
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, StateError):
+        raise StateError(
+            "optional Codex rule unavailable: consent storage is not protected"
+        ) from None
+
+
+def read_codex_rule_decision(root: Path) -> dict[str, str]:
+    """Return only an eligible owner answer for the installer-owned rule digest."""
+    _, path = _codex_rule_decision_path(root)
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if (
+        not isinstance(value, dict)
+        or value.get("decision") not in ("accepted", "declined")
+        or value.get("digest") != _sha256_bytes(_CODEX_RULE_BUNDLE.encode())
+        or not isinstance(value.get("answer_reference"), str)
+        or not value["answer_reference"].strip()
+    ):
+        return {}
+    return {key: value[key] for key in ("decision", "digest", "answer_reference")}
+
+
+def record_codex_rule_decision(
+    root: Path, decision: str, *, answer_reference: str
+) -> None:
+    """Persist a substantive owner answer; the caller supplies its session/time reference."""
+    _, path = _codex_rule_decision_path(root)
+    if decision not in {"accepted", "declined"} or not answer_reference.strip():
+        raise StateError("a substantive owner answer and its reference are required")
+    _atomic_write_text(
+        path,
+        json.dumps(
+            {
+                "decision": decision,
+                "digest": _sha256_bytes(_CODEX_RULE_BUNDLE.encode()),
+                "answer_reference": answer_reference,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        mode=0o600,
+    )
+
+
+def install_consented_codex_rule(root: Path) -> bool:
+    """Install the three rules together only from this repository's eligible answer."""
+    decision = read_codex_rule_decision(root)
+    if decision.get("decision") != "accepted":
+        return False
+    path = _validate_destination(root, root / ".codex" / "rules" / "adlc.rules")
+    existing = path.read_text() if path.exists() else ""
+    present = {line.strip() for line in existing.splitlines()}
+    missing = [line for line in _CODEX_RULE_BUNDLE.splitlines() if line not in present]
+    if missing:
+        _atomic_write_text(
+            path, existing.rstrip() + ("\n" if existing else "") + "\n".join(missing) + "\n"
+        )
+    return True
 
 
 def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
@@ -218,6 +506,8 @@ def read_local_state(root: Path) -> dict[str, Any]:
 
 def write_local_state(root: Path, data: dict[str, Any]) -> dict[str, Any]:
     """Atomically persist closed metadata fields into `.adlc/local/state.json`."""
+    _validate_destination(root, local_state_path(root))
+    _json_settings(local_state_path(root))
     filtered: dict[str, Any] = {}
     for key in STATE_FIELDS:
         value = data.get(key)
@@ -410,8 +700,7 @@ def _write_skill_stubs(root: Path) -> None:
         root / ".agents" / "skills" / "adlc",
         root / ".claude" / "skills" / "adlc",
     ):
-        if skill_dir.is_symlink():
-            skill_dir.unlink()
+        _validate_destination(root, skill_dir / "SKILL.md")
         skill_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(skill_dir / "SKILL.md", SKILL_STUB)
 
@@ -554,7 +843,7 @@ def _default_claude_hooks() -> dict[str, Any]:
                     {
                         "type": "command",
                         "command": _claude_hook_command("hook stop"),
-                        "timeout": 10,
+                        "timeout": 120,
                     }
                 ]
             }
@@ -679,13 +968,8 @@ def _default_codex_worker_hooks() -> dict[str, Any]:
                     "hooks": [
                         {
                             "type": "command",
-                            "command": "./adlc hook operator-question --tool codex",
-                            "timeout": 60,
-                        },
-                        {
-                            "type": "command",
-                            "command": "./adlc hook record-event --tool codex >/dev/null 2>&1 || true",
-                            "timeout": 10,
+                            "command": "./adlc hook operator-turn-end --tool codex",
+                            "timeout": 120,
                         },
                     ]
                 }
@@ -762,31 +1046,33 @@ def _default_codex_coordinator_hooks() -> dict[str, Any]:
 _ADLC_HOOK_COMMAND = re.compile(r"""(?:^|[\s/])adlc["']?\s+hook\s""")
 
 
-def _is_adlc_hook_group(group: Any) -> bool:
-    if not isinstance(group, dict):
-        return False
-    hooks = group.get("hooks")
-    if not isinstance(hooks, list):
-        return False
-    return any(
+def _is_adlc_hook_handler(item: Any) -> bool:
+    return (
         isinstance(item, dict)
         and isinstance(item.get("command"), str)
         and _ADLC_HOOK_COMMAND.search(item["command"]) is not None
-        for item in hooks
     )
+
+
+def _strip_adlc_hooks_from_group(group: Any) -> Any | None:
+    if not isinstance(group, dict):
+        return group
+    hooks = group.get("hooks")
+    if not isinstance(hooks, list):
+        return group
+    remaining = [item for item in hooks if not _is_adlc_hook_handler(item)]
+    if len(remaining) == len(hooks):
+        return group
+    if not remaining:
+        return None
+    return {**group, "hooks": remaining}
 
 
 def merge_claude_settings(root: Path) -> None:
     """Merge ADLC hooks into `.claude/settings.json` preserving existing project settings."""
     path = root / ".claude" / "settings.json"
-    existing: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            parsed = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                existing = parsed
-        except (OSError, ValueError):
-            existing = {}
+    _validate_destination(root, path)
+    existing = _json_settings(path)
     hooks = existing.get("hooks")
     if not isinstance(hooks, dict):
         hooks = {}
@@ -794,7 +1080,11 @@ def merge_claude_settings(root: Path) -> None:
     for event, entries in managed.items():
         current = hooks.get(event)
         preserved = (
-            [group for group in current if not _is_adlc_hook_group(group)]
+            [
+                kept
+                for group in current
+                if (kept := _strip_adlc_hooks_from_group(group)) is not None
+            ]
             if isinstance(current, list)
             else []
         )
@@ -804,6 +1094,7 @@ def merge_claude_settings(root: Path) -> None:
 
 
 def _write_hook_files(root: Path) -> None:
+    _validate_install_targets(root)
     merge_claude_settings(root)
     _atomic_write_text(
         root / ".claude" / "adlc-coordinator.settings.json",
@@ -994,8 +1285,8 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
         reasons.append("unanswered operator question")
     if any(
         entry.get("answered")
-        and not entry.get("turn_ended")
         and not entry.get("exited")
+        and not operator_record._turn_ended(root, entry)
         for entry in entries
     ):
         reasons.append("answering turn in progress")
@@ -1022,7 +1313,11 @@ def is_lease_held(root: Path, *, slug: str = "", orca: Any = None) -> bool:
 
 def _current_materialized_pin(root: Path) -> str:
     """Identify the pin name currently materialized in `.adlc/local/bin/adlc`, if any."""
-    bin_file = local_bin_path(root)
+    return _launcher_pin(local_bin_path(root))
+
+
+def _launcher_pin(bin_file: Path) -> str:
+    """The cached Python environment a standard ADLC launcher selects, if known."""
     if bin_file.is_file():
         try:
             text = bin_file.read_text(encoding="utf-8", errors="replace")
@@ -1035,8 +1330,10 @@ def _current_materialized_pin(root: Path) -> str:
 
 
 def _write_venv_pth(root: Path, plugin_dir: Path) -> list[Path]:
-    """Write `_adlc_pytest_plugin.pth` into every `.venv` `site-packages` directory."""
-    venv_lib = root / ".venv" / "lib"
+    """Attach local environments without modifying a linked shared environment."""
+    if (root / ".venv").is_symlink():
+        return []
+    venv_lib = _validate_destination(root, root / ".venv" / "lib")
     if not venv_lib.is_dir():
         return []
     resolved_dir = plugin_dir.resolve()
@@ -1050,6 +1347,7 @@ def _write_venv_pth(root: Path, plugin_dir: Path) -> list[Path]:
         if not site_packages.is_dir():
             continue
         pth_path = site_packages / "_adlc_pytest_plugin.pth"
+        _validate_destination(root, pth_path)
         _atomic_write_text(pth_path, content)
         written.append(pth_path)
     return written
@@ -1058,6 +1356,7 @@ def _write_venv_pth(root: Path, plugin_dir: Path) -> list[Path]:
 def _merge_claude_local_settings(root: Path, plugin_dir: Path) -> Path:
     """Merge plugin attachment env keys into `.claude/settings.local.json`."""
     settings_path = root / ".claude" / "settings.local.json"
+    _validate_destination(root, settings_path)
     data: dict[str, Any] = {}
     if settings_path.is_file():
         try:
@@ -1104,6 +1403,7 @@ def _materialize_self_share(root: Path) -> None:
     """Materialize `.adlc/local/share/adlc/`, `.claude/agents/adlc-coordinator.md`,
     `.venv` `_adlc_pytest_plugin.pth`, and `.claude/settings.local.json` from this
     Python process's own bundled `adlc.resources`."""
+    _validate_install_targets(root)
     resources.materialize_share(local_share_dir(root), checkout_root=root)
     _atomic_write_text(
         root / ".claude" / "agents" / "adlc-coordinator.md",
@@ -1137,6 +1437,7 @@ def materialize_for_env(
     falling back to the writer process's resources so executable and share
     never mix pins.
     """
+    _validate_install_targets(root)
     env_python = env_dir / "bin" / "python"
     if not (env_python.is_file() and os.access(env_python, os.X_OK)):
         raise StateError(
@@ -1231,6 +1532,13 @@ def release_lease_if_idle(
 
     reasons = lease_hold_reasons(root, slug=slug, orca=orca)
     if reasons:
+        if staged_pin:
+            staged_env = _resolve_pin_env_dir(root, staged_pin)
+            if staged_env is not None:
+                result = activate_pin_if_idle(root, staged_env, slug=slug, orca=orca)
+                if result["status"] == "synced":
+                    return {"released": False, "activated": True, "pin": staged_pin}
+                reasons = result["reasons"]
         return {"released": False, "reasons": reasons, "active_pin": active_pin}
 
     switched_pin = ""
@@ -1240,12 +1548,15 @@ def release_lease_if_idle(
         if staged_env is None and lock_file.is_file():
             staged_env = install_pin(root)
         if staged_env is not None:
-            lock_bytes = lock_file.read_bytes() if lock_file.is_file() else None
-            materialize_for_env(root, staged_env, lock_bytes=lock_bytes)
+            result = activate_pin_if_idle(root, staged_env, slug=slug, orca=orca)
+            if result["status"] == "staged":
+                return {"released": False, "reasons": result["reasons"]}
             switched_pin = staged_env.name
     elif adlc_bin and lock_file.is_file():
         target_env = install_pin(root)
-        materialize_for_env(root, target_env, lock_bytes=lock_file.read_bytes())
+        result = activate_pin_if_idle(root, target_env, slug=slug, orca=orca)
+        if result["status"] == "staged":
+            return {"released": False, "reasons": result["reasons"]}
         switched_pin = target_env.name
 
     update_local_state(
@@ -1280,7 +1591,7 @@ def _mirrored_config_fields(root: Path) -> dict[str, Any]:
     return {
         "features_dir": cfg.paths.features_dir.as_posix(),
         "pytest_direct_opt_ins": cfg.pytest_direct_opt_ins.as_dict(),
-        "reach_source_trees": list(test_map.reach_source_trees),
+        "source_trees": list(test_map.source_trees),
     }
 
 
@@ -1307,6 +1618,8 @@ def sync_open_run_state(root: Path, ws: Any | None = None) -> dict[str, Any]:
                 updates["branch"] = branch
             updates["open_stage"] = open_stage
             updates["open_tool"] = open_tool
+            if not open_stage:
+                updates.update({key: None for key in STATE_FIELDS if key.startswith("manual_")})
         return update_local_state(root, **updates)
 
     branch = workspace._git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or ""
@@ -1329,7 +1642,80 @@ def sync_open_run_state(root: Path, ws: Any | None = None) -> dict[str, Any]:
                 open_stage, open_tool = _open_run_fields(loaded)
                 updates["open_stage"] = open_stage
                 updates["open_tool"] = open_tool
+                if not open_stage:
+                    updates.update({key: None for key in STATE_FIELDS if key.startswith("manual_")})
     return update_local_state(root, **updates)
+
+
+def remember_manual_run(root: Path, ws: Any, tool: str) -> None:
+    """Associate local terminal/session evidence with this manual open run."""
+    from adlc import coordination, lifecycle, worker_observation
+
+    driver = coordination.DriverState.load(ws.directory / coordination.STATE_FILE, ws.slug, str(root.resolve()))
+    if driver.assignment is not None and not driver.assignment.accepted:
+        return
+    run = lifecycle.open_run(ws.state)
+    if run is None:
+        return
+    session = os.environ.get({"codex": "CODEX_THREAD_ID", "claude-code": "CLAUDE_CODE_SESSION_ID"}.get(tool, ""), "")
+    pid, started = worker_observation.manual_identity(tool)
+    update_local_state(root, manual_run_seq=run["seq"], manual_run_started=run["started"],
+                       manual_terminal=os.environ.get("ORCA_TERMINAL_HANDLE", ""),
+                       manual_session=session, manual_tool=tool, manual_pid=pid,
+                       manual_pid_started=started)
+
+
+def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[str]:
+    """Prove worker idleness independently of whether its assignment is settled."""
+    from types import SimpleNamespace
+
+    from adlc import coordination, lifecycle, state, worker_observation
+
+    local = read_local_state(root)
+    slug = slug or str(local.get("slug") or "")
+    if not slug:
+        return ["worker identity is unavailable"] if local.get("active_pin") else []
+    try:
+        path = workspace.workspace_dir(root, slug)
+        record = state.load(root, slug) if (path / workspace.STATE_FILE).is_file() else None
+        driver = coordination.DriverState.load(path / coordination.STATE_FILE, slug, str(root.resolve()))
+        assignment = driver.assignment
+        run = lifecycle.open_run(record.state) if record is not None else None
+        if assignment is None or assignment.accepted:
+            if run is None:
+                return lease_hold_reasons(root, slug=slug, orca=orca)
+            if local.get("manual_run_seq") != run["seq"] or local.get("manual_run_started") != run["started"]:
+                return ["manual run identity is unavailable"]
+            assignment = coordination.Assignment(stage=run["stage"], kind="manual", tool=run["tool"],
+                terminal=str(local.get("manual_terminal") or ""), native_session=str(local.get("manual_session") or ""),
+                started=run["started"], pid=int(local.get("manual_pid") or 0),
+                pid_started=str(local.get("manual_pid_started") or ""))
+        client = orca if orca is not None else _default_orca_client()
+        observation = worker_observation.activation_assessment(SimpleNamespace(root=root, orca=client), assignment)
+        return [] if observation.status == "completed" else [observation.reason]
+    except Exception:
+        return ["worker or open-run observations are unavailable"]
+
+
+def activate_pin_if_idle(root: Path, env_dir: Path, *, slug: str = "", orca: Any = None) -> dict[str, Any]:
+    """Switch only the runtime; retain the open run, questions, and worker ownership."""
+    from adlc import runtime
+
+    with runtime.activation(root) as acquired:
+        reasons = activation_hold_reasons(root, slug=slug, orca=orca) if acquired else ["another command is executing"]
+        previous = read_local_state(root)
+        override = str(previous.get("adlc_bin") or "")
+        override_pin = _launcher_pin(Path(override)) if override else ""
+        if override and not override_pin and lease_hold_reasons(root, slug=slug, orca=orca):
+            reasons.append("the active assignment override cannot be identified")
+        if reasons:
+            update_local_state(root, staged_pin=env_dir.name,
+                               active_pin=previous.get("active_pin") or _current_materialized_pin(root) or None)
+            return {"status": "staged", "staged_pin": env_dir.name, "reasons": reasons}
+        materialize_for_env(root, env_dir, lock_bytes=(root / ".adlc/lock").read_bytes())
+        update_local_state(root, active_pin=env_dir.name if previous.get("active_pin") else None,
+                           staged_pin=None, adlc_bin=override if override_pin == env_dir.name else None)
+        return {"status": "synced", "pin": env_dir.name, "env": str(env_dir)}
 
 
 def acquire_lease(
@@ -1442,6 +1828,7 @@ def preserve_lease_on_answer(root: Path, slug: str = "") -> None:
 
 def install_pin(root: Path, lock_path: Path | None = None) -> Path:
     """Build and verify the pinned environment described by `.adlc/lock`."""
+    _validate_install_targets(root)
     bootstrap = load_bootstrap_module(root)
     target_lock = lock_path or (root / ".adlc" / "lock")
     try:
@@ -1455,6 +1842,7 @@ def install_pin(root: Path, lock_path: Path | None = None) -> Path:
 
 def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
     """Synchronize `.adlc/local/` to `.adlc/lock`, or stage Pin B when leased."""
+    _validate_install_targets(root)
     lock_file = root / ".adlc" / "lock"
     if not lock_file.is_file():
         raise StateError(
@@ -1463,17 +1851,17 @@ def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
         )
     env_dir = install_pin(root)
     local_state = read_local_state(root)
-    active_pin = str(local_state.get("active_pin") or "")
-    if is_lease_held(root, orca=orca) and active_pin and active_pin != env_dir.name:
-        update_local_state(root, staged_pin=env_dir.name)
-        return {
-            "status": "staged",
-            "active_pin": active_pin,
-            "staged_pin": env_dir.name,
-        }
     lock_bytes = lock_file.read_bytes()
-    _mirrored_config_fields(root)
-    materialize_for_env(root, env_dir, lock_bytes=lock_bytes)
+    already_materialized = (_current_materialized_pin(root) == env_dir.name
+                            and pin_stamp_path(root).is_file()
+                            and pin_stamp_path(root).read_text().strip() == _sha256_bytes(lock_bytes))
+    if not already_materialized:
+        activated = activate_pin_if_idle(root, env_dir, orca=orca)
+        if activated["status"] == "staged":
+            return {**activated, "active_pin": local_state.get("active_pin", "")}
+    plugin_dir = local_share_dir(root) / "pytest_plugin"
+    if (plugin_dir / "adlc_pytest_plugin.py").is_file():
+        _write_venv_pth(root, plugin_dir)
     updates: dict[str, Any] = {}
     if local_state.get("staged_pin"):
         updates["staged_pin"] = None
@@ -1568,6 +1956,7 @@ def init_checkout(
     """Initialize ADLC in a Git checkout: wrappers, lock, stubs, hooks, `.gitignore`, sync.
 
     Without a source, it pins the release of the running package."""
+    _validate_install_targets(root)
     if not self_mode:
         explicit = bool(requirements_url or requirements_sha256)
         requirements_url, requirements_sha256 = resolve_release(
@@ -1600,14 +1989,12 @@ def init_checkout(
     _write_skill_stubs(root)
     _write_hook_files(root)
     update_gitignore(root)
+    merge_repository_settings(root)
     result = sync_checkout(root)
     return {
         "initialized": str(root),
         "sync": result,
-        "orca_yaml_hint": (
-            'setup: "$ORCA_WORKTREE_PATH/adlc" worktree setup\n'
-            'archive: "$ORCA_WORKTREE_PATH/adlc" worktree archive'
-        ),
+        "setup_reference": ".adlc/local/share/adlc/references/setup.md",
     }
 
 
@@ -1623,6 +2010,7 @@ def upgrade_checkout(
 ) -> dict[str, Any]:
     """Pre-build and verify target pin before updating wrappers, `.adlc/lock`,
     hooks, and `.gitignore`. Without a source, it pins the latest release."""
+    _validate_install_targets(root)
     if not self_mode:
         requirements_url, requirements_sha256 = resolve_release(
             version, requirements_url, requirements_sha256
@@ -1677,12 +2065,14 @@ def upgrade_checkout(
     # The hooks belong to the release; the project's own settings stay.
     _write_hook_files(root)
     update_gitignore(root)
+    merge_repository_settings(root)
     sync_result = sync_checkout(root, orca=orca)
     return {"upgraded": env_dir.name, "sync": sync_result}
 
 
 def worktree_setup(root: Path, primary_root: Path | None = None) -> dict[str, Any]:
     """Run ADLC worktree setup: copy `.adlc-cache` if absent, sync pin, record branch/slug."""
+    _validate_install_targets(root)
     primary = primary_root
     if primary is None:
         env_primary = os.environ.get("ORCA_ROOT_PATH", "").strip()

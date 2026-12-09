@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from adlc import chooser, policy
+from adlc import chooser, policy, quota
 
 
 def _no_jev_key(directory: Path) -> dict[str, str]:
@@ -34,6 +34,8 @@ def fake_harness(
             "PATH": str(directory),
             "CLAUDE_CODE_SESSION_ID": "parent-session",
             "CODEX_THREAD_ID": "parent-thread",
+            "ANTIGRAVITY_CONVERSATION_ID": "parent-conversation",
+            "ANTIGRAVITY_APP_DATA_DIR": str(directory / "agy"),
             **_no_jev_key(directory),
         }
 
@@ -53,7 +55,7 @@ def _policy_with_choosers(root: Path, tools: tuple[str, ...]) -> Path:
         "codex": {"tool": "codex", "model": "gpt-6.1-sol", "effort": "medium"},
         "jev": {"tool": "jev", "model": "jev-1.13.0"},
     }
-    path = policy.policy_path(root)
+    path = root / policy.POLICY_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     body = yaml.safe_load(resources.read_reference("model-policy.yml"))
     body["chooser"] = [candidates[tool] for tool in tools]
@@ -119,3 +121,61 @@ def test_jev_failure_permits_the_next_candidate_after_reordering(
     assert isinstance(answer, chooser.Proposal) and answer.candidate_outcomes
     assert calls
     assert "credential-sentinel" not in str(answer)
+
+
+def _at_cutoff(*providers: str) -> quota.Reading:
+    """Each named provider's weekly window at 99% used, without extra usage."""
+    return quota.parse(
+        {name: {"status": "ok", "weekly": {"usedPercent": 99}} for name in providers}
+    )
+
+
+def test_chooser_skips_a_harness_at_the_cutoff(
+    fake_harness: Callable[..., dict[str, str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-606: a chooser on a harness with 1–2% left spent its budget on a
+    quota failure. A harness at the cutoff starts no process and takes no
+    share of the budget, so the next candidate gets the whole remaining
+    budget; with every harness at the cutoff, Jev answers."""
+    marker = tmp_path / "claude-called"
+    fake_harness(
+        tmp_path / "bin",
+        f"open({str(marker)!r}, 'w')\nprint('complexity: trivial — x')",
+    )
+    environ = fake_harness(
+        tmp_path / "bin", "print('complexity: standard — an existing owner')", "codex"
+    )
+    timeouts: list[float] = []
+    run = chooser._run
+    monkeypatch.setattr(
+        chooser,
+        "_run",
+        lambda argv, child, timeout: (
+            timeouts.append(timeout) or run(argv, child, timeout)
+        ),
+    )
+
+    monkeypatch.setattr(quota, "read", lambda: _at_cutoff("claude"))
+    root = _policy_with_choosers(tmp_path / "two", ("claude-code", "codex"))
+    answer = chooser.propose(root, "A feature.", environ=environ)
+    assert isinstance(answer, chooser.Proposal) and answer.tool == "codex"
+    assert not marker.exists()
+    assert len(timeouts) == 1 and timeouts[0] > chooser.TIMEOUT_SECONDS / 2
+    assert answer.candidate_outcomes[0].startswith("claude-code claude-sonnet-5-5")
+    assert "cutoff" in answer.candidate_outcomes[0]
+
+    monkeypatch.setattr(quota, "read", lambda: _at_cutoff("claude", "codex"))
+    root = _policy_with_choosers(tmp_path / "three", ("claude-code", "codex", "jev"))
+    environ["ADLC_TYPESAFE_KEY"] = "jev-key"
+    answer = chooser.propose(
+        root,
+        "A feature.",
+        environ=environ,
+        transport=lambda *args, **kwargs: (
+            b'{"answers": {"complexity": {"choice": "standard"}}}'
+        ),
+    )
+    assert isinstance(answer, chooser.Proposal) and answer.tool == "jev"
+    assert len(timeouts) == 1 and not marker.exists()

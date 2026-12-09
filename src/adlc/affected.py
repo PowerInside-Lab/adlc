@@ -38,12 +38,6 @@ def is_integration_module(path: str, *, root: Path | None = None) -> bool:
     return _test_map(root).is_integration_module(path)
 
 
-def adlc_unit_modules(root: Path | None = None) -> tuple[str, ...]:
-    """The configured ADLC test suite path as a one-element tuple, or empty."""
-    suite = _test_map(root).adlc_test_suite.rstrip("/")
-    return (suite,) if suite else ()
-
-
 def _marks_slow(node: ast.expr) -> bool:
     """True when a decorator or `pytestmark` value names `pytest.mark.slow`."""
     if isinstance(node, ast.Call):
@@ -93,7 +87,8 @@ def _is_slow_test(tree: ast.Module | None, case: str) -> bool:
 
 #: Which selector chose a run's tests, as the record names it. A committed
 #: rule decides first; in the `reach` mode the prediction then picks from the
-#: map's candidates, and the map or the whole suite selects when it cannot.
+#: map's or static readers' candidates, and that bound or the whole suite
+#: selects when it cannot.
 RULE = "committed rule"
 MAP = "reachability map"
 WHOLE = "unresolved selection"
@@ -136,9 +131,8 @@ class Decision:
     #: its backend and model, or why the prediction was not used.
     selector: str = RULE
     selector_detail: str = ""
-    #: The ADLC suite's selection: `ADLC_UNIT_MODULES` runs it whole, a module
-    #: list runs those modules, and empty skips it. In the `reach` mode it is
-    #: the list of `changed_adlc_test_modules`.
+    #: Historical records retain a separate ADLC suite. Current selection
+    #: leaves it empty and runs this repository's tests in the unit suite.
     adlc_selection: tuple[str, ...] = ()
     #: The change set the selection read, which the type check's scope reads
     #: too: every path added, changed, or deleted since the baseline.
@@ -254,7 +248,8 @@ def _reach_decision(
 
     A path no rule can answer for blocks only the suites it can reach, and the
     other paths keep their readers. A missing or malformed map returns None.
-    The caller reports unresolved selection unless a bounded rule can answer.
+    The caller falls back to per-path static reader analysis when enabled, or
+    reports unresolved selection unless a bounded rule can answer.
     """
     try:
         selection = reach.select(
@@ -303,7 +298,8 @@ def _reach_decision(
 
 def is_declared_reader_file(path: str, *, root: Path | None = None) -> bool:
     """True when only the declared test readers observe this file."""
-    return path.removeprefix("./") in _test_map(root).declared_reader_files
+    entry = reach.reverse_entry(path, root=root)
+    return entry is not None and entry.declared_only
 
 
 def _names(path: str, inputs: tuple[str, ...]) -> bool:
@@ -314,38 +310,13 @@ def _names(path: str, inputs: tuple[str, ...]) -> bool:
     )
 
 
-def _check_by_name(name: str, root: Path | None = None) -> config.CheckConfig | None:
-    cfg = config.load_config(root if root is not None else resolve_repo_root())
-    return next((c for c in cfg.checks if c.name == name), None)
-
-
-def is_frontend_input(path: str, *, root: Path | None = None) -> bool:
-    """True when a configured frontend check reads this path."""
-    check = _check_by_name("frontend-lint", root=root)
-    return bool(check and _names(path, check.paths) and not _names(path, check.exclude_paths))
-
-
-def is_browser_input(suite: str, path: str, *, root: Path | None = None) -> bool:
-    """True when the configured browser check `browser-<suite>` reads this path."""
-    check = _check_by_name(f"browser-{suite}", root=root)
-    return bool(check and _names(path, check.paths) and not _names(path, check.exclude_paths))
-
-
-def is_api_types_input(path: str, *, root: Path | None = None) -> bool:
-    """True when the configured `api-types` check reads this path."""
-    check = _check_by_name("api-types", root=root)
-    return bool(check and _names(path, check.paths) and not _names(path, check.exclude_paths))
-
-
 def is_static_check_input(path: str, *, root: Path | None = None) -> bool:
     """True when a configured static check reads this path."""
-    normalized = path.removeprefix("./")
-    tm = _test_map(root)
-    if _names(normalized, tm.static_check_files):
-        return True
-    return normalized.endswith(".py") and (
-        normalized == "conftest.py"
-        or normalized.startswith(tm.static_check_python_trees)
+    cfg = config.load_config(root if root is not None else resolve_repo_root())
+    return any(
+        (not check.paths or _names(path, check.paths))
+        and not _names(path, check.exclude_paths)
+        for check in cfg.checks
     )
 
 
@@ -380,9 +351,8 @@ def _declared_readers_decision(
     """Run the readers the committed reverse map declares for every changed
     path, in each suite.
 
-    The reverse map is a rule in code, kept exact by
-    `test_the_reverse_map_names_every_reader`, so it decides in the `full`
-    selection mode too. A declared proved-safe path contributes unit readers
+    The reverse map supplies the declared readers in both selection modes.
+    A declared proved-safe path contributes unit readers
     only, because the integration suite provably never opens it; an empty
     declared answer selects nothing.
     A proved-safe path the map does not name selects the test modules that
@@ -455,59 +425,17 @@ def classify(
     mode: str = "reach",
     source_facts: Callable[[bool], reach.SourceIndex] | None = None,
 ) -> Decision:
-    """Select a test group, then the modules of each suite the selection mode
-    requires. In the `reach` mode the ADLC suite runs the ADLC test modules
-    that the change set holds (`changed_adlc_test_modules`). In the `full`
-    mode it runs whole when ADLC code or a shared file changed, and is skipped
-    otherwise."""
+    """Select the test group and modules; ADLC's own tests belong to unit."""
     changed = [p for p in paths if p]
     decision = _application_decision(
         changed, root=root, head=head, mode=mode, source_facts=source_facts
     )
-    if mode == "reach":
-        return replace(
-            decision, adlc_selection=changed_adlc_test_modules(changed, root)
-        )
-    adlc = (
-        adlc_unit_modules(root)
-        if any(reaches_adlc_suite(p, root=root) for p in changed)
-        else ()
-    )
-    return replace(decision, adlc_selection=adlc)
-
-
-def changed_adlc_test_modules(
-    changed: Iterable[str], root: Path | None = None
-) -> tuple[str, ...]:
-    """The ADLC test modules of a change set that the checkout holds."""
-    suite = _test_map(root).adlc_test_suite.rstrip("/")
-    if not suite:
-        return ()
-    prefix = f"{suite}/test_adlc_"
-    return tuple(
-        sorted(
-            {
-                normalized
-                for path in changed
-                if (normalized := path.removeprefix("./")).startswith(prefix)
-                and normalized.endswith(".py")
-                and "/" not in normalized.removeprefix(prefix)
-                and (root is None or (root / normalized).is_file())
-            }
-        )
-    )
+    return decision
 
 
 #: Standalone pytest plugin resource files materialized into `.venv` and
 #: loaded at pytest startup for every suite.
-PYTEST_PLUGIN_FILES: frozenset[str] = frozenset(
-    {
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
-        "packages/adlc/src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
-        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
-        "src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
-    }
-)
+PYTEST_PLUGIN_FILES = config.PYTEST_PLUGIN_FILES
 
 #: Files both suites' commands read: a change can break either.
 #: The standalone pytest plugin files are loaded at pytest startup for every
@@ -532,27 +460,128 @@ def reaches_adlc_suite(path: str, *, root: Path | None = None) -> bool:
     return is_adlc_code(path, root=root) or path.removeprefix("./") in SHARED_FILES
 
 
-def adlc_test_modules(root: Path) -> list[str]:
-    """Every ADLC test module: the prediction's candidates for that suite."""
-    suite = _test_map(root).adlc_test_suite.rstrip("/")
-    if not suite or not (root / suite).is_dir():
-        return []
-    return sorted(
-        path.relative_to(root).as_posix()
-        for path in (root / suite).glob("test_adlc_*.py")
-    )
-
-
 def suite_test_modules(root: Path, suite: str) -> list[str]:
     """Every test module of one suite: `adlc`, `unit`, or `integration`."""
     if suite == "adlc":
-        return adlc_test_modules(root)
+        return []
     tm = _test_map(root)
     return [
         module
         for module in reach.application_test_modules(root)
         if tm.is_integration_module(module) == (suite == "integration")
     ]
+
+
+def _static_reader_decision(
+    root: Path,
+    application: Sequence[str],
+    test_group: str,
+    why: str,
+    source_facts: Callable[[bool], reach.SourceIndex] | None = None,
+) -> Decision:
+    """Resolve bounded application test readers per path without a map.
+
+    Each path resolves alone: paths that static analysis cannot bound record
+    only their reachable suites as unresolved while other paths keep their
+    bounded readers. `always_full` paths are skipped here so
+    `resolve_bounded_selection` owns their whole-tier requirement.
+    """
+    tm = _test_map(root)
+    paths = [
+        normalized
+        for path in application
+        if (normalized := path.removeprefix("./"))
+    ]
+    selected: set[str] = set()
+    problems: dict[str, list[str]] = {}
+    deferring: dict[str, list[str]] = {}
+    built: reach.SourceIndex | None = None
+
+    def index() -> reach.SourceIndex:
+        nonlocal built
+        if built is None:
+            built = source_facts(False) if source_facts else reach.source_index(root)
+        return built
+
+    def record_unresolved(path: str, suites: Sequence[str], detail: str) -> None:
+        for suite in suites:
+            if is_safe(path, root=root) and suite != "unit":
+                continue
+            problems.setdefault(suite, []).append(f"{path}: {detail}")
+            deferring.setdefault(suite, []).append(path)
+
+    for path in paths:
+        if reach.is_always_full(path, root=root):
+            continue
+        declared = reach.reverse_readers(path, root=root)
+        if declared is not None:
+            selected.update(declared)
+            continue
+        if reach.is_test_module(path, root=root):
+            selected.add(path)
+            selected.update(reach.reading_test_modules(index(), path) or ())
+            continue
+        name = path.rsplit("/", 1)[-1]
+        if name == "conftest.py" and not reach.is_excluded_test_tree(path, root=root):
+            directory = path.rsplit("/", 1)[0] + "/" if "/" in path else ""
+            record_unresolved(
+                path,
+                reach._conftest_suites(path, root=root),
+                f"every test under {directory} loads it; only the prediction "
+                "narrows it",
+            )
+            continue
+        if tm.schema_trees.migrations and path.startswith(tm.schema_trees.migrations):
+            try:
+                text = (root / path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            readers = reach.table_readers(root, index(), text)
+            if readers is None:
+                record_unresolved(path, ("integration",), "names no known table")
+            else:
+                selected.update(readers)
+            continue
+        if (
+            path.endswith(".py")
+            and tm.schema_trees.models
+            and path.startswith(tm.schema_trees.models)
+            and (root / path).is_file()
+        ):
+            try:
+                text = (root / path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            selected.update(reach.table_readers(root, index(), text) or ())
+        readers = reach.reading_test_modules(index(), path)
+        if readers is None:
+            record_unresolved(
+                path,
+                ("unit", "integration"),
+                "no bounded set of test modules reads it",
+            )
+        else:
+            selected.update(readers)
+
+    existing = {module for module in selected if (root / module).is_file()}
+    unit = tuple(sorted(m for m in existing if not tm.is_integration_module(m)))
+    integration = tuple(sorted(m for m in existing if tm.is_integration_module(m)))
+    return Decision(
+        integration,
+        f"the reachability map could not select ({why}); static readers select "
+        f"{len(unit)} unit and {len(integration)} integration modules for "
+        f"{len(paths)} changed paths",
+        unit,
+        unit_narrowed=True,
+        integration_narrowed=True,
+        test_group=test_group,
+        selector=RULE,
+        suite_problems={
+            suite: "unresolved: " + "; ".join(details)
+            for suite, details in problems.items()
+        },
+        deferring_paths={suite: tuple(items) for suite, items in deferring.items()},
+    )
 
 
 def _application_decision(
@@ -562,8 +591,14 @@ def _application_decision(
     head: str,
     mode: str,
     source_facts: Callable[[bool], reach.SourceIndex] | None = None,
+    static_readers: bool = False,
 ) -> Decision:
-    """The application suites' selection for `changed`."""
+    """The application suites' selection for `changed`.
+
+    When `static_readers` is True and the reachability map is absent or
+    unreadable, per-path static reader analysis bounds each path whose readers
+    can be resolved without a map and marks only unmappable paths unresolved.
+    """
     test_group = test_group_for(changed, root=root)
     if test_group == "adlc":
         return Decision(
@@ -598,6 +633,10 @@ def _application_decision(
         reached, why = _reach_decision(root, application, head, source_facts)
         if reached is not None:
             return replace(reached, test_group=test_group, selector=MAP)
+        if static_readers:
+            return _static_reader_decision(
+                root, application, test_group, why, source_facts
+            )
         if all(reach.is_test_module(path, root=root) for path in application):
             readers: set[str] = set(application)
             index = source_facts(False) if source_facts else reach.source_index(root)
@@ -889,16 +928,13 @@ def audit_inputs(root: Path, node: str, tree: str) -> dict[str, str] | None:
     names, so a content edit cannot manufacture an inventory change.
     """
     tm = _test_map(root)
-    adlc_suite = tm.adlc_test_suite.rstrip("/")
     if node in tm.package_scans:
         entries = {}
         owners = {
             node.split("::", 1)[0],
-            *(
-                (f"{adlc_suite}/conftest.py", f"{adlc_suite}/_repo.py")
-                if adlc_suite
-                else ()
-            ),
+            "tests/conftest.py",
+            "tests/_repo.py",
+            config.CONFIG_PATH.as_posix(),
             "conftest.py",
             config.TEST_MAP_PATH.as_posix(),
         }
@@ -910,148 +946,7 @@ def audit_inputs(root: Path, node: str, tree: str) -> dict[str, str] | None:
             ):
                 entries[path] = metadata.split()[2]
         return entries
-    name = node.split("::", 1)[-1].split("[", 1)[0]
-    if name not in {
-        "test_the_proved_safe_root_files_are_really_unread_by_the_integration_suite",
-        "test_the_proved_safe_trees_are_really_unread_by_the_integration_suite",
-        "test_the_adlc_trees_are_read_by_the_adlc_modules_only",
-        "test_every_inert_path_is_no_subject_unread_and_unchecked",
-        "test_the_reverse_map_names_every_reader",
-        "test_no_application_module_imports_the_adlc_package",
-        "test_the_pytest_bootstrap_inventory_is_exact",
-        "test_every_proved_safe_root_file_exists_and_is_mapped",
-        "test_every_declared_reader_still_exists",
-        "test_the_static_check_inputs_follow_the_commands",
-    }:
-        return None
-    declared_audits = (
-        *tm.source_audits.get("all", ()),
-        *tm.source_audits.get("adlc", ()),
-    )
-    in_declared_audits = any(
-        node == named or node.startswith(f"{named}[") for named in declared_audits
-    )
-    module = (
-        "test_adlc_reach.py"
-        if name
-        in {
-            "test_the_reverse_map_names_every_reader",
-            "test_every_declared_reader_still_exists",
-        }
-        else "test_adlc_affected.py"
-    )
-    in_adlc_suite = bool(adlc_suite) and node.split("::", 1)[0] == f"{adlc_suite}/{module}"
-    if not in_declared_audits and not in_adlc_suite:
-        return None
-    entries = {}
-    for entry in _git(root, "ls-tree", "-rz", tree):
-        metadata, path = entry.split("\t", 1)
-        entries[path] = metadata.split()[2]
-    owners = {
-        node.split("::", 1)[0],
-        config.CONFIG_PATH.as_posix(),
-        config.TEST_MAP_PATH.as_posix(),
-        "packages/adlc/src/adlc/affected.py",
-        "packages/adlc/src/adlc/reach.py",
-        "packages/adlc/src/adlc/regression.py",
-        "packages/adlc/src/adlc/resources/references/regression.yml",
-        "src/adlc/affected.py",
-        "src/adlc/reach.py",
-        "src/adlc/regression.py",
-        "src/adlc/resources/references/regression.yml",
-        *(
-            (f"{adlc_suite}/conftest.py", f"{adlc_suite}/_repo.py")
-            if adlc_suite
-            else ()
-        ),
-        "conftest.py",
-    }
-    excluded = tm.excluded_test_trees
-    source_prefixes = tuple(f"{tree.rstrip('/')}/" for tree in tm.source_trees)
-    python = {
-        path
-        for path in entries
-        if path.endswith(".py")
-        and not (excluded and path.startswith(excluded))
-    }
-    application = {
-        path for path in python if source_prefixes and path.startswith(source_prefixes)
-    }
-    integration_top = (
-        tm.integration_tree.split("/", 1)[0] + "/"
-        if tm.integration_tree and "/" in tm.integration_tree
-        else ""
-    )
-    bootstrap = {
-        p
-        for p in python
-        if integration_top
-        and p in {f"{integration_top}conftest.py", f"{integration_top}tests/conftest.py"}
-    }
-    content: set[str] = set()
-    membership: set[str] = set()
-    if name in {
-        "test_the_proved_safe_root_files_are_really_unread_by_the_integration_suite",
-        "test_the_proved_safe_trees_are_really_unread_by_the_integration_suite",
-    }:
-        content = (
-            {p for p in python if p.startswith(tm.integration_tree)}
-            if tm.integration_tree
-            else set()
-        ) | bootstrap
-        membership = set(entries)
-    elif name == "test_the_adlc_trees_are_read_by_the_adlc_modules_only":
-        content = (
-            {p for p in python if tm.test_trees and p.startswith(tm.test_trees)}
-            | bootstrap
-        )
-        membership = set(entries)
-    elif name in {
-        "test_every_inert_path_is_no_subject_unread_and_unchecked",
-        "test_the_reverse_map_names_every_reader",
-    }:
-        content = application
-        membership = set(entries)
-    elif name == "test_no_application_module_imports_the_adlc_package":
-        extra_prefixes = (*tm.static_check_python_trees, *excluded)
-        content = application | {
-            p
-            for p in entries
-            if p.endswith(".py") and extra_prefixes and p.startswith(extra_prefixes)
-        }
-        membership = set(entries)
-    elif name == "test_the_pytest_bootstrap_inventory_is_exact":
-        membership = {
-            p
-            for p in python
-            if integration_top
-            and p.startswith(integration_top)
-            and p.endswith("/conftest.py")
-        }
-    elif name in {
-        "test_every_proved_safe_root_file_exists_and_is_mapped",
-        "test_every_declared_reader_still_exists",
-    }:
-        required = (
-            set(tm.safe_root_files)
-            if name == "test_every_proved_safe_root_file_exists_and_is_mapped"
-            else {reader for readers in tm.reverse_map.values() for reader in readers}
-        )
-        return {
-            **{p: entries.get(p, "absent") for p in owners},
-            **{
-                f"inventory:{p}": "present" if p in entries else "absent"
-                for p in required
-            },
-        }
-    elif name == "test_the_static_check_inputs_follow_the_commands":
-        content = {"Makefile", "pyrightconfig.json"}
-    else:
-        return None
-    return {
-        **{p: entries.get(p, "absent") for p in owners | content},
-        **{f"inventory:{p}": "present" for p in membership},
-    }
+    return None
 
 
 def delivery_additions(
@@ -1107,15 +1002,26 @@ def decide(
             index = reach.source_index(root, direct_only=direct_only, previous=index)
         return index
 
-    decision = classify(
-        changed, root=root, head=head, mode=mode, source_facts=source_facts
-    )
     if mode == "reach":
+        decision = replace(
+            _application_decision(
+                [p for p in changed if p],
+                root=root,
+                head=head,
+                mode=mode,
+                source_facts=source_facts,
+                static_readers=True,
+            ),
+        )
         decision = replace(
             decision,
             qualified_readers=qualified_readers(
                 root, changed, head=head, source_facts=source_facts
             ),
+        )
+    else:
+        decision = classify(
+            changed, root=root, head=head, mode=mode, source_facts=source_facts
         )
     decision = replace(
         decision,
@@ -1171,8 +1077,9 @@ def qualified_readers(
 ) -> tuple[str, ...]:
     """Establish reads inside each path's existing pre-prediction bound.
 
-    An ADLC path has no qualified reader: a check runs the ADLC test modules
-    that the change set holds (`changed_adlc_test_modules`).
+    Uses the reachability map when present and falls back to per-path static
+    readers when the map is absent or unreadable. Installed ADLC paths need
+    declared application readers; this repository's source uses unit readers.
     """
     index: reach.SourceIndex | None = None
 
@@ -1195,7 +1102,12 @@ def qualified_readers(
     suite_path = full_suite(root)
     for path in application:
         bound = _application_decision(
-            [path], root=root, head=head, mode="reach", source_facts=facts
+            [path],
+            root=root,
+            head=head,
+            mode="reach",
+            source_facts=facts,
+            static_readers=True,
         )
         candidates[path] = set(bound.unit_selection) | (
             set(bound.selection) - ({suite_path} if suite_path else set())
@@ -1399,8 +1311,9 @@ def _predicted(
     call, or, with no usable answer, the committed decision stands and says
     why.
 
-    The application candidates are the modules the map or a committed reader
-    rule selected, and every application test module when neither could; a path
+    The application candidates are the modules the map or a committed or static
+    reader rule selected, and every application test module for any suite that
+    neither could bound; a path
     that requires the whole tier runs it instead, while a conftest or an
     unmappable path reaches the prediction through its suite problem. A rule that proves a whole
     suite unread stays proved: the prediction narrows only a named list. The ADLC candidates are

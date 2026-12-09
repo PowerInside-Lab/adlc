@@ -3,6 +3,7 @@ use it."""
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,7 +12,45 @@ from typing import Any
 import pytest
 from test_adlc_coordination import SLUG, _hook_worker, _worker_events
 
-from adlc import coordination, state, worker_observation
+from adlc import coordination, operator_record, orca_cli, state, worker_observation
+
+
+def test_activation_uses_the_manual_session_end_without_a_dispatch_mark(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC items 2 and 5: a manual open run survives activation only after its own turn ends."""
+    ctx, assignment = _hook_worker(repo, monkeypatch, tool="claude-code")
+    assignment.kind = "manual"
+    record_before = state.load(repo, SLUG).path.read_bytes()
+    _worker_events(repo, assignment, [("PreToolUse", "Bash")], marked=False)
+    assert worker_observation.activation_assessment(ctx, assignment).status != "completed"
+    assert state.load(repo, SLUG).path.read_bytes() == record_before
+    _worker_events(repo, assignment, [("PreToolUse", "Bash"), ("Stop", None)], marked=False)
+    assert worker_observation.activation_assessment(ctx, assignment).status == "completed"
+    assert state.load(repo, SLUG).path.read_bytes() == record_before
+    session = assignment.native_session
+    assignment.native_session = ""
+    assert worker_observation.activation_assessment(ctx, assignment).status == "unavailable"
+    assignment.native_session = session
+    monkeypatch.setattr(worker_observation, "_processes", lambda: None)
+    assert worker_observation.activation_assessment(ctx, assignment).status == "unavailable"
+
+
+def test_manual_codex_activation_requires_exact_exit_and_no_surviving_child(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC item 5: a manual Codex session without hooks is held until its exact exit."""
+    ctx, assignment = _hook_worker(repo, monkeypatch, tool="codex")
+    assignment.kind = "manual"
+    assert worker_observation.activation_assessment(ctx, assignment).status == "unavailable"
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {})
+    assert worker_observation.activation_assessment(ctx, assignment).status == "completed"
+    started = _ps_start(15)
+    assignment.writer_children = [{"pid": 500, "started": started}]
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {500: (1, started, "python writer.py")})
+    assert worker_observation.activation_assessment(ctx, assignment).status == "active"
+    monkeypatch.setattr(worker_observation, "_processes", lambda: None)
+    assert worker_observation.activation_assessment(ctx, assignment).status == "unavailable"
 
 
 def _record(repo: Path) -> dict[str, Any]:
@@ -164,3 +203,124 @@ def test_reset_leaves_a_terminal_alone_while_the_operator_holds_it(
         call[0] in {"terminal_close", "terminal_send", "worker_stop"}
         for call in ctx.orca.calls
     )
+
+
+def test_a_logged_stop_after_the_answer_ends_the_answering_turn_wait(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 7 (AD-585): a `Stop` hook cancelled after writing its
+    `Stop` event line left `turn_ended` empty and kept `coordination.plan` in
+    `await` until the terminal exited."""
+    from test_adlc_events import _observed_row
+
+    ctx, assignment = _hook_worker(repo, monkeypatch, tool="claude-code")
+    monkeypatch.setattr(orca_cli, "Orca", lambda *args, **kwargs: ctx.orca)
+    event_path = _worker_events(
+        repo, assignment, [("PostToolUse", "AskUserQuestion")]
+    )
+    record = operator_record.record_path(repo, SLUG)
+    record.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "terminal": assignment.terminal,
+                        "session": assignment.native_session,
+                        "harness": "claude-code",
+                        "role": "worker",
+                        "reason": "question",
+                        "shown": "2026-11-13T15:00:01Z",
+                        "answered": "2026-11-13T15:00:02Z",
+                        "turn_ended": "",
+                        "exited": "",
+                        "copied": False,
+                    }
+                ],
+                "checks": {},
+                "wakes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert coordination.plan(repo, SLUG, orca=ctx.orca)["action"] == "await"
+
+    stop_row = _observed_row(
+        repo,
+        "Stop",
+        2,
+        at="2026-11-13T15:00:02.500000Z",
+        session=assignment.native_session,
+        terminal=assignment.terminal,
+        harness="claude-code",
+    )
+    with event_path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(stop_row) + "\n")
+
+    assert json.loads(record.read_text(encoding="utf-8"))["entries"][0]["turn_ended"] == ""
+    assert coordination.plan(repo, SLUG, orca=ctx.orca)["action"] == "verify"
+
+
+def test_ad595_same_second_answered_question_copies_once(repo: Path) -> None:
+    """ADLC keep-list items 2 & 7 (AD-595): a same-second answered question
+    (`shown == answered`), including one starting at the exact second an
+    earlier wait ended, writes one zero-duration `human-wait` row, marks the
+    entry copied, and appends no duplicate on later saves."""
+    from adlc import state
+
+    ws = state.load(repo, SLUG)
+    ws.state.setdefault("execution", []).append(
+        {
+            "seq": state.next_seq(ws.state),
+            "kind": "human-wait",
+            "started": "2026-11-13T15:00:00Z",
+            "ended": "2026-11-13T15:00:05Z",
+            "reason": "approval",
+        }
+    )
+    state.save(ws)
+
+    record = operator_record.record_path(repo, SLUG)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "terminal": "term_1",
+                        "session": "12345678-1234-1234-1234-123456789abc",
+                        "harness": "codex",
+                        "role": "worker",
+                        "reason": "question",
+                        "shown": "2026-11-13T15:00:05Z",
+                        "answered": "2026-11-13T15:00:05Z",
+                        "turn_ended": "2026-11-13T15:00:06Z",
+                        "exited": "",
+                        "copied": False,
+                    }
+                ],
+                "checks": {},
+                "wakes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ws = state.load(repo, SLUG)
+    assert operator_record.copy_to(ws)
+    state.save(ws)
+    operator_record.mark_copied(ws)
+
+    saved_entries = json.loads(record.read_text(encoding="utf-8"))["entries"]
+    assert saved_entries[0]["copied"] is True
+
+    ws = state.load(repo, SLUG)
+    assert operator_record.copy_to(ws) == []
+    waits = [
+        row
+        for row in ws.state["execution"]
+        if row.get("kind") == "human-wait"
+        and row.get("started") == "2026-11-13T15:00:05Z"
+    ]
+    assert len(waits) == 1
+    assert waits[0]["ended"] == "2026-11-13T15:00:05Z"

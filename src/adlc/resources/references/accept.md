@@ -30,6 +30,16 @@ Method (in order)
    Only an open `implement`, `accept`, or `resolve` stage may spend.
    Real-money payments, outside-service actions, and remote runs retain their separate authority requirements.
 
+   If the approved trial requires lifecycle stages on disposable features, initialize separate disposable records and begin and complete only the stages that trial needs.
+   The real feature stays at `accept` until its normal acceptance completion; its driver owns its successor stage.
+   This permission creates no trial obligation and authorizes no unrelated feature work or helper workers.
+   The corrected trial in `adlc-claude-through-antigravity` needed the following existing setup before its disposable stages could run:
+   initialize a Git repository and commit its baseline; register the repository in Orca and create a non-primary feature worktree on the fixture's slug branch for first `begin`; initialize that fixture's separate ADLC record and open the appropriate stage run before repository-aware commands.
+   Use the current stage template's required headings in each fixture report, because record validation reads them.
+   Supply a usable Python environment and verification configuration that selects the intended assertions.
+   To try current ADLC product code, use the repository Python environment with `PYTHONPATH` pointing at the checkout's `src` directory, as that trial did; keep the pinned `./adlc` runner for the real feature's lifecycle record.
+   Record validation with zero selected tests proves no Python assertion; report the selected tests and their actual results separately.
+
    Run a paid step only with dollars available.
    Without a required increase the paid step does not run, and nothing else replaces it, because a smaller check that hides the missing result once let a feature pass acceptance with its main result never shown.
 2. Establish evidence before you ask: reuse a code critic's live screen comparison for its covered screen parts, and try each uncovered `## Done when` item yourself with the scenario, relation, tool, command, sandbox, or demo that shows it.

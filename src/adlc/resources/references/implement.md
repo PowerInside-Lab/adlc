@@ -41,6 +41,10 @@ Execution rules
   No stage invokes a whole suite or `./adlc verify --full` automatically.
   The delivery check of merge preparation runs the changed tests, the bounded selection, and the smoke set, and defers a suite with a path that no rule can read to the batch run of `./adlc regression` after delivery, while that suite still runs the readers of its other paths; only an unresolved baseline or target needs its missing input repaired.
 - On a record with a frozen phase inventory, only an `implement` entry whose verdict is `done` satisfies an obligation.
+- When a phase cannot pass its checks and has diagnostic reports or evidence to commit on the branch, finish with `--verdict failed` (after `./adlc phase end` when a phase interval opened, or before `phase start` when failing before edits) and commit the selected files with `./adlc commit`, leaving unrelated edits untouched.
+  Use `--verdict failed` instead of leaving the run open for a reset or using `--verdict blocked`: a reset discards uncommitted diagnostic evidence (`AD-405`), and `--verdict blocked` holds dispatch on an operator `stop-or-resume` question.
+  `--verdict failed` keeps the phase pending on planned and unplanned records alike, authorizes no `code-review` or `close`, requires no derived test run, and opens no operator hold.
+  In a multi-phase assignment, `./adlc commit` after a `failed` phase prints the immediate `worker_done` step instead of beginning the next phase, and a later `implement` run targets the pending phase on top of the committed evidence.
 - A model-output evaluation that does not pass every clause of its pass rule asks no operator question: record the result in the operator note and finish the phase as `done`.
   `code-review` criterion 5(d) turns the recorded result into a finding, which the stops entry decides like any other finding.
   The reason: a failed-clause question on an ADLC instruction evaluation caused most of one feature's 8.5-hour operator wait.
@@ -70,6 +74,12 @@ Execution rules
   Close the open phase row with `./adlc phase end`, and finish with `--verdict blocked`, `--phases` of that phase, and the design decision in `--notes`; the blocked phase stays pending.
   When the command prints that the operator's reviews choice stays, the route gains no stage: continue the run.
 - If you must deviate from the plan, record the deviation and its reason in the operator note; do not rewrite the plan's decisions to match the code.
+- Apply `record-routing` and `continuous-documentation` to discoveries verified against current code or tests.
+  When an invariant, trap, or owner responsibility warrants a documentation correction, put the fact and its verifying code or test reference in the existing owning document, including the relevant catalog entry when one exists.
+  Put a rule for future work in the agent instructions or owning skill, with its rationale in the configured decision log when applicable.
+  Keep feature-local shipped details in the operator note.
+  This uses existing documentation duties: it requires no new catalog, record field, observation kind, check, or approval.
+  `./adlc observe` still records process friction, not repository facts; its kinds and its exclusion of the agent's own path or search mistake stay unchanged.
 - A planned ADLC instruction evaluation declares no `Precondition: operator approval`: the evaluation size that the plan (or the specification, without a plan) states is its authorization, and a run past that size is not authorized.
   A separately metered run starts with the available dollars as its stop; a subscription-only instruction turn with no application work needs no paid-run record.
 - A phase that needs a person, unmerged work, or spending beyond the feature budget declares `Precondition:` directly after its estimate.

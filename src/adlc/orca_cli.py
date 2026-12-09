@@ -421,6 +421,17 @@ class Orca:
             "close", "tab", "close", "--worktree", worktree, "--page", page_id
         )
 
+    # -- accounts --
+
+    def rate_limits(self) -> dict[str, Any]:
+        """`rateLimits` of the account report, empty when it has none.
+
+        The report also holds the account's email address and identifiers;
+        only this mapping leaves the client.
+        """
+        limits = self._call("account", "list").get("rateLimits")
+        return limits if isinstance(limits, dict) else {}
+
     # -- terminals --
 
     def terminal_create(
@@ -1005,6 +1016,17 @@ class Orca:
         return found
 
     # -- linear --
+
+    def setup_repository(self) -> dict[str, Any]:
+        """Read this worktree and its registered repository without changing either."""
+        worktree = self._call("worktree", "current").get("worktree") or {}
+        if self.cwd is not None and Path(worktree.get("path") or "").resolve() != self.cwd.resolve():
+            raise StateError("Orca did not identify this checkout")
+        repo_id = worktree.get("repoId")
+        if not repo_id:
+            raise StateError("Orca did not identify this repository")
+        repo = self._call("repo", "show", "--repo", f"id:{repo_id}").get("repo") or {}
+        return {"worktree": worktree, "repo": repo}
 
     def linear(self, *args: str, stdin: str | None = None) -> dict[str, Any]:
         """One `orca linear` command; `stdin` is a body read with `--body-file -`."""

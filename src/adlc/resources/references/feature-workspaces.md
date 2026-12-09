@@ -3,7 +3,8 @@
 One directory per feature runs through the Agent-Driven Development Lifecycle.
 Active work is in `docs/features/<slug>/`.
 Terminal records can move to `docs/features/archive/<slug>/`.
-`paths.features_dir` and `paths.archive_dir` in `.adlc/config.yml` change these two directories; this document uses the default paths.
+`paths.features_dir` in `.adlc/config.yml` changes the feature directory; archives always use its `archive/` child.
+This document uses the default paths.
 The executable definition of the lifecycle is the `adlc` skill ([SKILL.md](../SKILL.md)), and the operator how-to is the [ADLC guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20guide.md);
 this reference states the layout rules.
 The stage vocabulary is the eleven ids `specification`, `spec-review`, `plan`, `plan-review`, `plan-security-review`, `implement`, `code-review`, `code-security-review`, `accept`, `resolve`, and `close`;
@@ -60,13 +61,18 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
 - Coordinator `agent` rows use `coordinator-<session-number>` refs and the session's own `source`, requested model, and measured served model.
   The optional `effort` on an agent row retains its launch effort; a historical row without it displays unavailable.
   The collector replaces a session total instead of appending it twice; the current coordinator policy cannot relabel a recorded session.
+- `run` and `abandoned` execution rows allow optional `model`, `provider`, and `effort` tokens.
+  New starts save the resolved identity, continuation preserves it, and abandonment keeps it on that attempt.
+  Completion uses only the matching open run for the same tool when no current identity source is supplied, then deletes that row.
+  Older rows without these fields remain valid and unchanged; their unavailable identity stays `unknown`.
+  The retained launch values do not prove the model the provider served.
 - A fact that code decides or knows, and that an analysis will count, is a field of the record; a note is for an event that nobody expected.
 - An `agent` row's optional `session_digest` is the first 16 hexadecimal characters of the SHA-256 digest of its session identity: rows with one digest are one session, and the record never holds the identity.
   A row whose session the collector does not know has no digest.
   When the coordinator saved the start of a resolve or a presentation at its launch, its row copies it: `session_start` is `continued` (the author's open terminal), `resumed` (the saved session in a new terminal), or `new` (a new worker), and only `new` has a `new_session_reason` from `execution.NEW_SESSION_REASONS`.
   A resolve pass whose usage is unavailable has a row without `usage` when its assignment saved a start.
 - A `tool-failure` observation's optional `subject` is one of `observations.SUBJECTS`; an entry without it states no subject, which is not `other`.
-- The optional `runners` key stores this feature's selections: `build: <tool>`, `review: [<tool>, ...]`, `specification: {tool, model, effort}`, `plan: {tool, model, effort}`, `light: {tool, model, effort}`, `review_model: {tool, model, effort}`, and `excluded: [<tool>, ...]`.
+- The optional `runners` key stores this feature's selections: `build: <tool>`, `review: [<tool>, ...]`, `specification: {tool, model, effort}`, `plan: {tool, model, effort}`, `light: {tool, model, effort}`, `review_model: {tool, model, effort}`, `coordinator: {tool, model, effort}`, and `excluded: [<tool>, ...]`.
   `stages: {<executable-stage>: {tool, model, effort}}` optionally stores exact-stage choices; an absent or empty map inherits existing behavior.
   Stage keys include `resolve` and exclude `next`, classes, and presentation roles.
   `./adlc runners <slug> --stage STAGE [--harness TOOL] --model MODEL [--effort EFFORT] [--review-reason TEXT]` writes one stage choice; an effort-only update retains its existing pair.

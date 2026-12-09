@@ -48,22 +48,12 @@ def _write_linear_config(
     root: Path,
     *,
     project_id: str | None = PROJECT_ID,
-    area_projects: dict[str, str] | None = None,
-    suite_projects: dict[str, str] | None = None,
 ) -> None:
     adlc_dir = root / ".adlc"
     adlc_dir.mkdir(parents=True, exist_ok=True)
     lines = ["version: 1", "linear:", "  team: ENG"]
     if project_id is not None:
         lines.append(f"  project_id: {project_id}")
-    if area_projects:
-        lines.append("  area_projects:")
-        for key, value in area_projects.items():
-            lines.append(f"    {key}: {value}")
-    if suite_projects:
-        lines.append("  suite_projects:")
-        for key, value in suite_projects.items():
-            lines.append(f"    {key}: {value}")
     lines.extend(
         [
             "  areas: [Backend, ADLC]",
@@ -440,17 +430,10 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
     fake, tmp_path: Path, flaky_evidence
 ) -> None:
     """Keep-list item 6: refuse an owner outside configured projects, and accept
-    project_id, area_projects, suite_projects, and None when project_id is unset."""
+    project_id and None when project_id is unset."""
     from adlc import verify
 
-    area_proj = "area-proj-1111"
-    suite_proj = "suite-proj-2222"
-    _write_linear_config(
-        tmp_path,
-        project_id=PROJECT_ID,
-        area_projects={"ADLC": area_proj},
-        suite_projects={"adlc": suite_proj},
-    )
+    _write_linear_config(tmp_path, project_id=PROJECT_ID)
     node, base_case = flaky_evidence
     defect, occurrence, body = linear.flaky_diagnostic(
         "adlc", node, base_case, 7, "a" * 40, "b" * 40, root=tmp_path
@@ -478,12 +461,10 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
     assert verify.case_outcome(node, owner_case("unconfigured-proj"), root=tmp_path) == "incomplete"
     assert verify.case_outcome(node, owner_case(None), root=tmp_path) == "incomplete"
 
-    # Control: project_id, area_projects, and suite_projects all pass.
+    # Control: the configured project passes.
     assert verify.case_outcome(node, owner_case(PROJECT_ID), root=tmp_path) == "flaky"
-    assert verify.case_outcome(node, owner_case(area_proj), root=tmp_path) == "flaky"
-    assert verify.case_outcome(node, owner_case(suite_proj), root=tmp_path) == "flaky"
 
-    # confirm_flaky_owner refuses wrong project and accepts suite_projects target.
+    # Confirming the owner refuses another project and accepts the configured project.
     refused_case = dict(base_case)
     orca_bad = fake.play(
         _step("linear", "issue", issue=_issue(project={"id": PROJECT_ID})),
@@ -516,7 +497,7 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
 
     accepted_case = dict(base_case)
     orca_ok = fake.play(
-        _step("linear", "issue", issue=_issue(project={"id": area_proj})),
+        _step("linear", "issue", issue=_issue(project={"id": PROJECT_ID})),
         _step(
             "linear",
             "list-issues",
@@ -527,7 +508,7 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
         _step(
             "linear",
             "issue",
-            issue=_issue("ENG-42", description=body, project={"id": suite_proj}),
+            issue=_issue("ENG-42", description=body, project={"id": PROJECT_ID}),
         ),
     )
     publication = linear.confirm_flaky_owner(
@@ -541,7 +522,7 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
         target="b" * 40,
         save=lambda: None,
     )
-    assert publication["project"] == suite_proj
+    assert publication["project"] == PROJECT_ID
     assert verify.case_outcome(node, accepted_case, root=tmp_path) == "flaky"
 
     # Control: when project_id is unset, None is accepted and an unconfigured ID is refused.

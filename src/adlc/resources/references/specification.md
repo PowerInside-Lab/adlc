@@ -7,26 +7,36 @@ security_gate: false
 
 # specification — Write the feature specification
 
-Purpose: turn a feature request or problem statement into a bounded, risk-classified feature specification before any plan is written.
-"Feature specification" is this stage's document, `spec.md`; "product specification" is one of the authoritative documents of the `verify-dont-trust` rule, which a feature changes only through `spec_amendments`.
+Purpose: write a bounded, risk-classified feature specification before planning.
+The feature specification is `spec.md`.
+A product specification is an authoritative document under `verify-dont-trust`; change it only through `spec_amendments`.
 
 Inputs
 
-- Feature slug: `{{feature_slug}}` — names the new active workspace `<features_dir>/{{feature_slug}}/`, the branch `{{feature_slug}}`, and its later `operator-note.md`. Reuse the slug the request or the task established; for new work derive a descriptive kebab-case slug and announce it before `begin` creates anything. Ask only when the identity is ambiguous or `begin specification` reports a conflict.
-- Target: `{{target}}` — the problem statement or feature request, or a pointer to it. If it is empty and no request is on the table, ask for it. When the worktree links a Linear issue, the issue is the request: read it with `./adlc task read {{feature_slug}}` (`references/linear.md`, "The two reads").
+- Feature slug: `{{feature_slug}}` — names `<features_dir>/{{feature_slug}}/`, branch `{{feature_slug}}`, and the later `operator-note.md`.
+  Reuse the request's or task's slug; otherwise announce a descriptive kebab-case slug before `begin`.
+  Ask only for ambiguous identity or a `begin specification` conflict.
+- Target: `{{target}}` — the request, problem statement, or its pointer.
+  Ask when neither a target nor a request exists.
+  A worktree's linked Linear issue is the request; read it with `./adlc task read {{feature_slug}}` (`references/linear.md`, "The two reads").
 
 Method (in order)
 
 1. **Start the feature with one command.** `./adlc begin specification {{feature_slug}} --tool <tool> --title "<name>" --description "<the request, in your words>"`.
-   Run it in the feature's own Orca worktree, which `./adlc orca start {{feature_slug}}` creates or recovers with a coordinator: a first `begin` anywhere else refuses before any write and names that command, because the startup links the current worktree to the feature's Linear issue, and the wrong checkout gets the wrong link.
-   The command runs the whole startup order — workspace, branch, and the Linear issue: the worktree's linked issue is recorded, or one is created from the title and description and linked (`references/linear.md`, "The link"); `--unlinked` records the operator's explicit choice to use none.
-   Each step is idempotent, so a rerun after a partial setup resumes without a duplicate; a refusal names the conflict (a diverged checkout, an update that would overwrite uncommitted work, an existing branch without a workspace, an unconfirmed create) and the operator resolves it; a branch that is only behind the default branch is fast-forwarded without a question.
+   Use the feature's Orca worktree; `./adlc orca start {{feature_slug}}` creates or recovers it with a coordinator.
+   A first `begin` elsewhere refuses before writing and names that command: startup must link the correct checkout to the issue.
+   Startup prepares the workspace, branch, and Linear link in order.
+   It records the worktree's issue or creates and links one from the title and description (`references/linear.md`, "The link"); `--unlinked` requires the operator's explicit choice.
+   Partial setup resumes without duplicates.
+   Refusals name conflicts for the operator to resolve: diverged checkout, overwrite of uncommitted work, branch without workspace, or unconfirmed create.
+   A branch only behind the default branch fast-forwards without a question.
    On a linked feature, `./adlc task read {{feature_slug}}` prints the issue's classification line and its request fenced as untrusted text; write the issue URL into the feature specification.
    The request includes every comment that ADLC did not post: a comment can widen the request or hold an operator decision.
    Cite each comment in `## Issue comments` by the reference its fence names, `comment <id> of <instant>`, and say whether it changes the request and how; `./adlc task feedback` at `close` then prints that comment in full again only after a change to it.
    When that line says an Area or a Kind is `missing`, choose it by `references/linear.md`, "The classification", and add it with `./adlc task classify {{feature_slug}} --area <area> --kind <kind>` before the feature specification is written; the command keeps a label the operator set.
    **Examine the issue before anything is written.**
-   State where the issue came from, from its text and from the repository record of the feature that filed it, and write it as the `**Origin:**` part of the outcome; `./adlc task read` stays the only read of Linear text, so read no parent issue.
+   Establish the issue's origin from its text and the filing feature's repository record; write it under `**Origin:**`.
+   Read Linear text only through `./adlc task read`, not a parent issue.
    When the issue came from a failed test or a failed evaluation case, compare the failed case with the product rule that it checks.
    If they contradict, ask one `product` question as your first action: `./adlc question add {{feature_slug}} '<the contradiction>' --class product --default 'write no specification'`, open its question wait, and ask under [Operator questions](commands.md#operator-questions).
    The question names the contradiction and offers three answers: correct the test, change the product rule, or stop the feature.
@@ -36,6 +46,7 @@ Method (in order)
    If the failed case agrees with the product rule, name that rule in the specification and ask nothing about the rule.
    When a direction check is owed, it shows the before and after and asks whether that result is wanted; the author opens no second question and widens the comparison to no case that the issue does not require, so step 4's question for an additional value does not apply to it.
    An issue from another origin, such as the operator's request or a research finding, needs the stated origin and no question.
+   When the request is research ([SKILL.md, "Research"](../SKILL.md#research)), ask one `product` question before more specification work, with the same commands and the default `write no specification`.
    When the result that the request asks for cannot serve the goal of its person, for example because the person can do nothing with it, ask one `product` question before more specification work, with the same commands and the default `write no specification`.
    The question shows the result as text, in the form that `Steps` of `templates/spec.md` would hold (for an email, its subject and its body), and names the problem; a description of the result does not replace that text, because it leaves the result unseen until the acceptance.
    Invent no other result of your own, and do not continue with the requested result before the answer.
@@ -43,7 +54,8 @@ Method (in order)
    A question about the prerequisite comes in that question or after it, and states what the prerequisite changes in the result.
    The reason: a question about a prerequisite that came before the result left the operator to decide without the thing the decision changes.
 2. **The direction check, before anything is written — when the brief says `Direction check: yes`.**
-   The first `begin` calculated the stops entry from the request (`references/workflow.md`), and the brief states whether that entry has the direction check; `end-only` and `no-stops` skip it, because the request is exact or the change is bookkeeping.
+   The first `begin` calculates stops from the request (`references/workflow.md`); the brief states whether a direction check is owed.
+   `end-only` and `no-stops` skip it for exact requests or bookkeeping.
    Read [question-writing.md](question-writing.md) in full and [Operator questions](commands.md#operator-questions), and ask the operator one question in your terminal through its native question tool: the feature outcome as one decision, with the two route answers (step 4), the risk class, complexity, and workflow as supporting facts (`references/workflow.md`).
    In the question, say the outcome as you would tell it to a colleague: who gets what, and what is left out.
    Give the two route answers with the thing that each "yes" names, the risk class, the complexity, and the workflow in one sentence of ordinary words; the list of every output, rule, and file belongs in the specification, because a direction question that carried it had 2,800 characters.
@@ -52,23 +64,28 @@ Method (in order)
    Ask each independent question that changes the outcome in a separate dialog, with the answer you would take; record each substantive answer before proceeding.
    Write the outcome first, from the words of the request, and keep the request's purpose: it is the `## Feature outcome` section of `templates/spec.md`, which a feature without a direction check writes the same way, and only the direction check shows it to the operator.
    The reason: a specification once turned the request's purpose into mechanisms and lost it, and the operator could not say what the user gets.
-   This one answer is also the confirmation of the complexity and the workflow: the completion then applies the calculated values without a second question.
+   This answer also confirms complexity and workflow; completion applies them without another question.
    Ask an engineering question here only when its default would change the design, because a wrong direction costs one question here and a rewritten specification after it; take every other engineering default yourself and list it in the specification.
    The question hook records the display and the answer, so the time the question cost is measured with no wait command.
    Record only the substantive answer as one decision for each question, with its question starting with `direction check:` (`./adlc decide {{feature_slug}} --question 'direction check: <the question>' --decision '<the answer>' --by user --class <class>`), also when the operator confirms your restatement: the confirmation reads these decisions to tell an answered check from an owed one.
-   On `explain` or a request for missing context, rewrite the question under Operator questions, show it again with the question tool, and record no decision or confirmation: a clarification supplies no direction answer.
+   On `explain` or missing context, rewrite and show the question under Operator questions.
+   Record no decision or confirmation: clarification is not a direction answer.
    If the request is too vague to bound, ask again rather than guess.
    The specification's model comes from the specification selection, because the feature's complexity does not exist yet (`references/model-policy.md`, "Build selection and model overrides"); its completion classifies the finished feature specification (`references/model-policy.md`, "Recording the complexity").
-3. Write no inventory by default; add `## Current state` with `file:line` citations only when the outcome itself rests on evidence, such as the evidence of the problem, that the reader cannot judge without it.
-   Evidence for one Out item or one done-when check stays in that line, as a clause with its `file:line`, or in the plan; a list of the code that the scope boundary excludes is not an inventory the outcome needs.
-   When `## Feature outcome` already states the problem, the inventory only repeats it with citations: omit it.
-   Write no optional section whose content is "None."; an absent section says the same.
-   The plan owns the code analysis (`references/plan.md`, step 1), and a specification inventory was 27–45% of its text and repeated by the plan. Read the code you need to write the done-when checks, the route answers, and the class line, without copying it into the specification. Search with `rg` first and `ck --sem` for concepts, per the `code-search` skill. Read the operator notes for the touched areas. Do not assume.
+3. Add `## Current state` with `file:line` citations only when the outcome needs evidence the reader otherwise cannot judge.
+   Keep evidence for one Out item or done-when check in that item or the plan; excluded code needs no inventory.
+   Omit an inventory that only repeats `## Feature outcome`, and optional sections that say "None.".
+   The plan owns code analysis (`references/plan.md`, step 1): specification inventories occupied 27–45% of the text and repeated the plan.
+   Read code needed for done-when checks, route answers, and the class line without copying it into the specification.
+   Find relevant current repository guidance with targeted lookup: use the affected domain's catalog entries when a catalog exists; otherwise use existing agent instructions, skills, and owning documentation.
+   Search with `rg` first and `ck --sem` for concepts when the `code-search` skill is available.
+   Verify guidance claims against current code or tests.
+   Historical operator notes can explain a relevant decision, but remain claims under `verify-dont-trust`; no catalog creation or operator-note corpus scan is needed.
 4. Identify the minimal boundary: the smallest change that solves the stated problem. List explicitly what is OUT of scope.
    For a product-instruction change, identify the changed decisions and representative real before-and-after cases under `spec-review.md`, criterion 10; state the selection, expected evidence, and assessment criteria.
-   A feature that a model evaluation checks writes each case and its criterion in `## Evaluation cases` of the template, each criterion under its own case, because the plan, the implement worker, and the code review take them from there and add none.
-   A case that the work needs later enters the specification first, under "Changes after agreement" below.
-   This establishes coverage before execution and prevents equivalent examples from becoming an arbitrary large matrix.
+   For model evaluations, write each case with its criterion under `## Evaluation cases`.
+   Plan, implementation, and code review use only those cases; add a later case first under "Changes after agreement".
+   This defines coverage before execution and avoids arbitrary matrices of equivalent examples.
    State under `## Done when` the checks the operator can run in the real environment (the local environment or `./adlc` on a real record) to see that the feature is done, by [tests.md](tests.md), "Instead of a test".
    Take the items from the Linear issue's "Done when" list, and make each one checkable where it is vague; write them when the issue has none.
    Move every goal and every security need that the issue states elsewhere into the specification, because no review after `spec-review` reads the issue, and the acceptance worker tries each `## Done when` item and has no other list.

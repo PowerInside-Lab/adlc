@@ -139,6 +139,9 @@ execution: []
 #     stage: implement # run and abandoned only; a stage id, `resolve` included
 #     replaces: 41 # run and abandoned only, optional: the abandoned row of the same stage this coordinator replacement continues
 #     tool: claude-code # run and abandoned only: claude-code | codex | grok | antigravity — the way back into that tool's session when the run is abandoned
+#     model: claude-sonnet-5-5 # run and abandoned only, optional: identity captured at start; older absent values stay unknown
+#     provider: anthropic # run and abandoned only, optional: attributed from the captured model
+#     effort: high # run and abandoned only, optional: captured effort; fallback uses the same open run, never an abandoned one
 #     phase: ph1-database-schema # phase rows only: the complete plan phase identifier
 #     notes: "" # phase rows only, optional: one line on what the phase delivered
 #     reason: approval # human-wait: approval | finding decision | question | model-switch | acceptance. system-wait: tests | provider | tool | queue | other

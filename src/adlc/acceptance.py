@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
-from adlc import affected, documents
+from adlc import documents
 from adlc.state import StateError
 
 #: The lifecycle records that `./adlc` rewrites in a feature workspace. They
@@ -219,7 +219,7 @@ def read_parts(root: Path, report: str) -> list[dict[str, Any]]:
 def snapshot(
     root: Path, record: dict[str, Any], run: dict[str, Any], report: str
 ) -> dict[str, Any]:
-    from adlc import workspace
+    from adlc import affected, workspace
 
     if not _path(root, report).is_relative_to(
         root / workspace.relative_workspace_dir(root, str(record["slug"]))
@@ -368,7 +368,7 @@ def _feature_paths_differ(
     among them. The content is that of the two saved implementation trees, so
     the old side is what the operator judged, not what the old commit holds.
     """
-    from adlc import workspace
+    from adlc import affected, workspace
 
     commit = old["implementation"]["commit"]
     then = old["implementation"]["tree"]
@@ -425,6 +425,8 @@ def _not_kept(
     are none of them; a part with `*` compares only the files that the
     feature changed.
     """
+    from adlc import affected
+
     dependencies = _implementation_dependencies(part, root=root)
     if dependencies != _implementation_dependencies(source, root=root):
         return "a named dependency file or its list changed"

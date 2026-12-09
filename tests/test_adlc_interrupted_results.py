@@ -24,7 +24,6 @@ from test_adlc_case_results import (
     executed,
     retained,
     wait_rows,
-    write_test,
 )
 from test_adlc_case_results import case_git as case_git
 from test_adlc_case_results import case_repository as case_repository
@@ -450,16 +449,17 @@ def test_a_signal_between_suites_keeps_earlier_completed_outcomes(
 ) -> None:
     ws = debug_workspace
     directory = tmp_path_factory.mktemp("between-suite-stop")
-    earlier = "packages/adlc/tests/test_adlc_earlier.py"
+    earlier = "backend/tests/test_earlier.py"
     _write_module(ws.root, earlier)
-    later = write_test(ws.root, "def test_later():\n    pass\n")
+    later = "backend/tests/integration/test_later.py"
+    _write_module(ws.root, later, "def test_later():\n    pass\n")
     commit_all(ws.root)
     owner = _start_debug_fixture(
         ws,
         directory,
         [earlier, later],
         setup="import os,signal; from adlc import verify; real=verify.run_check; "
-        "exec(\"def stop_between(name,*args,**kwargs):\\n check=real(name,*args,**kwargs)\\n if name == 'tests' and kwargs.get('suite') == 'adlc': os.kill(os.getpid(),signal.SIGTERM)\\n return check\"); verify.run_check=stop_between",
+        "exec(\"def stop_between(name,*args,**kwargs):\\n check=real(name,*args,**kwargs)\\n if name == 'tests' and kwargs.get('suite') == 'unit': os.kill(os.getpid(),signal.SIGTERM)\\n return check\"); verify.run_check=stop_between",
     )
     try:
         owner.wait(timeout=90)
@@ -468,12 +468,12 @@ def test_a_signal_between_suites_keeps_earlier_completed_outcomes(
     assert owner.returncode == -signal.SIGTERM, (directory / "output").read_text()
     [entry] = entries(ws)
     assert entry["result"] == "incomplete"
-    assert set(entry["suites"]["adlc"]["cases"]) == {
+    assert set(entry["suites"]["unit"]["cases"]) == {
         earlier + "::test_one",
         earlier + "::test_two",
     }
-    assert not entry["suites"]["unit"]["cases"]
-    assert entry["suites"]["unit"]["pending"] == [later + "::test_later"]
+    assert not entry["suites"]["integration"]["cases"]
+    assert entry["suites"]["integration"]["pending"] == [later + "::test_later"]
     assert all(row["ended"] is not None for row in wait_rows(ws))
 
 

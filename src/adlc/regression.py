@@ -1,9 +1,6 @@
 """The bounds of the delivery check, and the batch run of the default branch.
 
-`references/regression.yml` owns the smoke lists and the two numbers of the
-reminder of a due batch run. The delivery check (`verify.run_selected_cases`)
-reads the smoke modules, and the merge question (`merge._regression`) and
-`status` read the reminder from `reminder`, so the two never disagree.
+Project configuration and the test map own the batch settings and smoke lists.
 
 `./adlc regression run|status` owns the batch run: the full regression, the
 slow tier included, at one commit of the default branch, after delivery.
@@ -27,7 +24,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,7 +36,6 @@ from adlc import (
     config,
     execution,
     heavy_run,
-    resources,
     state,
     verify,
     workspace,
@@ -152,7 +148,10 @@ def settings_text(root: Path) -> str:
             parts.append(f"# {rel.as_posix()}\n" + path.read_text(encoding="utf-8"))
     if parts:
         return "\n".join(parts)
-    return resources.read_reference("regression.yml")
+    return json.dumps({
+        "batch_features": config.DEFAULT_BATCH_FEATURES,
+        "evening_hour": config.DEFAULT_EVENING_HOUR,
+    }, sort_keys=True)
 
 
 def load(root: Path) -> Settings:
@@ -1313,7 +1312,6 @@ def _whole_suites(commit: str, root: Path | None = None) -> affected.Decision:
         "the batch run: every case of every suite",
         test_group="mixed",
         baseline=commit,
-        adlc_selection=affected.adlc_unit_modules(root),
     )
 
 
@@ -1321,7 +1319,7 @@ def _run_slow_suites(
     root: Path, commit: str, ordinary: dict[str, Any]
 ) -> tuple[dict[str, Any], list[verify.Check]]:
     """Run the slow tier after the ordinary suites, as its own selection: the
-    ADLC and integration suites with `-m slow`, and no unit module.
+    unit and integration suites with `-m slow`.
 
     Returns the scopes by `SLOW_SUITES` name, and the checks for the log. A
     termination signal or an inactivity stall in an ordinary suite starts no
@@ -1339,9 +1337,7 @@ def _run_slow_suites(
             for name in SLOW_SUITES
         }, []
     print("the slow tier: the cases marked slow", flush=True)
-    # `resolve_suite_scopes` widens an unnarrowed unit selection to the whole
-    # suite; the slow tier has no unit case.
-    decision = replace(_whole_suites(commit, root), unit_narrowed=True, unit_selection=())
+    decision = _whole_suites(commit, root)
     scopes, _, checks = verify.run_selected_cases(
         root,
         "",
@@ -1352,7 +1348,8 @@ def _run_slow_suites(
         continue_after_failure=True,
         echo=sys.stdout,
     )
-    return {name: scopes[name.removesuffix("-slow")] for name in SLOW_SUITES}, checks
+    # Keep the persisted batch schema: adlc-slow now carries the unit slow tier.
+    return {"adlc-slow": scopes["unit"], "integration-slow": scopes["integration"]}, checks
 
 
 def _run_browser_suites(root: Path, commit: str) -> dict[str, BrowserResult] | None:

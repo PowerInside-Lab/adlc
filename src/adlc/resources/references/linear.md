@@ -50,6 +50,7 @@ Who sets what:
 
 - Whoever creates an issue, the operator or an agent, classifies it as far as the facts allow: Area, Kind, priority, and milestone.
   The `specification` worker reads the classification line of `./adlc task read` and adds a missing Area or Kind with `./adlc task classify <slug> --area <area> --kind <kind>` (write 7) before the feature specification is written, because the classification is part of reading the request; the command keeps a label that is already there.
+- An issue of the Kind `Research` is worked outside the lifecycle, as [SKILL.md, "Research"](../SKILL.md#research) states.
 - The `close` and `resolve` workers give every follow-up its Area, Kind, and priority (write 5).
 - An agent changes a priority, a milestone, a state, or a label, moves an issue to `Todo`, marks a duplicate, or cancels an issue whenever the facts warrant it, and says why in a comment; the operator corrects what they disagree with.
   Inside a stage, the writes of this file are the path, because a stage writes to the feature's own issue and its follow-ups ("The right issue"); for triage outside a stage, an agent uses `orca linear` directly (the `orca-linear` skill) on any issue of the team.
@@ -92,7 +93,7 @@ Questions and approvals stay in the worker terminal.
 
 1. **Create**, at the first `begin` when the worktree links no issue: `orca linear save-issue --team <key> --title <title> --body-file -`, then `orca worktree set --worktree path:<the feature's worktree> --linear-issue <issue URL>` (the worktree `.driver.json` records, else the checkout), then the team's one `started` state, only from a `triage`, `backlog`, or `unstarted` state.
    `--team` names the team; the default is `.adlc/config.yml` `linear.team` or the only connected team.
-   When `.adlc/config.yml` configures `linear.project_id` or `linear.area_projects` (selected via `begin --area`), ADLC passes `--project <id>` and attaches the area label when `--area` is given.
+   When `.adlc/config.yml` configures `linear.project_id`, ADLC passes `--project <id>` and attaches the area label when `--area` is given.
    The created issue already names its feature (write 2).
 2. **The feature's name on the issue**: the issue's name ends with ` (<slug>)`, and its description starts with the line `ADLC feature: <slug>`, so a reader of Linear sees which ADLC feature the issue belongs to.
    The create writes both; when the first `begin` records the worktree's existing issue, and at `./adlc link`, ADLC reads the issue and adds only the part that is missing with `orca linear save-issue <issue URL> --title … --body-file -`, after the name and before the description already there, so the operator's text stays and a rerun writes nothing.
@@ -131,10 +132,10 @@ Questions and approvals stay in the worker terminal.
    A missing destination needs the current observing agent's native question; select or create no issue without the answer.
    Every `blocked` or `pending` publication result carries `status`, `cause`, `reason`, `next`, `actor`, `saved`, and `retry`, and `confirmed` and `destination` when known.
    `cause` is one key of the closed table `PUBLICATION_CAUSES` in `linear.py`, and `reason` and `next` are the fixed text of that cause, so a result never carries issue fields, comment text, note values, or Orca messages; a refusal outside the table is `unclassified`.
-   `saved` names the ignored `.driver.json` that holds the notes, in `<features_dir>/<slug>/` for an active workspace and `<archive_dir>/<slug>/` for an archived one, and states that the committed record does not hold them.
+   `saved` names the ignored `.driver.json` that holds the notes, in `<features_dir>/<slug>/` for an active workspace and `<features_dir>/archive/<slug>/` for an archived one, and states that the committed record does not hold them.
    A missing checkout or link needs restoration; an archived record still needs its valid feature-worktree link.
    Publication writes no lifecycle record, retrospective, commit, or usage row; coordinator usage after the cutoff is excluded.
-5. **The follow-up**, for work deferred beyond the feature: `./adlc task follow-up <slug> --title <text> --body-file <path|-> --priority <urgent|high|medium|low> --area <area> --kind <kind>` reads the feature's issue through the same-issue check, resolves the target project from `.adlc/config.yml` `linear.area_projects` or `linear.project_id`, creates a child of it with `orca linear save-issue`, and prints the child's key, priority, area, kind, and URL.
+5. **The follow-up**, for work deferred beyond the feature: `./adlc task follow-up <slug> --title <text> --body-file <path|-> --priority <urgent|high|medium|low> --area <area> --kind <kind>` reads the feature's issue through the same-issue check, resolves the target project from `.adlc/config.yml` `linear.project_id`, creates a child of it with `orca linear save-issue`, and prints the child's key, priority, area, kind, and URL.
    The priority is required, because none of 33 follow-ups filed without one had a priority and the operator set each by hand; close asks no question about it, and the operator changes the priority, area, or kind in Linear.
    `--area` and `--kind` are required flags; when `.adlc/config.yml` configures `linear.areas` and `linear.kinds`, the command validates both values against those closed lists ("The classification").
    It leaves the worktree link and the feature issue's state unchanged and reads nothing back.
@@ -199,8 +200,8 @@ The existing three-shape credential check covers the title, marker, search query
 
 A stable marker identifies the suite, exact case and validated failure signature; source, target and verification run identify the occurrence.
 The owner search uses the verified workspace and team and refuses a truncated or ambiguous result.
-An eligible owner must also belong to a configured project in `.adlc/config.yml` (`linear.project_id`, `linear.area_projects`, or `linear.suite_projects`) when any project is configured; a read-back confirms the issue and exact diagnostic body before delivery can use the exception.
-A new owner is a child of the linked feature routed to `linear.suite_projects.<suite>` (or `linear.project_id`), carrying the labels configured in `linear.flaky_labels` and priority `medium`, because the passing retry supplies a workaround.
+An eligible owner must also belong to a configured project in `.adlc/config.yml` (`linear.project_id`) when any project is configured; a read-back confirms the issue and exact diagnostic body before delivery can use the exception.
+A new owner is a child of the linked feature routed to `linear.project_id`, carrying the labels configured in `linear.flaky_labels` and priority `medium`, because the passing retry supplies a workaround.
 An existing owner's human description, labels and priority stay intact; a new occurrence is a comment, and a confirmed occurrence is not posted again.
 The local verification record saves the attempts before publication and each write's progress before the write.
 An uncertain create with a saved write id follows the existing validated recovery receipt; a lost response without an id is discovered by its exact marker before any further create.

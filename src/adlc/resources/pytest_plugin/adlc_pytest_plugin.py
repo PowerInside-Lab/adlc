@@ -48,7 +48,7 @@ DEFAULT_DIRECT_OPT_INS: dict[str, tuple[str, ...]] = {
 }
 
 #: Generic empty source trees used when `.adlc/local/state.json` does not
-#: provide `reach_source_trees`.
+#: provide `source_trees`.
 DEFAULT_REACH_SOURCE_TREES: tuple[str, ...] = ()
 
 #: The output options a delegated start drops: they change no selection and
@@ -222,9 +222,9 @@ def _direct_opt_ins(state_data: Mapping[str, Any]) -> dict[str, tuple[str, ...]]
     return resolved
 
 
-def _reach_source_trees(root: Path) -> tuple[str, ...]:
+def _source_trees(root: Path) -> tuple[str, ...]:
     state_data = _read_json_mapping(root / ".adlc" / "local" / "state.json") or {}
-    raw = state_data.get("reach_source_trees")
+    raw = state_data.get("source_trees")
     if (
         isinstance(raw, list)
         and raw
@@ -347,7 +347,7 @@ def _matches_direct_opt_in(
         return True
     markers = context.direct_opt_ins.get("markers", ())
     markexpr = str(config.getoption("markexpr", "") or "").strip()
-    if markexpr and markexpr in markers:
+    if markexpr == "slow" or (markexpr and markexpr in markers):
         return True
     paths = context.direct_opt_ins.get("paths", ())
     return _selections_within_opt_in_paths(config, context.root, paths)
@@ -599,7 +599,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     if os.environ.get(REACH_RECORD_VARIABLE) == "1":
         root = _find_reach_root(config)
-        source_trees = _reach_source_trees(root)
+        source_trees = _source_trees(root)
         config.pluginmanager.register(ReachRecorder(root, source_trees))
 
 

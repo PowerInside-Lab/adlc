@@ -692,7 +692,7 @@ def create(
             "pass --area from the configured areas in `.adlc/config.yml`",
         )
     chosen = team or cfg.team or _only_team(orca)[0]
-    project_id = cfg.project_for_area(area)
+    project_id = cfg.project_id
     title = feature_title(title, slug)
     description = feature_description(description, slug)
     argv = (
@@ -1264,7 +1264,7 @@ def follow_up(
     _require_classification(area, kind, cfg)
     parent = _feature_scope(orca, ws, "file a follow-up")
     under = f"under {parent.identifier}" if parent.identifier else "without a parent"
-    project_id = cfg.project_for_area(area)
+    project_id = cfg.project_id
     argv = (
         "save-issue",
         "--team",
@@ -1407,7 +1407,7 @@ def confirm_flaky_owner(
     ):
         refuse_secret_shaped(text, label)
     cfg = _linear_config(ws.root)
-    target_project = cfg.project_for_suite(suite)
+    target_project = cfg.project_id
     parent, parent_read = _current(orca, ws, "confirm a flaky-test owner", ())
     workspace_id = _workspace_id(parent)
 
@@ -1693,7 +1693,7 @@ def classify(orca: orca_cli.Orca, ws: Workspace, *, area: str, kind: str) -> lis
             landed=landed,
         )
     final_area, final_kind = present_area or area, present_kind or kind
-    target_project = cfg.project_for_area(final_area)
+    target_project = cfg.project_id
     current_project = ((read.get("issue") or {}).get("project") or {}).get("id")
     moved_project = ""
     if target_project and current_project != target_project:

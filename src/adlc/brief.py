@@ -85,8 +85,12 @@ def evaluate(
     target: str = "",
 ) -> stage_selection.Verdict:
     """Read the running configuration against the policy, for this stage."""
+    from adlc import coordination
+
+    table = policy.load(root)
+    extra_producers = coordination.delivery_repair_producers(ws, table, stage=stage)
     return stage_selection.verdict_of(
-        policy.load(root),
+        table,
         ws.state,
         stage,
         tool=tool,
@@ -100,6 +104,7 @@ def evaluate(
             if stage == "resolve"
             else {}
         ),
+        extra_producers=extra_producers,
     )
 
 
@@ -250,6 +255,12 @@ def _derived_target(ws: Workspace, stage: str) -> Target:
                 True,
                 phase_coverage.pending,
             )
+        if phase_coverage.pending:
+            return Target(
+                "the pending phases: " + ", ".join(phase_coverage.pending),
+                True,
+                phase_coverage.pending,
+            )
         return Target(plan or "no plan is declared yet", True, _declared_phases(ws))
     if stage in ("code-review", "code-security-review"):
         review_due = phase_coverage.review_due.get(stage, ())
@@ -259,6 +270,24 @@ def _derived_target(ws: Workspace, stage: str) -> Target:
                 True,
                 review_due,
             )
+        if ws.state.get("status") == "closed":
+            from adlc import merge
+
+            post_close = merge.post_close_review_next(ws)
+            if post_close.stage == stage and post_close.phases:
+                return Target(
+                    f"the post-close repair phases for {stage}: "
+                    f"{', '.join(post_close.phases)}",
+                    True,
+                    post_close.phases,
+                )
+            if execution.close_entry(ws.state) is not None:
+                phases = phase_coverage.implemented or ("ph1-post-close-repair",)
+                return Target(
+                    f"the closed feature phases for {stage}: {', '.join(phases)}",
+                    True,
+                    phases,
+                )
         return Target(
             "the feature's own change since its last merge of the default branch", True
         )
@@ -288,9 +317,33 @@ def _phase_or_plan_target(ws: Workspace, stage: str, explicit: str) -> Target:
         else:
             # Before the freeze — the first one, or a reopened cycle's while the
             # closed cycle's inventory binds nothing forward — the plan is the
-            # only statement of the phases. A phase the plan does not state
-            # would be stored as a permanent link to nothing.
+            # only statement of the phases, or on an unplanned record without a
+            # plan the record's own phase coverage. A phase neither names would
+            # be stored as a permanent link to nothing.
             declared = _declared_phases(ws)
+            if not declared:
+                phase_coverage = workflow_rules.coverage(ws.state)
+                declared = (
+                    tuple(
+                        dict.fromkeys(
+                            phase_coverage.required
+                            + phase_coverage.remediation_pending
+                        )
+                    )
+                    if stage == "implement"
+                    else tuple(
+                        dict.fromkeys(
+                            phase_coverage.implemented
+                            + phase_coverage.review_due.get(stage, ())
+                            + (
+                                ("ph1-post-close-repair",)
+                                if ws.state.get("status") == "closed"
+                                and not phase_coverage.implemented
+                                else ()
+                            )
+                        )
+                    )
+                )
             unknown = [part for part in parts if part not in declared]
             if unknown:
                 raise StateError(
@@ -344,7 +397,10 @@ def _explicit_inventory_phases(
                 "pending ones from the record",
             )
     else:
-        rejected = [part for part in parts if part not in phase_coverage.implemented]
+        allowed_review = set(phase_coverage.implemented) | set(
+            phase_coverage.review_due.get(stage, ())
+        )
+        rejected = [part for part in parts if part not in allowed_review]
         if rejected:
             raise StateError(
                 f"phases {rejected} have no successful implementation to review; "
@@ -467,13 +523,18 @@ def render(
     if stage == "plan-review":
         lines += plan_check_lines(root, parsed)
     lines += ["", *_policy_lines(verdict, model, effort, identity_source)]
+    from adlc import coordination
+
+    table = policy.load(root)
+    extra_producers = coordination.delivery_repair_producers(ws, table, stage=stage)
     selection = stage_selection.select_stage(
-        policy.load(root),
+        table,
         parsed,
         stage,
         phases=target.phases,
         target=target.text,
         review_text=read_reviews(root, parsed, ()) if stage == "resolve" else None,
+        extra_producers=extra_producers,
     )
     if selection is not None:
         lines.append("  " + selection.line())
@@ -481,11 +542,12 @@ def render(
         lines.append(
             "  Recommended: held — "
             + stage_selection.selection_hold_reason(
-                policy.load(root),
+                table,
                 parsed,
                 stage,
                 phases=target.phases,
                 target=target.text,
+                extra_producers=extra_producers,
             )
         )
     lines += [
@@ -541,8 +603,9 @@ def render(
     lines += ["", "Complete with:", f"  {completion}"]
     if stage == "implement":
         lines += [
-            "  Replace <verdict> with done for completed work and <one line> with "
-            "a quoted outcome sentence.",
+            "  Replace <verdict> with done for completed work, failed to commit "
+            "evidence while keeping the phase pending, or blocked for a recorded "
+            "stop, and <one line> with a quoted outcome sentence.",
             "",
             "After finish and its required post-finish actions, commit:",
             f"  ./adlc commit {ws.slug} --message 'implement({ws.slug}): "
@@ -564,8 +627,20 @@ def implementation_phase_ids(ws: Workspace, target: Target) -> tuple[str, ...]:
 
 def _implementation_sequence(ws: Workspace, target: Target) -> list[str]:
     """Print phase commands at the existing code-and-test completion boundary."""
-    phases = implementation_phase_ids(ws, target)
     run = lifecycle.open_run(ws.state)
+    if (run or {}).get("repair") is True or target.text == "post-acceptance repair":
+        return [
+            "Implementation sequence:",
+            "  Post-acceptance repair run (no plan phase interval).",
+            "  1. Write the repair code and tests.",
+            "  2. Run static and record verification inside the repair run:",
+            f"     ./adlc verify {ws.slug}",
+            "  3. Run the derived cases of the change since the merge base:",
+            f"     ./adlc verify {ws.slug} --debug",
+            f"  4. Cite the verification run numbers in {ws.prefix}/operator-note.md.",
+            "  5. Finish with the command below (without --phases).",
+        ]
+    phases = implementation_phase_ids(ws, target)
     lines = ["Implementation sequence:", "  Phase identifiers: " + ", ".join(phases)]
     if not ((run or {}).get("phases") or target.phases):
         lines += [
@@ -1345,6 +1420,8 @@ def _last_stage_lines(parsed: dict[str, Any]) -> list[str]:
     ]
     if phases:
         parts.append(f"[{phases}]")
+    elif entry.get("repair") is True:
+        parts.append("[repair]")
     parts.append(f"{entry.get('tool')}/{entry.get('model')}")
     line = " ".join(parts)
     notes = str(entry.get("notes") or "").strip()

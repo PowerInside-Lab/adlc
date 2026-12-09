@@ -14,6 +14,7 @@ cannot inspect an arbitrary shell command.
 
 from __future__ import annotations
 
+import io
 import json
 import shlex
 import subprocess
@@ -25,13 +26,44 @@ from typing import Any
 import pytest
 import yaml
 
-from _repo import PACKAGE_ROOT, SRC_ROOT
+import adlc
+from _repo import SRC_ROOT
+from adlc import __main__ as adlc_main
 from adlc import control, install, state
 
 SESSION_ID = "12345678-1234-1234-1234-123456789abc"
 
 #: The import path for the `adlc` package.
 SCRIPTS = SRC_ROOT
+
+
+@pytest.mark.parametrize("tool", ["codex", "claude-code"])
+def test_doctor_discards_authentication_secrets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tool: str
+) -> None:
+    """ADLC item 4: authentication diagnostics must not enter saved setup evidence."""
+    from adlc import doctor
+
+    canary = "diagnostic-secret-canary"
+    monkeypatch.setattr(doctor.shutil, "which", lambda command: command)
+    output = (
+        json.dumps({"loggedIn": True, "credential": canary})
+        if tool == "claude-code"
+        else ""
+    )
+    stderr = f"Logged in using ChatGPT\n{canary}" if tool == "codex" else canary
+    monkeypatch.setattr(
+        doctor.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, output, stderr),
+    )
+    result = doctor._harness_status(tool, tool, tmp_path)
+    assert result["signed_in"] is True
+    assert canary not in json.dumps(result)
+    # The same successful statuses with no secret remain usable observations.
+    output = json.dumps({"loggedIn": True}) if tool == "claude-code" else ""
+    stderr = "Logged in using ChatGPT" if tool == "codex" else ""
+    assert doctor._harness_status(tool, tool, tmp_path)["signed_in"] is True
 
 
 # --- the direct-write boundary ---------------------------------------------------
@@ -41,33 +73,117 @@ def _payload(tool: str, path: str) -> dict[str, Any]:
     return {"tool_name": tool, "tool_input": {"file_path": path}}
 
 
-def test_every_file_tool_is_denied_on_every_protected_file() -> None:
-    refused = {
-        (tool, directory, name): control.hook_pre_tool_use(
-            _payload(tool, f"{directory}/{name}"), PACKAGE_ROOT
-        )
-        for tool in sorted(control.DIRECT_WRITE_TOOLS)
-        for name in sorted(control.PROTECTED_NAMES)
-        for directory in ("docs/features/demo", "docs/features/archive/demo")
-    }
-    assert refused
-    assert all(code == 2 for code, _message in refused.values()), refused
+def _decision(
+    monkeypatch: pytest.MonkeyPatch, root: Path, stdin: bytes
+) -> tuple[int, str]:
+    """The exit code and standard error of `hook pre-tool-use` through the entry point."""
+    monkeypatch.setenv("ADLC_CHECKOUT_ROOT", str(root))
+    monkeypatch.setattr(
+        sys, "stdin", io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+    )
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    return adlc_main.main(["hook", "pre-tool-use"]), stderr.getvalue()
 
 
-def test_the_same_file_is_recognised_however_it_is_spelled() -> None:
-    """A matcher that compared the text would miss two of these three
-    spellings, and all of them reach the same file."""
-    spellings = {
-        "a relative path": "docs/features/demo/adlc.yml",
-        "an absolute path": str(PACKAGE_ROOT / "docs/features/demo/adlc.yml"),
-        "a traversal": "docs/features/demo/../demo/adlc.yml",
-        "a dotted prefix": "./docs/features/demo/adlc.yml",
-    }
-    denied = {
-        case: control.hook_pre_tool_use(_payload("Write", given), PACKAGE_ROOT)[0]
-        for case, given in spellings.items()
-    }
-    assert denied == dict.fromkeys(spellings, 2)
+def _entry_payload(tool: str, path: str) -> bytes:
+    return json.dumps(_payload(tool, path)).encode()
+
+
+_PROTECTED_PATHS = [
+    f"{directory}/{name}"
+    for directory in ("docs/features/demo", "docs/features/archive/demo")
+    for name in ("adlc.yml", "timeline.md")
+]
+_SPELLINGS = [
+    lambda root, path: path,
+    lambda root, path: str(root / path),
+    lambda root, path: path.replace("/demo/", "/demo/../demo/"),
+]
+
+
+@pytest.mark.parametrize("tool", sorted(adlc.DIRECT_WRITE_TOOLS))
+@pytest.mark.parametrize("path", _PROTECTED_PATHS)
+@pytest.mark.parametrize("spell", _SPELLINGS)
+def test_the_entry_point_refuses_each_direct_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, path: str, spell: Any
+) -> None:
+    """A file tool that writes a lifecycle record skips the validated writer
+    and leaves the timeline stale, whichever way the path is spelled. The
+    control is the same tool and spelling on a file of the same workspace that
+    is no record."""
+    (tmp_path / ".adlc").mkdir()
+    sibling = path.rsplit("/", 1)[0] + "/notes.md"
+    allowed, _ = _decision(
+        monkeypatch, tmp_path, _entry_payload(tool, spell(tmp_path, sibling))
+    )
+    refused, _ = _decision(
+        monkeypatch, tmp_path, _entry_payload(tool, spell(tmp_path, path))
+    )
+    assert (allowed, refused) == (0, 2)
+
+
+def test_the_entry_point_refuses_a_link_to_a_lifecycle_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".adlc").mkdir()
+    (tmp_path / "docs/features/demo").mkdir(parents=True)
+    (tmp_path / "link.md").symlink_to(tmp_path / "docs/features/demo/adlc.yml")
+    (tmp_path / "other.md").symlink_to(tmp_path / "docs/features/demo/notes.md")
+    refused, _ = _decision(monkeypatch, tmp_path, _entry_payload("Edit", "link.md"))
+    allowed, _ = _decision(monkeypatch, tmp_path, _entry_payload("Edit", "other.md"))
+    assert (refused, allowed) == (2, 0)
+
+
+@pytest.mark.parametrize(
+    ("stdin", "expected", "valid"),
+    [
+        (b"not json", 2, _entry_payload("Edit", "notes.md")),
+        (b"[]", 2, _entry_payload("Edit", "notes.md")),
+        (b"{}", 2, _entry_payload("Edit", "notes.md")),
+        (
+            json.dumps({"tool_name": "Edit", "tool_input": {}}).encode(),
+            2,
+            _entry_payload("Edit", "notes.md"),
+        ),
+        (
+            json.dumps({"tool_name": "Edit", "tool_input": "x"}).encode(),
+            1,
+            _entry_payload("Edit", "notes.md"),
+        ),
+    ],
+)
+def test_the_entry_point_refuses_a_payload_it_cannot_classify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdin: bytes,
+    expected: int,
+    valid: bytes,
+) -> None:
+    """A hook that fails open protects nothing: the write it could not
+    classify is the one worth stopping. A `tool_input` that is no object is
+    the base commit's internal-error refusal, exit 1, from `control.main`.
+    The control is the valid payload of the same tool, which the hook allows."""
+    (tmp_path / ".adlc").mkdir()
+    allowed, _ = _decision(monkeypatch, tmp_path, valid)
+    assert (allowed, _decision(monkeypatch, tmp_path, stdin)[0]) == (0, expected)
+
+
+@pytest.mark.parametrize(
+    "stdin",
+    [
+        _entry_payload("Edit", "docs/features/demo/notes.md"),
+        _entry_payload("Edit", "docs/adlc.yml"),
+        json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}}).encode(),
+    ],
+)
+def test_the_entry_point_allows_what_is_not_a_lifecycle_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdin: bytes
+) -> None:
+    """The control of the refusals above: the same entry point exits 0, so
+    their exit 2 comes from the protected record and not from the start."""
+    (tmp_path / ".adlc").mkdir()
+    assert _decision(monkeypatch, tmp_path, stdin)[0] == 0
 
 
 # --- the shell-bypass boundary ---------------------------------------------------
@@ -190,7 +306,7 @@ def test_the_matcher_covers_exactly_the_tools_the_hook_denies() -> None:
             for group in hooks["PreToolUse"]
             if group.get("matcher") not in (None, "AskUserQuestion")
         )["matcher"].split("|")
-    ) == set(control.DIRECT_WRITE_TOOLS)
+    ) == set(adlc.DIRECT_WRITE_TOOLS)
 
     launcher_token = '"$CLAUDE_PROJECT_DIR/.adlc/local/bin/adlc"'
     parser = control.build_parser()
@@ -230,6 +346,7 @@ def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
     launcher = '"$CLAUDE_PROJECT_DIR/.adlc/local/bin/adlc"'
     earlier = f'if [ -x {launcher} ]; then exec {launcher} hook stop; fi'
     project = "make format-check"
+    shared_project = "make lint-check"
     settings = tmp_path / ".claude" / "settings.json"
     settings.parent.mkdir()
     settings.write_text(
@@ -239,6 +356,13 @@ def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
                 "hooks": {
                     "Stop": [
                         {"hooks": [{"type": "command", "command": earlier}]},
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {"type": "command", "command": earlier},
+                                {"type": "command", "command": shared_project},
+                            ],
+                        },
                         {"hooks": [{"type": "command", "command": project}]},
                     ]
                 },
@@ -253,6 +377,10 @@ def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
     assert merged["hooks"] == {
         **install._default_claude_hooks(),
         "Stop": [
+            {
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": shared_project}],
+            },
             {"hooks": [{"type": "command", "command": project}]},
             *install._default_claude_hooks()["Stop"],
         ],
@@ -514,3 +642,168 @@ def test_grok_coordinator_hooks_anchor_subdirectories_and_exit_zero_uninitialize
         env={"PATH": "/usr/bin:/bin"},
     )
     assert uninitialized.returncode == 0, uninitialized.stderr
+
+
+def test_ad596_help_and_empty_operator_question_keep_affected_unloaded(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list item 7 (AD-596): CLI `--help` and the early-rejected
+    `hook operator-question` path do not import `adlc.affected`, `adlc.reach`,
+    or `adlc.prediction`."""
+    (tmp_path / ".adlc").mkdir()
+    probe = (
+        "import io, json, sys\n"
+        "from adlc import __main__ as adlc_main\n"
+        "argv = json.loads(sys.argv[1])\n"
+        "stdin = sys.argv[2]\n"
+        "sys.stdin = io.StringIO(stdin)\n"
+        "try:\n"
+        "    adlc_main.main(argv)\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "heavy = [m for m in ('adlc.affected', 'adlc.reach', 'adlc.prediction') if m in sys.modules]\n"
+        "assert not heavy, heavy\n"
+    )
+    env = {
+        "ADLC_CHECKOUT_ROOT": str(tmp_path),
+        "PYTHONPATH": str(SCRIPTS),
+        "PATH": "/usr/bin:/bin",
+    }
+    for argv, payload in (
+        (["--help"], ""),
+        (
+            ["hook", "operator-question", "--tool", "codex"],
+            json.dumps({"tool_name": "request_user_input", "tool_input": {"questions": []}}),
+        ),
+    ):
+        checked = subprocess.run(
+            [sys.executable, "-c", probe, json.dumps(argv), payload],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        assert checked.returncode == 0, (argv, checked.stderr)
+
+
+def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 7 (AD-594): `.codex/adlc-worker.hooks.json` matches
+    `_default_codex_worker_hooks()` (`operator-turn-end --tool codex`, timeout
+    120), and a Codex worker turn ending with a checked question opens the
+    shown-question record."""
+    from adlc import coordination, operator_record
+
+    checked_in = json.loads(
+        (SCRIPTS.parent / ".codex" / "adlc-worker.hooks.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert checked_in == install._default_codex_worker_hooks()
+
+    (repo / ".codex").mkdir(exist_ok=True)
+    (repo / ".codex" / "adlc-worker.hooks.json").write_text(
+        json.dumps(checked_in), encoding="utf-8"
+    )
+    local_bin = repo / ".adlc" / "local" / "bin" / "adlc"
+    local_bin.parent.mkdir(parents=True, exist_ok=True)
+    local_bin.write_text(
+        "#!/bin/sh\n"
+        f"export ADLC_CHECKOUT_ROOT={shlex.quote(str(repo))}\n"
+        f"export PYTHONPATH={shlex.quote(str(SCRIPTS))}\n"
+        f'exec {shlex.quote(sys.executable)} -m adlc "$@"\n',
+        encoding="utf-8",
+    )
+    local_bin.chmod(0o755)
+
+    import tomllib
+
+    argv = coordination.codex_hook_argv(
+        repo, ("codex",), hooks_file=".codex/adlc-worker.hooks.json"
+    )
+    parsed = tomllib.loads(next(arg for arg in argv if arg.startswith("hooks=")))
+    stop_cmd = parsed["hooks"]["Stop"][0]["hooks"][0]["command"]
+
+    question_text = "Which destination should this trial use?"
+    terminal = "term_codex_worker_1"
+    monkeypatch.setattr(operator_record, "_retitle", lambda *a, **kw: None)
+    env = {
+        "ADLC_CHECKOUT_ROOT": str(repo),
+        "PYTHONPATH": str(SCRIPTS),
+        "ORCA_TERMINAL_HANDLE": terminal,
+        "CODEX_THREAD_ID": SESSION_ID,
+        "PATH": "/usr/bin:/bin",
+    }
+    git_checkout = subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-qb", "feature/demo"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert git_checkout.returncode == 0, git_checkout.stderr
+
+    question_payload = json.dumps(
+        {
+            "tool_name": "request_user_input",
+            "tool_input": {
+                "questions": [
+                    {
+                        "header": "Destination",
+                        "question": question_text,
+                        "options": [
+                            {
+                                "label": "ADLC (Recommended)",
+                                "description": "Use the ADLC team.",
+                            },
+                            {
+                                "label": "Explain",
+                                "description": "Ask what is unclear.",
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+    check_run = subprocess.run(
+        [str(local_bin), "hook", "operator-question", "--tool", "codex"],
+        cwd=repo,
+        input=question_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert check_run.returncode == 0, check_run.stderr
+
+    stop_payload = json.dumps(
+        {
+            "hook_event_name": "Stop",
+            "session_id": SESSION_ID,
+            "last_assistant_message": f"Context.\n\n{question_text}",
+        }
+    )
+    stop_run = subprocess.run(
+        ["/bin/sh", "-c", stop_cmd],
+        cwd=repo,
+        input=stop_payload,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert stop_run.returncode == 0, stop_run.stderr
+
+    saved = json.loads(
+        operator_record.record_path(repo, "demo").read_text(encoding="utf-8")
+    )
+    assert len(saved["entries"]) == 1
+    entry = saved["entries"][0]
+    assert (entry["harness"], entry["terminal"], entry["session"]) == (
+        "codex",
+        terminal,
+        SESSION_ID,
+    )
+    assert entry["shown"] and not entry["answered"]

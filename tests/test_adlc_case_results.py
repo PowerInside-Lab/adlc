@@ -39,6 +39,7 @@ from adlc import (
     lifecycle,
     linear,
     policy,
+    reach,
     regression,
     resources,
     state,
@@ -46,6 +47,68 @@ from adlc import (
     workspace,
 )
 from adlc.state import StateError, Workspace
+
+
+@pytest.mark.parametrize("test_map", ["missing", "empty", "configured"])
+def test_missing_reach_map_executes_eligible_units_and_rejects_a_narrowed_pass(
+    case_repository: Path, test_map: str
+) -> None:
+    """Keep-list items 3 and 6; setup audit section 6: an absent map must
+    expose a failing unit without starting excluded or opt-in tests."""
+    root = case_repository
+    passing = "project/test_pass.py"
+    failing = "project/test_fail.py"
+    files = {
+        passing: "def test_pass():\n    pass\n",
+        failing: "from pathlib import Path\ndef test_fail():\n    Path('execution.log').touch()\n    assert False\n",
+        "paid/test_paid.py": "raise AssertionError('paid module was imported')\n",
+        "project/test_slow.py": "import pytest\npytestmark = pytest.mark.slow\ndef test_slow():\n    raise AssertionError('opt-in case ran')\n",
+        "docs/features/old/test_record.py": "raise AssertionError('record was imported')\n",
+    }
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    with (root / ".gitignore").open("a") as output:
+        output.write("execution.log\n")
+    cfg_path = root / ".adlc/config.yml"
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["pytest_direct_opt_ins"] = {"paths": ["paid/"]}
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    mapping = root / ".adlc/test-map.yml"
+    if test_map == "missing":
+        mapping.unlink()
+    elif test_map == "empty":
+        mapping.write_text("")
+    else:
+        mapping.write_text(yaml.safe_dump({
+            "version": 1, "test_trees": ["project/", "paid/"],
+            "excluded_test_trees": ["paid/"],
+        }))
+    commit_all(root)
+    reach.write(root, reach.ReachMap(head=state.head(root), recorded="", modules={passing: frozenset()}))
+    decision = selection(root, [passing])
+    old_selection = verify._delivery_selection(root, "fixture", decision)
+    suites, result, checks = verify.run_selected_cases(root, "fixture", decision, [], "reach")
+    assert result == "passed", [check.tail for check in checks]
+    prior = record(root, suites, 1, result)
+    assert failing not in suites["unit"]["required_subjects"]
+
+    reach.map_path(root).unlink()
+    assert not verify.has_delivery_policy(prior, root=root, decision=decision)
+    assert not verify._same_delivery_selection(old_selection, verify._delivery_selection(root, "fixture", decision))
+    suites, result, checks = verify.run_selected_cases(root, "fixture", decision, [prior], "reach")
+    assert result == "failed", [check.tail for check in checks]
+    assert (root / "execution.log").exists()
+    assert suites["unit"]["cases"][failing + "::test_fail"]["outcome"] == "failed"
+    assert not suites["integration"]["cases"]
+    assert not suites["adlc"]["cases"]
+
+    (root / failing).write_text("def test_fail():\n    pass\n")
+    suites, result, checks = verify.run_selected_cases(root, "fixture", decision, [], "reach")
+    assert result == "passed", [check.tail for check in checks]
+    assert {passing, failing} <= set(suites["unit"]["required_subjects"])
+    assert suites["unit"]["cases"][failing + "::test_fail"]["outcome"] == "passed"
 
 
 @pytest.fixture(scope="module")
@@ -96,13 +159,14 @@ def case_repository(
     )
     venv_python.chmod(0o755)
     (tmp_path / ".gitignore").write_text(
-        "__pycache__/\n.pytest_cache/\n.adlc-locks/\n.venv/\n"
+        "__pycache__/\n.pytest_cache/\n.adlc-locks/\n.venv/\n.adlc-cache/\n"
     )
     (tmp_path / "backend/tests").mkdir(parents=True, exist_ok=True)
     write_settings(tmp_path)
-    spare = tmp_path / "packages/adlc/tests/test_adlc_unselected.py"
+    spare = tmp_path / "tests/test_adlc_unselected.py"
     spare.parent.mkdir(parents=True, exist_ok=True)
     spare.write_text("def test_unselected():\n    pass\n")
+    reach.write(tmp_path, reach.ReachMap(head="", recorded="", modules={"backend/tests/integration/test_previous.py": frozenset()}))
     monkeypatch.setenv("PYTHONPATH", str(SRC_ROOT))
     monkeypatch.setenv("CASE_WORKERS", "0")
     return tmp_path
@@ -123,12 +187,6 @@ def write_settings(
         },
         batch_features=3,
         evening_hour=23,
-        overrides={
-            "package_scans": {
-                "packages/adlc/tests/test_adlc_execution.py"
-                "::test_the_observed_instant_has_one_owner": ["packages/adlc/src/adlc/"]
-            }
-        },
     )
 
 
@@ -441,45 +499,6 @@ def test_a_failed_case_of_a_deferred_suite_fails_the_delivery_check(
     assert checks[-1].failed_tests == [changed + "::test_changed"]
 
 
-@pytest.mark.parametrize("suite", ["unit"])
-@pytest.mark.parametrize("count", [400, 401])
-@pytest.mark.parametrize("unresolved", [False, True])
-def test_case_count_never_discards_a_required_reader(
-    case_repository: Path, suite: str, count: int, unresolved: bool
-) -> None:
-    root = case_repository
-    folder = (
-        root
-        / {
-            "adlc": "packages/adlc/tests",
-            "unit": "backend/tests",
-            "integration": "backend/tests/integration",
-        }[suite]
-    )
-    folder.mkdir(parents=True, exist_ok=True)
-    module = (folder / "test_large.py").relative_to(root).as_posix()
-    (root / module).write_text(
-        f"import pytest\n@pytest.mark.parametrize('n', range({count}))\ndef test_large(n):\n    pass\n"
-    )
-    decision = replace(
-        selection(root, []),
-        adlc_selection=(module,) if suite == "adlc" else (),
-        unit_selection=(module,) if suite == "unit" else (),
-        selection=(module,) if suite == "integration" else (),
-        qualified_readers=(module,),
-        suite_problems=(
-            {suite: "unresolved: tools/unknown.py: no reader"} if unresolved else {}
-        ),
-        deferring_paths={suite: ("tools/unknown.py",)} if unresolved else {},
-    )
-    suites, outcome, checks = verify.run_selected_cases(
-        root, "fixture", decision, [], "reach"
-    )
-    assert outcome == "passed", [check.tail for check in checks]
-    assert len(suites[suite]["cases"]) == count
-    assert suites[suite]["status"] == ("deferred" if unresolved else "bounded")
-    if unresolved:
-        assert suites[suite]["paths"] == ["tools/unknown.py"]
 
 
 def test_partial_events_and_unexpected_ids_do_not_fabricate_passes(
@@ -534,8 +553,8 @@ def test_killed_child_preserves_completed_cases_and_unfinished_obligations(
 @pytest.mark.parametrize(
     "changed",
     [
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
-        "packages/adlc/src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
+        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
     ],
 )
 def test_an_edit_to_a_module_the_pytest_startup_loads_retains_no_application_pass(
@@ -572,7 +591,7 @@ def test_an_edit_to_a_module_the_pytest_startup_loads_retains_no_application_pas
     assert retained is None
 
 
-STARTUP_MODULE = "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py"
+STARTUP_MODULE = "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py"
 STARTUP_NODE = "backend/tests/test_cases.py::test_stable"
 
 
@@ -673,14 +692,14 @@ def test_a_change_to_adlc_code_ends_each_retained_adlc_pass(
     ends the pass of each ADLC test module, whatever its import distance. A
     feature check then runs the changed ADLC test modules again."""
     root = case_repository
-    scripts, tests = "packages/adlc/src/adlc/", "packages/adlc/tests/"
+    scripts, tests = "src/adlc/", "tests/"
     sources = {
         scripts + "near.py": "VALUE = 1\n",
-        scripts + "bridge.py": "from adlc.near import VALUE\n",
-        scripts + "outer.py": "from adlc.bridge import VALUE\n",
-        tests + "test_adlc_direct.py": "from adlc.near import VALUE\n",
-        tests + "test_adlc_bridge.py": "from adlc.bridge import VALUE\n",
-        tests + "test_adlc_outer.py": "from adlc.outer import VALUE\n",
+        scripts + "bridge.py": "from adlc.near import VALUE\ndef test_case():\n    assert VALUE\n",
+        scripts + "outer.py": "from adlc.bridge import VALUE\ndef test_case():\n    assert VALUE\n",
+        tests + "test_adlc_direct.py": "from adlc.near import VALUE\ndef test_case():\n    assert VALUE\n",
+        tests + "test_adlc_bridge.py": "from adlc.bridge import VALUE\ndef test_case():\n    assert VALUE\n",
+        tests + "test_adlc_outer.py": "from adlc.outer import VALUE\ndef test_case():\n    assert VALUE\n",
     }
     for path, text in sources.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -697,7 +716,7 @@ def test_a_change_to_adlc_code_ends_each_retained_adlc_pass(
             "tree_after": origin,
             "selection_base": origin,
             "suites": {
-                "adlc": {
+                "unit": {
                     "cases": {
                         node: {"outcome": "passed", "origin_tree": origin}
                         for node in nodes.values()
@@ -711,7 +730,7 @@ def test_a_change_to_adlc_code_ends_each_retained_adlc_pass(
     kept = {
         distance: verify.retain_completed_case(
             verify.GitChangeFacts(root),
-            "adlc",
+            "unit",
             node,
             [prior],
             tree,
@@ -724,32 +743,6 @@ def test_a_change_to_adlc_code_ends_each_retained_adlc_pass(
     assert kept == {0: False, 1: False, 2: False}
 
 
-def test_early_adlc_failure_keeps_collected_application_cases_pending(
-    case_repository: Path, repo_root: Path
-) -> None:
-    root = case_repository
-    adlc = "packages/adlc/tests/test_adlc_fixture.py"
-    (root / adlc).parent.mkdir(parents=True, exist_ok=True)
-    (root / adlc).write_text("def test_failure():\n    assert False\n")
-    unit = write_test(root, "def test_later():\n    pass\n")
-    decision = affected.Decision(
-        (),
-        "mixed bound",
-        (unit,),
-        unit_narrowed=True,
-        integration_narrowed=True,
-        test_group="mixed",
-        adlc_selection=(adlc,),
-        baseline="base",
-        changed=(adlc,),
-        qualified_readers=(unit,),
-    )
-    suites, outcome, _ = verify.run_selected_cases(
-        root, "fixture", decision, [], "reach"
-    )
-    assert outcome == "failed"
-    assert suites["unit"]["uncollected"] == [unit]
-    assert not suites["unit"]["cases"]
 
 
 # --- the case decision on data ------------------------------------------------------
@@ -2787,7 +2780,7 @@ def delivery_clock(
 
 def _package_clock_reader(root: Path, repo_root: Path) -> tuple[str, str]:
     """Run the repository's clock-owner assertion against a miniature package."""
-    module = "packages/adlc/tests/test_adlc_execution.py"
+    module = "tests/test_adlc_execution.py"
     source = (PACKAGE_ROOT / "tests" / "test_adlc_execution.py").read_text(
         encoding="utf-8"
     )
@@ -2805,7 +2798,7 @@ def _package_clock_reader(root: Path, repo_root: Path) -> tuple[str, str]:
             )
         )
     ]
-    package = root / "packages/adlc/src/adlc"
+    package = root / "src/adlc"
     package.mkdir(parents=True, exist_ok=True)
     (package / "clock.py").write_text(
         "from datetime import datetime\ninstant = datetime.now()\n"
@@ -2839,7 +2832,7 @@ def test_package_scan_retention_observes_package_content_and_membership(
         write_test(root, "def test_other():\n    pass\n", "test_other.py")
     else:
         name = "new_module.py" if mutation == "addition" else "events.py"
-        (root / "packages/adlc/src/adlc" / name).write_text("VALUE = 2\n")
+        (root / "src/adlc" / name).write_text("VALUE = 2\n")
     current = affected.tree_hash(root, "fixture")
     retained_case = verify.retain_completed_case(
         verify.GitChangeFacts(root),
@@ -3004,7 +2997,7 @@ def test_named_audit_membership_is_required_without_promoting_its_module(
 ) -> None:
     root = case_repository
     _, registry, _, _ = delivery_clock
-    module = "packages/adlc/tests/test_adlc_audit.py"
+    module = "tests/test_adlc_audit.py"
     (root / module).write_text("def test_audit():\n    pass\n")
     node = module + "::test_audit"
     registry[module] = [module + "::test_unrelated"] + ([] if missing else [node])
@@ -3016,16 +3009,16 @@ def test_named_audit_membership_is_required_without_promoting_its_module(
         root, "fixture", selection(root, []), [], "reach"
     )
     assert result == ("incomplete" if missing else "passed")
-    assert suites["adlc"]["required_subjects"] == [node]
-    assert suites["adlc"]["ids"] == ([] if missing else [node])
-    assert suites["adlc"]["missing_required"] == ([node] if missing else [])
+    assert suites["unit"]["required_subjects"] == [node]
+    assert suites["unit"]["ids"] == ([] if missing else [node])
+    assert suites["unit"]["missing_required"] == ([node] if missing else [])
 
 
 def test_source_corpus_changes_invalidate_audits_but_retain_other_valid_cases(
     case_repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = case_repository
-    audit = "packages/adlc/tests/test_adlc_audit.py"
+    audit = "tests/test_adlc_audit.py"
     (root / audit).write_text("def test_audit():\n    pass\n")
     path = root / regression.REGRESSION_PATH
     body = yaml.safe_load(path.read_text())

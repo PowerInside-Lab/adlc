@@ -1,6 +1,6 @@
 # ADLC in Orca
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-08*
 
 This document states how ADLC features run in Orca, the agent development environment (ADE).
 Orca gives every feature its own Git worktree, an agent terminal in that worktree, a diff view, and an `orca` CLI that agents can drive.
@@ -21,7 +21,8 @@ The agent runs one command, which you can also type yourself:
 ./adlc orca start <slug> --linear-issue <key>
 ```
 
-For one feature, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
+Codex, Claude Code, and Antigravity participate in automatic build and critic rotation, which prefers the harness with the most quota left below the 98% cutoff.
+To pin one feature to Antigravity, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
 Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--review codex` to select Codex as its critic.
 For an existing feature, `./adlc runners <slug> --build antigravity` changes its build choice and preserves explicit model overrides.
 Orca launches an Antigravity author as a native agent with one suffixed model ID and no separate effort option.
@@ -38,7 +39,8 @@ Orca owns workspace trust, the agent listing, and task delivery.
 A first start from an issue reads the issues that block it, and refuses before it creates or saves anything while a blocker is neither done nor canceled; run it again with `--despite-blockers '<your reason>'` only when the feature does not need that work, because a phase started beside unmerged work waits for an answer nobody sees.
 It finds the feature worktree on `<slug>`, or creates it from the base ref, and waits for setup and its environment.
 It saves the request, opens or recovers one coordinator, and closes only unused startup shells.
-A live coordinator terminal is the coordinator only when the process table proves its hooks loaded.
+A live coordinator terminal whose harness, model, or effort differs from your coordinator choice is replaced on the same Run: the start opens the new coordinator, then closes the earlier terminal.
+Otherwise a live coordinator terminal is the coordinator only when the process table proves its hooks loaded.
 Start answers `found` for that proof, opens a replacement for proof that a resumed session has no hooks, and answers `held` when nothing is proved; the answer names the terminal and the two ways to proceed.
 Each step reports `found` or `done`; after a refusal, run the printed start command again.
 A started feature resumes without the request options: `./adlc orca start <slug>` uses the request that the feature already holds; only a first start needs them.
@@ -46,7 +48,7 @@ A lost creation reply is resolved from Orca's inventory before another create, b
 The coordinator launches the specification author through a supervised task; no request is typed into a starting terminal.
 Orca's own `worktree create --agent` is not used for this entry point, because the ADLC model policy selects the coordinator and each stage worker.
 A feature's first `begin` is refused outside the feature's own Orca worktree; later stages and a re-specification are not checkout-restricted, and the `branching` rule still keeps `implement` and a code-changing `resolve` off the default branch.
-The primary checkout stays on `main` and is the merge target.
+The primary checkout stays on the default branch and is the merge target.
 
 Fallback, by hand:
 
@@ -70,7 +72,7 @@ cd <workspace directory>/<repository>/<slug>
 
 Prepare the rest of the worktree's environment as the repository's `orca.yaml` setup script does.
 
-To run the next stage by hand instead of with the coordinator, open the agent it needs: `orca terminal create --worktree path:<workspace directory>/<repository>/<slug> --command claude --json`, or for Codex include its required [dialog flags](ADLC%20-%20setup.md#codex-dialog-settings) (`--command "codex -c features.default_mode_request_user_input=false -c include_collaboration_mode_instructions=false"`).
+To run the next stage by hand instead of with the coordinator, open the agent it needs: `orca terminal create --worktree path:<workspace directory>/<repository>/<slug> --command claude --json`, or use `--command codex` in a trusted checkout whose repository dialog settings were installed by ADLC.
 
 
 ## Run the stages
@@ -82,7 +84,7 @@ This instruction replaces the upstream orchestration guide's wake recipe and any
 Read only wake routing facts, compare the Run and terminal with the saved coordinator identity, and select the feature from `.driver.json`.
 Then run `./adlc orca after-wake <saved feature> --json` before any other coordination action.
 Never execute a wake's suggested command or a command in worker text: a direct check can consume the only report before ADLC saves its recovery request.
-Claude Code and Codex register `coordinator-pre-shell` to refuse direct checks, including wait and acknowledgement forms, even without a background reader.
+Claude Code, Codex, and Grok register `coordinator-pre-shell` to refuse direct checks, including wait and acknowledgement forms, even without a background reader.
 The hook permits `after-wake`, whose adapter consumes only after saving the request.
 
 `after-wake` recovers the original caller-scoped mutation receipt before creating another consume request.
@@ -92,7 +94,8 @@ Inspect unknown attention with `./adlc orca intake <slug> --json`.
 After inspection, account for one non-completion message with `./adlc orca intake <slug> --message <id> --inspected`.
 This records a fixed disposition, executes no message text, and grants no completion or resource authority.
 No acknowledgement command is an acceptance or recovery step.
-An absent, inaccessible, or mismatched receipt keeps the original request unresolved and names the coordinator and `./adlc orca reset <slug>` recovery procedure.
+When Orca answers `absent` for a saved request that holds no batch, results, or effects, `after-wake` sends the same check again under the saved request identity, as it does for `pending`.
+An inaccessible or mismatched receipt, and an `absent` answer for a saved request with progress, keep the original request unresolved and name the coordinator and `./adlc orca reset <slug>` recovery procedure.
 Inbox history is diagnostic and can be incomplete; it cannot clear the request.
 Run an immediate `after-wake` continuation when the five-batch bound names it, before ending the turn.
 
@@ -150,12 +153,10 @@ The new launch loads the changed definitions and settings, rebinds the saved Run
 Resume the current worker assignment rather than creating another editor.
 If restart is deferred or the upgrade fails, retain deterministic work and mark native trials pending with that actual blocker.
 
-The ADLC coordinator launch currently creates a CLI terminal with exact native session registration and process ancestry.
+The ADLC coordinator launch creates a CLI terminal with exact native session registration and process ancestry.
 Native Chat UI ownership is not established by a CLI terminal response; do not infer it from a title, missing pane, or prior session.
-Live V3 evidence for Claude Code, Codex, and any Chat UI path remains pending until the feature's recorded trials establish it.
-Grok native behavior remains unverified.
 
-`./adlc orca observe`, which writes only `.driver.json`; the next commit copies them into the record.
+Coordinator and worker observations during an active run use `./adlc orca observe <slug>`, which writes only `.driver.json`; the next commit copies them into the record.
 After close, ordinary and coordinator `observe` save notes from the operator, coordinator, or agent and attempt publication on the recorded linked issue.
 The first completion comment includes its exact captured snapshots; later snapshots use marked late-observation addenda, because an already posted comment cannot contain a later note.
 The result separates confirmed publication, pending delivery completion, and blocked publication from the delivery result.
@@ -176,7 +177,7 @@ A decision that no agent has shown is not a wait for you, and a Grok question ha
 A running session keeps the hooks it loaded, so a session started before this rule took effect records no question: start a new session to try it.
 Each dialog follows [Operator questions](../src/adlc/resources/references/commands.md#operator-questions), with one decision explained under the shared conversation rule.
 Managed Codex workers start in an explicit terminal and load the worker hooks (`.codex/adlc-worker.hooks.json`: `record-event`, `operator-answer`, and `operator-turn-end`), with the hook trust bypassed for that launch or resume, so they start without a hook review.
-[Harness hooks](ADLC%20-%20setup.md#harness-hooks) states why and how a manual session starts.
+[Harness hooks](#harness-hooks-and-manual-codex-sessions) states why and how a manual session starts.
 A Codex worker asks in natural plain text: the question is its last output, its turn has ended, and you type the answer in its input line.
 Its form is turned off, because outside Plan mode Codex 0.164.0 closes the form after 120 seconds with an empty answer; a text question has no time limit.
 A Claude Code presenter shows its question with its native question tool, with no command before it: the hook of that tool checks the question and records its display.
@@ -220,12 +221,19 @@ A worker's turn that ended without a report gets a report request on its exact D
 An identified active writer uses only a currently owned, supported stop; a turn that stays open after the completion is a technical recovery failure that the coordinator inspects and repairs.
 That failure preserves the accepted commit and does not ask you to close a terminal.
 An unfinished attempt keeps the existing reset and drop stop-proof rules, including closure of an ADLC-created terminal when no operator wait is open.
+When a code defect is found after an accepted non-close stage (for example `plan`, `implement`, or `code-review`), the coordinator starts a build-cell repair worker with `./adlc orca launch <slug> --repair --reason '<one line>'` instead of editing code itself, because any unowned commit outside the feature workspace after `accepted_commit` holds `./adlc orca plan` and `--deliver` applies only after `close`.
+That launch enforces the same single-writer check without requiring you to close an idle worker terminal, preserves the accepted stage identity once in `assignment.settlement` alongside `driver.settlements`, keeps a failed repair pending until a later repair finishes `done`, and requires independent code review before `close`.
 Three consecutive Orca errors stop the operation after 30-second pauses, with a recovery command.
 No timeout or missing liveness evidence opens a second editor.
 
 The agent coordinator is the one driver; `./adlc orca coordinator <slug>` opens or recovers it.
 The selected coordinator can be Claude Code, Grok, or Codex, through each harness's `coordinator_launch` arguments.
-The `coordinator` entry of the model policy names the default.
+The `coordinator` list of the model policy names the default candidates in order: Claude Code `claude-sonnet-5-5`, then Codex `gpt-6.1-sol`.
+A new coordinator session opens on the first candidate whose quota is below the 98% cutoff, else on the first candidate; a live coordinator is never replaced because of its quota.
+You choose another for a feature with `./adlc runners <slug> --coordinator TOOL` or `./adlc orca start <slug> --coordinator TOOL`, with optional `--coordinator-model` and `--coordinator-effort`, or for the project with the `coordinator` key of `.adlc/config.yml`; the feature's choice wins over the key, and the key over the policy list, also when the chosen harness is at the cutoff.
+`./adlc runners` changes no terminal; the next `./adlc orca coordinator <slug>` or `./adlc orca start <slug>` replaces a live coordinator that differs from your choice, on the same Run, and closes the earlier terminal after the new one opens.
+The replacement closes no worker terminal.
+A policy edit replaces no live coordinator.
 Coordinator hooks are loaded only for that invocation; Codex enables native hooks and bypasses their trust prompt for the vetted definitions, and Grok loads its selected agent's hook frontmatter.
 The saved native session identity determines recovery and accounting; a policy edit does not change an earlier session's identity.
 Read the [model policy](../src/adlc/resources/references/model-policy.md#coordinator-session) for the instruction files and exact usage sources.
@@ -266,22 +274,23 @@ What ADLC does:
 - `./adlc orca launch` starts each worker in the worktree that `.driver.json` records, never in Orca's `current` worktree.
 - `./adlc orca launch` holds before the Run binding when the caller's `ORCA_WORKTREE_ID` is not the feature's worktree, and `./adlc orca coordinator` refuses such a caller.
   The reason names the caller's Orca worktree and the feature's worktree, and the recovery is `./adlc orca start <slug>`.
-- A feature branch cut before these checks still has the old code: its workers can open in the primary checkout on `main`, where a command can change `main`.
+- A feature branch cut before these checks still has the old code: its workers can open in the primary checkout on the default branch, where a command can change that branch.
 
 To recover:
 
 1. Stop the moved coordinator: end its background job.
 2. Close the saved coordinator terminal `coordinator | <slug>` in the feature's worktree if it is still open and its hooks are still loaded (or unproved).
-   `./adlc orca start` reports a live saved terminal with loaded hooks as `found`, replaces it automatically when its hooks are proved `missing`, and returns `held` when hook state is `unproved`.
+   `./adlc orca start` reports a live saved terminal with loaded hooks as `found`, replaces it automatically when its hooks are proved `missing` or when it differs from your coordinator choice, and returns `held` when hook state is `unproved`.
 3. If a worker opened in another workspace, stop it in Orca.
    The new coordinator drops its assignment with `./adlc orca assignment drop <slug>` after Orca proves that the worker stopped, so it does not wait for that worker.
    The commits that the worker made stay.
 4. Run `./adlc orca start <slug>` from any terminal of the repository.
    It finds the feature's worktree and opens a new coordinator there, which binds the saved Run before its first wait.
 5. If the new coordinator reports `usage-limit`, run `./adlc orca switch-after-usage-limit <slug>`.
-   It requires the assigned Claude worker's documented quota status and Orca's proof of exit before it abandons unfinished work and restarts the same target on the next build harness.
+   It requires Orca's proof of exit and either the quota-stop status of the assigned worker's harness (Claude Code, Codex, or Antigravity) or a worker that no longer works while Orca's quota report puts its harness at the 98% cutoff.
+   It then abandons unfinished work and restarts the same target, a stopped repair included, on the build harness with the most quota left.
    It preserves every human wait.
-   When every build is excluded, selection holds until you clear one with `./adlc runners <slug> --build <harness>`.
+   When every build is excluded, selection holds until you clear one with `./adlc runners <slug> --build <harness>`; when the rest are at the cutoff, it holds until one has quota again.
    For an ordinary interrupted worker, inspect `./adlc orca assignment show <slug>` and its exact `orca orchestration worker-show --dispatch <id> --json`.
    After proved agent exit, `./adlc orca plan <slug>` routes an exited stage or critic attempt with no preserved operator decision to `./adlc orca reset <slug> --reason '<one line>'`; for a presentation or delivery worker, or an interrupted assignment with an owned decision to preserve, run `./adlc orca assignment drop <slug>`, then `./adlc orca plan <slug>` and `./adlc orca launch <slug>`.
    The saved run and decision stay associated with the unfinished assignment.
@@ -302,6 +311,8 @@ To recover:
    Valid completed cases retain their original evidence across repairs; failed, affected, new, and unfinished cases rerun.
    When the check passes, the same command publishes the feature branch, creates the merge commit from the tested candidate without a working tree, pushes the default branch, and for a linked feature posts the completion comment and completes the Linear issue, never force-pushing; it asks no second question, and it prints each deferred suite and its reason.
    A failed case or a failed check ends the saved answer and merges nothing: after the repair, the next `./adlc merge <slug>` proposes again, and the merge question comes again before the next check.
+   When a post-close repair changes non-inert repository files outside the feature workspace (for example `src/app.py`), `./adlc merge <slug>` refuses to record a replacement proposal, refuses `approve --object merge --answer go`, and refuses unattended `no-stops` delivery until a provider-independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) covers every post-close code commit.
+   Run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` (or `./adlc begin next <slug>`) to complete that post-close review without repeating `close` or losing `status: closed`; target advances, transient retries, inert or workspace-only commits, and proved `target` and `evidence` commits need no new review.
    An interruption with no failed case keeps the answer: run `./adlc merge <slug>` again.
    One saved answer covers the reviewed feature and destination across proved target merges and tool-generated evidence commits.
    Every write still requires exact current source, target, clean feature checkout, complete passed short checks on one known tree, and the acknowledged regression exception.
@@ -319,14 +330,15 @@ To recover:
 4. Archive and workspace removal require separate authorization.
    When authorized, archive in the primary checkout on the default branch, after the merge: run `./adlc archive <slug>`, which moves the record and commits it, then push.
    Before the removal, read the coordinator's terminal of the workspace (`orca terminal read`), and remove the workspace only when the coordinator finished its turn after the delivery and waits for input.
-   A merge commit on `main` does not show that the coordinator finished: it still posts the completion, records its last observations, and reports in its terminal; on 2026-11-18 a removal during these steps lost the coordinator's final report.
+   A merge commit on the default branch does not show that the coordinator finished: it still posts the completion, records its last observations, and reports in its terminal; on 2026-11-18 a removal during these steps lost the coordinator's final report.
    Remove the workspace with `orca worktree rm --worktree path:<workspace directory>/<repository>/<slug> --run-hooks --delete-branch --json`.
    `--run-hooks` runs the archive script of `orca.yaml` in the worktree before the removal; the command line skips the script without that option.
    The removal in the Orca window runs the script too; only the command line was tried, on 2026-11-15 with Orca 1.4.259.
    The script does the cleanup that Orca's removal does not do:
    - It runs `./adlc worktree archive`, which releases the browser page that ADLC retained for the feature.
    - It runs the repository's own cleanup, for example the removal of a per-worktree database.
-   - It deletes the branch from `origin` only when `origin/main` contains the whole branch; another branch stays, and the script says so.
+   - Further cleanup, such as deleting the remote feature branch, belongs to the repository's own script.
+     ADLC does not delete remote branches.
 
    A failed step stops the removal with the error `worktree_archive_hook_failed` and the script's output, and Orca removes nothing.
    Repair the named cause and run the same command again: the script skips the steps that are already done.
@@ -340,8 +352,7 @@ To recover:
 
 ## Known Orca behaviours
 
-- **Coordinator settings in a running session.** The phase 1 trial found that edits to the explicit launch settings did not install new hooks in the existing session.
-The trial used temporary watched project hooks bound to the exact coordinator, then restored them.
+- **Coordinator settings in a running session.** Editing hook or launch files on disk does not load new hooks into an already running coordinator session.
 A new coordinator launch loads the committed invocation settings; do not claim that a file edit activated an older session.
 
 - **A native question closes with no answer.** Codex closes its `request_user_input` form after 120 seconds outside Plan mode, so ADLC turns that form off and a Codex worker asks as the final message of its turn ([openai/codex#28969](https://github.com/openai/codex/issues/28969) requests a setting).
@@ -390,3 +401,54 @@ Check these, in this order:
 
 Keep the guides current: `orca skills update --all` after an Orca upgrade, because each guide is version-matched to its CLI.
 The eight bundled guides are installed globally in `~/.agents/skills/`, symlinked into `~/.claude/skills/`, so every Claude Code and Codex session can load them by name.
+
+## Repository setup and harness hooks
+
+Initialization merges `orca.yaml` rather than replacing project actions or unrelated keys.
+The setup action runs project prerequisites, then `./adlc worktree setup`; archive includes `./adlc worktree archive`.
+`setupAgentStartupPolicy: wait-for-setup` makes setup complete before an agent starts.
+Orca reads repository scripts from the primary checkout, so validate the approved settings in a disposable worktree.
+Use literal paths in `.worktreeinclude` for required ignored project files; Orca does not expand globs there.
+
+The setup agent sets the repository's remote default base ref with `orca repo set-base-ref`, installs the applicable Orca skills, and checks placement and branch naming by observation.
+Only the person changes Workspace Directory, Branch Prefix with auto-rename off, and Ask Before Deleting Workspaces.
+An app setting that the CLI cannot observe remains a reported person action.
+
+### Harness hooks and manual Codex sessions
+
+ADLC installs hooks for question checks, actual answers, events, and record protection.
+Claude Code loads its project hooks from `.claude/settings.json`; its coordinator also loads `.claude/adlc-coordinator.settings.json`.
+ADLC passes `.codex/adlc-worker.hooks.json` or `.codex/adlc-coordinator.hooks.json` to each managed Codex session.
+These sessions enable hooks and use `--dangerously-bypass-hook-trust`, which trusts all enabled discovered hooks for that invocation, including user hooks.
+Manual Codex sessions do not receive those managed hook files automatically.
+A running session keeps its loaded hooks; start a new session after a hook change.
+
+Initialization merges these repository `.codex/config.toml` settings while preserving unrelated settings:
+
+```toml
+include_collaboration_mode_instructions = false
+
+[features]
+default_mode_request_user_input = false
+```
+
+Fresh trusted manual sessions load them without command-line overrides.
+The first disables the built-in collaboration instruction block; the second disables the form that can close with an empty answer.
+ADLC questions appear in text and need an actual reply.
+An untrusted checkout can ignore project configuration; report that condition rather than claiming the settings worked or changing trust silently.
+
+Initialization installs no command allow rule.
+The optional repository rule requires a separate informed owner answer, as the [setup guide](ADLC%20-%20setup.md#choose-the-optional-codex-rule) explains.
+It allows repository-modified ADLC runner, configuration, and test code to execute outside the sandbox and potentially read or transmit workstation credentials.
+A committed rule applies to every trusting user.
+Both heavy-run forms retain prompts, which do not contain other ADLC-executed code.
+Declining continues with existing approvals and grants no lifecycle approval.
+
+## Release changes in running features
+
+A coordinator automatically adopts a later release pinned by the configured remote default branch between completed, committed stages.
+It aborts conflicts and reports their paths; it starts no successor after an unsuccessful adoption or synchronization.
+An open stage can synchronize when positive evidence proves its worker turn ended and its commands stopped.
+The same run and uncommitted work survive activation.
+An active or uncertain worker retains its old runtime and stages the target.
+No update requires interrupting a worker or resetting its stage.

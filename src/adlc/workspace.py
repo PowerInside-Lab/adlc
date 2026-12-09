@@ -36,7 +36,7 @@ from typing import Any
 
 import yaml
 
-from adlc import config, workflow_rules
+from adlc import config, git_common_dir, workflow_rules
 from adlc.execution import is_live
 
 #: A feature slug is a lowercase kebab word. It names a directory, a file stem,
@@ -48,7 +48,7 @@ SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SLUG_MAX_LENGTH = 64
 
 FEATURES_DIR = config.DEFAULT_FEATURES_DIR
-ARCHIVE_DIR = config.DEFAULT_ARCHIVE_DIR
+ARCHIVE_DIR = config.DEFAULT_FEATURES_DIR / "archive"
 STATE_FILE = "adlc.yml"
 OPERATOR_NOTE_FILE = "operator-note.md"
 #: Fallback directory for non-Git roots (such as `tmp_path` unit tests) so they
@@ -82,7 +82,7 @@ def features_dir(root: Path) -> Path:
 
 def archive_dir(root: Path) -> Path:
     """Configured terminal feature archive directory relative to `root`."""
-    return config.load_config(root).paths.archive_dir
+    return config.load_config(root).paths.features_dir / "archive"
 
 
 def decisions_dir(root: Path) -> Path | None:
@@ -177,18 +177,9 @@ def verification_path(root: Path, slug: str) -> Path:
             if key not in _GIT_COMMON_DIR_ENV_STRIP
         }
         try:
-            result = subprocess.run(
-                ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except OSError:
-            result = None
-        if result is not None and result.returncode == 0 and result.stdout.strip():
-            return Path(result.stdout.strip()) / "adlc" / "verification" / f"{slug}.yml"
+            return git_common_dir(root, env) / "adlc" / "verification" / f"{slug}.yml"
+        except (OSError, subprocess.CalledProcessError):
+            pass
     return root / LOCAL_VERIFICATION_DIR / f"{slug}.yml"
 
 

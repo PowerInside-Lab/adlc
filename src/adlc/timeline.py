@@ -929,6 +929,8 @@ def _entry_row(entry: dict[str, Any]) -> tuple[str, str, str]:
     phases = entry.get("phases")
     if phases:
         event += f" (phases {workflow_rules._join(phases)})"
+    elif entry.get("repair") is True:
+        event += " (repair)"
     outcome = str(entry.get("verdict", ""))
     if stage in workflow_rules.REVIEW_STAGES:
         outcome += " — " + _findings_cell(entry)

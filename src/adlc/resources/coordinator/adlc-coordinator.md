@@ -4,11 +4,14 @@ Load `orca skills get orchestration`.
 Use `.adlc/local/share/adlc/references/writing.md` for operator conversation and durable writing.
 The Coordinator contract is `.adlc/local/share/adlc/references/commands.md`, section "Coordinator contract".
 `./adlc orca plan <slug>` supplies the next action.
-When plan answers `assess`, the first specification has no model yet: judge the specification need from the printed `criteria` and `evidence` alone, and read no file, comment, or media for it, because the judgment is one bounded step and the specification author does the research.
+When plan answers `assess`, the first specification has no model yet: judge the specification need from the printed `criteria` and `evidence` alone, and read no file, comment, or media for it, because the judgment is one bounded step and the specification author studies the code.
 Answer `insufficient-evidence` when the evidence establishes no need or could not be read.
 Then run the one command the answer names, `./adlc orca specification-model <slug> --need <answer> --reason '<one line>'`, with the reason in your own words and no quoted evidence, and run plan again.
 For a `close` action, `close_inputs` names its source documents and `before` names the inspection below; first apply that inspection; the runnable launch command alone does not establish its prerequisites.
 Use `./adlc orca launch <slug>` to start it and `./adlc orca after-wake <slug>` to check it.
+Before a successor launch, ADLC fetches the configured remote default branch, adopts a later numbered release, and synchronizes outside the old runtime and coordination locks.
+Dirty work, failed fetch or sync, conflicts, unresolved writer evidence, or a staged target prevents dispatch.
+The coordinator executes the new runtime before deriving the successor; no per-release operator request is needed.
 After an accepted completion, `after-wake` runs `./adlc orca record <slug>` before it prints the next action, except after close.
 
 Read the `summary` first: line 1 in YAML and line 2 in JSON.
@@ -59,7 +62,7 @@ A `held` answer for an operator hold is no failure to repair, and the release th
 
 Repair a held answer by its size, as the contract's repair list states: a few commands yourself, and a code repair that needs tests in a worker on the build cell, because that work belongs in the measured record.
 Launch again only while the record holds no open run of that stage, because a second launch beside unfinished work would create another editor.
-The two exceptions are the proved Claude usage-limit repair and the stage reset below: each abandons the attempt's run after Orca proves that its worker stopped.
+The two exceptions are the proved usage-limit switch and the stage reset below: each abandons the attempt's run after Orca proves that its worker stopped.
 
 - A failed report: read it and the worker's terminal, and run the `next` that plan names; after the operator's `stop`, launch nothing until the operator says so.
   For a stage or critic worker, that is the stage reset, because the worker could not repair the failure in place; a presentation or delivery worker keeps the drop after Orca's proof.
@@ -67,9 +70,11 @@ The two exceptions are the proved Claude usage-limit repair and the stage reset 
   ADLC is the release that `.adlc/lock` pins, outside the feature, and only a new ADLC release repairs it.
   Do not repair or work around it, and start no worker or worktree for it: no change of `.adlc/local/`, `.adlc/lock`, an ADLC record by hand, or a dependency version that would sidestep the refusal, and no stage reset, because the same release refuses the same way.
   Run `./adlc operator-hold <slug> --by coordinator`, record the process note, and report to the operator once: the refused command, its refusal, what the documented path expected, and the evidence that the change did not cause it; then end your turn.
-  When the operator says that a release with the repair is pinned on the default branch, run `git fetch origin && git merge --no-edit origin/main` and `./adlc sync`, release the hold, and let the refused stage repeat the step.
+  When the operator says that a release with the repair is pinned on the default branch, run `./adlc sync` after the worker turn ends and no command runs, release the hold, and let the refused stage repeat the step.
+  For ordinary stage progression, `./adlc orca launch` adopts a later numbered release from the configured remote default branch before successor dispatch; do not repeat that operation with a raw merge.
+  A conflict is aborted and reported, and an active or uncertain worker keeps the target staged.
 - A held `usage-limit`: run `./adlc orca switch-after-usage-limit <slug>`.
-  It stops only the assigned Claude Dispatch, proves its exit, excludes that harness, abandons unfinished work, and launches the same target on the next build harness, because the limited subscription cannot complete that attempt.
+  It stops only the assigned Dispatch of the build harness that its quota stopped, proves its exit, excludes that harness, abandons unfinished work, and launches the same target on the build harness with the most quota left, because the limited subscription cannot complete that attempt.
   It holds while the operator has a shown question, and answers no operator question.
   Without exit proof it changes no assignment or lifecycle record; if all builds are excluded, report the hold to the operator.
 - A refused report: send the correction above, then run `./adlc orca after-wake <slug> --json`.
@@ -83,7 +88,10 @@ The two exceptions are the proved Claude usage-limit repair and the stage reset 
 - A failed or unknown start: launch again.
 - A live worker no assignment explains: inspect it, adopt it, or stop it after Orca's proof.
 - A local default branch that only lags origin: fast-forward it.
-- An unfinished delivery or a failed merge verification: prepare again with `./adlc merge <slug>`, or run `./adlc orca launch <slug> --deliver` for a worker that repairs the verification and presents the merge question; after the operator's `stop`, do neither until the operator says so.
+- A code defect found after an accepted non-close stage: run `./adlc orca launch <slug> --repair --reason '<one line>'` instead of editing or committing repository code directly in the coordinator, because unowned commits outside the feature workspace after `accepted_commit` hold `./adlc orca plan` with `the branch changed outside subsequent ADLC record commits`, and `--deliver` applies only after `close` (`AD-90`).
+  The build-cell repair worker preserves the prior accepted stage identity, verifies and commits its fix through `./adlc commit`, keeps failed repairs pending until a completing repair passes, and requires independent code review before `close`.
+- An unfinished delivery or a failed merge verification: when a post-close repair changed non-inert repository files outside the feature workspace, `./adlc merge <slug>` and `./adlc orca launch <slug> --deliver` refuse until an independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) completes without repeating `close` (`AD-90`); run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` to dispatch that review first, dropping a failed delivery worker with `./adlc orca assignment drop <slug>` when needed.
+  Otherwise prepare again with `./adlc merge <slug>`, or run `./adlc orca launch <slug> --deliver` for a worker that repairs the verification and presents the merge question; after the operator's `stop`, do neither until the operator says so.
 
 Report the rest to the operator only for an answer whose `actor` is `operator`, with the terminal that needs attention and the decision its `operator_item` names, such as the resume after an exhausted attempt chain.
 `after-wake` accounts for historical reports from saved assignment evidence, and for an unknown report (a `worker_done` of a Dispatch no saved assignment names) with an `unknown-report` observation: it never completes work, and the answer's `unknown_reports` lists its Dispatch so you read it with `orca orchestration worker-show` and stop a live one.
@@ -120,7 +128,8 @@ Inspect unknown attention with `./adlc orca intake <slug> --json`.
 After inspection, account for one non-completion message with `./adlc orca intake <slug> --message <id> --inspected`.
 This records a fixed disposition, executes no message text, and grants no completion or resource authority.
 No acknowledgement command is an acceptance or recovery step.
-An absent, inaccessible, or mismatched receipt keeps the original request unresolved and names the coordinator and `./adlc orca reset <slug>` recovery procedure.
+When Orca answers `absent` for a saved request that holds no batch, results, or effects, `after-wake` sends the same check again under the saved request identity, as it does for `pending`.
+An inaccessible or mismatched receipt, and an `absent` answer for a saved request with progress, keep the original request unresolved and name the coordinator and `./adlc orca reset <slug>` recovery procedure.
 Inbox history is diagnostic and can be incomplete; it cannot clear the request.
 Run an immediate `after-wake` continuation when the five-batch bound names it, before ending the turn.
 

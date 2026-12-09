@@ -18,7 +18,9 @@ Three shapes of defect the code review found, each with its regression here:
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -27,8 +29,8 @@ from pathlib import Path
 import pytest
 
 import adlc.affected as affected
-from _repo import SRC_ROOT, write_fixture_test_map
-from adlc import config, prediction, reach, workspace
+from _repo import write_fixture_test_map
+from adlc import config, prediction, reach, verify, workspace
 from adlc.affected import (
     change_set,
     classify,
@@ -38,7 +40,7 @@ from adlc.affected import (
     selection_base,
 )
 
-ADLC_TEST_SUITE = "packages/adlc/tests/"
+ADLC_TEST_SUITE = "tests/"
 FULL_SUITE = "backend/tests/integration"
 
 #: The unit module that reads the generated scenario catalog in fixture repos.
@@ -52,9 +54,16 @@ FEATURE_READER = "tools/persona_harness_tests/test_judge.py"
 @pytest.fixture(scope="module")
 def fixture_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("affected-fixture")
-    write_fixture_test_map(root)
+    write_fixture_test_map(root, config_overrides={
+        "paths": {"decisions_dir": "docs/decisions"},
+        "checks": {"commands": [{
+            "name": "fixture-lint", "command": ["true"],
+            "paths": ["frontend/", "backend/", "worker/", "tools/", "scripts/", "Makefile", "ruff.toml", "pyrightconfig.json", "version.txt"],
+            "exclude_paths": ["scripts/db-reset.sh"],
+        }]},
+    })
     for rel, content in (
-        ("packages/adlc/tests/test_adlc_sample.py", "def test_sample():\n    pass\n"),
+        ("tests/test_adlc_sample.py", "def test_sample():\n    pass\n"),
         ("tools/__init__.py", ""),
         ("tools/persona_harness/__init__.py", ""),
         ("tools/persona_harness/mailpit.py", "MAILPIT = True\n"),
@@ -125,7 +134,7 @@ ADLC_TABLE: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("a record mixed with backend", ("docs/features/x/plan.md", "backend/main.py")),
     (
         "ADLC code mixed with backend",
-        ("packages/adlc/src/adlc/affected.py", "backend/main.py"),
+        ("src/adlc/affected.py", "backend/main.py"),
     ),
     ("ADLC mixed with the Makefile", ("Makefile", "docs/features/x/plan.md")),
     ("a leading-space ADLC-like path", (" docs/features/x/plan.md",)),
@@ -157,7 +166,7 @@ def test_an_adlc_change_beside_another_path_runs_the_whole_suites(
 TEST_GROUP_TABLE: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "the test selector beside backend",
-        ("packages/adlc/src/adlc/affected.py", "backend/x.py"),
+        (".adlc/rules/implement.md", "backend/x.py"),
         "mixed",
     ),
     ("AGENTS.md beside backend", ("AGENTS.md", "backend/x.py"), "mixed"),
@@ -337,7 +346,14 @@ def _selection_base_repository(
     """
     base = tmp_path_factory.mktemp("selection-base-repo")
     clone_repository(git_template, base)
-    write_fixture_test_map(base)
+    write_fixture_test_map(base, config_overrides={
+        "paths": {"decisions_dir": "docs/decisions"},
+        "checks": {"commands": [{
+            "name": "fixture-lint", "command": ["true"],
+            "paths": ["frontend/", "backend/", "worker/", "tools/", "scripts/", "Makefile", "ruff.toml", "pyrightconfig.json", "version.txt"],
+            "exclude_paths": ["scripts/db-reset.sh"],
+        }]},
+    })
     (base / "docs").mkdir()
     (base / "terraform").mkdir()
     (base / "terraform" / "deploy.sh").write_text("echo deploy\n")
@@ -599,7 +615,7 @@ def test_a_read_feature_document_selects_its_application_reader(
 ) -> None:
     changed = [prefix + FEATURE_DOCUMENT]
     if with_adlc_code:
-        changed.append("packages/adlc/src/adlc/affected.py")
+        changed.append(".adlc/rules/implement.md")
     decision = classify(changed, mode=mode, root=fixture_repo)
 
     assert not is_adlc_only(prefix + FEATURE_DOCUMENT, root=fixture_repo)
@@ -607,11 +623,7 @@ def test_a_read_feature_document_selects_its_application_reader(
     assert decision.narrows_unit and decision.integration_narrowed
     assert decision.unit_selection == (FEATURE_READER,)
     assert decision.selection == ()
-    assert decision.adlc_selection == (
-        affected.adlc_unit_modules(fixture_repo)
-        if with_adlc_code and mode == "full"
-        else ()
-    )
+    assert decision.adlc_selection == ()
 
 
 @pytest.mark.parametrize("mode", ["reach", "full"])
@@ -1005,7 +1017,7 @@ def test_a_makefile_change_selects_its_declared_readers_for_the_application(
     predictor = _mapped_feature(root, monkeypatch)
     predictor.answer = prediction.Prediction(case="unavailable", detail="down")
     (root / "backend" / "service.py").write_text("LIMIT = 1\n")
-    readers = config.load_test_map(root).reverse_map["Makefile"]
+    readers = config.load_test_map(root).reverse_map["Makefile"].readers
     for reader in readers:
         (root / reader).write_text("def test_it():\n    pass\n")
     (root / "Makefile").write_text("test:\n")
@@ -1108,17 +1120,17 @@ def test_a_given_target_is_the_selection_base_whatever_the_remote_ref_says(
 
 # --- The ADLC suite's selection and the audit inputs ----------------------------
 
-ADLC_KEEP = "packages/adlc/tests/test_adlc_keep.py"
-ADLC_DROP = "packages/adlc/tests/test_adlc_drop.py"
+ADLC_KEEP = "tests/test_adlc_keep.py"
+ADLC_DROP = "tests/test_adlc_drop.py"
 
 
 def _adlc_sources(root: Path) -> None:
     """Two ADLC test modules and one changed ADLC code file."""
-    tests = root / "packages" / "adlc" / "tests"
+    tests = root / "tests"
     tests.mkdir(parents=True, exist_ok=True)
     (root / ADLC_KEEP).write_text("def test_kept():\n    pass\n")
     (root / ADLC_DROP).write_text("def test_dropped():\n    pass\n")
-    package = root / "packages" / "adlc" / "src" / "adlc"
+    package = root / "src" / "adlc"
     package.mkdir(parents=True, exist_ok=True)
     (package / "thing.py").write_text("LIMIT = 2\n")
 
@@ -1126,7 +1138,7 @@ def _adlc_sources(root: Path) -> None:
 def _helper_repository(root: Path) -> None:
     """Three ADLC tests: one imports a helper at module level, one imports it
     inside a function through another helper, one imports neither."""
-    tests = root / "packages" / "adlc" / "tests"
+    tests = root / "tests"
     tests.mkdir(parents=True, exist_ok=True)
     (tests / "_double.py").write_text("VALUE = 1\n")
     (tests / "_outer.py").write_text("from _double import VALUE\n")
@@ -1148,87 +1160,26 @@ def test_an_adlc_helper_change_leaves_the_adlc_suite_bounded(
     _helper_repository(root)
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "ADLC helper tests")
-    (root / "packages/adlc/tests/_double.py").write_text("VALUE = 2\n")
+    (root / "tests/_double.py").write_text("VALUE = 2\n")
 
     decision, _ = affected.decide("gate")
 
     assert "adlc" not in (decision.suite_problems or {})
     assert {
-        "packages/adlc/tests/test_adlc_direct.py",
-        "packages/adlc/tests/test_adlc_through.py",
-    } <= set(decision.adlc_selection)
+        "tests/test_adlc_direct.py",
+        "tests/test_adlc_through.py",
+    } <= set(decision.unit_selection)
 
 
-def test_the_full_mode_keeps_the_whole_adlc_suite(
-    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    predictor = _mapped_feature(temporary_repository, monkeypatch)
-    _adlc_sources(temporary_repository)
-
-    decision, _ = affected.decide("gate", mode="full")
-
-    assert predictor.requests == []
-    assert decision.adlc_selection == affected.adlc_unit_modules(temporary_repository)
 
 
-def test_standalone_pytest_plugin_loads_zero_adlc_or_yaml_and_is_a_startup_input(
-    tmp_path: Path,
-) -> None:
-    """Every ordinary suite's startup loads the standalone pytest plugin files
-    with zero `adlc` or `yaml` imports, and both `affected.SHARED_FILES` and
-    `.adlc/test-map.yml` `always_full` track exactly those two files under
-    `packages/adlc/`."""
-    write_fixture_test_map(tmp_path)
-    plugin_dir = SRC_ROOT / "adlc/resources/pytest_plugin"
-    expected = {
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
-        "packages/adlc/src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
-    }
-    listed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, adlc_pytest_plugin, _adlc_pth_boot\n"
-            "bad = sorted(name for name in sys.modules "
-            "if name.split('.')[0] in ('adlc', 'yaml'))\n"
-            "print(*bad, sep='\\n')\n",
-        ],
-        env={
-            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
-            "PYTHONPATH": str(plugin_dir),
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert listed.stdout.strip() == ""
-    package = "packages/adlc/src/adlc/"
-    assert expected == {path for path in affected.SHARED_FILES if package in path}
-    assert expected == {
-        path for path in config.load_test_map(tmp_path).always_full if package in path
-    }
-    for path in sorted(expected):
-        assert not affected.is_safe(path, root=tmp_path)
-        assert affected.reaches_adlc_suite(path, root=tmp_path) and reach.is_always_full(
-            path, root=tmp_path
-        )
-        assert affected.test_group_for([path], root=tmp_path) == "mixed"
-        decision = affected.resolve_bounded_selection(
-            affected.classify([path], root=tmp_path), [path], root=tmp_path
-        )
-        assert {
-            suite: problem.split(":")[0]
-            for suite, problem in (decision.suite_problems or {}).items()
-        } == dict.fromkeys(("unit", "integration"), "whole-tier-required")
-    other = package + "kpi.py"
-    assert affected.test_group_for([other], root=tmp_path) == "adlc"
 
 
 @pytest.mark.parametrize(
     "path",
     [
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
-        "packages/adlc/src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
+        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
     ],
 )
 def test_shared_case_adapter_is_a_mixed_session_input(
@@ -1250,70 +1201,30 @@ def test_shared_case_adapter_is_a_mixed_session_input(
     )
 
 
-@pytest.mark.parametrize(
-    "audit,source_path",
-    [
-        (
-            "test_the_proved_safe_trees_are_really_unread_by_the_integration_suite",
-            "backend/tests/integration/test_scan.py",
-        ),
-        (
-            "test_no_application_module_imports_the_adlc_package",
-            "backend/tests/acceptance/test_scan.py",
-        ),
-    ],
-)
 @pytest.mark.parametrize("mutation", ["content", "addition", "deletion", "rename"])
-def test_audit_input_proof_distinguishes_content_and_membership(
-    tmp_path: Path,
-    audit: str,
-    source_path: str,
-    mutation: str,
-) -> None:
+def test_audit_input_proof_distinguishes_content_and_membership(tmp_path: Path, mutation: str) -> None:
+    """Keep-list item 6: a package scan pass cannot survive a change to its corpus."""
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     write_fixture_test_map(tmp_path)
-    source = tmp_path / source_path
+    source = tmp_path / "src/adlc/example.py"
     source.parent.mkdir(parents=True)
     source.write_text("VALUE = 1\n")
-    node = f"packages/adlc/tests/test_adlc_affected.py::{audit}"
-    # tree_hash needs a HEAD but never changes the real index.
+    node = "tests/test_adlc_execution.py::test_the_observed_instant_has_one_owner"
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "base"], cwd=tmp_path, check=True)
     original = affected.tree_hash(tmp_path, "fixture")
     before = affected.audit_inputs(tmp_path, node, original)
     if mutation == "content":
         source.write_text("VALUE = 2\n")
     elif mutation == "addition":
-        source.with_name("test_added.py").write_text("VALUE = 1\n")
+        source.with_name("other.py").write_text("VALUE = 1\n")
     elif mutation == "deletion":
         source.unlink()
     else:
-        source.rename(source.with_name("test_renamed.py"))
-    after = affected.audit_inputs(
-        tmp_path, node, affected.tree_hash(tmp_path, "fixture")
-    )
-    assert before != after
-    assert (
-        affected.audit_inputs(
-            tmp_path,
-            node.replace(audit, "test_unknown"),
-            original,
-        )
-        is None
-    )
+        source.rename(source.with_name("renamed.py"))
+    assert before != affected.audit_inputs(tmp_path, node, affected.tree_hash(tmp_path, "fixture"))
+    assert affected.audit_inputs(tmp_path, node.replace("test_the_observed_instant_has_one_owner", "test_unknown"), original) is None
 
 
 def test_tree_hash_reads_relevant_bytes_even_when_size_and_timestamps_are_preserved(
@@ -1354,3 +1265,488 @@ def test_tree_hash_keeps_tracked_ignored_and_literal_names_without_changing_the_
     assert (
         subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=root) == index
     )
+
+
+def _map_free_delivery_feature(
+    root: Path, monkeypatch: pytest.MonkeyPatch, *, break_adapter: bool = False
+) -> _Predictor:
+    """A map-free repository reproducing AD-560 / LT-1049: a changed test
+    helper read by a unit test, a changed backend module read by an integration
+    test, and a startup-only health test."""
+    _git(root, "branch", "-M", "main")
+    write_fixture_test_map(
+        root,
+        config_overrides={
+            "checks": {
+                "pytest": {
+                    "unit": {
+                        "python": ".venv/bin/python",
+                        "config_file": "pytest.ini",
+                    },
+                    "integration": {
+                        "python": ".venv/bin/python",
+                        "config_file": "pytest.ini",
+                    },
+                }
+            }
+        },
+    )
+    venv_python = root / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True, exist_ok=True)
+    venv_python.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8"
+    )
+    venv_python.chmod(0o755)
+    files = {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n.venv/\n",
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "backend/__init__.py": "",
+        "backend/services/__init__.py": "",
+        "backend/services/accounts.py": "def quota() -> int:\n    return 5\n",
+        "backend/main.py": (
+            "from backend.services.accounts import quota\n"
+            "def create_app():\n"
+            '    return {"quota": quota()}\n'
+            "app = create_app()\n"
+            "def health():\n"
+            '    return "ok"\n'
+        ),
+        "backend/tests/__init__.py": "",
+        "backend/tests/integration/__init__.py": "",
+        "backend/tests/integration/auth_surface.py": (
+            'def token_header() -> str:\n    return "Bearer ok"\n'
+        ),
+        "backend/tests/test_public_ip_route_adapters.py": (
+            "from backend.tests.integration.auth_surface import token_header\n"
+            "def test_adapter():\n"
+            '    assert token_header() == "Bearer ok"\n'
+        ),
+        "backend/tests/integration/test_accounts_api.py": (
+            "from backend.services.accounts import quota\n"
+            "def test_quota():\n"
+            "    assert quota() == 5\n"
+        ),
+        "backend/tests/test_health.py": (
+            "from backend.main import app, health\n"
+            "def test_health():\n"
+            '    assert health() == "ok" and app is not None\n'
+        ),
+    }
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    _set_default_branch(root)
+    _write_workspace(root, "gate", _base(root))
+    assert not reach.map_path(root).exists()
+    (root / "backend/tests/integration/auth_surface.py").write_text(
+        'def token_header() -> str:\n    return "Bearer broken"\n'
+        if break_adapter
+        else '# updated helper\ndef token_header() -> str:\n    return "Bearer ok"\n',
+        encoding="utf-8",
+    )
+    (root / "backend/services/accounts.py").write_text(
+        "# updated accounts\ndef quota() -> int:\n    return 5\n",
+        encoding="utf-8",
+    )
+    predictor = _Predictor()
+    monkeypatch.setattr(affected, "repository_root", lambda: root)
+    monkeypatch.setattr(prediction, "predict", predictor)
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    return predictor
+
+
+def test_delivery_without_a_map_runs_bounded_readers_when_prediction_fails(
+    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-560): without `.adlc-cache/reach.json`,
+    delivery keeps `unit` and `integration` bounded via static readers when
+    prediction fails or times out, and executes their content-reading tests."""
+    root = temporary_repository
+    predictor = _map_free_delivery_feature(root, monkeypatch, break_adapter=True)
+    expected_unit = (
+        "backend/tests/test_health.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+    expected_integration = ("backend/tests/integration/test_accounts_api.py",)
+    expected_qualified = (
+        "backend/tests/integration/test_accounts_api.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+    last_decision: affected.Decision | None = None
+    for case, detail in (
+        (prediction.ERROR, "claude exited 1"),
+        (prediction.TIMEOUT, "60 s"),
+        (prediction.UNCONFIGURED, ""),
+        (prediction.UNKNOWN, "unknown module"),
+    ):
+        predictor.answer = prediction.Prediction(case=case, detail=detail)
+        decision, _ = affected.decide("gate")
+        last_decision = decision
+        assert not ({"unit", "integration"} & set(decision.suite_problems or {}))
+        assert decision.unit_narrowed and decision.integration_narrowed
+        assert decision.unit_selection == expected_unit
+        assert decision.selection == expected_integration
+        assert decision.qualified_readers == expected_qualified
+        prepared = verify.prepare_selected_cases(
+            root, "gate", decision, [], "reach", retain_from="final"
+        )
+        assert prepared.scopes["unit"]["status"] == "bounded"
+        assert prepared.scopes["integration"]["status"] == "bounded"
+        assert set(prepared.scopes["unit"]["modules"]) == {
+            "backend/tests/test_public_ip_route_adapters.py", "backend/tests/test_health.py"
+        }
+        assert prepared.scopes["integration"]["modules"] == [
+            "backend/tests/integration/test_accounts_api.py"
+        ]
+
+    assert last_decision is not None
+    fail_suites, fail_outcome, _ = verify.run_selected_cases(
+        root, "gate", last_decision, [], "reach", retain_from="final"
+    )
+    assert fail_outcome == "failed"
+    assert (
+        fail_suites["unit"]["cases"][
+            "backend/tests/test_public_ip_route_adapters.py::test_adapter"
+        ]["outcome"]
+        == "failed"
+    )
+
+    (root / "backend/tests/integration/auth_surface.py").write_text(
+        '# repaired helper\ndef token_header() -> str:\n    return "Bearer ok"\n',
+        encoding="utf-8",
+    )
+    pass_decision, _ = affected.decide("gate")
+    pass_suites, pass_outcome, _ = verify.run_selected_cases(
+        root, "gate", pass_decision, [], "reach", retain_from="final"
+    )
+    assert pass_outcome == "passed"
+    assert (
+        pass_suites["unit"]["cases"][
+            "backend/tests/test_public_ip_route_adapters.py::test_adapter"
+        ]["outcome"]
+        == "passed"
+    )
+    assert (
+        pass_suites["integration"]["cases"][
+            "backend/tests/integration/test_accounts_api.py::test_quota"
+        ]["outcome"]
+        == "passed"
+    )
+
+
+def test_delivery_without_a_map_keeps_content_readers_when_prediction_succeeds(
+    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-560): a usable prediction without
+    `.adlc-cache/reach.json` cannot omit unit or integration content readers."""
+    root = temporary_repository
+    predictor = _map_free_delivery_feature(root, monkeypatch)
+    expected_qualified = (
+        "backend/tests/integration/test_accounts_api.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+    for selected in ((), ("backend/tests/test_health.py",)):
+        predictor.answer = prediction.Prediction(
+            backend="claude-code", model="claude-sonnet-5-5", selected=selected
+        )
+        decision, _ = affected.decide("gate")
+        assert decision.selector == affected.PREDICTION
+        assert decision.suite_problems == {}
+        assert decision.qualified_readers == expected_qualified
+        prepared = verify.prepare_selected_cases(
+            root, "gate", decision, [], "reach", retain_from="final"
+        )
+        assert prepared.scopes["unit"]["status"] == "bounded"
+        assert prepared.scopes["integration"]["status"] == "bounded"
+        assert (
+            "backend/tests/test_public_ip_route_adapters.py"
+            in prepared.scopes["unit"]["modules"]
+        )
+        assert (
+            "backend/tests/integration/test_accounts_api.py"
+            in prepared.scopes["integration"]["modules"]
+        )
+
+    # End-to-end `parse_claude_code` filtering: drop one unknown path alongside a
+    # valid candidate while keeping qualified content readers.
+    unknown_path = "tools/dev_tests/test_dev_console_contract.py"
+    mixed_stdout = json.dumps(
+        {"structured_output": {"run": ["backend/tests/test_health.py", unknown_path]}}
+    )
+    monkeypatch.setattr(
+        prediction,
+        "predict",
+        lambda request, *, root=None: prediction.parse_claude_code(
+            request, mixed_stdout
+        ),
+    )
+    filtered, _ = affected.decide("gate")
+    assert filtered.selector == affected.PREDICTION
+    assert filtered.unit_selection == ("backend/tests/test_health.py",)
+    assert filtered.selection == ()
+    assert unknown_path not in filtered.unit_selection
+    assert unknown_path not in filtered.selection
+    assert filtered.suite_problems == {}
+    assert filtered.qualified_readers == expected_qualified
+    filtered_prepared = verify.prepare_selected_cases(
+        root, "gate", filtered, [], "reach", retain_from="final"
+    )
+    assert filtered_prepared.scopes["unit"]["status"] == "bounded"
+    assert filtered_prepared.scopes["integration"]["status"] == "bounded"
+    assert (
+        "backend/tests/test_public_ip_route_adapters.py"
+        in filtered_prepared.scopes["unit"]["modules"]
+    )
+    assert (
+        "backend/tests/integration/test_accounts_api.py"
+        in filtered_prepared.scopes["integration"]["modules"]
+    )
+
+    # All-unknown non-empty answer triggers `prediction.UNKNOWN` and falls back to
+    # bounded static readers instead of treating it as an empty selection.
+    unknown_only_stdout = json.dumps({"structured_output": {"run": [unknown_path]}})
+    monkeypatch.setattr(
+        prediction,
+        "predict",
+        lambda request, *, root=None: prediction.parse_claude_code(
+            request, unknown_only_stdout
+        ),
+    )
+    fallback, _ = affected.decide("gate")
+    assert fallback.selector == affected.RULE
+    assert fallback.suite_problems == {}
+    assert fallback.unit_selection == (
+        "backend/tests/test_health.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+    assert fallback.selection == ("backend/tests/integration/test_accounts_api.py",)
+    assert fallback.qualified_readers == expected_qualified
+
+
+def test_map_free_decide_keeps_unbounded_paths_and_historical_proofs_unresolved(
+    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1, 6, and 7 (AD-560): without `.adlc-cache/reach.json`,
+    unbounded paths stay fail-closed and historical proof checks continue to
+    reject source changes when `reach.map_inputs_unchanged` is False."""
+    root = temporary_repository
+    predictor = _map_free_delivery_feature(root, monkeypatch)
+    predictor.answer = prediction.Prediction(case=prediction.ERROR, detail="exit 1")
+    expected_unit = (
+        "backend/tests/test_health.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+    expected_integration = ("backend/tests/integration/test_accounts_api.py",)
+    expected_qualified = (
+        "backend/tests/integration/test_accounts_api.py",
+        "backend/tests/test_public_ip_route_adapters.py",
+    )
+
+    # 1. `always_full` requires whole tiers.
+    req = root / "requirements.txt"
+    req.write_text("pytest\n", encoding="utf-8")
+    decision, _ = affected.decide("gate")
+    assert decision.suite_problems
+    for suite in ("unit", "integration"):
+        assert decision.suite_problems[suite].startswith("whole-tier-required:")
+        assert decision.deferring_paths[suite] == ("requirements.txt",)
+    req.unlink()
+
+    # 2. Integration `conftest.py` defers only `integration` while keeping bounded readers.
+    conftest = root / "backend/tests/integration/conftest.py"
+    conftest.write_text("import pytest\n", encoding="utf-8")
+    decision, _ = affected.decide("gate")
+    assert set(decision.suite_problems or {}) == {"integration"}
+    assert (decision.suite_problems or {})["integration"].startswith("unresolved:")
+    assert decision.deferring_paths == {
+        "integration": ("backend/tests/integration/conftest.py",)
+    }
+    assert decision.unit_selection == expected_unit
+    assert decision.selection == expected_integration
+    assert decision.qualified_readers == expected_qualified
+    conftest.unlink()
+
+    # 3. Migration naming no known table defers only `integration`.
+    migration = root / "backend/alembic/versions/001_unknown.py"
+    migration.parent.mkdir(parents=True, exist_ok=True)
+    migration.write_text("def upgrade():\n    pass\n", encoding="utf-8")
+    decision, _ = affected.decide("gate")
+    assert set(decision.suite_problems or {}) == {"integration"}
+    assert (decision.suite_problems or {})["integration"].startswith("unresolved:")
+    assert decision.deferring_paths == {
+        "integration": ("backend/alembic/versions/001_unknown.py",)
+    }
+    assert decision.unit_selection == expected_unit
+    assert decision.selection == expected_integration
+    migration.unlink()
+
+    # 4. Unreferenced source path defers both suites while preserving bounded readers.
+    unreferenced = root / "backend/services/unreferenced.py"
+    unreferenced.write_text("FLAG = True\n", encoding="utf-8")
+    decision, _ = affected.decide("gate")
+    assert set(decision.suite_problems or {}) == {"unit", "integration"}
+    assert decision.deferring_paths == {
+        "unit": ("backend/services/unreferenced.py",),
+        "integration": ("backend/services/unreferenced.py",),
+    }
+    assert decision.unit_selection == expected_unit
+    assert decision.selection == expected_integration
+    assert decision.qualified_readers == expected_qualified
+    prepared = verify.prepare_selected_cases(
+        root, "gate", decision, [], "reach", retain_from="final"
+    )
+    assert prepared.scopes["unit"]["status"] == "deferred"
+    assert prepared.scopes["integration"]["status"] == "deferred"
+    assert (
+        "backend/tests/test_public_ip_route_adapters.py"
+        in prepared.scopes["unit"]["modules"]
+    )
+    assert (
+        "backend/tests/integration/test_accounts_api.py"
+        in prepared.scopes["integration"]["modules"]
+    )
+    unreferenced.unlink()
+
+    # 5. Historical proof checks (`base_proof` and `retain_completed_case`) stay
+    # fail-closed when `reach.map_inputs_unchanged` is False, even for a source
+    # edit that `_static_reader_decision` bounds in `decide`.
+    node = "backend/tests/test_public_ip_route_adapters.py::test_adapter"
+    original_commit = _base(root)
+    _git(root, "checkout", "--", "backend/tests/integration/auth_surface.py")
+    _git(root, "checkout", "--", "backend/services/accounts.py")
+    origin_tree = subprocess.check_output(
+        ["git", "rev-parse", f"{original_commit}^{{tree}}"], cwd=root, text=True
+    ).strip()
+
+    # Refusal control: an inert file edit preserves both `base_proof` and
+    # `retain_completed_case`, proving the fixtures are valid before the
+    # historical source edit is tested.
+    inert_doc = root / "docs/notes.md"
+    inert_doc.parent.mkdir(parents=True, exist_ok=True)
+    inert_doc.write_text("inert note\n", encoding="utf-8")
+    _git(root, "add", "docs/notes.md")
+    _git(root, "commit", "-q", "-m", "inert doc edit")
+    inert_commit = _base(root)
+    inert_tree = subprocess.check_output(
+        ["git", "rev-parse", f"{inert_commit}^{{tree}}"], cwd=root, text=True
+    ).strip()
+    assert inert_tree != origin_tree
+
+    passed_phase = {"outcome": "passed", "seconds": 0, "xfail": False}
+    base_runs = [
+        {
+            "seq": 1,
+            "scope": "base",
+            "commit": original_commit,
+            "result": "failed",
+            "suites": {
+                "unit": {
+                    "cases": {
+                        node: {
+                            "outcome": "failed",
+                            "phases": {
+                                "setup": passed_phase,
+                                "call": {
+                                    "outcome": "failed",
+                                    "seconds": 0,
+                                    "xfail": False,
+                                    "file": "backend/tests/test_public_ip_route_adapters.py",
+                                    "line": 3,
+                                    "message": "AssertionError",
+                                },
+                                "teardown": passed_phase,
+                            },
+                        }
+                    },
+                    "unfinished": [],
+                }
+            },
+        }
+    ]
+    digest = "0" * 64
+    profile = {
+        "runtime": {
+            "implementation": "CPython",
+            "version": "3.12.0",
+            "system": "Darwin",
+            "architecture": "x86_64",
+            "distributions": digest,
+        },
+        "options": digest,
+        "configuration": digest,
+        "plugins": ["adlc_pytest_plugin"],
+        "workers": 0,
+        "mode": "serial",
+        "distribution": "worksteal",
+        "selection": {"keyword": "", "marker": "not slow"},
+        "runner": {"ENVIRONMENT": None, "DEBUG": None},
+    }
+    assert verify.valid_execution_profile(profile)
+    retention_runs = [
+        {
+            "seq": 1,
+            "scope": "final",
+            "head": original_commit,
+            "tree_before": origin_tree,
+            "tree_after": origin_tree,
+            "result": "passed",
+            "execution_profiles": {"inv-1": profile},
+            "suites": {
+                "unit": {
+                    "ids": [node],
+                    "cases": {
+                        node: {
+                            "outcome": "passed",
+                            "retained": False,
+                            "origin_run": 1,
+                            "origin_tree": origin_tree,
+                            "invocation": "inv-1",
+                            "phases": {
+                                "setup": passed_phase,
+                                "call": passed_phase,
+                                "teardown": passed_phase,
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    ]
+    inert_proof = verify.base_proof(base_runs, "unit", node, inert_commit, root=root)
+    assert inert_proof is not None and inert_proof.valid is True
+    inert_retained = verify.retain_completed_case(
+        verify.GitChangeFacts(root),
+        "unit",
+        node,
+        retention_runs,
+        inert_tree,
+        scope="final",
+        current_profile=profile,
+    )
+    assert inert_retained is not None
+
+    (root / "backend/services/accounts.py").write_text(
+        "def quota() -> int:\n    return 6\n", encoding="utf-8"
+    )
+    _git(root, "add", "backend/services/accounts.py")
+    _git(root, "commit", "-q", "-m", "historical source edit")
+    current_commit = _base(root)
+    current_tree = subprocess.check_output(
+        ["git", "rev-parse", f"{current_commit}^{{tree}}"], cwd=root, text=True
+    ).strip()
+    assert not reach.map_inputs_unchanged(root, original_commit)
+    proof = verify.base_proof(base_runs, "unit", node, current_commit, root=root)
+    assert proof is not None and not proof.valid
+    retained = verify.retain_completed_case(
+        verify.GitChangeFacts(root),
+        "unit",
+        node,
+        retention_runs,
+        current_tree,
+        scope="final",
+        current_profile=profile,
+    )
+    assert retained is None

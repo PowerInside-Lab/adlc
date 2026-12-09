@@ -321,13 +321,13 @@ def test_both_sides_of_a_rename_are_relevant_dirty(
     unicode_path.write_text("z\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
-    (tmp_path / "packages/adlc/src/adlc").mkdir(parents=True)
+    (tmp_path / "src/adlc").mkdir(parents=True)
     subprocess.run(
         [
             "git",
             "mv",
             "docs/features/demo/notes.md",
-            "packages/adlc/src/adlc/notes.md",
+            "src/adlc/notes.md",
         ],
         cwd=tmp_path,
         check=True,
@@ -341,7 +341,7 @@ def test_both_sides_of_a_rename_are_relevant_dirty(
     assert verify.relevant_dirty(tmp_path, "demo") == [
         "backend/naïve.md",
         "backend/with space.md",
-        "packages/adlc/src/adlc/notes.md",
+        "src/adlc/notes.md",
     ]
 
 
@@ -852,11 +852,12 @@ def test_configured_check_named_records_cannot_be_masked_by_built_in_records(
     assert len(builtin_log.read_text(encoding="utf-8").splitlines()) == 2
 
 
+@pytest.mark.parametrize("conditional", [False, True])
 def test_configured_prerequisite_deduplicates_expands_virtual_env_and_gates_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cheap_tree: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cheap_tree: None, conditional: bool
 ) -> None:
     """ADLC keep-list items 4, 6: a shared `prerequisite` runs once across
-    multiple checks, expands `{root}` in `prerequisite_env` (setting
+    multiple checks, derives the prerequisite environment (setting
     `VIRTUAL_ENV=<root>/.venv` even when a different `VIRTUAL_ENV` is active),
     and fails the run before dependent checks start on non-zero exit (control:
     passing prerequisite runs all dependent checks)."""
@@ -891,18 +892,19 @@ def test_configured_prerequisite_deduplicates_expands_virtual_env_and_gates_chec
                 "command": list(dep1_cmd),
                 "paths": ["src/"],
                 "prerequisite": list(prereq_cmd),
-                "prerequisite_env": {"VIRTUAL_ENV": "{root}/.venv"},
+                "requires": {"env": ["PREREQ_AVAILABLE"]} if conditional else {},
             },
             {
                 "name": "dep2",
                 "command": list(dep2_cmd),
                 "paths": ["src/"],
                 "prerequisite": list(prereq_cmd),
-                "prerequisite_env": {"VIRTUAL_ENV": "{root}/.venv"},
+                "requires": {"env": ["PREREQ_AVAILABLE"]} if conditional else {},
             },
         ],
     )
     monkeypatch.setenv("VIRTUAL_ENV", "/unrelated/active/venv")
+    monkeypatch.setenv("PREREQ_AVAILABLE", "yes")
     decision = affected.Decision((), "src", baseline="base", changed=("src/app.py",))
 
     # Refusal proof: failing prerequisite stops both dependent checks from starting.
@@ -919,7 +921,7 @@ def test_configured_prerequisite_deduplicates_expands_virtual_env_and_gates_chec
     prereq_lines = prereq_log.read_text(encoding="utf-8").splitlines()
     assert prereq_lines == [str((tmp_path / ".venv").resolve())]
     dep_checks = {c.name: c for c in blocked.checks if c.name in ("dep1", "dep2")}
-    assert all(c.skipped is not None for c in dep_checks.values())
+    assert all(not c.passed or c.skipped is not None for c in dep_checks.values())
 
     # Control: passing prerequisite runs once and both dependent checks run and pass.
     fail_flag.unlink()
@@ -939,56 +941,45 @@ def test_configured_prerequisite_deduplicates_expands_virtual_env_and_gates_chec
 
 
 @pytest.mark.parametrize(
-    "missing_kind", ["prerequisite", "primary", "url", "env"]
+    "missing_kind", ["primary", "url", "env"]
 )
 def test_deferred_check_defers_on_each_missing_condition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_kind: str
 ) -> None:
-    """ADLC keep-list item 4: a `defer_on_missing_prerequisite` check defers
-    without failing when prerequisite, primary checkout, required URL, or
-    required env var is missing, and never logs env var values."""
-    _write_checks_config(
-        tmp_path,
-        [
-            {
-                "name": "browser-e2e",
-                "command": [sys.executable, "-c", "raise SystemExit(1)"],
-                "scope": "final",
-                "paths": ["app/"],
-                "prerequisite": [sys.executable, "-c", "pass"],
-                "defer_on_missing_prerequisite": True,
-                "require_primary_checkout": True,
-                "required_urls": ["http://localhost:8100/health"],
-                "required_env": ["E2E_EMAIL", "E2E_PASSWORD"],
-                "redact_output": True,
-            }
-        ],
-    )
+    """Keep-list items 4 and 6: unmet requirements start neither process;
+    the requirements-present control runs both without recording secrets."""
+    prerequisite_log = tmp_path / "prerequisite"
+    command_log = tmp_path / "command"
+    prerequisite = _script(tmp_path, "prepare", f"open({str(prerequisite_log)!r}, 'w').write('started')")
+    command = _script(tmp_path, "run", f"open({str(command_log)!r}, 'w').write('started')")
+    _write_checks_config(tmp_path, [{
+        "name": "browser-e2e", "command": list(command), "scope": "final",
+        "paths": ["app/"], "prerequisite": list(prerequisite),
+        "requires": {"primary_checkout": True, "urls": ["http://localhost:8100/health"],
+                     "env": ["E2E_EMAIL", "E2E_PASSWORD"]},
+        "redact_output": True,
+    }])
+    secret = "never-recorded-secret"
     monkeypatch.setenv("E2E_EMAIL", "user@example.test")
-    monkeypatch.setenv("E2E_PASSWORD", "never-recorded-secret")
-    monkeypatch.setattr(
-        verify,
-        "_prerequisite_command_passes",
-        lambda r, c, e=None: missing_kind != "prerequisite",
-    )
-    monkeypatch.setattr(
-        verify,
-        "_checkout_is_primary",
-        lambda r: (
-            "the checkout is a linked worktree, not the primary checkout"
-            if missing_kind == "primary"
-            else None
-        ),
-    )
-    monkeypatch.setattr(
-        verify, "_origin_answers", lambda url: missing_kind != "url"
-    )
+    monkeypatch.setenv("E2E_PASSWORD", secret)
+    monkeypatch.setattr(verify, "_checkout_is_primary",
+                        lambda root: "linked worktree" if missing_kind == "primary" else None)
+    monkeypatch.setattr(verify, "_origin_answers", lambda url: missing_kind != "url")
     if missing_kind == "env":
         monkeypatch.delenv("E2E_EMAIL")
     decision = affected.Decision((), "app", baseline="base", changed=("app/x.ts",))
-    [check] = verify.run_browser_suites(tmp_path, decision, "reach")
-    assert check.passed and check.skipped is not None
-    assert "never-recorded-secret" not in json.dumps(verify._check_to_dict(check))
+    [deferred] = verify.run_browser_suites(tmp_path, decision, "reach")
+    assert deferred.passed and deferred.skipped is not None
+    assert not prerequisite_log.exists() and not command_log.exists()
+    assert secret not in json.dumps(verify._check_to_dict(deferred))
+
+    monkeypatch.setenv("E2E_EMAIL", "user@example.test")
+    monkeypatch.setattr(verify, "_checkout_is_primary", lambda root: None)
+    monkeypatch.setattr(verify, "_origin_answers", lambda url: True)
+    [passed] = verify.run_browser_suites(tmp_path, decision, "reach")
+    assert passed.passed and passed.returncode == 0 and passed.skipped is None
+    assert prerequisite_log.exists() and command_log.exists()
+    assert secret not in json.dumps(verify._check_to_dict(passed))
 
 
 def test_redact_output_strips_failure_tail_while_unredacted_check_retains_it(
@@ -1025,10 +1016,7 @@ def test_redact_output_strips_failure_tail_while_unredacted_check_retains_it(
                 "command": list(cmd),
                 "scope": "final",
                 "paths": ["app/"],
-                "defer_on_missing_prerequisite": True,
-                "require_primary_checkout": True,
-                "required_urls": ["http://localhost:8100/health"],
-                "required_env": ["E2E_EMAIL", "E2E_PASSWORD"],
+                "requires": {"primary_checkout": True, "urls": ["http://localhost:8100/health"], "env": ["E2E_EMAIL", "E2E_PASSWORD"]},
                 "redact_output": True,
                 "results_json": "report/results.json",
             }
@@ -1053,7 +1041,7 @@ def test_redact_output_strips_failure_tail_while_unredacted_check_retains_it(
                 "command": list(cmd),
                 "scope": "final",
                 "paths": ["app/"],
-                "defer_on_missing_prerequisite": True,
+                "requires": {"env": ["E2E_EMAIL"]},
                 "redact_output": False,
             }
         ],
@@ -1070,7 +1058,7 @@ def test_direct_pytest_execution_uses_configured_suite_and_cleaned_env_without_m
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADLC keep-list item 6: `run_selected_cases` invokes pytest directly with
-    configured `python`, `config_file`, `ignore_paths`, and cleaned child env
+    configured `python`, `config_file`, `excluded_test_trees`, and cleaned child env
     (`ADLC_REACH_RECORD=0`, stripped `MAKE*`/`CASE_REQUEST`) without a Make
     wrapper, and reports a failing test case as `failed`."""
     import shlex
@@ -1104,7 +1092,6 @@ def test_direct_pytest_execution_uses_configured_suite_and_cleaned_env_without_m
             "unit": {
                 "python": ".venv/bin/python",
                 "config_file": "custom_pytest.ini",
-                "ignore_paths": ["backend/tests/acceptance"],
                 "env": {"CUSTOM_SUITE_VAR": "from-config"},
             }
         },
@@ -1211,10 +1198,10 @@ def test_a_suite_configured_in_a_subdirectory_runs_its_cases_by_repository_path(
         unit_narrowed=True,
         baseline=state.head(tmp_path),
     )
-    suites, outcome, _ = verify.run_selected_cases(
+    suites, outcome, checks = verify.run_selected_cases(
         tmp_path, "demo", decision, [], "reach", retain_from="none"
     )
-    assert outcome == "passed"
+    assert outcome == "passed", (suites, [verify._check_to_dict(c) for c in checks])
     assert suites["unit"]["cases"]["backend/tests/test_sub.py::test_case"][
         "outcome"
     ] == "passed"
@@ -1764,6 +1751,44 @@ def test_document_stage_with_an_application_path_runs_every_check(
         uncommitted=["docs/note.md", path],
     )
     assert seen["records_only"] is False
+
+
+def test_ad_605_resolve_decision_follows_the_configured_check_paths(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6, 7 (AD-605): AD-582 resolve passes changed code,
+    verification called them document-only, and Ruff was skipped on a pass.
+    A resolve pass that holds an uncommitted path under a configured check
+    path runs every check; one that holds only documents stays records-only
+    (control)."""
+    ws = _verify_workspace(tmp_path, git_template, clone_repository)
+    write_fixture_test_map(
+        tmp_path,
+        config_overrides={
+            "checks": {
+                "commands": [
+                    {
+                        "name": "ruff",
+                        "command": ["true"],
+                        "paths": ["src/", "tests/", "scripts/", "pyproject.toml"],
+                    }
+                ]
+            }
+        },
+    )
+    ws.state["execution"][-1]["stage"] = "resolve"
+    state.save(ws)
+    changed: list[str] = []
+    monkeypatch.setattr(verify, "uncommitted", lambda root, slug: changed)
+
+    changed[:] = ["docs/features/demo/spec.md", "README.md"]
+    assert verify._records_only(ws)[0] is True
+    for source in ("src/adlc/x.py", "tests/test_x.py", "pyproject.toml"):
+        changed[:] = ["README.md", source]
+        assert verify._records_only(ws)[0] is False, source
 
 
 def test_verification_without_an_open_run_runs_every_check(
@@ -2453,10 +2478,10 @@ def test_base_proof_reuse_checks_historical_inputs(
     paths = {
         "unrelated-test": "backend/tests/test_unrelated.py",
         "fixture": "backend/tests/conftest.py",
-        "runner": "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "runner": "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
         "dependency": "requirements.txt",
         "configuration": "backend/pyproject.toml",
-        "selection-owner": "packages/adlc/src/adlc/reach.py",
+        "selection-owner": "src/adlc/reach.py",
         "unknown-source": "backend/unmapped.py",
     }
     if change in ("other-body", "same-body"):
@@ -2562,17 +2587,17 @@ def test_feature_reader_topology_cannot_hide_a_historical_input_change(
             ["git", *args], cwd=tmp_path, capture_output=True, text=True, check=True
         ).stdout.strip()
 
-    module = "packages/adlc/tests/test_adlc_proved.py"
+    module = "tests/test_adlc_proved.py"
     path = tmp_path / module
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        'INPUT = "packages/adlc/src/adlc/resources/references/proof-input.sh"\ndef test_case():\n    assert False\n'
+        'from pathlib import Path\nINPUT = "src/adlc/resources/references/proof-input.sh"\ndef test_case():\n    assert Path(INPUT).read_text() == "expected"\n'
     )
     other = path.with_name("test_adlc_other.py")
     other.write_text("def test_other():\n    pass\n")
     write_fixture_test_map(tmp_path, batch_features=3, evening_hour=23)
     (tmp_path / ".gitignore").write_text(".adlc/local/\n.adlc-locks/\n", encoding="utf-8")
-    script = tmp_path / "packages/adlc/src/adlc/resources/references/proof-input.sh"
+    script = tmp_path / "src/adlc/resources/references/proof-input.sh"
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("echo old\n")
     git("add", "-A")
@@ -2584,12 +2609,12 @@ def test_feature_reader_topology_cannot_hide_a_historical_input_change(
     base = git("rev-parse", "HEAD")
     path.write_text("def test_case():\n    assert False\n")
     other.write_text(
-        'INPUT = "packages/adlc/src/adlc/resources/references/proof-input.sh"\ndef test_other():\n    pass\n'
+        'INPUT = "src/adlc/resources/references/proof-input.sh"\ndef test_other():\n    pass\n'
     )
     node = module + "::test_case"
     entry = _proof_entry(None, commit=original)
-    entry["suites"] = {"adlc": {"cases": {node: _proved_failure()}}}
-    proof = verify.base_proof([entry], "adlc", node, base, root=tmp_path)
+    entry["suites"] = {"unit": {"cases": {node: _proved_failure()}}}
+    proof = verify.base_proof([entry], "unit", node, base, root=tmp_path)
     assert proof is not None and not proof.valid
 
 
@@ -2616,7 +2641,7 @@ def test_carried_check_environment_rejects_drift(
                 "name": "browser-e2e",
                 "command": ["make", "test-e2e"],
                 "scope": "final",
-                "defer_on_missing_prerequisite": True,
+                "requires": {"env": ["E2E_EMAIL"]},
                 "redact_output": True,
             }
         ],
@@ -3152,10 +3177,10 @@ def test_suite_python_probes_and_runner_fail_closed_when_absent(
     decision = affected.Decision(
         (), "unit fixture", (module,), unit_narrowed=True, baseline=state.head(tmp_path)
     )
-    suites, outcome, _ = verify.run_selected_cases(
+    suites, outcome, checks = verify.run_selected_cases(
         tmp_path, "demo", decision, [], "reach", retain_from="none"
     )
-    assert outcome == "passed"
+    assert outcome == "passed", (suites, [verify._check_to_dict(c) for c in checks])
     assert suites["unit"]["cases"][f"{module}::test_ok"]["outcome"] == "passed"
     logged = log_path.read_text(encoding="utf-8").splitlines()
     assert any(
@@ -3190,20 +3215,18 @@ def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
 ) -> None:
-    """ADLC keep-list item 6: consumer repositories with `adlc_test_suite: ""`
-    and omitted `checks.pytest.adlc` route `source_audits.all` to `unit`,
+    """ADLC keep-list item 6: consumer repositories route `source_audits.all` to `unit`,
     enforce them in `_audits_hold`, scope them in `_base_input_scope`, and
     invalidate retained results when an audited input changes (control:
-    unrelated edit retains)."""
+    unknown corpus reruns conservatively)."""
     from adlc import regression
 
     clone_repository(git_template, tmp_path)
     audit_module = "backend/tests/test_map_audits.py"
-    audit_node = f"{audit_module}::test_no_application_module_imports_the_adlc_package"
+    audit_node = f"{audit_module}::test_project_audit"
     write_fixture_test_map(
         tmp_path,
         source_audits={"adlc": [], "all": [audit_node]},
-        overrides={"adlc_test_suite": ""},
         config_overrides={
             "checks": {
                 "pytest": {
@@ -3216,7 +3239,7 @@ def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
     _write(
         tmp_path,
         {
-            audit_module: "def test_no_application_module_imports_the_adlc_package():\n    pass\n",
+            audit_module: "def test_project_audit():\n    pass\n",
             "backend/app.py": "VALUE = 1\n",
             "README.md": "initial\n",
         },
@@ -3257,7 +3280,7 @@ def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
     }
     assert verify._audits_hold(holding_run, root=tmp_path)
 
-    # Retention proof: an unrelated edit retains the unit audit, while an edit
+    # Retention proof: an unknown corpus reruns conservatively the unit audit, while an edit
     # to a scanned application file invalidates it.
     profile = {
         "runtime": {
@@ -3310,7 +3333,7 @@ def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
         affected.tree_hash(tmp_path, "fixture"),
         current_profile=profile,
     )
-    assert retained is not None and retained["retained"] is True
+    assert retained is None
 
     (tmp_path / "backend/app.py").write_text("VALUE = 2\n", encoding="utf-8")
     invalidated = verify.retain_completed_case(

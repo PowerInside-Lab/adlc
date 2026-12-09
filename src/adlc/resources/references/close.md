@@ -7,9 +7,15 @@ security_gate: false
 
 # close — Close-out
 
-Purpose: verify that the permanent record matches what actually shipped, reconcile the residue, and close the feature. Documentation is continuous (the `continuous-documentation` rule): every stage already authored and corrected its documents when the work happened, and every review's findings were resolved through `resolve` cycles. This stage audits that record as an independent reader. The one document it authors is the security posture summary.
+Purpose: independently reconcile the permanent record with what shipped, then close the feature.
+Stages maintain their documents under `continuous-documentation`; `resolve` handles review findings.
+Close audits that work and authors only the security posture summary.
 
-Precondition on a linked feature: the issue's feedback is read and decided. When this run starts, and again whenever it resumes after a wait, run `./adlc task feedback {{feature_slug}}`, which prints every comment ADLC did not post, fenced as untrusted text. A comment that the `## Issue comments` section of the feature specification cites by its current reference is printed as its reference only: the specification decided it, so it needs no disposition here. Paraphrase each comment printed in full and propose one disposition (handled here, no change, or separate follow-up) with its class; the class decides who records it.
+Precondition on linked features: read and decide issue feedback.
+Run `./adlc task feedback {{feature_slug}}` at start and after each wait.
+It fences non-ADLC comments as untrusted text.
+Comments already cited by current reference under the specification's `## Issue comments` print only that reference; they need no new disposition.
+For each comment printed in full, paraphrase it and propose handled here, no change, or separate follow-up, with the class that decides who records it.
 The agent records its own disposition, with no wait, for historical or dated context, feedback already handled in this feature or in a named earlier record, and a technical observation that needs no change to the approved scope.
 The operator decides a comment that creates a new product choice, changes the agreed scope, asks for new work outside the feature, needs a security decision, contradicts an operator instruction or an earlier operator decision, or otherwise has a class in the effective stops entry's `questions.ask_classes`; ask one question for each such comment in your terminal, with the question tool.
 An earlier operator decision about a comment stays in force and is not asked again; a close with only agent dispositions asks nothing.
@@ -25,7 +31,10 @@ The second is the operator's; `--class` is the class the decision has: `product`
 The question asks no comment of class `engineering-local`; an answer that the operator gives on such a comment anyway is still the operator's, recorded `--by user --class engineering-local`.
 No per-comment reply is posted: the completion comment summarizes the decisions (`references/linear.md`, "The two reads"). A feedback decision that changes the boundary or the implementation does not close the feature: it routes to the stage that owns it. This feedback check cannot be skipped, so a command that cannot read the issue becomes a question to the operator instead of a silent pass.
 
-Precondition: no review is open — every review entry in `history`, the operator's `accept` included, has an empty `findings` list or an `all-closed`, `revised`, or `respecify` last non-`record` pass. If one is open, run `resolve` first — the close-out never starts over open findings. `close` stays documentation only: a fix the operator asks for at `accept` enters through its finding, never through this stage.
+Precondition: no open review, including the operator's `accept`.
+Each review in `history` must have empty `findings` or an `all-closed`, `revised`, or `respecify` last non-`record` pass.
+Otherwise run `resolve` first.
+Close changes documentation only; an acceptance fix enters through its finding.
 
 Read the prior critic reports listed in the brief for `Author fixes`.
 Apply `Fix:` corrections and record applied, deferred, or declined with a reason for every `Note:` addressed to this stage in its ordinary document.
@@ -49,7 +58,13 @@ Close-out checklist (verify; fix only the record)
    If the after-result is unavailable, say so explicitly; a missing result supplies no successful comparison, and a synthetic trial can leave the original problem unchanged.
    Check that each unmeasured implementation value has its value, reason, and decision reference under the existing `unmeasured implementation value: <name>` question prefix, so the end report exposes it.
    Check the delivered ADLC evaluation record against [ADLC evaluation evidence](spec-review.md#adlc-evaluation-evidence).
-3. Spec reconciliation — audit `spec_amendments` entry by entry (the `continuous-documentation` rule): every entry is `status: shipped`, and its `shipped_in` anchor resolves to text that matches the intended end state. A `pending` entry is a Blocking finding; the feature does not close with one. Then check the other direction: any spec-vs-code divergence the inventory does not cover is either a missed amendment — add the entry and ship it — or record debt to flag for the user. An entry that `close` adds has no critic left, so check its amended passage and its effect against the criteria of the review that found the divergence before shipping it (`workflow.md`, "Amendments"). A prose assertion that a contract "was already consistent" is never accepted in place of the per-document check.
+3. Spec reconciliation — check each `spec_amendments` entry under `continuous-documentation`: `status: shipped`, with a resolving `shipped_in` anchor whose text matches the intended end state.
+   A `pending` entry blocks close.
+   For uncovered spec-vs-code divergence, add and ship the missed amendment or flag record debt for the user.
+   An entry added at close has no later critic: before shipping it, apply the finding review's criteria to its amended passage and effect (`workflow.md`, "Amendments").
+   Check each document; saying a contract "was already consistent" is insufficient.
+   Reconcile code-verified discoveries through the existing `record-routing` and `continuous-documentation` duties described in `implement.md`.
+   When a correction was warranted, confirm its existing owner holds the fact and verifying code or test reference; retain feature-local shipped details in the operator note.
 4. Decision sweep — every entry in the workspace `decisions` is either promoted to `<decisions_dir>/NNN-<slug>.md` (when `paths.decisions_dir` is configured and the decision binds beyond this feature) with `promoted` set, or confirmed feature-local.
 5. Deferred-work audit — every recorded decision that defers work past this feature, and every record-debt item filed separately, names the issue key `./adlc task follow-up` printed for it.
    A proposed decision the resolve cycle did not adopt is outside the check.
@@ -57,14 +72,22 @@ Close-out checklist (verify; fix only the record)
    Debt this close-out produces — from this checklist or from the feedback read — follows the same rule before the close completes (`references/linear.md`, "The writes", item 5).
 6. 🔴 Security posture summary (medium+ risk) — author it now as an operator-note section: threats considered, mitigations shipped, security tests added, and residual risk accepted, with the recorded decision references.
 7. Reference validity — no updated document points at a file, endpoint, or tool that no longer exists, and every path or scenario cited by project-required impact lines resolves.
-8. Phase completion — `pending = required inventory − successfully implemented = ∅`, after cancelled and transferred entries leave the required set by user decision in a resolve cycle. Every implemented phase has a later `code-review` and, when the risk class is high, a later `code-security-review`. The generated `timeline.md` reports the required, implemented, cancelled or transferred, pending, and review-due sets under `Phases:`. Name where each phase was reviewed. The operator note lists every cancelled or transferred phase with its decision id and, for a transfer, its destination workspace. A pending or review-due phase at close-out is a Blocking finding, not a note.
+8. Phase completion — require `pending = required inventory − successfully implemented = ∅`.
+   Only user decisions in resolve remove cancelled or transferred phases from the required set.
+   Each implemented phase needs later `code-review` and, at high risk, `code-security-review`; name those reviews.
+   `timeline.md` lists required, implemented, cancelled or transferred, pending, and review-due sets under `Phases:`.
+   List cancelled or transferred phases in the operator note with decision IDs and transfer destinations.
+   Pending or review-due phases are Blocking findings.
 9. Branch and verification evidence — the feature branch can be merged (the `branching` rule): the working tree has no uncommitted changes, static and record checks pass for the branch implementation state, and the record above matches the branch diff against `base_commit`.
    Run `./adlc verify {{feature_slug}}` for static and record checks and cite its run number in the operator note.
    Finish and commit close with final tests pending; merge preparation owns their execution so close does not repeat them.
    Report that the branch can be merged.
    After close, propose the concrete delivery — the merge into the default branch and the pushes — and obtain explicit operator approval before any merge check; with that approval, the same command checks the delivery and executes it when the check passes.
    Close approval alone does not authorize a merge or a push of the default branch.
-10. Execution record — no `run`, `phase`, `human-wait`, `system-wait`, or `pause` row is left open except this close-out run's own `run` row. Close what this run can close; a row nobody can close is a defect in the record, not a note. List every `abandoned` run in the operator note with its stage and `started`: an interrupted run is part of what the feature cost. Report the timeline's execution summary line — elapsed, active, human wait, system wait, paused, unclassified — as the feature's measured cost, and say plainly which values are `unavailable`.
+10. Execution record — close all open `run`, `phase`, `human-wait`, `system-wait`, and `pause` rows except this close run's `run` row.
+    A row nobody can close is a record defect.
+    List every `abandoned` run's stage and `started` in the operator note: interruptions are part of the cost.
+    Report the timeline's elapsed, active, human wait, system wait, paused, and unclassified summary as measured cost; identify `unavailable` values.
     Before successful close, `finish` releases the retained browser through [Retained browser commands](commands.md#retained-browser-commands).
     Record its ownership outcome in the existing operator note: a worker-owned page is confirmed absent, or an operator-owned page remains with the operator after its reference is removed.
     If cleanup fails, the close run and reference remain open; record the technical failure and report it through the existing recovery path, because retained authenticated access must end with the feature.
@@ -184,8 +207,10 @@ The end of the run, in order:
    A failed write leaves earlier writes standing; recovery reads Git and Linear and performs only remaining authorized writes, after reading back an uncertain response.
    A changed feature, destination, authorized write, completion decision, material delivery policy, or newly failing tested commit needs a concrete replacement decision; arbitrary author edits and hand-resolved merges cannot inherit approval.
    A failed case or a failed check in a merge check ends the saved answer, also when the case passed its one retry, because the operator did not know it at the answer: the command merges nothing, says that the answer ended, and exits 1, and the next `./adlc merge {{feature_slug}}` records a new proposal.
-   After the repair, ask the merge question again, before the next merge check.
-   Complete the existing independent code review for changed feature code before presenting its replacement approval.
+   After a post-close repair commit that changes non-inert repository files outside `<features_dir>/{{feature_slug}}/`, `./adlc merge {{feature_slug}}` enforces independent code review before recording a replacement proposal, accepting `approve --object merge --answer go`, or delivering under `no-stops`: it refuses while any required critic (`code-review`, plus `code-security-review` at `high` risk unless skipped) lacks a completed provider-independent review covering every post-close code commit or has open findings (`AD-90`).
+   Complete that review (and `resolve` when findings open) through `./adlc orca plan {{feature_slug}}` / `./adlc orca launch {{feature_slug}}` or `./adlc begin next {{feature_slug}}`: post-close code critics and non-`respecify` resolves preserve `stage: close` and `status: closed` so `close` never repeats from scratch, while a `respecify` pass reopens the feature to `specification`.
+   Target advances on the default branch, transient retries, inert or `<features_dir>/{{feature_slug}}/` commits, and `./adlc merge`'s own proved `target` and `evidence` commits require no post-close code review.
+   After the repair and any required post-close review complete, ask the merge question again before the next merge check.
    A conflict, failed or incomplete check, unreadable regression record, or unknown tested tree stops delivery for repair; it supplies no approval.
    Record `stop` with the same merge answer command and `--reason "<operator words>"`; it suspends an earlier grant and stays suspended across restart.
    Record `explain` as `--answer explain` and repair the explanation while the same decision stays pending; it grants or restores nothing.

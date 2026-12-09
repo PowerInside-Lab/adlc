@@ -23,12 +23,13 @@ the Jev key.
 
 It fails closed to today's selection (Rule 3). An unconfigured backend, a
 failed or timed-out call, a request over Jev's documented bounds, and an
-answer that is missing, malformed, or names an unknown module each return a
+answer that is missing, malformed, or names only unknown modules each return a
 named case instead of a selection; the caller records the case and selects by
-the reachability map. One request per prediction: only Jev's rate limit or
-overload (HTTP 429 or 529) is retried, twice after a backoff, as TypeSafe
-documents; every other failure goes straight to the fallback, the recovery
-path.
+the reachability map or static readers. For `claude-code`, unknown paths
+alongside known candidates are dropped while retaining the valid candidate
+modules. One request per prediction: only Jev's rate limit or overload (HTTP
+429 or 529) is retried, twice after a backoff, as TypeSafe documents; every
+other failure goes straight to the fallback, the recovery path.
 
 The diff is untrusted input. It is fenced as data in the Claude Code prompt and
 is Jev's state, never its instructions; the parser accepts only
@@ -167,15 +168,7 @@ def predict(
     root: Path | None = None,
 ) -> Prediction:
     """Ask the configured backend once, or name the case that prevents it."""
-    configured_backend = ""
-    if root is not None:
-        from adlc import config
-
-        configured_backend = config.load_config(root).prediction
-    configured = _configured(
-        os.environ if environ is None else environ,
-        configured_backend=configured_backend,
-    )
+    configured = _configured(os.environ if environ is None else environ)
     if isinstance(configured, Prediction):
         return configured
     name, key = configured
@@ -185,12 +178,10 @@ def predict(
 
 
 def _configured(
-    environ: Mapping[str, str], *, configured_backend: str = ""
+    environ: Mapping[str, str]
 ) -> tuple[str, str] | Prediction:
-    """The backend and its key, read from the environment and `.adlc/config.yml`."""
+    """The backend and its key, from the environment or automatic selection."""
     name = environ.get(BACKEND_VARIABLE, "").strip().lower()
-    if not name and configured_backend:
-        name = configured_backend.strip().lower()
     # With no backend chosen, Claude Code on the operator's login answers. A
     # key variable only supplies its own backend's key; it chooses nothing.
     if not name and shutil.which("claude", path=environ.get("PATH", "")):
@@ -508,8 +499,9 @@ def parse_claude_code(request: Request, stdout: str) -> Prediction:
             "the answer is not a list of modules",
         )
     known = {candidate.module for candidate in request.candidates}
+    selected = tuple(sorted(set(run) & known))
     unknown = sorted(set(run) - known)
-    if unknown:
+    if unknown and not selected:
         return _case(
             CLAUDE_CODE, CLAUDE_CODE_MODEL, UNKNOWN, f"the answer names {unknown[:3]}"
         )
@@ -519,7 +511,7 @@ def parse_claude_code(request: Request, stdout: str) -> Prediction:
     return Prediction(
         backend=CLAUDE_CODE,
         model=str(model or CLAUDE_CODE_MODEL),
-        selected=tuple(sorted(set(run))),
+        selected=selected,
     )
 
 

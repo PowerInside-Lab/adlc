@@ -54,10 +54,11 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from adlc import SESSION_VARIABLES, events, orca_cli, runtime_identity, state, workspace
+from adlc import SESSION_ID, SESSION_VARIABLES, events, orca_cli, state, workspace
 from adlc.state import StateError
 
 RECORD_FILE = ".operator-question.json"
@@ -80,6 +81,11 @@ AUTOMATED_STARTS = (
 #: The characters a line of a Codex message can put around its question:
 #: white space and Markdown emphasis.
 LINE_FRAME = " \t*_"
+
+#: Hook events that show a turn opened or continued after an earlier `Stop`,
+#: including an answering `UserPromptSubmit` or `PostToolUse` that shares the
+#: UTC second of an earlier turn's `Stop`.
+TURN_ACTIVITY_EVENTS = frozenset({"UserPromptSubmit", "PreToolUse", "PostToolUse"})
 
 #: Failures that a record hook prints and survives: the record, Git, and Orca.
 #: A hook never blocks a prompt or a stop for them, because the tab and the wake
@@ -104,9 +110,7 @@ def _instant() -> str:
 
 
 def _valid_session(value: Any) -> bool:
-    return isinstance(value, str) and bool(
-        runtime_identity._SESSION_ID.fullmatch(value)
-    )
+    return isinstance(value, str) and bool(SESSION_ID.fullmatch(value))
 
 
 def _slug(root: Path) -> str:
@@ -531,20 +535,20 @@ def turn_end(
     environ: Mapping[str, str] | None = None,
     orca: Any = None,
 ) -> None:
-    """The record's step at a `Stop`: append the event line, open a Codex
-    entry whose checked question ends the turn, and, when the stop control
-    lets the turn end, send the turn-end attention of each closed worker
-    entry of this terminal and session that has none yet, and of each saved
-    release wake of this terminal and session.
+    """The record's step at a `Stop`: when the stop control lets the turn end,
+    append the `Stop` event line, save `turn_ended` on each closed worker entry
+    of this terminal and session before any Orca attention runs, and send the
+    turn-end attention for those entries and saved release wakes.
+    On Codex, also open a checked question entry whose question ends the turn.
 
-    The close and the allowed stop can be in different turns: a blocked stop
-    ends the answering turn, and its feedback starts another, before the worker
-    records the answer."""
+    A blocked stop writes no `Stop` event line and leaves `turn_ended` empty
+    until an allowed stop lets the turn end."""
     environ = os.environ if environ is None else environ
-    try:
-        events.record(payload, harness, root, environ)
-    except HOOK_FAILURES as error:
-        _report("recording the stop event", error)
+    if stop_allowed:
+        try:
+            events.record(payload, harness, root, environ)
+        except HOOK_FAILURES as error:
+            _report("recording the stop event", error)
     terminal, session = _identity(payload, environ)
     opened = False
     ended: list[dict[str, Any]] = []
@@ -640,17 +644,95 @@ def pending(
     return [e for e in entries if str(e.get("terminal") or "") not in gone]
 
 
+def _stopped_after_answer(root: Path, entry: Mapping[str, Any]) -> bool:
+    """Whether the session's hook event log holds an allowed `Stop` for
+    `entry`'s session, terminal, and worktree after `answered`.
+
+    A `Stop` in a strictly later UTC second than `answered` ends the answering
+    turn permanently; a `Stop` in the same whole UTC second as `answered` ends
+    it unless same-second `UserPromptSubmit` or `PreToolUse`/`PostToolUse`
+    activity shows that `Stop` belonged to the preceding turn."""
+    answered = entry.get("answered")
+    terminal = entry.get("terminal")
+    session = entry.get("session")
+    if (
+        not isinstance(answered, str)
+        or not answered
+        or not isinstance(terminal, str)
+        or not terminal
+        or not _valid_session(session)
+    ):
+        return False
+    try:
+        since = events.instant(answered)
+        path = events._event_directory(root) / f"{session}.jsonl"
+        if not path.is_file():
+            return False
+        resolved_root = root.resolve()
+        rows: list[tuple[Any, dict[str, Any]]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    continue
+                at = events.instant(row["at"])
+                worktree = row.get("worktree")
+                here = (
+                    isinstance(worktree, str)
+                    and bool(worktree)
+                    and Path(worktree).resolve() == resolved_root
+                )
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            if (
+                at >= since
+                and here
+                and row.get("session") == session
+                and row.get("terminal") == terminal
+            ):
+                rows.append((at, row))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    rows.sort(key=lambda item: item[0])
+    same_second_end = (
+        since + timedelta(seconds=1) if since.microsecond == 0 else since
+    )
+    ended = False
+    for at, row in rows:
+        event = row.get("event")
+        if event == "Stop":
+            if at >= same_second_end:
+                return True
+            ended = True
+        elif ended:
+            if event == "UserPromptSubmit" and at >= same_second_end:
+                return True
+            if event in TURN_ACTIVITY_EVENTS:
+                ended = False
+    return ended
+
+
+def _turn_ended(root: Path, entry: Mapping[str, Any]) -> bool:
+    """Whether an answered entry's turn ended, either saved on the entry or
+    recorded by an allowed `Stop` event in the session's hook event log."""
+    if entry.get("turn_ended"):
+        return True
+    return _stopped_after_answer(root, entry)
+
+
 def answered_unended(
     root: Path, slug: str, terminal: str, exited: Callable[[str], bool]
 ) -> bool:
     """Whether the worker in `terminal` has an answered question whose
     answering turn has not ended yet: the worker still records the answer, so
-    the coordinator acts after the turn-end attention. A proved exit ends it."""
+    the coordinator acts after the turn-end attention. An allowed `Stop` event
+    after the answer or a proved exit ends it."""
     return any(
         e.get("role") == "worker"
         and e.get("terminal") == terminal
         and e.get("answered")
-        and not e.get("turn_ended")
+        and not e.get("exited")
+        and not _turn_ended(root, e)
         for e in _read_entries(root, slug)
     ) and not exited(terminal)
 
@@ -659,6 +741,17 @@ def _covered(rows: list[dict[str, Any]], entry: Mapping[str, Any]) -> bool:
     """Whether a `human-wait` row overlaps the entry's display-to-answer
     interval: that row is this stop."""
     started, ended = str(entry["shown"]), str(entry["answered"])
+    if started == ended:
+        return any(
+            row.get("kind") == "human-wait"
+            and str(row.get("started")) <= started
+            and (
+                row.get("ended") is None
+                or started < str(row["ended"])
+                or str(row.get("started")) == str(row["ended"]) == started
+            )
+            for row in rows
+        )
     return any(
         row.get("kind") == "human-wait"
         and str(row.get("started")) < ended

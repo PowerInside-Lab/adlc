@@ -698,10 +698,12 @@ def _resolve_active_env(root: Path, state_data: dict[str, Any]) -> Path | None:
     return None
 
 
-def _exec_python(env_dir: Path, root: Path, args: list[str]) -> int:
+def _exec_python(env_dir: Path, root: Path, args: list[str], *, use_lock_pin: bool = False) -> int:
     python_exe = str(env_dir / "bin" / "python")
     child_env = dict(os.environ)
     child_env["ADLC_CHECKOUT_ROOT"] = str(root.resolve())
+    if use_lock_pin:
+        child_env["_ADLC_LOCK_PIN"] = hashlib.sha256((root / ".adlc/lock").read_bytes()).hexdigest()
     # `-E` ignores ambient `PYTHONPATH` on ADLC's `sys.path` while preserving it in
     # `os.environ` so `./adlc heavy-run -- <cmd>` forwards the caller's `PYTHONPATH`.
     os.execve(python_exe, [python_exe, "-E", "-m", "adlc", *args], child_env)
@@ -771,7 +773,7 @@ def _cmd_run(argv: list[str]) -> int:
 
     if use_lock_pin:
         env_dir = ensure_env(root, lock, validate_checkout_wrappers=False)
-        return _exec_python(env_dir, root, adlc_args)
+        return _exec_python(env_dir, root, adlc_args, use_lock_pin=True)
 
     # Check explicit ADLC_BIN environment override first.
     env_adlc_bin = os.environ.get("ADLC_BIN", "").strip()
@@ -810,6 +812,8 @@ def _cmd_run(argv: list[str]) -> int:
     ):
         sync_env = dict(os.environ)
         sync_env["ADLC_CHECKOUT_ROOT"] = str(root.resolve())
+        # The selected pin must enter sync before this checkout has a launcher.
+        sync_env["_ADLC_LOCK_PIN"] = sha256_file(root / ".adlc/lock")
         sync_result = subprocess.run(
             [str(env_dir / "bin" / "python"), "-E", "-m", "adlc", "sync"],
             cwd=root,
@@ -822,6 +826,11 @@ def _cmd_run(argv: list[str]) -> int:
             sys.stderr.write(sync_result.stdout)
         if sync_result.stderr:
             sys.stderr.write(sync_result.stderr)
+        if sync_result.returncode:
+            raise BootstrapError("runtime synchronization failed; command not started", exit_code=sync_result.returncode)
+        active_env = _resolve_active_env(root, _read_local_state(root))
+        if active_env is not None:
+            return _exec_python(active_env, root, adlc_args)
     return _exec_python(env_dir, root, adlc_args)
 
 

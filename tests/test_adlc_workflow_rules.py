@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from adlc import workflow_rules
+from adlc import lifecycle, workflow_rules
 
 AUDIT = {
     "started": "2026-08-18T09:00:00Z",
@@ -282,3 +282,97 @@ def test_only_a_later_user_decision_or_closure_ends_the_stop() -> None:
     assert workflow_rules.standing_stops(state, code) == {}
     released = workflow_rules.derive_next_stage(state)
     assert released.stage != "resolve" and released.stopped == ()
+
+
+def test_failed_implement_keeps_phase_pending_on_planned_and_unplanned_records() -> (
+    None
+):
+    """ADLC keep-list items 2 and 7 (AD-405): a failed implement completion
+    satisfies no phase obligation on planned or unplanned records, never
+    advances to code-review or close, refuses close while pending, and lets a
+    later done run move coverage to review_due."""
+    planned = _state(
+        workflow={"reviews": "planned", "stops": "no-stops"},
+        phases=[
+            {"id": "ph1-a", "status": "required"},
+            {"id": "ph2-b", "status": "required"},
+        ],
+        history=[
+            _entry(1, "specification", verdict="ready", notes="spec"),
+            _entry(2, "plan", verdict="done", notes="plan"),
+            _entry(
+                3,
+                "plan-review",
+                verdict="approve",
+                review="docs/features/demo/plan-review.md",
+                findings=[],
+                notes="approved",
+            ),
+            _entry(4, "implement", phases=["ph1-a"], verdict="failed", notes="failed"),
+        ],
+    )
+    planned_cov = workflow_rules.coverage(planned)
+    assert planned_cov.pending == ("ph1-a", "ph2-b")
+    assert planned_cov.implemented == ()
+    assert planned_cov.review_due == {}
+    planned_next = workflow_rules.derive_next_stage(planned)
+    assert planned_next.stage == "implement"
+    assert planned_next.phases == ("ph1-a", "ph2-b")
+
+    planned["history"].extend(
+        [
+            _entry(5, "implement", phases=["ph1-a"], verdict="done", notes="a done"),
+            _entry(6, "implement", phases=["ph2-b"], verdict="done", notes="b done"),
+        ]
+    )
+    done_cov = workflow_rules.coverage(planned)
+    assert done_cov.pending == ()
+    assert done_cov.implemented == ("ph1-a", "ph2-b")
+    assert done_cov.review_due == {"code-review": ("ph1-a", "ph2-b")}
+    assert workflow_rules.derive_next_stage(planned).stage == "code-review"
+
+    unplanned = _state(
+        workflow={"reviews": "direct", "stops": "no-stops"},
+        phases=[],
+        history=[
+            _entry(1, "specification", verdict="ready", notes="spec"),
+            _entry(
+                2, "implement", phases=["ph1-work"], verdict="failed", notes="failed"
+            ),
+        ],
+    )
+    unplanned_cov = workflow_rules.coverage(unplanned)
+    assert unplanned_cov.pending == ("ph1-work",)
+    assert unplanned_cov.implemented == ()
+    assert unplanned_cov.review_due == {}
+    unplanned_next = workflow_rules.derive_next_stage(unplanned)
+    assert unplanned_next.stage == "implement"
+    assert unplanned_next.phases == ("ph1-work",)
+
+    # Refusal + control proof: close refuses while the unplanned failed phase
+    # remains pending; adding a done completion for that phase passes.
+    closed_while_pending = copy.deepcopy(unplanned)
+    closed_while_pending["stage"] = "close"
+    closed_while_pending["status"] = "closed"
+    closed_while_pending["history"].append(
+        _entry(3, "close", verdict="closed", notes="closed")
+    )
+    assert lifecycle.validate(closed_while_pending)
+
+    completed_unplanned = copy.deepcopy(unplanned)
+    completed_unplanned["history"].append(
+        _entry(3, "implement", phases=["ph1-work"], verdict="done", notes="done")
+    )
+    resumed_cov = workflow_rules.coverage(completed_unplanned)
+    assert resumed_cov.pending == ()
+    assert resumed_cov.implemented == ("ph1-work",)
+    assert resumed_cov.review_due == {"code-review": ("ph1-work",)}
+    assert workflow_rules.derive_next_stage(completed_unplanned).stage == "code-review"
+
+    closed_after_done = copy.deepcopy(completed_unplanned)
+    closed_after_done["stage"] = "close"
+    closed_after_done["status"] = "closed"
+    closed_after_done["history"].append(
+        _entry(4, "close", verdict="closed", notes="closed")
+    )
+    assert lifecycle.validate(closed_after_done) == []

@@ -128,6 +128,9 @@ _IDENTITY_VARIABLES = (
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_EFFORT",
     "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "GROK_HOME",
     "PYTEST_ADDOPTS",
     "ORCA_TERMINAL_HANDLE",
     "ORCA_WORKTREE_ID",
@@ -148,6 +151,7 @@ def _no_ambient_identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     `tmp_path`, because a dispatch refuses a caller from another worktree."""
     _remove_ambient_identity(monkeypatch)
     monkeypatch.setenv("ORCA_WORKTREE_ID", f"test-repo::{tmp_path}")
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / ".isolated-grok"))
 
 
 def _remove_hook_skip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,6 +225,25 @@ def _turn_off_chooser(monkeypatch: pytest.MonkeyPatch) -> None:
         "judge",
         lambda *args, **kwargs: chooser.Failure("the test suite makes no chooser call"),
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_quota_call(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """No test starts `orca account list`: every selection reads no quota,
+    so the policy order and the rotation apply. A test that needs a quota
+    supplies its reading; the reader's own module tests it against the fake
+    `orca`."""
+    if request.module.__name__ == "test_adlc_quota":
+        return
+    _turn_off_quota(monkeypatch)
+
+
+def _turn_off_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    from adlc import quota
+
+    monkeypatch.setattr(quota, "read", quota.Reading)
 
 
 @pytest.fixture(autouse=True)
@@ -333,7 +356,7 @@ def _fixture_repo_yaml_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     repo_resolved = REPO_ROOT.resolve()
 
     def _policy_text(root: Path) -> str:
-        candidate = policy.policy_path(root)
+        candidate = root / policy.POLICY_PATH
         if root.resolve() != repo_resolved and candidate.is_file():
             return candidate.read_text(encoding="utf-8")
         return resources.read_reference("model-policy.yml")
@@ -377,6 +400,7 @@ def isolated_build(
             _remove_hook_skip(monkeypatch)
             _turn_off_prediction(monkeypatch, tmp_path_factory.mktemp("no-config"))
             _turn_off_chooser(monkeypatch)
+            _turn_off_quota(monkeypatch)
             _turn_off_package_install(monkeypatch)
             _skip_orca_worktree_check(monkeypatch)
             _use_disposable_heavy_run_lock(

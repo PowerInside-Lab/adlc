@@ -829,6 +829,8 @@ def completion_hold(state: dict[str, Any], *, completed: str, successor: str) ->
     ending it, so nothing remains to approve. A read point is the feature's
     own boundary with nothing to approve.
     """
+    if state.get("status") == "closed":
+        return ""
     record = for_record(state)
     ended = record.flow.object_of(str(state.get("stage") or ""))
     continuing = (

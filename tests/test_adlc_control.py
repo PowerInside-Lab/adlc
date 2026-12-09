@@ -26,6 +26,11 @@ from adlc import (
     control,
     documents,
     install,
+    lifecycle,
+    merge,
+    policy,
+    runtime_identity,
+    stage_selection,
     state,
     verify,
     workflow_rules,
@@ -400,7 +405,7 @@ def test_a_credential_shaped_completion_summary_is_refused_before_any_call(
         completed.append(summary)
         return []
 
-    monkeypatch.setattr(control.merge, "complete", complete)
+    monkeypatch.setattr(merge, "complete", complete)
     open_scope(repo)
     summary = "shipped; lin_api_ABCDEFGHIJKLMNOPQRSTUVWX"
     assert run(repo, "task", "merged", "demo", "--summary", summary) == 1
@@ -939,6 +944,217 @@ def _finish(root: Path, verdict: str, *extra: str, **audit: str) -> int:
     )
 
 
+@pytest.mark.parametrize("repair", [False, True])
+def test_ad597_finish_retains_launch_identity_and_selects_independent_critic(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, repair: bool
+) -> None:
+    """AD-597, keep-list 7: environment loss must not erase the producer."""
+    _reviewed_plan(repo)
+    approve_owed(repo)
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    with monkeypatch.context() as launch:
+        launch.setenv("ADLC_LAUNCH_TOOL", "antigravity")
+        launch.setenv("ADLC_LAUNCH_MODEL", "gemini-4-neon")
+        launch.setenv("ADLC_LAUNCH_EFFORT", "high")
+        assert (
+            run(
+                repo,
+                "begin",
+                "implement",
+                "demo",
+                "--tool",
+                "antigravity",
+                *(["--repair"] if repair else []),
+            )
+            == 0
+        )
+    opened = rows(repo, "run")[0]
+    assert (opened["model"], opened["provider"], opened["effort"]) == (
+        "gemini-4-neon",
+        "google",
+        "high",
+    )
+    phases = []
+    if not repair:
+        for action in ("start", "end"):
+            assert run(repo, "phase", action, "demo", "ph1-first-thing") == 0
+        phases = ["--phases", "ph1-first-thing"]
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--tool",
+            "antigravity",
+            "--verdict",
+            "done",
+            "--notes",
+            "Identity retained.",
+            *phases,
+        )
+        == 0
+    )
+    record = read(repo)
+    entry = record["history"][-1]
+    assert {key: entry[key] for key in ("model", "provider", "effort")} == {
+        key: opened[key] for key in ("model", "provider", "effort")
+    }
+    assert not rows(repo, "run")
+    table = policy.load(repo)
+    selected = stage_selection.select_stage(table, record, "code-review")
+    assert selected and table.provider_of(selected.tool, selected.model) != "google"
+
+
+def test_ad597_resolve_retains_distinct_code_producer(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AD-597, keep-list 7: the resolve adds Google independently of OpenAI."""
+    _code_reviewed(repo, _REVIEW_WITHOUT_FINDINGS + _FIXED_FINDING)
+    ws = state.load(repo, "demo")
+    implementation = next(e for e in ws.state["history"] if e["stage"] == "implement")
+    implementation.update(
+        tool="codex", model="gpt-6.1-sol", provider="openai", effort="high"
+    )
+    state.save(ws)
+    approve_owed(repo)
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    with monkeypatch.context() as launch:
+        launch.setenv("ADLC_LAUNCH_TOOL", "antigravity")
+        launch.setenv("ADLC_LAUNCH_MODEL", "gemini-4-neon")
+        launch.setenv("ADLC_LAUNCH_EFFORT", "high")
+        assert run(repo, "begin", "resolve", "demo", "--tool", "antigravity") == 0
+    opened = rows(repo, "run")[0]
+    assert (
+        run(
+            repo,
+            "resolve-pass",
+            "demo",
+            "--reviews",
+            "docs/features/demo/code-review.md",
+            "--outcome",
+            "revised",
+            "--summary",
+            "Code repaired.",
+            "--tool",
+            "antigravity",
+        )
+        == 0
+    )
+    record = read(repo)
+    result = record["history"][-1]["resolution"][-1]
+    assert (result["model"], result["provider"], result["effort"]) == (
+        opened["model"],
+        "google",
+        "high",
+    )
+    table = policy.load(repo)
+    assert {"openai", "google"} <= set(
+        stage_selection.producer_providers(record, "code-review", table=table)
+    )
+    selected = stage_selection.select_stage(table, record, "code-review")
+    assert selected and table.provider_of(selected.tool, selected.model) not in (
+        "google",
+        "openai",
+    )
+
+
+def test_ad597_current_identity_and_run_isolation(repo: Path) -> None:
+    """AD-597, keep-list 7: fallback cannot hide current evidence or borrow a run."""
+    saved = dict(
+        kind="run",
+        ended=None,
+        stage="implement",
+        tool="antigravity",
+        model="gemini-4-neon",
+        provider="google",
+        effort="high",
+    )
+    resolve = runtime_identity.resolve
+    expected = runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "high")
+    assert (
+        resolve(repo, "antigravity", {}, run=saved, stage="implement").identity
+        == expected
+    )
+    current = {
+        "ADLC_LAUNCH_TOOL": "antigravity",
+        "ADLC_LAUNCH_MODEL": "claude-sonnet-5-5",
+    }
+    assert resolve(
+        repo, "antigravity", current, run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity(
+        "claude-sonnet-5-5", "anthropic", "unknown"
+    )
+    current["ADLC_LAUNCH_MODEL"] = "unmapped-model"
+    assert resolve(
+        repo, "antigravity", current, run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity(
+        "unmapped-model", "unknown", "unknown"
+    )
+    for changed in (
+        {"tool": "codex"},
+        {"stage": "resolve"},
+        {"kind": "abandoned"},
+        {"ended": state.now()},
+    ):
+        assert (
+            resolve(
+                repo, "antigravity", {}, run={**saved, **changed}, stage="implement"
+            ).identity.model
+            == "unknown"
+        )
+    legacy = {
+        k: v for k, v in saved.items() if k not in ("model", "provider", "effort")
+    }
+    assert resolve(
+        repo, "antigravity", {}, run=legacy, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown")
+
+
+def test_run_identity_survives_continuation_and_validated_abandonment(
+    repo: Path,
+) -> None:
+    """AD-597, keep-list 2: valid old and new run records survive transitions."""
+    _reviewed_plan(repo)
+    approve_owed(repo)
+    assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 0
+    ws = state.load(repo, "demo")
+    opened = lifecycle.open_run(ws.state)
+    assert opened is not None
+    original = dict(opened)
+    control.pause(ws, state.now())
+    control.start(ws, "implement", "claude-code", state.now())
+    assert lifecycle.open_run(ws.state) == original
+    control.abandon_interrupted_run(ws)
+    state.save(ws)
+    assert {**original, "kind": "abandoned"} in state.load(repo, "demo").state[
+        "execution"
+    ]
+    control.start(ws, "implement", "antigravity", state.now(), ("ph1-first-thing",))
+    current = lifecycle.open_run(ws.state)
+    assert current is not None and current["model"] == "unknown"
+    for key in ("model", "provider", "effort"):
+        current.pop(key)
+    state.save(ws)
+    assert lifecycle.open_run(state.load(repo, "demo").state) == current
+
+
+@pytest.mark.parametrize("field", ["model", "provider", "effort"])
+def test_invalid_run_identity_cannot_damage_record(repo: Path, field: str) -> None:
+    """Keep-list 2: reject invalid metadata before writing, with a valid control."""
+    open_scope(repo)
+    ws = state.load(repo, "demo")
+    before = ws.path.read_bytes()
+    opened = lifecycle.open_run(ws.state)
+    assert opened is not None
+    opened[field] = "two words"
+    with pytest.raises(StateError):
+        state.save(ws)
+    assert ws.path.read_bytes() == before
+    opened[field] = "unknown"
+    state.save(ws)
+    assert lifecycle.open_run(state.load(repo, "demo").state)[field] == "unknown"
+
+
 # --- one flow decision for every reader (ph3) --------------------------------------
 
 
@@ -1255,6 +1471,7 @@ def test_abandon_interrupted_run_preserves_finished_work_and_every_human_wait(
         human,
         {"kind": "phase", "phase": "ph2-second", "ended": None},
         {"kind": "system-wait", "ended": None},
+        {"kind": "pause", "ended": None},
     ]
     assert control.abandon_interrupted_run(ws)
     assert run == {
@@ -1398,3 +1615,164 @@ def test_active_refuses_retired_command_kinds_and_tools_while_closed_accepts_not
         )
         != []
     )
+
+
+def test_grok_session_identity_resolves_explicit_and_ancestor_pid_and_fails_closed(
+    repo: Path, tmp_path: Path
+) -> None:
+    """ADLC keep-list items 2 & 7: Grok live session files supply served model
+    and effort through `ADLC_GROK_SESSION_ID` or `active_sessions.json`
+    ancestor PIDs, and fail closed on workspace mismatch, symlinks, ambiguous
+    active sessions, or corrupt JSON."""
+    import os
+    from urllib.parse import quote
+
+    from adlc import coordination
+
+    table = policy.load(repo)
+    grok_home = tmp_path / "grok-home"
+    session_id = "01a2548f-e2b0-7601-8cec-621edacd585f"
+    second_id = "01a254b7-8a26-7f61-b34b-b4d65ec761fb"
+
+    selection = stage_selection.Selection(
+        stage="coordinator",
+        tool="grok",
+        model="grok-4.7",
+        effort="high",
+        stage_class="coordinator",
+        reason="test",
+    )
+    launched_cmd = coordination.launch_text(
+        table,
+        selection,
+        root=repo,
+        argv=("grok", "--session-id", session_id, "-m", "grok-4.7"),
+    )
+    assert f"{runtime_identity.GROK_SESSION}={session_id}" in launched_cmd
+
+    encoded_cwd = quote(str(repo.resolve()), safe="")
+    sdir = grok_home / "sessions" / encoded_cwd / session_id
+    sdir.mkdir(parents=True)
+    (sdir / "prompt_context.json").write_text(
+        json.dumps({"working_directory": str(repo.resolve())}),
+        encoding="utf-8",
+    )
+    (sdir / "summary.json").write_text(
+        json.dumps(
+            {
+                "current_model_id": "grok-4.7",
+                "reasoning_effort": "xhigh",
+                "git_root_dir": f"{repo.resolve()}/",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sdir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "turn_started",
+                "session_id": session_id,
+                "model_id": "grok-4.7",
+                "session_relationship": "primary",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Explicit ADLC_GROK_SESSION_ID overrides stale launch effort (`low` -> `xhigh`).
+    explicit_env = {
+        "GROK_HOME": str(grok_home),
+        runtime_identity.GROK_SESSION: session_id,
+        runtime_identity.LAUNCH_TOOL: "grok",
+        runtime_identity.LAUNCH_MODEL: "grok-4.7",
+        runtime_identity.LAUNCH_EFFORT: "low",
+    }
+    resolved = runtime_identity.resolve(repo, "grok", explicit_env)
+    assert resolved == runtime_identity.Resolved(
+        runtime_identity.RuntimeIdentity("grok-4.7", "xai", "xhigh"),
+        "measured",
+    )
+
+    # 2. Interactive session without ADLC_GROK_SESSION_ID resolves via active_sessions.json PID.
+    (grok_home / "active_sessions.json").write_text(
+        json.dumps(
+            [
+                {
+                    "session_id": session_id,
+                    "pid": os.getpid(),
+                    "cwd": str(repo.resolve()),
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    interactive_env = {"GROK_HOME": str(grok_home)}
+    assert runtime_identity.resolve(repo, "grok", interactive_env).identity == (
+        runtime_identity.RuntimeIdentity("grok-4.7", "xai", "xhigh")
+    )
+
+    # 3. Foreign workspace supplies no evidence and permits saved run fallback.
+    other_repo = tmp_path / "other-repo"
+    other_repo.mkdir()
+    saved = dict(
+        kind="run",
+        ended=None,
+        stage="implement",
+        tool="grok",
+        model="grok-4.7",
+        provider="xai",
+        effort="medium",
+    )
+    assert runtime_identity.resolve(
+        other_repo,
+        "grok",
+        {"GROK_HOME": str(grok_home), runtime_identity.GROK_SESSION: session_id},
+        run=saved,
+        stage="implement",
+    ).identity == runtime_identity.RuntimeIdentity("grok-4.7", "xai", "medium")
+
+    # 4. Ambiguous ancestor PIDs in active_sessions.json fail closed without borrowing launch or run.
+    (grok_home / "active_sessions.json").write_text(
+        json.dumps(
+            [
+                {"session_id": session_id, "pid": os.getpid(), "cwd": str(repo.resolve())},
+                {"session_id": second_id, "pid": os.getpid(), "cwd": str(repo.resolve())},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    ambiguous_env = {
+        "GROK_HOME": str(grok_home),
+        runtime_identity.LAUNCH_TOOL: "grok",
+        runtime_identity.LAUNCH_MODEL: "grok-4.7",
+        runtime_identity.LAUNCH_EFFORT: "low",
+    }
+    assert runtime_identity.resolve(
+        repo, "grok", ambiguous_env, run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown")
+
+    # 5. Corrupt events.jsonl fails closed even when launch metadata is present.
+    (sdir / "events.jsonl").write_text("{corrupt\n", encoding="utf-8")
+    assert runtime_identity.resolve(
+        repo, "grok", explicit_env, run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown")
+
+
+def test_ad205_risk_correction_records_review_during_open_resolve(
+    repo: Path,
+) -> None:
+    """ADLC keep-list items 2 and 7 (AD-205): `./adlc risk` during an open
+    resolve run attaches the current review to the risk decision so the record
+    validates and saves without requiring an unsupported `--review` flag."""
+    _through_plan(repo)
+    review = _with_open_review(repo)
+    approve_owed(repo)
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    assert run(repo, "risk", "demo", "medium") == 0
+
+    reloaded = read(repo)
+    assert reloaded["risk"] == "medium"
+    assert reloaded["decisions"][-1]["stage"] == "resolve"
+    assert reloaded["decisions"][-1]["review"] == review
+    assert lifecycle.validate(reloaded) == []

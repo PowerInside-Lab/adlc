@@ -37,7 +37,7 @@ def mapped(tmp_path: Path) -> Path:
     tm = config.load_test_map(tmp_path)
     for module in [
         *MODULES,
-        *(r for rs in tm.reverse_map.values() for r in rs),
+        *(r for rs in tm.reverse_map.values() for r in rs.readers),
     ]:
         _write(tmp_path, module, "")
     reach.write(
@@ -149,7 +149,7 @@ def test_an_acceptance_path_selects_only_its_declared_readers(
     assert not reach.is_session_start(path, root=mapped)
     selection = reach.select(mapped, [path])
 
-    readers = config.load_test_map(mapped).reverse_map[ACCEPTANCE_TREE]
+    readers = config.load_test_map(mapped).reverse_map[ACCEPTANCE_TREE].readers
     assert "backend/tests/test_acceptance_support.py" in readers
     assert selection.unit == tuple(
         sorted(m for m in readers if "/integration/" not in m)
@@ -166,7 +166,7 @@ def test_a_non_python_file_selects_its_declared_readers(mapped: Path) -> None:
 
     assert (
         selection.unit
-        == config.load_test_map(mapped).reverse_map["docs/scenario-catalog.md"]
+        == config.load_test_map(mapped).reverse_map["docs/scenario-catalog.md"].readers
     )
 
 

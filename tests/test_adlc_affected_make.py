@@ -14,12 +14,12 @@ from adlc import affected
 @pytest.mark.parametrize(
     "paths,group",
     [
-        (["packages/adlc/src/adlc/verify.py"], "adlc"),
+        ([".adlc/rules/implement.md"], "adlc"),
         (["backend/services/trackers.py"], "application"),
         (
             [
                 "backend/services/trackers.py",
-                "packages/adlc/src/adlc/verify.py",
+                ".adlc/rules/implement.md",
             ],
             "mixed",
         ),

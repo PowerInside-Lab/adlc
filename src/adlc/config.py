@@ -9,6 +9,7 @@ receive strictly generic defaults with no repository-specific values.
 from __future__ import annotations
 
 import stat
+import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -20,14 +21,17 @@ CONFIG_PATH = Path(".adlc") / "config.yml"
 TEST_MAP_PATH = Path(".adlc") / "test-map.yml"
 
 DEFAULT_FEATURES_DIR = Path("docs/features")
-DEFAULT_ARCHIVE_DIR = Path("docs/features/archive")
-DEFAULT_AGENT_INSTRUCTIONS: tuple[str, ...] = ("AGENTS.md",)
 DEFAULT_PYTEST_PYTHON = ".venv/bin/python"
 DEFAULT_BATCH_FEATURES = 30
 DEFAULT_EVENING_HOUR = 23
+PYTEST_PLUGIN_FILES: frozenset[str] = frozenset(
+    {
+        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "src/adlc/resources/pytest_plugin/_adlc_pth_boot.py",
+    }
+)
 
 _VALID_CHECK_SCOPES = frozenset({"static", "final"})
-_VALID_PREDICTION_BACKENDS = frozenset({"", "claude-code", "jev", "off"})
 
 _CONFIG_TOP_KEYS = frozenset(
     {
@@ -43,6 +47,7 @@ _CONFIG_TOP_KEYS = frozenset(
         "spending",
         "browser",
         "regression",
+        "coordinator",
     }
 )
 
@@ -77,9 +82,7 @@ _TEST_MAP_TOP_KEYS = frozenset(
 @dataclass(frozen=True)
 class PathsConfig:
     features_dir: Path = DEFAULT_FEATURES_DIR
-    archive_dir: Path = DEFAULT_ARCHIVE_DIR
     decisions_dir: Path | None = None
-    agent_instructions: tuple[str, ...] = DEFAULT_AGENT_INSTRUCTIONS
     specifications: tuple[str, ...] = ()
 
 
@@ -87,41 +90,24 @@ class PathsConfig:
 class LinearConfig:
     team: str = ""
     project_id: str | None = None
-    area_projects: dict[str, str] = field(default_factory=dict)
-    suite_projects: dict[str, str] = field(default_factory=dict)
     started_state: str = ""
     completed_state: str = ""
     areas: tuple[str, ...] = ()
     kinds: tuple[str, ...] = ()
     flaky_labels: tuple[str, ...] = ()
 
-    def project_for_area(self, area: str) -> str | None:
-        if area and area in self.area_projects:
-            return self.area_projects[area]
-        return self.project_id
-
-    def project_for_suite(self, suite: str) -> str | None:
-        if suite and suite in self.suite_projects:
-            return self.suite_projects[suite]
-        return self.project_id
-
-    def configured_projects(self) -> frozenset[str]:
-        ids = {
-            value
-            for value in (
-                self.project_id,
-                *self.area_projects.values(),
-                *self.suite_projects.values(),
-            )
-            if value
-        }
-        return frozenset(ids)
-
     def accepts_project(self, project: str | None) -> bool:
-        normalized = project or None
-        if normalized is None:
-            return self.project_id is None
-        return normalized in self.configured_projects()
+        return (project or None) == self.project_id
+
+
+@dataclass(frozen=True)
+class CheckRequirements:
+    primary_checkout: bool = False
+    urls: tuple[str, ...] = ()
+    env: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.primary_checkout or self.urls or self.env)
 
 
 @dataclass(frozen=True)
@@ -132,11 +118,7 @@ class CheckConfig:
     exclude_paths: tuple[str, ...] = ()
     scope: str = "static"
     prerequisite: tuple[str, ...] = ()
-    prerequisite_env: dict[str, str] = field(default_factory=dict)
-    defer_on_missing_prerequisite: bool = False
-    require_primary_checkout: bool = False
-    required_urls: tuple[str, ...] = ()
-    required_env: tuple[str, ...] = ()
+    requires: CheckRequirements = field(default_factory=CheckRequirements)
     redact_output: bool = False
     results_json: str = ""
 
@@ -146,9 +128,7 @@ class PytestSuiteConfig:
     name: str
     python: str = DEFAULT_PYTEST_PYTHON
     config_file: str = ""
-    ignore_paths: tuple[str, ...] = ()
     prerequisite: tuple[str, ...] = ()
-    prerequisite_env: dict[str, str] = field(default_factory=dict)
     readiness_command: tuple[str, ...] = ()
     readiness_hint: str = ""
     env: dict[str, str] = field(default_factory=dict)
@@ -191,12 +171,6 @@ class SpendingConfig:
 
 
 @dataclass(frozen=True)
-class BrowserConfig:
-    enabled: bool = True
-    google_authorization_timeout_seconds: int = 300
-
-
-@dataclass(frozen=True)
 class RegressionConfig:
     runner_script: str = ""
     log_directory: str = ""
@@ -213,13 +187,15 @@ class ProjectConfig:
     pytest_direct_opt_ins: PytestDirectOptIns = field(
         default_factory=PytestDirectOptIns
     )
-    prediction: str = ""
     operator_note_required_lines: tuple[str, ...] = ()
     brief_conditional_reads: tuple[BriefConditionalRead, ...] = ()
     provenance_exclusions: tuple[ProvenanceExclusionConfig, ...] = ()
     spending: SpendingConfig | None = None
-    browser: BrowserConfig | None = None
+    browser: bool = False
     regression: RegressionConfig | None = None
+    #: The project's coordinator choice: `tool`, and optional `model` and
+    #: `effort`; empty when absent.
+    coordinator: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -231,25 +207,26 @@ class SchemaTreesConfig:
 
 
 @dataclass(frozen=True)
+class ReverseMapEntry:
+    readers: tuple[str, ...] = ()
+    declared_only: bool = False
+
+
+@dataclass(frozen=True)
 class TestMapConfig:
     source_trees: tuple[str, ...] = ()
     test_trees: tuple[str, ...] = ()
     integration_tree: str = ""
     excluded_test_trees: tuple[str, ...] = ()
-    reach_source_trees: tuple[str, ...] = ()
     schema_trees: SchemaTreesConfig = field(default_factory=SchemaTreesConfig)
     always_full: tuple[str, ...] = ()
-    reverse_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reverse_map: dict[str, ReverseMapEntry] = field(default_factory=dict)
     mention_only_root_file_references: tuple[tuple[str, str], ...] = ()
     safe_trees: tuple[str, ...] = ()
     safe_root_files: tuple[str, ...] = ()
-    declared_reader_files: tuple[str, ...] = ()
-    static_check_files: tuple[str, ...] = ()
-    static_check_python_trees: tuple[str, ...] = ()
     adlc_code_trees: tuple[str, ...] = ()
-    adlc_record_trees: tuple[str, ...] = ()
     adlc_code_files: tuple[str, ...] = ()
-    adlc_test_suite: str = ""
+    adlc_record_trees: tuple[str, ...] = ()
     package_scans: dict[str, tuple[str, ...]] = field(default_factory=dict)
     smoke: dict[str, tuple[str, ...]] = field(default_factory=dict)
     source_audits: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -276,6 +253,8 @@ def _parse_yaml_mapping(
         data = yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     except yaml.YAMLError as error:
         raise _fail(source, f"invalid YAML: {error}") from None
+    if source == TEST_MAP_PATH.as_posix() and (data is None or data == {}):
+        return {"version": 1}
     if not isinstance(data, dict):
         raise _fail(source, "expected a YAML mapping at the top level")
     version = data.get("version")
@@ -427,20 +406,6 @@ def _parse_paths(raw: Any, source: str, root: Path | None) -> PathsConfig:
         if "features_dir" in data and data["features_dir"] is not None
         else DEFAULT_FEATURES_DIR
     )
-    archive = (
-        Path(
-            _validate_rel_path(
-                data["archive_dir"],
-                source,
-                "paths.archive_dir",
-                root=root,
-                strip_trailing_slash=True,
-                check_symlink_escape=True,
-            )
-        )
-        if "archive_dir" in data and data["archive_dir"] is not None
-        else features / "archive"
-    )
     decisions: Path | None = None
     if data.get("decisions_dir") is not None:
         decisions = Path(
@@ -453,17 +418,6 @@ def _parse_paths(raw: Any, source: str, root: Path | None) -> PathsConfig:
                 check_symlink_escape=True,
             )
         )
-    agent_instructions = (
-        _validate_rel_path_list(
-            data["agent_instructions"],
-            source,
-            "paths.agent_instructions",
-            root=root,
-            strip_trailing_slash=True,
-        )
-        if "agent_instructions" in data and data["agent_instructions"] is not None
-        else DEFAULT_AGENT_INSTRUCTIONS
-    )
     specifications = (
         _require_string_list(data["specifications"], source, "paths.specifications")
         if "specifications" in data and data["specifications"] is not None
@@ -471,9 +425,7 @@ def _parse_paths(raw: Any, source: str, root: Path | None) -> PathsConfig:
     )
     return PathsConfig(
         features_dir=features,
-        archive_dir=archive,
         decisions_dir=decisions,
-        agent_instructions=agent_instructions,
         specifications=specifications,
     )
 
@@ -510,16 +462,6 @@ def _parse_linear(raw: Any, source: str) -> LinearConfig:
         if data.get("project_id") is not None
         else None
     )
-    area_projects = (
-        _require_string_map(data["area_projects"], source, "linear.area_projects")
-        if data.get("area_projects") is not None
-        else {}
-    )
-    suite_projects = (
-        _require_string_map(data["suite_projects"], source, "linear.suite_projects")
-        if data.get("suite_projects") is not None
-        else {}
-    )
     started_state = (
         _require_string(
             data["started_state"], source, "linear.started_state", allow_empty=True
@@ -552,8 +494,6 @@ def _parse_linear(raw: Any, source: str) -> LinearConfig:
     return LinearConfig(
         team=team,
         project_id=project_id,
-        area_projects=area_projects,
-        suite_projects=suite_projects,
         started_state=started_state,
         completed_state=completed_state,
         areas=areas,
@@ -579,6 +519,7 @@ def _parse_check_item(
         "require_primary_checkout",
         "required_urls",
         "required_env",
+        "requires",
         "redact_output",
         "results_json",
     }
@@ -620,64 +561,18 @@ def _parse_check_item(
         if data.get("prerequisite") is not None
         else ()
     )
-    prerequisite_env = (
-        _require_string_map(
-            data["prerequisite_env"], source, f"{field_name}.prerequisite_env"
-        )
-        if data.get("prerequisite_env") is not None
-        else {}
+    requirements = _require_mapping(data.get("requires", {}), source, f"{field_name}.requires")
+    unknown_requires = set(requirements) - {"primary_checkout", "urls", "env"}
+    if unknown_requires:
+        raise _fail(source, f"unknown requires key(s): {', '.join(sorted(unknown_requires))}")
+    primary_checkout = _require_bool(
+        requirements.get("primary_checkout", False), source, f"{field_name}.requires.primary_checkout"
     )
-    defer_on_missing_prerequisite = (
-        _require_bool(
-            data["defer_on_missing_prerequisite"],
-            source,
-            f"{field_name}.defer_on_missing_prerequisite",
-        )
-        if "defer_on_missing_prerequisite" in data
-        else False
-    )
-    require_primary_checkout = (
-        _require_bool(
-            data["require_primary_checkout"],
-            source,
-            f"{field_name}.require_primary_checkout",
-        )
-        if "require_primary_checkout" in data
-        else False
-    )
-    required_urls = (
-        _require_string_list(
-            data["required_urls"], source, f"{field_name}.required_urls"
-        )
-        if data.get("required_urls") is not None
-        else ()
-    )
-    for idx, url in enumerate(required_urls):
+    urls = _require_string_list(requirements.get("urls", []), source, f"{field_name}.requires.urls")
+    for url in urls:
         if not url.startswith(("http://", "https://")):
-            raise _fail(
-                source,
-                f"`{field_name}.required_urls[{idx}]` must be an http or https URL: {url!r}",
-            )
-    required_env = (
-        _require_string_list(data["required_env"], source, f"{field_name}.required_env")
-        if data.get("required_env") is not None
-        else ()
-    )
-    conditions = [
-        key
-        for key, value in (
-            ("require_primary_checkout", require_primary_checkout),
-            ("required_urls", required_urls),
-            ("required_env", required_env),
-        )
-        if value
-    ]
-    if conditions and not defer_on_missing_prerequisite:
-        raise _fail(
-            source,
-            f"`{field_name}` sets {', '.join(conditions)}, which apply only with "
-            "`defer_on_missing_prerequisite: true`",
-        )
+            raise _fail(source, f"{field_name}.requires.urls must contain http or https URLs")
+    required_env = _require_string_list(requirements.get("env", []), source, f"{field_name}.requires.env")
     redact_output = (
         _require_bool(data["redact_output"], source, f"{field_name}.redact_output")
         if "redact_output" in data
@@ -702,11 +597,7 @@ def _parse_check_item(
         exclude_paths=exclude_paths,
         scope=scope,
         prerequisite=prerequisite,
-        prerequisite_env=prerequisite_env,
-        defer_on_missing_prerequisite=defer_on_missing_prerequisite,
-        require_primary_checkout=require_primary_checkout,
-        required_urls=required_urls,
-        required_env=required_env,
+        requires=CheckRequirements(primary_checkout, urls, required_env),
         redact_output=redact_output,
         results_json=results_json,
     )
@@ -753,30 +644,12 @@ def _parse_pytest_suite(
         if data.get("config_file") is not None
         else ""
     )
-    ignore_paths = (
-        _validate_rel_path_list(
-            data["ignore_paths"],
-            source,
-            f"{field_name}.ignore_paths",
-            root=root,
-            strip_trailing_slash=True,
-        )
-        if data.get("ignore_paths") is not None
-        else ()
-    )
     prerequisite = (
         _require_string_list(
             data["prerequisite"], source, f"{field_name}.prerequisite", allow_empty=False
         )
         if data.get("prerequisite") is not None
         else ()
-    )
-    prerequisite_env = (
-        _require_string_map(
-            data["prerequisite_env"], source, f"{field_name}.prerequisite_env"
-        )
-        if data.get("prerequisite_env") is not None
-        else {}
     )
     readiness_command = (
         _require_string_list(
@@ -807,9 +680,7 @@ def _parse_pytest_suite(
         name=name,
         python=python,
         config_file=config_file,
-        ignore_paths=ignore_paths,
         prerequisite=prerequisite,
-        prerequisite_env=prerequisite_env,
         readiness_command=readiness_command,
         readiness_hint=readiness_hint,
         env=env,
@@ -844,6 +715,11 @@ def _parse_checks(
         mapping = _require_mapping(pytest_raw, source, "checks.pytest")
         for suite_name, suite_entry in mapping.items():
             key = _require_string(suite_name, source, "checks.pytest key")
+            if key == "adlc":
+                # Earlier release snapshots can retain the retired separate suite.
+                continue
+            if key not in {"unit", "integration"}:
+                raise _fail(source, f"checks.pytest suite must be unit or integration: {key!r}")
             suites[key] = _parse_pytest_suite(key, suite_entry, source, root)
     return tuple(commands), suites
 
@@ -1028,32 +904,17 @@ def _parse_spending(raw: Any, source: str, root: Path | None) -> SpendingConfig 
     return SpendingConfig(stop_file=stop_file)
 
 
-def _parse_browser(raw: Any, source: str) -> BrowserConfig | None:
+def _parse_browser(raw: Any, source: str) -> bool:
     if raw is None:
-        return None
-    if type(raw) is bool:
-        return BrowserConfig(enabled=True) if raw else None
-    data = _require_mapping(raw, source, "browser")
-    allowed = {"enabled", "google_authorization_timeout_seconds"}
-    unknown = sorted(set(data) - allowed)
-    if unknown:
-        raise _fail(source, f"unknown `browser` key(s): {', '.join(unknown)}")
-    enabled = (
-        _require_bool(data["enabled"], source, "browser.enabled")
-        if "enabled" in data
-        else True
-    )
-    if not enabled:
-        return None
-    timeout = data.get("google_authorization_timeout_seconds", 300)
-    if type(timeout) is not int or timeout < 1:
-        raise _fail(
-            source,
-            "`browser.google_authorization_timeout_seconds` must be a positive integer",
-        )
-    return BrowserConfig(
-        enabled=True, google_authorization_timeout_seconds=timeout
-    )
+        return False
+    if isinstance(raw, dict):
+        # Historical snapshots retain the mapping; current validation retires it.
+        data = _require_mapping(raw, source, "browser")
+        unknown = set(data) - {"enabled", "google_authorization_timeout_seconds"}
+        if unknown:
+            raise _fail(source, f"unknown browser key(s): {', '.join(sorted(unknown))}")
+        return _require_bool(data.get("enabled", True), source, "browser.enabled")
+    return _require_bool(raw, source, "browser")
 
 
 def _parse_regression(
@@ -1105,6 +966,22 @@ def _parse_regression(
     )
 
 
+def _parse_coordinator(raw: Any, source: str) -> dict[str, str]:
+    """The shape alone: a later release's policy can refuse a value that the
+    release of an earlier commit allowed, and a verification also parses the
+    configuration of an earlier commit (the rule of `retired_keys`), so
+    `./adlc validate` and the coordinator start check the policy."""
+    if raw is None:
+        return {}
+    data = _require_string_map(raw, source, "coordinator")
+    unknown = sorted(set(data) - {"tool", "model", "effort"})
+    if unknown:
+        raise _fail(source, f"unknown `coordinator` key(s): {', '.join(unknown)}")
+    if "tool" not in data:
+        raise _fail(source, "`coordinator.tool` must name the coordinator harness")
+    return data
+
+
 @lru_cache(maxsize=16)
 def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     source = CONFIG_PATH.as_posix()
@@ -1116,19 +993,6 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     direct_opt_ins = _parse_pytest_direct_opt_ins(
         data.get("pytest_direct_opt_ins"), source, root
     )
-    prediction_raw = data.get("prediction")
-    prediction = (
-        _require_string(prediction_raw, source, "prediction", allow_empty=True)
-        .strip()
-        .lower()
-        if prediction_raw is not None
-        else ""
-    )
-    if prediction not in _VALID_PREDICTION_BACKENDS:
-        raise _fail(
-            source,
-            f"`prediction` must be one of {sorted(v for v in _VALID_PREDICTION_BACKENDS if v)}, got {prediction!r}",
-        )
     operator_note_raw = data.get("operator_note")
     operator_note_required_lines: tuple[str, ...] = ()
     if operator_note_raw is not None:
@@ -1149,19 +1013,20 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     spending = _parse_spending(data.get("spending"), source, root)
     browser = _parse_browser(data.get("browser"), source)
     regression = _parse_regression(data.get("regression"), source, root)
+    coordinator = _parse_coordinator(data.get("coordinator"), source)
     return ProjectConfig(
         paths=paths,
         linear=linear,
         checks=checks,
         pytest_suites=pytest_suites,
         pytest_direct_opt_ins=direct_opt_ins,
-        prediction=prediction,
         operator_note_required_lines=operator_note_required_lines,
         brief_conditional_reads=brief_reads,
         provenance_exclusions=provenance,
         spending=spending,
         browser=browser,
         regression=regression,
+        coordinator=coordinator,
     )
 
 
@@ -1252,10 +1117,10 @@ def _parse_schema_trees(
 
 
 def _known_smoke(raw: Any, source: str) -> Any:
-    """The `smoke` mapping without the retired `frontend` list (`retired_keys`)."""
+    """Ignore retired lists in historical snapshots; validate current keys."""
     if isinstance(raw, dict):
-        raw = {key: value for key, value in raw.items() if key != "frontend"}
-    unknown = sorted(set(raw) - {"adlc", "application"}) if isinstance(raw, dict) else []
+        raw = {key: value for key, value in raw.items() if key not in {"frontend", "adlc"}}
+    unknown = sorted(set(raw) - {"application"}) if isinstance(raw, dict) else []
     if unknown:
         raise _fail(source, f"unknown `smoke` key(s): {', '.join(map(str, unknown))}")
     return raw
@@ -1321,11 +1186,31 @@ def _parse_mention_only_refs(
     return tuple(items)
 
 
+def _parse_reverse_map(raw: Any, source: str, root: Path | None) -> dict[str, ReverseMapEntry]:
+    if raw is None:
+        return {}
+    result = {}
+    for key, value in _require_mapping(raw, source, "reverse_map").items():
+        path = _validate_rel_path(key, source, "reverse_map key", root=root)
+        marked = False
+        if isinstance(value, dict):
+            if set(value) - {"readers", "declared_only"}:
+                raise _fail(source, f"unknown reverse_map entry key for {path}")
+            marked = _require_bool(value.get("declared_only", False), source, f"reverse_map.{path}.declared_only")
+            value = value.get("readers", [])
+        readers = _validate_rel_path_list(value, source, f"reverse_map.{path}", root=root)
+        result[path] = ReverseMapEntry(readers, marked)
+    return result
+
+
 @lru_cache(maxsize=16)
 def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
     source = TEST_MAP_PATH.as_posix()
     root = Path(root_str) if root_str else None
     data = _parse_yaml_mapping(text, source, _TEST_MAP_TOP_KEYS)
+    audits = data.get("source_audits")
+    if isinstance(audits, dict):
+        audits = {key: value for key, value in audits.items() if key != "adlc"}
     return TestMapConfig(
         source_trees=(
             _validate_rel_path_list(
@@ -1353,17 +1238,6 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             if data.get("excluded_test_trees") is not None
             else ()
         ),
-        reach_source_trees=(
-            _validate_rel_path_list(
-                data["reach_source_trees"],
-                source,
-                "reach_source_trees",
-                root=root,
-                strip_trailing_slash=True,
-            )
-            if data.get("reach_source_trees") is not None
-            else ()
-        ),
         schema_trees=_parse_schema_trees(data.get("schema_trees"), source, root),
         always_full=(
             _validate_rel_path_list(
@@ -1372,14 +1246,7 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             if data.get("always_full") is not None
             else ()
         ),
-        reverse_map=_parse_path_list_map(
-            data.get("reverse_map"),
-            source,
-            "reverse_map",
-            root=root,
-            validate_keys_as_paths=True,
-            validate_values_as_paths=True,
-        ),
+        reverse_map=_parse_reverse_map(data.get("reverse_map"), source, root),
         mention_only_root_file_references=_parse_mention_only_refs(
             data.get("mention_only_root_file_references"), source, root
         ),
@@ -1399,37 +1266,6 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             if data.get("safe_root_files") is not None
             else ()
         ),
-        declared_reader_files=(
-            _validate_rel_path_list(
-                data["declared_reader_files"],
-                source,
-                "declared_reader_files",
-                root=root,
-                strip_trailing_slash=True,
-            )
-            if data.get("declared_reader_files") is not None
-            else ()
-        ),
-        static_check_files=(
-            _validate_rel_path_list(
-                data["static_check_files"],
-                source,
-                "static_check_files",
-                root=root,
-            )
-            if data.get("static_check_files") is not None
-            else ()
-        ),
-        static_check_python_trees=(
-            _validate_rel_path_list(
-                data["static_check_python_trees"],
-                source,
-                "static_check_python_trees",
-                root=root,
-            )
-            if data.get("static_check_python_trees") is not None
-            else ()
-        ),
         adlc_code_trees=(
             _validate_rel_path_list(
                 data["adlc_code_trees"],
@@ -1439,13 +1275,6 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
                 allow_trailing_space=True,
             )
             if data.get("adlc_code_trees") is not None
-            else ()
-        ),
-        adlc_record_trees=(
-            _validate_rel_path_list(
-                data["adlc_record_trees"], source, "adlc_record_trees", root=root
-            )
-            if data.get("adlc_record_trees") is not None
             else ()
         ),
         adlc_code_files=(
@@ -1459,21 +1288,6 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             if data.get("adlc_code_files") is not None
             else ()
         ),
-        adlc_test_suite=(
-            ""
-            if data.get("adlc_test_suite") in (None, "")
-            else _validate_rel_path(
-                data["adlc_test_suite"], source, "adlc_test_suite", root=root
-            )
-        ),
-        package_scans=_parse_path_list_map(
-            data.get("package_scans"),
-            source,
-            "package_scans",
-            root=root,
-            validate_keys_as_paths=False,
-            validate_values_as_paths=True,
-        ),
         smoke=_parse_path_list_map(
             _known_smoke(data.get("smoke"), source),
             source,
@@ -1483,7 +1297,7 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             validate_values_as_paths=True,
         ),
         source_audits=_parse_path_list_map(
-            data.get("source_audits"),
+            audits,
             source,
             "source_audits",
             root=root,
@@ -1501,7 +1315,49 @@ def retired_keys(root: Path) -> list[str]:
     checkout, so its owner deletes them."""
     found: list[str] = []
     data = _raw_mapping(root / CONFIG_PATH)
+    def removed(mapping: Any, keys: dict[str, str], prefix: str, source: Path = CONFIG_PATH) -> None:
+        if not isinstance(mapping, dict):
+            return
+        for key, replacement in keys.items():
+            if key in mapping:
+                found.append(f"{source.as_posix()}: {prefix}{key} is retired; {replacement}")
+
+    removed(data, {"prediction": "use automatic selection or ADLC_PREDICTION_BACKEND"}, "")
+    removed(data.get("paths"), {
+        "archive_dir": "move existing archives to <features_dir>/archive",
+        "agent_instructions": "AGENTS.md and CLAUDE.md are derived",
+    }, "paths.")
+    removed(data.get("linear"), {
+        "area_projects": "use linear.project_id", "suite_projects": "use linear.project_id",
+    }, "linear.")
+    removed(data.get("browser"), {
+        "enabled": "use browser: true", "google_authorization_timeout_seconds": "use the built-in timeout",
+    }, "browser.")
     checks = data.get("checks")
+    if isinstance(checks, dict):
+        commands = checks.get("commands", [])
+        for index, command in enumerate(commands if isinstance(commands, list) else []):
+            removed(command, {
+                "prerequisite_env": "VIRTUAL_ENV is derived",
+                "defer_on_missing_prerequisite": "use requires",
+                "require_primary_checkout": "use requires.primary_checkout",
+                "required_urls": "use requires.urls", "required_env": "use requires.env",
+            }, f"checks.commands[{index}].")
+        suites = checks.get("pytest")
+        removed(suites, {"adlc": "include internal tests in checks.pytest.unit"}, "checks.pytest.")
+        for name, suite in (suites or {}).items() if isinstance(suites, dict) else ():
+            removed(suite, {
+                "prerequisite_env": "VIRTUAL_ENV is derived from the suite interpreter",
+                "ignore_paths": "use excluded_test_trees in .adlc/test-map.yml",
+            }, f"checks.pytest.{name}.")
+    test_map = _raw_mapping(root / TEST_MAP_PATH)
+    removed(test_map, {
+        "reach_source_trees": "use source_trees", "declared_reader_files": "mark reverse_map entries with declared_only",
+        "static_check_files": "use checks.commands[].paths", "static_check_python_trees": "use checks.commands[].paths",
+        "package_scans": "ADLC package scans are derived in its own repository", "adlc_record_trees": "record trees follow configured workspace paths", "adlc_test_suite": "ADLC internal tests run in the unit suite",
+    }, "", TEST_MAP_PATH)
+    for section in ("smoke", "source_audits"):
+        removed(test_map.get(section), {"adlc": "use application for smoke or all for source_audits"}, section + ".", TEST_MAP_PATH)
     suites = checks.get("pytest") if isinstance(checks, dict) else None
     for name, suite in (suites or {}).items() if isinstance(suites, dict) else ():
         if isinstance(suite, dict) and "paths" in suite:
@@ -1509,7 +1365,7 @@ def retired_keys(root: Path) -> list[str]:
                 f"{CONFIG_PATH.as_posix()}: `checks.pytest.{name}.paths` is no longer "
                 "read, because ADLC passes the selected tests to pytest; delete the key"
             )
-    smoke = _raw_mapping(root / TEST_MAP_PATH).get("smoke")
+    smoke = test_map.get("smoke")
     if isinstance(smoke, dict) and smoke.get("frontend") not in (None, []):
         found.append(
             f"{TEST_MAP_PATH.as_posix()}: `smoke.frontend` is no longer read; delete "
@@ -1530,22 +1386,88 @@ def _raw_mapping(path: Path) -> dict[Any, Any]:
 
 
 def load_test_map(root: Path) -> TestMapConfig:
-    """Load and validate `.adlc/test-map.yml` under `root`, or return an empty map."""
+    """Load declarations and derive repository inputs from the current checkout."""
+    from dataclasses import replace
+
     resolved = root.resolve()
     path = resolved / TEST_MAP_PATH
     sig = _stat_regular_file(path, TEST_MAP_PATH.as_posix())
     if sig is None:
-        return TestMapConfig()
-    key = (str(resolved), *sig)
-    cached = _TEST_MAP_STAT_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise _fail(TEST_MAP_PATH.as_posix(), f"cannot read file: {error}") from None
-    parsed = _parse_test_map_text(text, str(resolved))
-    if len(_TEST_MAP_STAT_CACHE) >= 64:
-        _TEST_MAP_STAT_CACHE.clear()
-    _TEST_MAP_STAT_CACHE[key] = parsed
-    return parsed
+        parsed = TestMapConfig()
+    else:
+        key = (str(resolved), *sig)
+        parsed = _TEST_MAP_STAT_CACHE.get(key)
+        if parsed is None:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError as error:
+                raise _fail(TEST_MAP_PATH.as_posix(), f"cannot read file: {error}") from None
+            parsed = _parse_test_map_text(text, str(resolved))
+            if len(_TEST_MAP_STAT_CACHE) >= 64:
+                _TEST_MAP_STAT_CACHE.clear()
+            _TEST_MAP_STAT_CACHE[key] = parsed
+    if parsed.test_trees:
+        return _derive_inputs(resolved, parsed)
+    result = subprocess.run(["git", "ls-files", "-z"], cwd=resolved, capture_output=True, text=True, check=False)
+    paths = load_config(resolved).paths
+    excluded = [paths.features_dir.as_posix() + "/"]
+    if paths.decisions_dir:
+        excluded.append(paths.decisions_dir.as_posix() + "/")
+    candidates = sorted({
+        path for path in result.stdout.split("\0")
+        if Path(path).name.startswith("test_") and path.endswith(".py")
+        and not any(path.startswith(tree.rstrip("/") + "/") for tree in (*excluded, *parsed.excluded_test_trees))
+    })
+    # Exact module paths prevent discovery from sweeping unrelated opt-in directories.
+    return _derive_inputs(resolved, replace(parsed, test_trees=tuple(candidates)))
+
+
+def _derive_inputs(root: Path, declarations: TestMapConfig) -> TestMapConfig:
+    """The installed paths and shared pytest inputs, with project additions."""
+    from dataclasses import replace
+
+    cfg = load_config(root)
+    records = [cfg.paths.features_dir.as_posix().rstrip("/") + "/"]
+    if cfg.paths.decisions_dir:
+        records.append(cfg.paths.decisions_dir.as_posix().rstrip("/") + "/")
+    code_trees = (".adlc/", ".agents/skills/adlc/", ".claude/skills/adlc/")
+    code_files = (
+        "adlc", "AGENTS.md", "CLAUDE.md",
+        *(tree + "README.md" for tree in records),
+        ".claude/adlc-coordinator.settings.json",
+        ".codex/adlc-worker.hooks.json", ".codex/adlc-coordinator.hooks.json",
+        ".codex/rules/adlc.rules",
+    )
+    always = {
+        "pyproject.toml", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg",
+        "uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt",
+        "requirements-dev.txt", "conftest.py",
+        *PYTEST_PLUGIN_FILES,
+    }
+    for tree in declarations.test_trees:
+        current = root / tree
+        if not current.is_dir():
+            current = current.parent
+        while current.is_relative_to(root):
+            prefix = current.relative_to(root)
+            for name in ("pyproject.toml", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"):
+                always.add((prefix / name).as_posix())
+                if (current / name).is_file():
+                    always.add((prefix / "conftest.py").as_posix())
+            if current == root:
+                break
+            current = current.parent
+    always.update(suite.config_file for suite in cfg.pytest_suites.values() if suite.config_file)
+    return replace(
+        declarations,
+        adlc_code_trees=tuple(dict.fromkeys((*code_trees, *declarations.adlc_code_trees))),
+        adlc_code_files=tuple(dict.fromkeys((*code_files, *declarations.adlc_code_files))),
+        adlc_record_trees=tuple(records),
+        safe_trees=tuple(dict.fromkeys((*code_trees, ".claude/", ".codex/", *records, *declarations.safe_trees))),
+        safe_root_files=tuple(dict.fromkeys((*code_files, "orca.yaml", *declarations.safe_root_files))),
+        always_full=tuple(sorted(always | set(declarations.always_full))),
+        package_scans=(
+            {"tests/test_adlc_execution.py::test_the_observed_instant_has_one_owner": ("src/adlc/",)}
+            if (root / "src/adlc").is_dir() else {}
+        ),
+    )

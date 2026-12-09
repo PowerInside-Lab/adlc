@@ -41,11 +41,13 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+import yaml
 
 from adlc import (
     affected,
@@ -56,11 +58,14 @@ from adlc import (
     kpi,
     linear,
     orca_cli,
+    policy,
     regression,
+    stage_selection,
     state,
     stops,
     timeline,
     verify,
+    workflow_rules,
     workspace,
 )
 from adlc.state import StateError, Workspace
@@ -1429,6 +1434,332 @@ def observe(ws: Workspace) -> Prepared:
     )
 
 
+def _state_at_commit(root: Path, rev: str, rel_state: str) -> dict[str, Any]:
+    """Read a workspace state YAML blob at `rev`, or `{}` when absent."""
+    result = _git(root, "show", f"{rev}:{rel_state}")
+    if result.returncode:
+        return {}
+    try:
+        parsed = yaml.safe_load(result.stdout)
+    except yaml.YAMLError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _introducing_stage_commit(
+    ws: Workspace,
+    stage_commits: set[str],
+    raw_changed: dict[str, set[str]],
+    predicate: Callable[[dict[str, Any]], bool],
+) -> str:
+    """The single `./adlc commit` commit in `stage_commits` whose state satisfies
+    `predicate` while its first parent's state does not, or `""`."""
+    rel_state = ws.path.relative_to(ws.root).as_posix()
+    matches: list[str] = []
+    for oid in stage_commits:
+        if rel_state not in raw_changed.get(oid, set()):
+            continue
+        current = _state_at_commit(ws.root, oid, rel_state)
+        if not predicate(current):
+            continue
+        parent = _state_at_commit(ws.root, f"{oid}^", rel_state)
+        if not predicate(parent):
+            matches.append(oid)
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _proved_generated_commits(ws: Workspace, commits: set[str]) -> set[str]:
+    """Commits in `commits` that match `./adlc merge`'s own proved `target`
+    or `evidence` commits in `refs/adlc/delivery/<slug>`."""
+    if not commits:
+        return set()
+    try:
+        _, record = _read_record(ws)
+    except StateError:
+        return set()
+    proved: set[str] = set()
+    for proof in record.get("proofs") or []:
+        if not isinstance(proof, dict):
+            continue
+        oid = str(proof.get("commit") or "")
+        if oid not in commits:
+            continue
+        try:
+            tree, parents = _commit_shape(ws.root, oid)
+        except StateError:
+            continue
+        expected = [proof.get("parent")] + (
+            [proof.get("target")] if proof.get("kind") == "target" else []
+        )
+        if tree != proof.get("tree") or parents != expected:
+            continue
+        if proof.get("kind") == "target":
+            try:
+                if tree != _merge_tree(
+                    ws.root, str(proof["parent"]), str(proof["target"])
+                ):
+                    continue
+            except StateError:
+                continue
+        proved.add(oid)
+    return proved
+
+
+def _post_close_repair_commits(
+    ws: Workspace, close: dict[str, Any], source: str
+) -> tuple[dict[str, set[str]], set[str], dict[str, set[str]]]:
+    """Non-inert post-close commits outside `docs/features/<slug>/`, plus the
+    `./adlc commit` set and raw changed-path map for `close_base..source`."""
+    from adlc import coordination
+
+    close_base = str(close.get("base_commit") or "")
+    if not close_base or not _rev(ws.root, f"{close_base}^{{commit}}"):
+        raise StateError(
+            "the close entry's base_commit is unreadable; post-close review coverage cannot be checked",
+            "fetch or repair the feature history before delivery",
+        )
+    refs = coordination._default_branch_exclusions(ws.root, close_base, source)
+    changed = coordination._changed_by_commit(ws.root, close_base, source, refs=refs)
+    raw_changed = {oid: set(paths) for oid, paths in changed.items()}
+    stage_commits = coordination._stage_commits(ws.root, ws.slug, raw_changed)
+    close_seq = close.get("seq")
+    close_commit = (
+        _introducing_stage_commit(
+            ws,
+            stage_commits,
+            raw_changed,
+            lambda rec: any(
+                isinstance(e, dict)
+                and e.get("stage") == "close"
+                and e.get("seq") == close_seq
+                for e in rec.get("history") or []
+            ),
+        )
+        if type(close_seq) is int
+        else ""
+    )
+    coordination._drop_default_branch_conflicts(ws.root, changed, ws.slug, refs=refs)
+    proved = _proved_generated_commits(ws, set(changed))
+    ws_prefix = workspace.relative_workspace_dir(ws.root, ws.slug).as_posix() + "/"
+    repair_commits: dict[str, set[str]] = {}
+    for oid, paths in changed.items():
+        if oid in proved:
+            continue
+        if close_commit and _is_ancestor(ws.root, oid, close_commit):
+            continue
+        non_inert = {
+            path
+            for path in paths
+            if not path.startswith(ws_prefix)
+            and not affected.is_inert(path, root=ws.root)
+        }
+        if non_inert:
+            repair_commits[oid] = non_inert
+    return repair_commits, stage_commits, raw_changed
+
+
+def _critic_covers_post_close(
+    ws: Workspace,
+    entry: dict[str, Any],
+    repair_commits: dict[str, set[str]],
+    stage_commits: set[str],
+    raw_changed: dict[str, set[str]],
+    table: policy.Policy,
+    extra_producers: tuple[tuple[str, str], ...],
+) -> bool:
+    """Whether `entry` is a closed, provider-independent post-close critic whose
+    coverage commit descends from every non-inert post-close repair commit."""
+    if workflow_rules.is_open(entry):
+        return False
+    stage = str(entry.get("stage") or "")
+    tool = str(entry.get("tool") or "")
+    model = str(entry.get("model") or "")
+    effort = str(entry.get("effort") or "")
+    provider = str(entry.get("provider") or "")
+    phases = tuple(str(p) for p in entry.get("phases") or [])
+    verdict = stage_selection.verdict_of(
+        table,
+        ws.state,
+        stage,
+        tool=tool,
+        model=model,
+        effort=effort,
+        provider=provider,
+        phases=phases,
+        extra_producers=extra_producers,
+    )
+    if verdict.same_provider_as_producer:
+        return False
+    critic_provider = verdict.provider
+    if critic_provider == policy.UNKNOWN:
+        critic_provider = stage_selection.tool_provider(table, tool, model)
+    if critic_provider == policy.UNKNOWN or critic_provider in verdict.producers:
+        return False
+
+    coverage_commit = str(entry.get("base_commit") or "")
+    if workflow_rules.unresolved_findings(entry):
+        decisive = [
+            p
+            for p in entry.get("resolution") or []
+            if isinstance(p, dict) and p.get("outcome") != "record"
+        ]
+        if not decisive or decisive[-1].get("outcome") != "all-closed":
+            return False
+        pass_seq = decisive[-1].get("seq")
+        entry_seq = entry.get("seq")
+        if type(pass_seq) is int and type(entry_seq) is int:
+            resolved_commit = _introducing_stage_commit(
+                ws,
+                stage_commits,
+                raw_changed,
+                lambda rec: any(
+                    isinstance(e, dict)
+                    and e.get("seq") == entry_seq
+                    and any(
+                        isinstance(r, dict)
+                        and r.get("seq") == pass_seq
+                        and r.get("outcome") == "all-closed"
+                        for r in e.get("resolution") or []
+                    )
+                    for e in rec.get("history") or []
+                ),
+            )
+            if resolved_commit:
+                coverage_commit = resolved_commit
+    if not coverage_commit or not _rev(ws.root, f"{coverage_commit}^{{commit}}"):
+        return False
+    return all(
+        _is_ancestor(ws.root, repair_oid, coverage_commit)
+        for repair_oid in repair_commits
+    )
+
+
+def _missing_post_close_critics(
+    ws: Workspace, *, source: str
+) -> tuple[dict[str, set[str]], list[str]]:
+    """Return `(repair_commits, missing_critics)` for a closed feature at `source`."""
+    from adlc import coordination
+
+    close = execution.close_entry(ws.state)
+    if close is None or ws.state.get("status") != "closed":
+        return {}, []
+    repair_commits, stage_commits, raw_changed = _post_close_repair_commits(
+        ws, close, source
+    )
+    if not repair_commits:
+        return {}, []
+    close_seq = close.get("seq") if type(close.get("seq")) is int else 0
+    required = ["code-review"]
+    if (
+        ws.state.get("risk") == "high"
+        and "code-security-review" not in workflow_rules.accepted_skips(ws.state)
+    ):
+        required.append("code-security-review")
+    table = policy.load(ws.root)
+    extra_producers = coordination.delivery_repair_producers(ws, table)
+    post_close_entries = [
+        e
+        for e in ws.state.get("history") or []
+        if isinstance(e, dict)
+        and type(e.get("seq")) is int
+        and e["seq"] > close_seq
+    ]
+    missing: list[str] = []
+    for critic in required:
+        covered = any(
+            e.get("stage") == critic
+            and _critic_covers_post_close(
+                ws,
+                e,
+                repair_commits,
+                stage_commits,
+                raw_changed,
+                table,
+                extra_producers,
+            )
+            for e in post_close_entries
+        )
+        if not covered:
+            missing.append(critic)
+    return repair_commits, missing
+
+
+def post_close_review_next(ws: Workspace) -> workflow_rules.NextStage:
+    """The post-close review or resolve stage owed by unreviewed post-close code
+    repairs on a closed feature, or an empty `NextStage` when none is owed."""
+    from adlc import coordination
+
+    close = execution.close_entry(ws.state)
+    if close is None or ws.state.get("status") != "closed":
+        return workflow_rules.NextStage(stage="", text="none")
+    derived = workflow_rules.derive_next_stage(ws.state)
+    if derived.stage:
+        return derived
+    try:
+        source_ref = workspace.feature_branch(ws.root, ws.slug, ws.state)
+    except ValueError:
+        return workflow_rules.NextStage(stage="", text="none (closed)")
+    source = _rev(ws.root, f"refs/heads/{source_ref}")
+    if not source:
+        return workflow_rules.NextStage(stage="", text="none (closed)")
+    try:
+        repair_commits, missing = _missing_post_close_critics(ws, source=source)
+    except (StateError, ValueError, coordination.Stop):
+        return workflow_rules.NextStage(stage="", text="none (closed)")
+    if not repair_commits or not missing:
+        return workflow_rules.NextStage(stage="", text="none (closed)")
+    phases = workflow_rules.coverage(ws.state).implemented or ("ph1-post-close-repair",)
+    critic = missing[0]
+    return workflow_rules.NextStage(
+        stage=critic,
+        text=f"{critic} (phases {', '.join(phases)})",
+        phases=phases,
+    )
+
+
+def _post_close_review_problems(ws: Workspace, *, source: str) -> list[str]:
+    """Delivery problems when non-inert post-close code repairs lack independent
+    post-close review coverage or still have open findings or a `revised` pass."""
+    from adlc import coordination
+
+    close = execution.close_entry(ws.state)
+    if close is None or ws.state.get("status") != "closed":
+        return []
+    try:
+        repair_commits, missing = _missing_post_close_critics(ws, source=source)
+    except (StateError, coordination.Stop) as error:
+        return [
+            f"post-close review coverage could not be verified: {error}; "
+            f"repair the branch or record and run `./adlc orca plan {ws.slug}`"
+        ]
+    if not repair_commits:
+        return []
+    problems: list[str] = []
+    opened = workflow_rules.open_reviews(ws.state)
+    if opened:
+        names = ", ".join(str(e.get("stage")) for e in opened)
+        problems.append(
+            f"post-close code repairs have open findings in {names}: "
+            f"complete `resolve` (`./adlc orca plan {ws.slug}` or "
+            f"`./adlc begin resolve {ws.slug}`) before delivery"
+        )
+    revised = workflow_rules._revised_object(ws.state, stops.for_record(ws.state))
+    if revised:
+        problems.append(
+            f"post-close code repairs await `{revised}` after a revised resolve pass: "
+            f"complete `{revised}` (`./adlc orca plan {ws.slug}` or "
+            f"`./adlc begin {revised} {ws.slug}`) before delivery"
+        )
+    if not opened and not revised:
+        for critic in missing:
+            problems.append(
+                f"post-close non-inert code repairs lack a completed independent "
+                f"`{critic}`: run `./adlc orca plan {ws.slug}` or "
+                f"`./adlc begin {critic} {ws.slug}` before delivery"
+            )
+    return problems
+
+
 def _resolve(ws: Workspace) -> _Found:
     """Fetch both branches, resolve the commits and the feature checkout, and
     check them; write nothing but the two remote-tracking refs.
@@ -1474,6 +1805,8 @@ def _resolve(ws: Workspace) -> _Found:
     if source_checkout:
         problems += _checkout_problems(Path(source_checkout), "the feature checkout")
     already = bool(target) and _is_ancestor(root, source, target)
+    if not already:
+        problems += _post_close_review_problems(ws, source=source)
     prepared = Prepared(
         source_ref=source_ref,
         source=source,

@@ -16,7 +16,8 @@ the judgment's section of `references/workflow.md` — so the prompt and the
 operator's guidance quote one text and cannot drift apart.
 
 Each permitted candidate runs at most once within one shared deadline.
-A missing executable or credential skips a candidate. A timeout, failed call,
+A missing executable or credential, or a harness at the quota cutoff
+(`adlc.quota`), skips a candidate. A timeout, failed call,
 or invalid answer advances to the next candidate. The first valid answer ends
 selection. Exhaustion records `standard`, or the judgment's fail-safe `no`,
 with the skipped and failed candidates; a default is not a model judgment. The
@@ -50,7 +51,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from adlc import policy, prediction, resources, runtime_identity
+from adlc import policy, prediction, quota, resources, runtime_identity
 from adlc.state import StateError
 
 #: The section of `references/model-policy.md` that defines the three values.
@@ -81,6 +82,10 @@ _SESSION_VARIABLES = (
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_EFFORT",
     "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "GROK_HOME",
+    runtime_identity.GROK_SESSION,
     runtime_identity.LAUNCH_TOOL,
     runtime_identity.LAUNCH_MODEL,
     runtime_identity.LAUNCH_EFFORT,
@@ -252,13 +257,25 @@ def _ask(
     table = policy.load(root)
     environment = dict(os.environ if environ is None else environ)
     outcomes: list[str] = []
-    permitted = len(
-        {candidate for candidate in table.chooser if candidate.tool not in excluded}
+    allowed = [c for c in table.chooser if c.tool not in excluded]
+    # A harness at the quota cutoff starts no process and takes no share of
+    # the budget; the quota is read only when a harness could run.
+    reading = (
+        quota.read()
+        if any(c.tool != policy.JEV_CHOOSER for c in allowed)
+        else quota.Reading()
     )
+    permitted = len({c for c in allowed if not reading.at_cutoff(c.tool, c.model)})
     seen: set[policy.ChooserCandidate] = set()
     for candidate in table.chooser:
         if candidate.tool in excluded:
             outcomes.append(_candidate_outcome(candidate, "skipped: excluded"))
+            continue
+        over = reading.at_cutoff(candidate.tool, candidate.model)
+        if over:
+            outcomes.append(
+                _candidate_outcome(candidate, f"skipped: quota at the cutoff ({over})")
+            )
             continue
         if candidate in seen:
             outcomes.append(
@@ -316,7 +333,7 @@ def _ask(
                 continue
             child = {
                 k: v for k, v in environment.items() if k not in _SESSION_VARIABLES
-            }
+            } | {runtime_identity.ANCESTOR_BOUNDARY_PID: str(os.getpid())}
             output = _run(list(argv), child, remaining)
             parsed = parse(output, question) if isinstance(output, str) else None
             if isinstance(output, Failure):

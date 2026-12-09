@@ -27,7 +27,7 @@ import yaml
 from _repo import SRC_ROOT, write_fixture_test_map
 from adlc import control, heavy_run, regression, verify
 
-ADLC = "packages/adlc/tests/test_adlc_fixture.py"
+EARLY_UNIT = "backend/tests/test_early_fixture.py"
 UNIT = "backend/tests/test_unit_fixture.py"
 INTEGRATION = "backend/tests/integration/test_integration_fixture.py"
 PASSING = "def test_case():\n    pass\n"
@@ -122,7 +122,7 @@ def batch(
         {
             ".gitignore": "__pycache__/\n.pytest_cache/\n.venv/\n",
             "src/app.py": "VALUE = 1\n",
-            ADLC: PASSING,
+            EARLY_UNIT: PASSING,
             UNIT: PASSING,
             INTEGRATION: PASSING,
         },
@@ -135,7 +135,7 @@ def batch(
                 "name": "browser-e2e",
                 "command": ["true"],
                 "scope": "final",
-                "defer_on_missing_prerequisite": True,
+                "requires": {"env": ["ADLC_FIXTURE_AVAILABLE"]},
                 "redact_output": True,
             }
         ]
@@ -373,14 +373,14 @@ def test_a_terminated_run_records_its_known_failure_before_it_ends(
     monkeypatch: pytest.MonkeyPatch,
     executions: list[dict[str, Any]],
 ) -> None:
-    """The ADLC suite fails, then a stop signal reaches the controller while
+    """An earlier unit case fails, then a stop signal reaches the controller while
     the unit suite runs. The controller starts no later suite, writes the
     `failed` attempt with both unfinished suites before the lock's exit ends
     it as the signal does, and keeps the record that origin refused. The
     next run publishes that record and starts no test."""
     flag = tmp_path / "unit-started"
     monkeypatch.setenv("BATCH_FIXTURE_FLAG", str(flag))
-    head = _commit(batch, {ADLC: FAILING, UNIT: HANGING}, "fail, then hang")
+    head = _commit(batch, {EARLY_UNIT: FAILING, UNIT: HANGING}, "fail, then hang")
     _push(batch)
     hook = _refuse_notes(batch)
     script = tmp_path / "controller.py"
@@ -402,7 +402,7 @@ def test_a_terminated_run_records_its_known_failure_before_it_ends(
     [line] = regression._lines(regression._notes(batch, regression.NOTES_REF)[head])
     attempt = regression.parse_attempt(line, head)
     assert attempt.result == "failed"
-    assert attempt.failed == [ADLC + "::test_case"]
+    assert attempt.failed == [EARLY_UNIT + "::test_case"]
     assert attempt.unfinished == [
         "unit",
         "integration",
@@ -655,7 +655,7 @@ def test_regression_stall_preserves_evidence_and_starts_no_later_suite(
     head = _commit(
         batch,
         {
-            ADLC: FAILING if failed else PASSING,
+            EARLY_UNIT: FAILING if failed else PASSING,
             UNIT: HANGING,
             INTEGRATION: f"def test_case():\n    from pathlib import Path\n    Path({str(later)!r}).touch()\n",
         },
@@ -688,19 +688,19 @@ def test_regression_stall_preserves_evidence_and_starts_no_later_suite(
         "integration-slow",
     ]
     assert attempt.suites["adlc-slow"].counts == {}
-    assert attempt.failed == ([ADLC + "::test_case"] if failed else [])
+    assert attempt.failed == ([EARLY_UNIT + "::test_case"] if failed else [])
 
 
 def test_a_failed_slow_case_fails_the_attempt_and_its_record_names_it(
     batch: Path, capsys: pytest.CaptureFixture[str], executions: list[dict[str, Any]]
 ) -> None:
     """The slow tier runs after the ordinary suites as its own selection, with
-    no unit module, and its suites hold their states, counts, and failed
+    unit and integration cases, and records their states, counts, and failed
     cases as each other suite does."""
     head = _commit(
         batch,
         {
-            ADLC: SLOW_CASE.format(body="assert False"),
+            EARLY_UNIT: SLOW_CASE.format(body="assert False"),
             INTEGRATION: SLOW_CASE.format(body="pass"),
         },
         "a failing slow case",
@@ -710,17 +710,17 @@ def test_a_failed_slow_case_fails_the_attempt_and_its_record_names_it(
     assert code == 1
     _, slow = executions
     assert slow["tier"] == "slow"
-    assert slow["decision"].narrows_unit and slow["decision"].unit_selection == ()
+    assert not slow["decision"].narrows_unit
     [line] = _origin_lines(batch, head)
     attempt = regression.parse_attempt(line, head)
     assert attempt.result == "failed"
     finished = regression.SuiteResult("finished", {"passed": 1}, ())
     assert attempt.suites == {
-        "adlc": finished,
-        "unit": finished,
+        "adlc": regression.SuiteResult("finished", {}, ()),
+        "unit": regression.SuiteResult("finished", {"passed": 2}, ()),
         "integration": finished,
         "adlc-slow": regression.SuiteResult(
-            "finished", {"failed": 1}, (ADLC + "::test_slow_case",)
+            "finished", {"failed": 1}, (EARLY_UNIT + "::test_slow_case",)
         ),
         "integration-slow": finished,
     }
@@ -1003,8 +1003,8 @@ def test_source_audits_validate_against_module_suite_when_adlc_suite_is_empty(
     tmp_path: Path,
 ) -> None:
     """ADLC keep-list item 6: `regression.load` validates each `source_audits`
-    node ID against its own suite (`_module_suite`) when `adlc_test_suite` is
-    empty, refusing invalid or non-member nodes (control: valid unit node)."""
+    node ID against its own suite (`_module_suite`), refusing invalid or
+    non-member nodes (control: valid unit node)."""
     audit_module = "backend/tests/test_map_audits.py"
     valid_node = f"{audit_module}::test_no_application_module_imports_the_adlc_package"
     (tmp_path / audit_module).parent.mkdir(parents=True, exist_ok=True)
@@ -1013,11 +1013,10 @@ def test_source_audits_validate_against_module_suite_when_adlc_suite_is_empty(
         encoding="utf-8",
     )
 
-    # Refusal: non-member unit module is rejected even with `adlc_test_suite: ""`.
+    # Refusal: a non-member unit module is rejected.
     write_fixture_test_map(
         tmp_path,
         source_audits={"adlc": [], "all": ["backend/tests/test_missing.py::test_x"]},
-        overrides={"adlc_test_suite": ""},
     )
     with pytest.raises(regression.StateError):
         regression.load(tmp_path)
@@ -1026,7 +1025,6 @@ def test_source_audits_validate_against_module_suite_when_adlc_suite_is_empty(
     write_fixture_test_map(
         tmp_path,
         source_audits={"adlc": [], "all": [valid_node]},
-        overrides={"adlc_test_suite": ""},
     )
     loaded = regression.load(tmp_path)
     assert loaded.source_audits["all"] == (valid_node,)

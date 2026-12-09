@@ -25,7 +25,6 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
     # Control: absent files resolve default workspace paths without writing files.
     default_cfg = config.load_config(tmp_path)
     assert default_cfg.paths.features_dir == Path("docs/features")
-    assert default_cfg.paths.archive_dir == Path("docs/features/archive")
 
     config_file = adlc_dir / "config.yml"
     test_map_file = adlc_dir / "test-map.yml"
@@ -40,7 +39,7 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
     with pytest.raises(StateError):
         config.load_config(tmp_path)
 
-    # Path traversal in features_dir and archive_dir refuses and writes nothing.
+    # Path traversal in features_dir refuses and writes nothing.
     before_entries = sorted(p.name for p in tmp_path.iterdir())
     for bad_path in ("../outside", "/etc/passwd", "docs/../../escape"):
         config_file.write_text(
@@ -50,12 +49,6 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
         with pytest.raises(StateError):
             config.load_config(tmp_path)
 
-        config_file.write_text(
-            f"version: 1\npaths:\n  archive_dir: {bad_path}\n",
-            encoding="utf-8",
-        )
-        with pytest.raises(StateError):
-            config.load_config(tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
 
     # Malformed test-map.yml and path traversal refuse.
@@ -72,38 +65,29 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
         "version: 1\n"
         "paths:\n"
         "  features_dir: work/features\n"
-        "  archive_dir: work/features/archive\n"
         "  decisions_dir: work/decisions\n"
         "  specifications:\n"
         "    - product-spec.md\n"
         "linear:\n"
         "  team: ENG\n"
         "  project_id: proj-default\n"
-        "  area_projects:\n"
-        "    ADLC: proj-adlc\n"
-        "  suite_projects:\n"
-        "    adlc: proj-adlc\n"
         "  areas: [Core, ADLC]\n"
         "  kinds: [Bug, Feature]\n"
         "  flaky_labels: [Tests, Bug]\n"
         "spending:\n"
         "  stop_file: .local/spend-stop.json\n"
-        "browser:\n"
-        "  enabled: true\n",
+        "browser: true\n",
         encoding="utf-8",
     )
     loaded = config.load_config(tmp_path)
     assert loaded.paths.features_dir == Path("work/features")
-    assert loaded.paths.archive_dir == Path("work/features/archive")
     assert loaded.paths.decisions_dir == Path("work/decisions")
     assert loaded.paths.specifications == ("product-spec.md",)
-    assert loaded.linear.project_for_area("ADLC") == "proj-adlc"
-    assert loaded.linear.project_for_area("Core") == "proj-default"
-    assert loaded.linear.project_for_suite("adlc") == "proj-adlc"
-    assert loaded.linear.project_for_suite("unit") == "proj-default"
+    assert loaded.linear.accepts_project("proj-default")
+    assert not loaded.linear.accepts_project("another-project")
     assert loaded.spending is not None
     assert loaded.spending.stop_file == Path(".local/spend-stop.json")
-    assert loaded.browser is not None and loaded.browser.enabled is True
+    assert loaded.browser is True
 
     test_map_file.write_text(
         "version: 1\n"
@@ -119,7 +103,7 @@ def test_config_and_test_map_refuse_malformed_and_path_traversal(
     loaded_map = config.load_test_map(tmp_path)
     assert loaded_map.source_trees == ("src/",)
     assert loaded_map.test_trees == ("tests/",)
-    assert loaded_map.reverse_map == {"src/app.py": ("tests/test_app.py",)}
+    assert loaded_map.reverse_map == {"src/app.py": config.ReverseMapEntry(("tests/test_app.py",))}
 
 
 def test_a_retired_key_is_read_from_an_earlier_commit_and_refused_by_validate(

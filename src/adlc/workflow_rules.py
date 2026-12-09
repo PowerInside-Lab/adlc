@@ -664,6 +664,8 @@ class Coverage:
     pending: tuple[str, ...]
     remediation_pending: tuple[str, ...]
     review_due: dict[str, tuple[str, ...]]
+    latest_repair: int = 0
+    repair_pending: bool = False
 
 
 def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
@@ -732,23 +734,33 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
         cancelled = ()
 
     latest_implementation: dict[str, int] = {}
+    latest_repair = 0
+    latest_unfinished_repair = 0
     for entry in history:
         if entry.get("stage") != "implement":
             continue
-        # A blocked run implements nothing: counted, its phase would make a code
-        # review of unfinished work due ahead of the plan review that a later
-        # design-decision answer adds. Without an inventory, other words
-        # count, because records written before `done` say `implemented`.
-        verdict = entry.get("verdict")
-        if verdict == "blocked" or (has_inventory and verdict != "done"):
-            continue
         seq = entry.get("seq")
         if type(seq) is not int:
+            continue
+        verdict = entry.get("verdict")
+        if entry.get("repair") is True:
+            if verdict == "done":
+                latest_repair = max(latest_repair, seq)
+            else:
+                latest_unfinished_repair = max(latest_unfinished_repair, seq)
+            continue
+        # A blocked or failed run implements nothing: counted, its phase would
+        # make a code review of unfinished work due ahead of the next implement
+        # run or plan review. Without an inventory, other words count, because
+        # records written before `done` say `implemented`.
+        if verdict in {"blocked", "failed"} or (has_inventory and verdict != "done"):
             continue
         for phase in entry.get("phases") or []:
             latest_implementation[str(phase)] = seq
 
     implemented = set(latest_implementation)
+    pending_set = required - implemented
+    repair_pending = latest_unfinished_repair > latest_repair
     revised_at: dict[str, int] = {}
     for entry in history:
         if entry.get("stage") not in {"code-review", "code-security-review"}:
@@ -774,6 +786,13 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
         for phase in resolution.get("phases_added") or []
     }
 
+    review_targets: set[str] = set(implemented)
+    if latest_repair > 0 and not implemented and not pending_set:
+        if inventory_entries and inventory_entries[0].get("id"):
+            review_targets = {str(inventory_entries[0]["id"])}
+        else:
+            review_targets = {"ph1-post-acceptance-repair"}
+
     review_stages = ["code-review"]
     if state.get("risk") == "high":
         review_stages.append("code-security-review")
@@ -788,12 +807,16 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
                 continue
             for phase in entry.get("phases") or []:
                 identifier = str(phase)
-                implemented_at = latest_implementation.get(identifier)
-                if implemented_at is not None and seq > max(
-                    implemented_at, revised_at.get(identifier, 0)
-                ):
+                if identifier not in review_targets:
+                    continue
+                required_after = max(
+                    latest_implementation.get(identifier, 0),
+                    revised_at.get(identifier, 0),
+                    latest_repair,
+                )
+                if seq > required_after:
                     covered.add(identifier)
-        due = implemented - covered
+        due = review_targets - covered
         if due:
             review_due[stage] = _ordered(due)
 
@@ -801,11 +824,13 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
         required=_ordered(required),
         implemented=_ordered(implemented),
         cancelled=cancelled,
-        pending=_ordered(required - implemented),
+        pending=_ordered(pending_set),
         remediation_pending=_ordered(
             remediation - implemented - {item.id for item in cancelled}
         ),
         review_due=review_due,
+        latest_repair=latest_repair,
+        repair_pending=repair_pending,
     )
 
 
@@ -826,6 +851,8 @@ class NextStage:
     reviews: tuple[str, ...] = ()
     #: `(finding, review path)` pairs of a disposition resolve, else empty.
     stopped: tuple[tuple[str, str], ...] = ()
+    #: True when a post-acceptance build-cell repair is pending.
+    repair: bool = False
 
 
 def _next_implementation(
@@ -885,6 +912,8 @@ def derive_next_stage(state: dict[str, Any]) -> NextStage:
     if revised == stops.SPECIFICATION:
         return NextStage(stage=revised, text=f"{revised} (re-specify)")
     phase_coverage = coverage(state)
+    if phase_coverage.repair_pending:
+        return NextStage(stage="implement", text="implement (repair)", repair=True)
     if revised:
         return NextStage(
             stage=revised,
@@ -899,16 +928,22 @@ def derive_next_stage(state: dict[str, Any]) -> NextStage:
     # review covers them all even when each phase was its own implement run.
     if phase_coverage.pending:
         return _next_implementation(state, phase_coverage.pending)
-    for stage, phases in phase_coverage.review_due.items():
-        return NextStage(
-            stage=stage,
-            text=f"{stage} (phases {_join(phases)})",
-            phases=phases,
-        )
     stage = str(state.get("stage", ""))
     successor = record.successor(stage)
     if stage == "plan" and "plan-review" in accepted_skips(state):
         successor = "implement"
+    pre_code_successor = (
+        not phase_coverage.implemented
+        and bool(successor)
+        and successor not in ("code-review", "code-security-review", "accept", "close")
+    )
+    if not pre_code_successor:
+        for review_stage, phases in phase_coverage.review_due.items():
+            return NextStage(
+                stage=review_stage,
+                text=f"{review_stage} (phases {_join(phases)})",
+                phases=phases,
+            )
     if successor == "implement":
         return _next_implementation(state)
     if successor == "close" and not acceptance_satisfied(state):
@@ -953,7 +988,11 @@ def acceptance_satisfied(state: dict[str, Any]) -> bool:
             )
     changed_at = 0
     for entry in entries:
-        if not (entry.get("stage") == "accept" and entry.get("verdict") == "accepted"):
+        if entry.get("stage") == "implement" and entry.get("repair") is True:
+            tree = entry.get("tree")
+            if not (tree == accepted_tree and acceptance.HASH.fullmatch(str(tree))):
+                changed_at = max(changed_at, entry["seq"])
+        elif not (entry.get("stage") == "accept" and entry.get("verdict") == "accepted"):
             changed_at = max(changed_at, entry["seq"])
         for result in entry.get("resolution") or []:
             resolution_seq = result.get("seq")

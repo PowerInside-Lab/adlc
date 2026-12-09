@@ -502,3 +502,220 @@ def test_prefixed_branch_persists_in_adlc_yml_and_resolves_workspace(
     assert workspace.feature_branch(tmp_path, "demo") == "dima/demo"
     assert workspace.slug_for_branch(tmp_path, "dima/demo") == "demo"
     assert coordination._branch_slug(tmp_path) == "demo"
+
+
+def test_repair_implement_schema_preserves_stage_and_refuses_invalid_values() -> None:
+    """ADLC keep-list item 2 (AD-90): `repair: True` validates on `implement`
+    rows and entries without overwriting `stage`, refuses `close` while a
+    failed repair remains pending, and refuses non-boolean values or non-implement
+    usage, with passing control records."""
+    record = copy.deepcopy(_valid_state())
+    record["stage"] = "plan"
+    record["status"] = "active"
+    record["workflow"] = {"reviews": "planned", "stops": "no-stops"}
+    record["phases"] = [{"id": "ph1-work", "status": "required"}]
+    record["decisions"] = []
+    record["execution"] = []
+    record["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": "2026-08-18T09:00:00Z",
+            "finished": "2026-08-18T09:10:00Z",
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "ready",
+            "notes": "spec",
+        },
+        {
+            "seq": 2,
+            "stage": "plan",
+            "started": "2026-08-18T09:10:00Z",
+            "finished": "2026-08-18T09:20:00Z",
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "done",
+            "notes": "plan",
+        },
+        {
+            "seq": 3,
+            "stage": "implement",
+            "repair": True,
+            "tree": "a" * 40,
+            "started": "2026-08-18T09:20:00Z",
+            "finished": "2026-08-18T09:25:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "done",
+            "notes": "post-acceptance repair after plan",
+        },
+    ]
+    assert lifecycle.validate(record) == []
+
+    # Open repair run row validates without `phases`, refuses non-boolean or non-implement.
+    with_run = copy.deepcopy(record)
+    with_run["execution"] = [
+        {
+            "seq": 4,
+            "kind": "run",
+            "started": "2026-08-18T09:30:00Z",
+            "ended": None,
+            "stage": "implement",
+            "tool": "claude-code",
+            "repair": True,
+        }
+    ]
+    assert lifecycle.validate(with_run) == []
+
+    for bad_repair in ("yes", 1, False):
+        bad_row = copy.deepcopy(with_run)
+        bad_row["execution"][0]["repair"] = bad_repair
+        assert lifecycle.validate(bad_row)
+
+        bad_entry = copy.deepcopy(record)
+        bad_entry["history"][-1]["repair"] = bad_repair
+        assert lifecycle.validate(bad_entry)
+
+    non_impl_row = copy.deepcopy(with_run)
+    non_impl_row["execution"][0]["stage"] = "plan"
+    assert lifecycle.validate(non_impl_row)
+
+    non_impl_entry = copy.deepcopy(record)
+    non_impl_entry["history"][1]["repair"] = True
+    assert lifecycle.validate(non_impl_entry)
+
+    repair_with_phases = copy.deepcopy(record)
+    repair_with_phases["history"][-1]["phases"] = ["ph1-work"]
+    assert lifecycle.validate(repair_with_phases)
+
+    # Refusal + control proof: close refuses while a failed repair is pending;
+    # completing the repair with done and closing code-review passes.
+    closed_pending = copy.deepcopy(record)
+    closed_pending["risk"] = "low"
+    closed_pending["stage"] = "close"
+    closed_pending["status"] = "closed"
+    closed_pending["history"] = [
+        record["history"][0],
+        record["history"][1],
+        {
+            "seq": 3,
+            "stage": "plan-review",
+            "started": "2026-08-18T09:20:00Z",
+            "finished": "2026-08-18T09:22:00Z",
+            "tool": "claude-code",
+            "model": "claude-opus-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "approve",
+            "notes": "ok",
+            "review": "docs/features/demo/plan-review.md",
+            "findings": [],
+            "simplicity": "pass",
+        },
+        {
+            "seq": 4,
+            "stage": "implement",
+            "phases": ["ph1-work"],
+            "started": "2026-08-18T09:22:00Z",
+            "finished": "2026-08-18T09:25:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "done",
+            "notes": "implemented",
+        },
+        {
+            "seq": 5,
+            "stage": "implement",
+            "repair": True,
+            "tree": "b" * 40,
+            "started": "2026-08-18T09:26:00Z",
+            "finished": "2026-08-18T09:28:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "failed",
+            "notes": "repair failed",
+        },
+        {
+            "seq": 6,
+            "stage": "close",
+            "started": "2026-08-18T09:30:00Z",
+            "finished": "2026-08-18T09:32:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": "abc1234",
+            "verdict": "closed",
+            "notes": "closed",
+        },
+    ]
+    assert lifecycle.validate(closed_pending)
+
+    closed_repaired = copy.deepcopy(closed_pending)
+    closed_repaired["history"].pop()
+    closed_repaired["history"].extend(
+        [
+            {
+                "seq": 6,
+                "stage": "implement",
+                "repair": True,
+                "tree": "c" * 40,
+                "started": "2026-08-18T09:30:00Z",
+                "finished": "2026-08-18T09:32:00Z",
+                "tool": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "provider": "anthropic",
+                "effort": "high",
+                "base_commit": "abc1234",
+                "verdict": "done",
+                "notes": "repair done",
+            },
+            {
+                "seq": 7,
+                "stage": "code-review",
+                "phases": ["ph1-work"],
+                "started": "2026-08-18T09:33:00Z",
+                "finished": "2026-08-18T09:35:00Z",
+                "tool": "codex",
+                "model": "gpt-6.1-sol",
+                "provider": "openai",
+                "effort": "high",
+                "base_commit": "abc1234",
+                "verdict": "ship",
+                "notes": "reviewed",
+                "review": "docs/features/demo/code-review.md",
+                "findings": [],
+                "simplicity": "pass",
+            },
+            {
+                "seq": 8,
+                "stage": "close",
+                "started": "2026-08-18T09:36:00Z",
+                "finished": "2026-08-18T09:38:00Z",
+                "tool": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "provider": "anthropic",
+                "effort": "high",
+                "base_commit": "abc1234",
+                "verdict": "closed",
+                "notes": "closed",
+            },
+        ]
+    )
+    assert lifecycle.validate(closed_repaired) == []

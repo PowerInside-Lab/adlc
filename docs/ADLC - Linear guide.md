@@ -1,16 +1,16 @@
 # Working with ADLC from Linear
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-08*
 
 This one-page guide is for anyone who works only in Linear — a co-founder, stakeholder, or product teammate — without opening Orca or the repository.
 If you launch and steer features yourself in Orca as the **Product Owner**, read the [ADLC guide](ADLC%20-%20guide.md).
 For the full conceptual and architectural picture, read the [ADLC overview](ADLC%20-%20overview.md).
 
 **The split.**
-Linear holds the product record: the request, its priority and dependencies, its live progress, and your feedback.
-The repository holds the engineering record: the specification and its scope boundary, architectural decisions, reviews, code, and test evidence.
-One Linear issue equals one feature.
+The split holds for concrete product and engineering deliverables: Linear holds the product record (the request, its priority and dependencies, its live progress, and your feedback), and the repository holds the engineering record (the specification and its scope boundary, architectural decisions, reviews, code, and test evidence).
+One deliverable Linear issue equals one ADLC feature.
 ADLC never splits internal implementation phases into sub-issues; it creates child issues only for separate follow-up work discovered during delivery.
+Open-ended `Research` issues — where nobody can yet state the expected outcome and how to verify it — run outside the feature lifecycle as standalone research tasks and conclude on the issue with evidence plus either a concrete implementation issue or a recorded "do nothing" decision.
 
 ## What you do in Linear
 
@@ -20,7 +20,8 @@ Create an issue in your Linear team with a clear title, and describe the outcome
 You never need to specify ADLC stages or modes: when the Product Owner launches the issue in Orca, ADLC's built-in AI classifier sizes the workflow automatically.
 
 The more clearly the issue states the expected behavior and how to check it, the fewer questions agents need to ask.
-A fully specified issue skips the upfront direction check (the agent's question about what exactly to build) and can even run zero-touch through merge, with no human stop at all.
+A fully specified issue skips the direction check and pauses once, at merge.
+It runs with no human stop only when the Product Owner asks for no stops, or when the change is bookkeeping and the risk is not high.
 
 ### Set dependencies when order matters
 
@@ -42,7 +43,9 @@ The repository lists its `Area` and `Kind` values in `linear.areas` and `linear.
 If you are unsure about `Area` or `Kind`, leave it empty.
 ADLC fills in any missing label at the start of the feature, and never overwrites one you already set.
 
-Four optional flags mark special attention:
+These four labels are an example of flags a team can add.
+ADLC does not create them, set them, or remove them.
+When the team uses them, put their meanings in `.adlc/rules/linear.md`.
 
 - `Needs operator` — blocked on a human action or decision: an external account, credential, payment, or product call.
   `operator` is the name that ADLC records use for the Product Owner.
@@ -50,7 +53,7 @@ Four optional flags mark special attention:
 - `Payments` — changes or reports on payment, subscription, allowance, or ledger rules.
 - `Super admin` — touches administrator surfaces, tools, or their security.
 
-Full label definitions: [Linear through Orca](../src/adlc/resources/references/linear.md#the-classification).
+ADLC's own classification rules: [Linear through Orca](../src/adlc/resources/references/linear.md#the-classification).
 
 ### Comment when you have feedback
 
@@ -68,16 +71,20 @@ Keep approvals and secrets out of Linear:
 
 ## What comes back automatically
 
-1. **The status moves to In Progress** when the feature starts.
-   This applies from Triage, Backlog, or Todo, both for issues you wrote and for issues created from a plain-language request.
+1. **The status moves to the team's started state** when the feature starts.
+   On a default Linear workflow that state is named In Progress.
+   ADLC moves an issue only from Triage, Backlog, or the unstarted state (Todo on a default workflow).
+   A started, completed, or canceled issue keeps its state.
+   This applies both to issues you wrote and to issues created from a plain-language request.
    ADLC also marks the issue with the feature's short name, its *slug*: it appends ` (<slug>)` to the title and prepends `ADLC feature: <slug>` to the description, and preserves your text.
-   Newly created issues and follow-ups land in the configured Linear project.
+   Newly created issues and follow-ups land in the configured Linear project when `linear.project_id` is set, or directly in the team when no project is configured.
 2. **One progress comment after each completed stage and fix pass.**
    It shows the stage, the result, a concise summary, and the next step.
    The comment for the specification also includes its scope boundary sentence.
 3. **Automatic child follow-up issues** (`Bug`, `Improvement`, `Feature`, `Chore`, or `Research`) for deferred work or defects uncovered during delivery.
    ADLC checks the open issues first, so that no duplicate is filed, and labels each follow-up with `Area`, `Kind`, and priority.
-4. **One completion comment after the verified merge**, and the issue moves to **Done**.
+4. **One completion comment after the verified merge**, and the issue moves to the team's completed state.
+   On a default Linear workflow that state is named Done.
    The comment contains the merge commit, a short summary of what shipped and how your feedback was handled, the filed follow-ups, the retrospective, and the **KPI table and execution timetable**.
    Process notes that arrive after the close appear as separate `Late observations` comments.
 
@@ -87,7 +94,7 @@ Keep approvals and secrets out of Linear:
 | --- | --- | --- |
 | A stage finished, but the issue shows no comment | The feature was started unlinked, or the comment write failed. | Ask the Product Owner to check the Linear link and run the reported recovery step. |
 | No completion comment arrived | The merge has not landed yet, or the final write could not be confirmed. | Ask the Product Owner; the repository record is already safe on disk. |
-| An issue carries `Needs operator` | Work is waiting on your clarification, credential, or product decision. | Reply in a comment or update the description, then remove the `Needs operator` label. |
+| An issue carries a waiting label, such as the example `Needs operator` | Work is waiting on a person: a clarification, a credential, or a product decision. | Reply in a comment or update the description, then remove that label. |
 
 ## Weekly triage (about 20 minutes)
 
@@ -96,22 +103,27 @@ When you triage in Linear yourself, go in this order:
 
 1. **Untriaged.**
    Find the open issues that miss `Area`, `Kind`, or priority, and fill in what is missing.
-2. **Waiting on operator.**
-   Find the open issues labeled `Needs operator`, answer each one, and remove the label.
+2. **Waiting on a person.**
+   Find the open issues that wait on a human action.
+   If the team uses the example label `Needs operator`, filter on it, answer each one, and remove the label.
 3. **The next wave.**
-   Move the next issues from Backlog to Todo, by milestone and priority.
+   Move the next issues from Backlog to the unstarted state (Todo on a default workflow), by milestone and priority.
 4. **Stale.**
    Open issues with `Low` priority, no milestone, and no activity for eight weeks are candidates to cancel.
    Give a one-line reason; a canceled issue can always be reopened.
 
-During feature execution, ADLC moves an issue only twice: to *In Progress* at the start and to *Done* after the merge.
+During feature execution, ADLC moves an issue only twice: to the started state at the start and to the completed state after the merge.
 Any other change of status, priority, duplicate mark, cancellation, or milestone is made during triage, with a one-line comment that states why.
 
 ### Example shared views
 
+The state names below are a default Linear workflow.
+A team that renamed them filters on its own unstarted, started, and completed states.
+`Needs operator` is the example label from above.
+
 | View | Filter |
 | --- | --- |
 | Untriaged | Backlog or Todo; missing `Area`, missing `Kind`, or No priority |
-| Waiting on operator | Backlog, Todo, or In Progress; label `Needs operator` |
+| Waiting on a person | Backlog, Todo, or In Progress; label `Needs operator` |
 | Product backlog | Backlog or Todo; grouped by milestone, ordered by priority |
 | By area | Backlog, Todo, or In Progress; grouped by `Area` |

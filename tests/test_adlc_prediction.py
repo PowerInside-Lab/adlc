@@ -332,3 +332,51 @@ def test_a_claude_code_run_past_the_deadline_is_a_timeout(
     result = prediction.predict(REQUEST, environ=_isolated(PATH=str(claude_on_path)))
 
     assert result.case == prediction.TIMEOUT
+
+
+def test_claude_code_drops_unknown_modules_when_known_candidates_remain() -> None:
+    """ADLC keep-list items 1 and 7 (AD-560): unknown paths in a `claude-code`
+    structured `run` list are dropped when valid candidates remain, while an
+    all-unknown non-empty answer still refuses with `prediction.UNKNOWN`."""
+    unknown_only = json.dumps(
+        {
+            "structured_output": {
+                "run": [
+                    "tools/dev_tests/test_dev_console_contract.py",
+                    "backend/tests/test_missing.py",
+                ]
+            }
+        }
+    )
+    refused = prediction.parse_claude_code(REQUEST, unknown_only)
+    assert not refused.usable
+    assert refused.case == prediction.UNKNOWN
+    assert refused.selected == ()
+
+    # Refusal control: adding known candidates to the same output shape makes it usable.
+    mixed = json.dumps(
+        {
+            "structured_output": {
+                "run": [
+                    "backend/tests/test_trackers.py",
+                    "tools/dev_tests/test_dev_console_contract.py",
+                    "backend/tests/test_projects.py",
+                    "backend/tests/test_trackers.py",
+                ]
+            }
+        }
+    )
+    accepted = prediction.parse_claude_code(REQUEST, mixed)
+    assert accepted.usable is True
+    assert accepted.case == ""
+    assert accepted.selected == (
+        "backend/tests/test_projects.py",
+        "backend/tests/test_trackers.py",
+    )
+
+    empty = prediction.parse_claude_code(
+        REQUEST, json.dumps({"structured_output": {"run": []}})
+    )
+    assert empty.usable is True
+    assert empty.case == ""
+    assert empty.selected == ()

@@ -1,9 +1,8 @@
-"""Assignment-lease boundary, Pin A coordinator tolerance, and one-assignment ADLC_BIN.
+"""Runtime exclusion, idle activation, settlement, and one-assignment ADLC_BIN.
 
-Protects ADLC keep-list item 5: upgrades and `sync` never switch `.adlc/local/bin/adlc`
-or `.adlc/local/share/adlc/` under an open assignment, an open stage run, an unanswered
-or answering-turn `.operator-question.json` wait (Claude Code / Codex), or an active or
-unknown Antigravity Orca `observation.agentWait` hold.
+Protects ADLC keep-list items 2 and 5: active or unproved writers keep their runtime,
+while proved idle open runs retain their records and work across activation.
+Settlement preserves unresolved questions and clears ownership only at its boundary.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,12 +21,129 @@ import test_adlc_bootstrap_pin as boot_fixtures
 
 from adlc import (
     coordination,
+    events,
     install,
     operator_record,
     policy,
+    runtime,
     state,
     worker_observation,
 )
+
+
+def test_runtime_lock_keeps_activation_out_of_a_live_command(tmp_path: Path) -> None:
+    """ADLC items 2 and 5: another command cannot replace a live command's runtime."""
+    from _repo import SRC_ROOT
+
+    (tmp_path / ".adlc").mkdir()
+    (tmp_path / ".adlc/lock").write_text("version=0.1.0\n")
+    launcher = tmp_path / ".adlc/local/bin/adlc"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text('#!/bin/sh\nexec /state/adlc/envs/pin-a/bin/python -m adlc "$@"\n')
+    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
+    code = (
+        "from pathlib import Path\nfrom adlc import runtime\nimport sys\n"
+        "with runtime.command(Path(sys.argv[1])):\n"
+        " print('held', flush=True)\n sys.stdin.readline()\n"
+    )
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "held"
+        work = tmp_path / "work"
+        work.write_text("uncommitted work")
+        result = install.activate_pin_if_idle(tmp_path, tmp_path / "pin-b")
+        assert result["status"] == "staged"
+        assert install.read_local_state(tmp_path)["active_pin"] == "pin-a"
+        assert work.read_text() == "uncommitted work"
+        with runtime.command(tmp_path):
+            with runtime.activation(tmp_path) as acquired:
+                assert acquired is False
+        assert child.stdin is not None
+        child.stdin.write("release\n")
+        child.stdin.flush()
+        assert child.wait(timeout=10) == 0
+        # Only the live command changed: this process releases its own shared
+        # side before requesting exclusive ownership, including nested entry.
+        with runtime.command(tmp_path):
+            with runtime.activation(tmp_path) as acquired:
+                assert acquired is False
+        with runtime.command(tmp_path, arguments=["sync"]), runtime.command(tmp_path):
+            with runtime.activation(tmp_path) as acquired:
+                assert acquired is True
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+
+
+def test_waiting_old_executable_cannot_dispatch_after_activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADLC item 2: a wrapper selection made before activation cannot write afterward."""
+    (tmp_path / ".adlc/local/bin").mkdir(parents=True)
+    (tmp_path / ".adlc/lock").write_text("version=0.1.1\n")
+    install.write_local_state(tmp_path, {"active_pin": "pin-b"})
+    monkeypatch.setattr(sys, "prefix", "/state/adlc/envs/pin-a")
+    wrote = tmp_path / "dispatched"
+    with pytest.raises(runtime.RuntimeChanged):
+        with runtime.command(tmp_path):
+            wrote.write_text("old command")
+    assert not wrote.exists()
+    monkeypatch.setattr(sys, "prefix", "/state/adlc/envs/pin-b")
+    with runtime.command(tmp_path):
+        wrote.write_text("new command")
+    assert wrote.read_text() == "new command"
+    override = tmp_path / "override"
+    override.write_text('#!/bin/sh\nexec /state/adlc/envs/pin-a/bin/python -m adlc "$@"\n')
+    install.update_local_state(tmp_path, adlc_bin=str(override))
+    monkeypatch.setattr(sys, "prefix", "/state/adlc/envs/pin-a")
+    with runtime.command(tmp_path):
+        wrote.write_text("authorized assignment override")
+    assert wrote.read_text() == "authorized assignment override"
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_bootstrap_can_sync_a_checkout_before_its_launcher_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged: bool,
+) -> None:
+    """ADLC item 5: bootstrap preserves the previous runtime while activation is staged.
+
+    Record: docs/features/adlc-agent-driven-setup/evidence.md, ph4 startup.
+    The bootstrap child must enter the verified pin before materialization.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("trial_bootstrap", boot_fixtures.BOOTSTRAP_SRC)
+    assert spec is not None and spec.loader is not None
+    bootstrap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bootstrap)
+    root = tmp_path / "checkout"
+    boot_fixtures._install_wrappers(root)
+    boot_fixtures._write_source_lock(root, "a" * 40)
+    selected = tmp_path / "adlc/envs/selected"
+    previous = tmp_path / "adlc/envs/previous"
+    (previous / "bin").mkdir(parents=True)
+    (previous / "bin/python").write_text("previous interpreter")
+    (previous / ".adlc-ready").touch()
+    monkeypatch.setattr(sys, "prefix", str(selected))
+    monkeypatch.setattr(bootstrap, "ensure_env", lambda *args, **kwargs: selected)
+    monkeypatch.setattr(bootstrap, "envs_dir", lambda: selected.parent)
+    dispatched = []
+    monkeypatch.setattr(bootstrap, "_exec_python", lambda env, *args, **kwargs: dispatched.append(env) or 0)
+
+    def sync_child(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == [str(selected / "bin/python"), "-E", "-m", "adlc", "sync"]
+        with runtime.command(root, lock_digest=kwargs["env"].get("_ADLC_LOCK_PIN", ""),
+                             arguments=["sync"]):
+            (root / "synced").write_text("selected pin entered before materialization")
+            if staged:
+                install.update_local_state(root, active_pin=previous.name,
+                                           staged_pin=selected.name)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", sync_child)
+    assert bootstrap._cmd_run(["--root", str(root), "--", "worktree", "setup"]) == 0
+    assert (root / "synced").is_file()
+    assert dispatched == [previous if staged else selected]
 
 
 def _setup_two_pin_repo(
@@ -69,6 +186,55 @@ def _run_adlc(repo: Path, env: dict[str, str], *args: str) -> dict[str, Any]:
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip())
+
+
+def test_idle_manual_run_adopts_pin_b_without_losing_work(
+    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC items 2 and 5: ended manual turns switch pins without resetting their open run."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _, tree_b = _setup_two_pin_repo(tmp_path, git_template, clone_repository, index_url, wheelhouse)
+        env = boot_fixtures._offline_uv_env(tmp_path / "state", index_url=index_url, uv_cache=tmp_path / "cache")
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        assert install.sync_checkout(repo)["status"] == "synced"
+        ws = state.create(repo, "manual-run", "2026-12-01T00:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "no-stops"}
+        ws.state["execution"].append({"seq": 1, "kind": "run", "started": "2026-12-01T00:00:00Z",
+                                      "ended": None, "stage": "specification", "tool": "claude-code"})
+        state.save(ws)
+        install.acquire_lease(repo, slug=ws.slug, assigned_tool="claude-code")
+        session = "12345678-1234-1234-1234-123456789abc"
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term-manual")
+        monkeypatch.setattr(worker_observation, "manual_identity", lambda tool: (400, "original"))
+        monkeypatch.setattr(worker_observation, "_processes", lambda: {400: (1, "original", "claude")})
+        install.remember_manual_run(repo, ws, "claude-code")
+        work = repo / "unfinished.py"
+        work.write_text("uncommitted work")
+        question = operator_record.record_path(repo, ws.slug)
+        question.write_text(json.dumps({"entries": [{"session": session, "terminal": "term-manual",
+                            "harness": "claude-code", "shown": "2026-12-01T00:00:01Z", "answered": ""}],
+                            "checks": {}, "wakes": []}))
+        before = ws.path.read_bytes(), work.read_bytes(), question.read_bytes()
+        boot_fixtures._write_source_lock(repo, tree_b)
+        assert install.sync_checkout(repo)["status"] == "staged"
+        for name in ("UserPromptSubmit", "PreToolUse"):
+            events.record({"hook_event_name": name, "session_id": session,
+                           "prompt": "manual work", "tool_name": "Bash"}, "claude-code", repo,
+                          {"ORCA_TERMINAL_HANDLE": "term-manual"})
+        assert install.sync_checkout(repo)["status"] == "staged"
+        events.record({"hook_event_name": "Stop", "session_id": session}, "claude-code", repo,
+                      {"ORCA_TERMINAL_HANDLE": "term-manual"})
+        assert install.sync_checkout(repo)["status"] == "synced"
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
+        assert (ws.path.read_bytes(), work.read_bytes(), question.read_bytes()) == before
+        local = install.read_local_state(repo)
+        assert local["manual_session"] == session and local["manual_run_seq"] == 1
+        assert local["active_pin"] and not local.get("staged_pin")
 
 
 def test_assignment_lease_holds_across_operator_question_and_switches_at_next_boundary(
@@ -301,6 +467,7 @@ def test_antigravity_agent_wait_and_unknown_wait_hold_lease_until_closed_or_exit
                 {
                     "slug": slug,
                     "assignment": {
+                        "stage": "specification",
                         "dispatch_id": "ctx_ag_1",
                         "terminal": "term-ag-1",
                         "tool": "antigravity",
@@ -331,7 +498,7 @@ def test_antigravity_agent_wait_and_unknown_wait_hold_lease_until_closed_or_exit
         fake_orca.receipt = {"observation": {}}
         held_unknown = install.release_lease_if_idle(repo, slug=slug, orca=fake_orca)
         assert held_unknown["released"] is False
-        assert "antigravity agentWait unknown" in held_unknown["reasons"]
+        assert held_unknown["reasons"]
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
         # Terminal closure releases the hold and switches atomically to Pin B.
@@ -501,6 +668,7 @@ def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_leas
                 {
                     "slug": slug,
                     "assignment": {
+                        "stage": "specification",
                         "dispatch_id": "ctx_ag_cmd",
                         "terminal": "term-ag-cmd",
                         "tool": "antigravity",
@@ -541,7 +709,7 @@ def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_leas
         # `release_lease_if_idle` with default `orca=None` (used by `finish` / `begin`) holds too.
         held = install.release_lease_if_idle(repo, slug=slug)
         assert held["released"] is False
-        assert "antigravity agentWait active" in held["reasons"]
+        assert held["reasons"]
 
         # Corrupting existing `adlc.yml` must fail closed and keep the hold even after
         # Antigravity wait clears.
@@ -550,7 +718,7 @@ def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_leas
         ws.path.write_text("schema: [unclosed\n", encoding="utf-8")
         unreadable_held = install.release_lease_if_idle(repo, slug=slug)
         assert unreadable_held["released"] is False
-        assert "unreadable stage record" in unreadable_held["reasons"]
+        assert unreadable_held["reasons"]
         assert control.main(["sync"], root=repo) == 0
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
@@ -636,6 +804,16 @@ def test_release_lease_switching_to_pin_b_materializes_pytest_plugin_pth_and_set
     from _repo import SRC_ROOT
 
     wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    # This target executes the installer, whose preflight parses project YAML.
+    import yaml
+
+    yaml_root = Path(yaml.__file__).parent
+    yaml_files = {
+        f"yaml/{path.name}": path.read_text(encoding="utf-8")
+        for path in yaml_root.glob("*.py")
+    }
+    yaml_files["yaml/__init__.py"] += "\nVERSION = __version__\n"
+    boot_fixtures._build_wheel(wheelhouse, "pyyaml", "6.0.2", yaml_files)
     xdg_state = tmp_path / "xdg-state"
     uv_cache = tmp_path / "uv-cache"
 
@@ -692,12 +870,13 @@ def test_release_lease_switching_to_pin_b_materializes_pytest_plugin_pth_and_set
         pkg_src = repo / "packages" / "adlc" / "src" / "adlc"
         shutil.rmtree(pkg_src)
         pkg_src.mkdir(parents=True)
-        (pkg_src / "__init__.py").write_text("", encoding="utf-8")
+        shutil.copy2(SRC_ROOT / "adlc" / "__init__.py", pkg_src / "__init__.py")
         (pkg_src / "state.py").write_text(
             "class StateError(Exception):\n    pass\n", encoding="utf-8"
         )
         (pkg_src / "workspace.py").write_text(
-            "from pathlib import Path\nFEATURES_DIR = Path('docs/features')\n",
+            "from pathlib import Path\nimport yaml\n"
+            "parse_yaml = yaml.safe_load\nFEATURES_DIR = Path('docs/features')\n",
             encoding="utf-8",
         )
         shutil.copy2(

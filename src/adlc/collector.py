@@ -39,7 +39,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from adlc import SESSION_VARIABLES, execution, policy, runtime_identity
+from adlc import SESSION_ID, SESSION_VARIABLES, execution, policy, runtime_identity
 
 #: One `usage` map of an agent row, keyed by `execution.USAGE_KEYS`.
 Usage = dict[str, Any]
@@ -471,7 +471,7 @@ def session_digest(tool: str, identity: str) -> str:
     records together held 4,201 agent rows on 2026-12-01.
     """
     if tool in SESSION_VARIABLES:
-        if not runtime_identity._SESSION_ID.fullmatch(identity):
+        if not SESSION_ID.fullmatch(identity):
             return ""
         identity = identity.lower()
     if not identity:
@@ -740,9 +740,7 @@ def coordinator_usage(
     """Measure the registered actual session on its retained harness and model."""
     identifier = session.get("id")
     unavailable = {"reason": "the registered session usage is unavailable"}
-    if not isinstance(identifier, str) or not runtime_identity._SESSION_ID.fullmatch(
-        identifier
-    ):
+    if not isinstance(identifier, str) or not SESSION_ID.fullmatch(identifier):
         return {"reason": "the native session has not registered its actual id"}
     tool = session.get("tool", "claude-code")
     requested = str(session.get("model") or "")

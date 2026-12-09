@@ -3,7 +3,8 @@
 
 It plays a scenario file (`ORCA_FAKE_SCENARIO`): a JSON list of steps, each
 `{"expect": [argv prefix], "result": {...}}` with optional `"ok": false`,
-`"error": {...}`, `"exit": n`, `"stderr": "..."`, and `"repeat": true` for a
+`"error": {...}`, `"exit": n`, `"stderr": "..."`, `"sleep": seconds` waited
+before the answer, and `"repeat": true` for a
 step that answers every matching call until the next expected one arrives.
 Every call is appended to `ORCA_FAKE_LOG` as one JSON line, so a test asserts
 the exact argument list Orca received; a body read with `--body-file -` is
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -90,6 +92,8 @@ def main() -> int:
         )
         return 3
     cursor_path.write_text(str(cursor))
+    if step.get("sleep"):
+        time.sleep(float(step["sleep"]))
     if step.get("stderr"):
         print(step["stderr"], file=sys.stderr)
     if step.get("raw") is not None:

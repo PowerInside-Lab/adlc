@@ -377,6 +377,8 @@ def _live_child(
     assignment: coordination.Assignment,
     processes: dict[int, tuple[int, str, str]],
     since: str,
+    *,
+    switching_pid: int = 0,
 ) -> str:
     """The PID of a known child that still runs and can write, else "".
 
@@ -387,6 +389,15 @@ def _live_child(
     remember_children(assignment, processes)
     work_began = events.instant(since) if since else None
     for child in assignment.writer_children:
+        candidate = child["pid"]
+        seen: set[int] = set()
+        while switching_pid and candidate in processes and candidate not in seen:
+            if candidate == switching_pid:
+                break
+            seen.add(candidate)
+            candidate = processes[candidate][0]
+        if switching_pid and candidate == switching_pid:
+            continue
         current = processes.get(child["pid"])
         started = _ps_instant(child["started"])
         if (
@@ -440,11 +451,11 @@ def _exit_evidence(
     try:
         processes: dict[int, tuple[int, str, str]] | None = None
         headless_critic = assignment.kind == "critic" and not assignment.terminal
-        if headless_critic or check_children:
+        if headless_critic or assignment.kind == "manual" or check_children:
             processes = _processes()
             if processes is None:
                 return ExecutionEvidence("unavailable", source, PROCESS_TABLE_REASON)
-        if headless_critic:
+        if headless_critic or assignment.kind == "manual":
             assert processes is not None
             current = processes.get(assignment.pid)
             gone = bool(
@@ -468,6 +479,49 @@ def _exit_evidence(
     return ExecutionEvidence(
         "unavailable", source, "no usable hook events and no exact agent exit"
     )
+
+
+def activation_assessment(ctx: Any, assignment: coordination.Assignment) -> ExecutionEvidence:
+    """An ended turn permits activation, including a still-unanswered question."""
+    manual = assignment.kind == "manual"
+    if manual and not assignment.native_session:
+        return ExecutionEvidence("unavailable", "", "manual native identity is unavailable")
+    if manual:
+        turn, gap = events.observe(ctx.root, assignment.tool, assignment.terminal,
+                                   assignment.started, session=assignment.native_session)
+    else:
+        turn, gap = hook_turn(ctx, assignment)
+    if turn is not None and not gap and turn.status == "ended":
+        processes = _processes()
+        if processes is None or not assignment.pid or not assignment.pid_started:
+            return _exit_evidence(ctx, assignment)
+        child = _live_child(assignment, processes, turn.first_tool, switching_pid=os.getpid())
+        if child:
+            return ExecutionEvidence("active", child, CHILD_REASON)
+        return ExecutionEvidence("completed", turn.session, "exact hook turn ended")
+    return _exit_evidence(ctx, assignment)
+
+
+def manual_identity(tool: str) -> tuple[int, str]:
+    """Bind the manual caller to one native agent ancestor, never to a guessed PID."""
+    processes = _processes()
+    if processes is None:
+        return 0, ""
+    wanted = {"codex": "codex", "claude-code": "claude"}.get(tool)
+    pid = os.getppid()
+    seen: set[int] = set()
+    found = []
+    while pid in processes and pid not in seen:
+        seen.add(pid)
+        parent, started, command = processes[pid]
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            argv = []
+        if argv and Path(argv[0]).name == wanted:
+            found.append((pid, started))
+        pid = parent
+    return found[0] if len(found) == 1 else (0, "")
 
 
 def hook_turn(

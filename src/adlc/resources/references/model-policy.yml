@@ -26,10 +26,13 @@
 # reopens an author session by `{session}` in a terminal. Both carry the launch
 # flags spelled out.
 
+# The coordinator candidates, in order. A new coordinator session that the
+# operator did not choose (`--coordinator` or the project's `coordinator` key)
+# opens on the first candidate below the quota cutoff, else on the first
+# candidate; a live coordinator is never replaced for quota.
 coordinator:
-  tool: codex
-  model: gpt-6.1-sol
-  effort: medium
+  - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
+  - {tool: codex, model: gpt-6.1-sol, effort: medium}
 
 build_harness: [codex, claude-code, antigravity]
 # The need a specification without a saved selection takes. Each harness in
@@ -65,8 +68,8 @@ specification_fallback: ordinary
 # not prove model errors. The operator accepted the completed evidence and
 # its limits for this order; the original numerical conditions did not pass.
 chooser:
-  - {tool: codex, model: gpt-6.1-sol, effort: medium}
   - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
+  - {tool: codex, model: gpt-6.1-sol, effort: medium}
   - {tool: jev, model: jev-1.13.0}
 # Ordered; rotate over the least-used installed independent critic, and a tie
 # goes to the first in the list. Thus Antigravity normally makes the first
@@ -79,6 +82,12 @@ harnesses:
     # The transcript states no context window; model-policy.md states the source.
     context_limit: 180000
     coordinator_launch: ["--agent", "adlc-coordinator", "--settings", ".claude/adlc-coordinator.settings.json", "--session-id", "{session}", "--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]
+    # The model and effort of a coordinator that the operator chose on this
+    # harness without them (the project key or `--coordinator`). A choice
+    # without a model or an effort takes the first `coordinator` candidate of
+    # the same harness, else this default; a harness with neither needs both
+    # values.
+    coordinator_default: {model: claude-sonnet-5-5, effort: medium}
     command: claude
     orca_agent: claude
     launch: ["--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]

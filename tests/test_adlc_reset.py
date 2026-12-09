@@ -165,6 +165,10 @@ def test_a_reset_abandons_only_the_bound_run_and_keeps_the_work_under_a_ref(
     ctx = _approved(repo, clock)
     old = _plan_attempt(repo, monkeypatch, ctx)
     before = state.load(repo, SLUG).state
+    # AD-597, keep-list 2: resetting preserves the captured identity too.
+    identity = {
+        key: lifecycle.open_run(before)[key] for key in ("model", "provider", "effort")
+    }
     _write(repo, "src/app.py", "print('unfinished')\n")
     _git(repo, "add", "src/app.py")
     _write(repo, f"docs/features/{SLUG}/plan.md", "# draft\n")
@@ -190,6 +194,7 @@ def test_a_reset_abandons_only_the_bound_run_and_keeps_the_work_under_a_ref(
 
     record = state.load(repo, SLUG).state
     assert [row["seq"] for row in _abandoned(repo)] == [old.run_seq]
+    assert {key: _abandoned(repo)[0][key] for key in identity} == identity
     assert lifecycle.open_run(record) is None
     assert record["history"] == before["history"]
     assert record["phases"] == before["phases"]
@@ -794,9 +799,14 @@ def test_a_headless_critic_whose_open_run_differs_holds_and_changes_nothing(
 # --- the first specification -----------------------------------------------------
 
 
-def _first_specification(repo: Path, clock: Clock) -> coordination.WorkerCoordinator:
+def _first_specification(
+    repo: Path,
+    clock: Clock,
+    tool: str = "claude-code",
+    model: str = "claude-opus-5-5",
+) -> coordination.WorkerCoordinator:
     """A new feature whose workspace is not on the branch: its specification
-    worker is dispatched and has not run `begin`."""
+    worker on `tool` is dispatched and has not run `begin`."""
     _git(repo, "rm", "-r", "-q", f"docs/features/{SLUG}")
     _git(repo, "commit", "-qm", "the feature is not started")
     default = _git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
@@ -806,12 +816,8 @@ def _first_specification(repo: Path, clock: Clock) -> coordination.WorkerCoordin
     ctx.driver.start = {
         "title": TITLE,
         "description": "Request.",
-        "build": "claude-code",
-        "specification": {
-            "tool": "claude-code",
-            "model": "claude-opus-5-5",
-            "effort": "high",
-        },
+        "build": tool,
+        "specification": {"tool": tool, "model": model, "effort": "high"},
     }
     ctx.workspace_dir.mkdir(parents=True, exist_ok=True)
     ctx.driver.save(ctx.state_path)
@@ -860,6 +866,45 @@ def test_a_first_specification_reset_keeps_its_untracked_record(
     _begin_in_terminal(repo, monkeypatch, ctx, *begin, "--unlinked")
     run = lifecycle.open_run(state.load(repo, SLUG).state)
     assert run is not None and run["stage"] == "specification"
+
+
+@pytest.mark.parametrize(
+    ("tool", "model"),
+    [
+        ("claude-code", "claude-fable-5-2"),
+        ("codex", "gpt-6-astra"),
+        ("antigravity", "gemini-4-carbon"),
+    ],
+)
+def test_a_begun_first_specification_switches_after_its_usage_limit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock, tool: str, model: str
+) -> None:
+    """Keep-list item 5: the usage-limit switch of a begun first
+    specification on each build harness stops that worker and starts the
+    specification on another; the record it writes keeps no history and
+    validates, so the replacement can begin (code-review F9: the record
+    check accepted only Claude Code, and the switch wrote nothing)."""
+    from test_adlc_coordination import LIMIT_LINES
+
+    monkeypatch.setenv("ADLC_LAUNCH_TOOL", tool)
+    monkeypatch.setenv("ADLC_LAUNCH_MODEL", model)
+    monkeypatch.setenv("ADLC_LAUNCH_EFFORT", "high")
+    ctx = _first_specification(repo, clock, tool, model)
+    begin = ("specification", SLUG, "--tool", tool, "--title", TITLE, "--unlinked")
+    old = _begin_in_terminal(repo, monkeypatch, ctx, *begin)
+    ctx.orca.screens[old.terminal] = [LIMIT_LINES[tool]]
+
+    result = coordination.switch_after_usage_limit(
+        repo, SLUG, orca=ctx.orca, context=ctx
+    )
+
+    assert result["action"] == "await", result
+    ws = state.load(repo, SLUG)
+    assert state.problems(ws) == []
+    assert ws.state["history"] == []
+    assert [row["tool"] for row in _abandoned(repo)] == [tool]
+    new = ctx.driver.assignment
+    assert new is not None and new.stage == "specification" and new.tool != tool
 
 
 # --- the hang trigger ------------------------------------------------------------

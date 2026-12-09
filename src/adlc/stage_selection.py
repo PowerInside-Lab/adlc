@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from shutil import which
 from typing import Any
 
-from adlc import documents, policy, stops, workflow_rules
+from adlc import documents, execution, policy, quota, stops, workflow_rules
 from adlc.state import StateError
 
 STAGE_CLASSES: dict[str, str] = {
@@ -82,6 +83,7 @@ def verdict_of(
     target: str = "",
     review_text: Mapping[str, str] | None = None,
     as_of: workflow_rules.AsOf | None = None,
+    extra_producers: tuple[tuple[str, str], ...] = (),
 ) -> Verdict:
     """One run's identity against a loaded policy.
 
@@ -114,7 +116,18 @@ def verdict_of(
     effective_provider = (
         attributed if attributed != policy.UNKNOWN else provider.strip().lower()
     )
-    producers = producer_providers(state, stage, phases, target)
+    runs = producer_runs(
+        state,
+        stage,
+        phases,
+        target,
+        extra_producers=extra_producers,
+        table=table,
+    )
+    producers = tuple(sorted({p for _tool, p in runs})) or (
+        (policy.UNKNOWN,) if stage in workflow_rules.CRITIC_STAGES else ()
+    )
+    overlaps = _shares_producer(table, tool, model, effective_provider, runs)
     harness = table.harness(tool)
     cells = {
         name: cell
@@ -130,6 +143,7 @@ def verdict_of(
         reviews=_paths(target),
         review_text=review_text,
         as_of=as_of,
+        extra_producers=extra_producers,
     )
     label = ""
     if selected is not None:
@@ -179,8 +193,7 @@ def verdict_of(
         return Verdict(
             stage_class=stage_class,
             meets_class=False,
-            same_provider_as_producer=bool(effective_provider)
-            and effective_provider in producers,
+            same_provider_as_producer=overlaps,
             classifiable=False,
             producers=producers,
             candidates=candidates,
@@ -212,8 +225,7 @@ def verdict_of(
             else model_rank >= harness.model_rank(wanted.model)
             and effort_rank >= harness.effort_rank(wanted.effort)
         ),
-        same_provider_as_producer=bool(effective_provider)
-        and effective_provider in producers,
+        same_provider_as_producer=overlaps,
         classifiable=classifiable,
         producers=producers,
         candidates=candidates,
@@ -228,6 +240,9 @@ def producer_providers(
     stage: str,
     phases: tuple[str, ...] = (),
     target: str = "",
+    *,
+    extra_producers: tuple[tuple[str, str], ...] = (),
+    table: policy.Policy | None = None,
 ) -> tuple[str, ...]:
     """The providers that produced the object this stage reviews.
 
@@ -238,9 +253,57 @@ def producer_providers(
     if stage not in workflow_rules.CRITIC_STAGES:
         return ()
     found = {
-        provider for _tool, provider in producer_runs(state, stage, phases, target)
+        provider
+        for _tool, provider in producer_runs(
+            state,
+            stage,
+            phases,
+            target,
+            extra_producers=extra_producers,
+            table=table,
+        )
     }
     return tuple(sorted(found)) or (policy.UNKNOWN,)
+
+
+def tool_provider(table: policy.Policy, tool: str, model: str = "") -> str:
+    """Resolve `tool` (and optional `model`) to its policy provider, or `unknown`.
+
+    When `model` names a policy family under `tool`, that family decides the
+    provider. Otherwise only a single-provider harness resolves by tool name
+    alone; a multi-provider harness without a known model returns `unknown`
+    instead of guessing from a default cell.
+    """
+    providers = _possible_providers(table, tool, model)
+    return next(iter(providers)) if len(providers) == 1 else policy.UNKNOWN
+
+
+def _possible_providers(table: policy.Policy, tool: str, model: str = "") -> set[str]:
+    attributed = table.provider_of(tool, model)
+    if attributed != policy.UNKNOWN:
+        return {attributed}
+    harness = table.harness(tool)
+    if harness is None:
+        return set()
+    return {family.provider for family in harness.models if family.provider}
+
+
+def _shares_producer(
+    table: policy.Policy,
+    tool: str,
+    model: str,
+    provider: str,
+    runs: tuple[tuple[str, str], ...],
+) -> bool:
+    candidates = (
+        {provider}
+        if provider not in ("", policy.UNKNOWN)
+        else _possible_providers(table, tool, model)
+    )
+    return any(
+        producer in candidates or (producer == policy.UNKNOWN and author == tool)
+        for author, producer in runs
+    )
 
 
 def producer_runs(
@@ -248,6 +311,9 @@ def producer_runs(
     stage: str,
     phases: tuple[str, ...] = (),
     target: str = "",
+    *,
+    extra_producers: tuple[tuple[str, str], ...] = (),
+    table: policy.Policy | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """`(tool, provider)` of every completed run that produced the reviewed object.
 
@@ -256,27 +322,84 @@ def producer_runs(
     feature did not write has no recorded author, even when the feature has a
     scope history. Plan reviews count the plan's writer and every resolve pass
     that amended it; code reviews count the implementations of the target
-    phases and the code-changing resolve passes under their reviews.
+    phases, post-acceptance repair runs, code-changing resolve passes under
+    their reviews, and on a closed feature the terminal `close` entry plus any
+    recorded post-close delivery-repair producers.
     """
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
+    if stage not in workflow_rules.CRITIC_STAGES:
+        return ()
+    from adlc import lifecycle
+
+    policy_table = table or policy.load(Path("."))
+    floor = lifecycle.respecify_floor(state)
+    found: set[tuple[str, str]] = set()
     if stage == "spec-review":
         if not _reviews_own_specification(state, target):
             return ()
         scopes = [e for e in history if e.get("stage") == "specification"]
-        return (_run_identity(scopes[-1]),) if scopes else ()
-    if stage in ("plan-review", "plan-security-review"):
-        found = _runs_of(history, "plan")
-        found |= _pass_runs(history, "plan-review")
-        if stage == "plan-security-review":
-            found |= _pass_runs(history, "plan-security-review")
-        return tuple(sorted(found))
-    if stage in ("code-review", "code-security-review"):
-        found = _runs_of(history, "implement", phases)
-        found |= _pass_runs(history, "code-review", phases)
-        if stage == "code-security-review":
-            found |= _pass_runs(history, "code-security-review", phases)
-        return tuple(sorted(found))
-    return ()
+        if scopes:
+            found.add(_run_identity(scopes[-1], policy_table))
+        found |= _pass_runs(history, ("spec-review",), policy_table, floor=floor)
+    elif stage in ("plan-review", "plan-security-review"):
+        found = _runs_of(history, "plan", table=policy_table)
+        found |= _pass_runs(
+            history, ("plan-review", "plan-security-review"), policy_table, floor=floor
+        )
+    elif stage in ("code-review", "code-security-review"):
+        found = _runs_of(
+            history, "implement", phases, repair_floor=floor, table=policy_table
+        )
+        found |= _pass_runs(
+            history,
+            ("code-review", "code-security-review", "accept"),
+            policy_table,
+            phases,
+            floor=floor,
+        )
+        extra_known_tools = {
+            str(extra_tool or "")
+            for extra_tool, extra_provider in extra_producers
+            if extra_tool
+            and str(extra_provider or "").strip().lower() not in ("", policy.UNKNOWN)
+        }
+        close = execution.close_entry(state)
+        if close is not None:
+            close_tool, close_provider = _run_identity(close, policy_table)
+            if close_provider == policy.UNKNOWN and close_tool:
+                close_provider = tool_provider(
+                    policy_table, close_tool, str(close.get("model") or "")
+                )
+            found.add((close_tool, close_provider))
+            close_finished = str(close.get("finished") or "")
+            for obs in state.get("observations") or []:
+                if (
+                    isinstance(obs, dict)
+                    and obs.get("kind") == "delivery-repair"
+                    and str(obs.get("at") or "") >= close_finished
+                    and str(obs.get("tool") or "").strip()
+                ):
+                    obs_tool = str(obs.get("tool") or "").strip()
+                    obs_provider = tool_provider(policy_table, obs_tool)
+                    if obs_provider != policy.UNKNOWN or obs_tool not in extra_known_tools:
+                        found.add((obs_tool, obs_provider))
+        for extra_tool, extra_provider in extra_producers:
+            if extra_tool or extra_provider:
+                found.add(
+                    (
+                        str(extra_tool or ""),
+                        str(extra_provider or "").strip().lower() or policy.UNKNOWN,
+                    )
+                )
+    # Keep the unknown pair as evidence that attribution is unproved. Expand
+    # its possible providers separately so every consumer rejects overlap.
+    possible = {
+        (tool, provider)
+        for tool, unknown in found
+        if unknown == policy.UNKNOWN
+        for provider in _possible_providers(policy_table, tool)
+    }
+    return tuple(sorted(found | possible))
 
 
 def _reviews_own_specification(state: dict[str, Any], target: str) -> bool:
@@ -294,39 +417,77 @@ def _reviews_own_specification(state: dict[str, Any], target: str) -> bool:
     return not external
 
 
-def _run_identity(entry: dict[str, Any]) -> tuple[str, str]:
+def _run_identity(entry: dict[str, Any], table: policy.Policy) -> tuple[str, str]:
+    tool = str(entry.get("tool") or "")
+    attributed = table.provider_of(tool, str(entry.get("model") or ""))
     provider = str(entry.get("provider") or "").strip().lower() or policy.UNKNOWN
-    return (str(entry.get("tool") or ""), provider)
+    return (tool, attributed if attributed != policy.UNKNOWN else provider)
 
 
 def _runs_of(
-    history: list[dict[str, Any]], stage: str, phases: tuple[str, ...] = ()
+    history: list[dict[str, Any]],
+    stage: str,
+    phases: tuple[str, ...] = (),
+    *,
+    table: policy.Policy,
+    repair_floor: int | None = None,
 ) -> set[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
     for entry in history:
         if entry.get("stage") != stage:
+            continue
+        if entry.get("repair") is True:
+            seq = entry.get("seq")
+            if repair_floor is None or (type(seq) is int and seq > repair_floor):
+                found.add(_run_identity(entry, table))
             continue
         covered = {str(p) for p in entry.get("phases") or []}
         if phases and not covered & set(phases):
             continue
-        found.add(_run_identity(entry))
+        found.add(_run_identity(entry, table))
     return found
 
 
 def _pass_runs(
-    history: list[dict[str, Any]], stage: str, phases: tuple[str, ...] = ()
+    history: list[dict[str, Any]],
+    stages: tuple[str, ...],
+    table: policy.Policy,
+    phases: tuple[str, ...] = (),
+    *,
+    floor: int | None = None,
 ) -> set[tuple[str, str]]:
     """A resolve pass that amended the reviewed object is a producer of it too."""
+    from adlc import acceptance
+
     found: set[tuple[str, str]] = set()
+    seen: set[int] = set()
     for entry in history:
-        if entry.get("stage") != stage:
+        if entry.get("stage") not in stages:
             continue
         covered = {str(p) for p in entry.get("phases") or []}
         if phases and covered and not covered & set(phases):
             continue
         for result in entry.get("resolution") or []:
-            if isinstance(result, dict) and result.get("outcome") != "record":
-                found.add(_run_identity(result))
+            if not isinstance(result, dict) or result.get("outcome") in (
+                "record",
+                "respecify",
+            ):
+                continue
+            seq = result.get("seq")
+            if type(seq) is not int or seq <= (floor or 0) or seq in seen:
+                continue
+            if entry.get("stage") == "accept":
+                accepted_tree = (
+                    (entry.get("trial") or {}).get("implementation") or {}
+                ).get("tree")
+                if (
+                    isinstance(accepted_tree, str)
+                    and acceptance.HASH.fullmatch(accepted_tree)
+                    and result.get("tree") == accepted_tree
+                ):
+                    continue
+            seen.add(seq)
+            found.add(_run_identity(result, table))
     return found
 
 
@@ -369,6 +530,9 @@ class Selection:
     need: str = ""
     source: str = ""
     label: str = ""
+    #: The quota line of the candidates this selection judged, when the
+    #: caller passed a reading; the driver prints it beside the choice.
+    quota: str = ""
 
     @property
     def cell(self) -> str:
@@ -397,6 +561,9 @@ def select_stage(
     reviews: tuple[str, ...] = (),
     review_text: Mapping[str, str] | None = None,
     as_of: workflow_rules.AsOf | None = None,
+    extra_producers: tuple[tuple[str, str], ...] = (),
+    reading: quota.Reading | None = None,
+    operator_build: str = "",
 ) -> Selection | None:
     """One shared selector for the brief, the completion advice, and the driver.
 
@@ -409,6 +576,11 @@ def select_stage(
     caller read; without it a resolve keeps the author's class. The
     specification, and a writing resolve of its reviews under a saved
     selection, take the specification selection (`_specification`).
+
+    Only the driver passes `reading`, the quota of its command: a reviewer
+    or an automatic author at the cutoff yields (`_select_reviewer`,
+    `_move`). Without it the brief, the advice, the timeline, and the audit
+    select as before and never start `orca`.
     """
     if not stage:
         return None
@@ -417,14 +589,58 @@ def select_stage(
     if not build:
         return None
     if stage in workflow_rules.CRITIC_STAGES:
-        return _select_reviewer(table, state, stage, phases, target, runners)
+        return _select_reviewer(
+            table,
+            state,
+            stage,
+            phases,
+            target,
+            runners,
+            extra_producers=extra_producers,
+            reading=reading,
+        )
+    return _move(
+        table,
+        state,
+        stage,
+        _select_author(
+            table,
+            state,
+            stage,
+            runners,
+            build,
+            reviews=reviews,
+            review_text=review_text,
+            as_of=as_of,
+            extra_producers=extra_producers,
+        ),
+        reading,
+        operator_build,
+    )
+
+
+def _select_author(
+    table: policy.Policy,
+    state: dict[str, Any],
+    stage: str,
+    runners: policy.Runners,
+    build: str,
+    *,
+    reviews: tuple[str, ...],
+    review_text: Mapping[str, str] | None,
+    as_of: workflow_rules.AsOf | None,
+    extra_producers: tuple[tuple[str, str], ...],
+) -> Selection | None:
+    """The selection of a stage that is not a critic, before the quota."""
     if stage in runners.stages:
         return _at(table, state, stage, STAGE_CLASSES.get(stage, "build"), build)
     if stage == workflow_rules.ACCEPT:
         # The operator reviews; a light worker prepares it, on the harness of
         # the code's author.
         history = [e for e in state.get("history") or [] if isinstance(e, dict)]
-        authors = {tool for tool, _provider in _runs_of(history, "implement")}
+        authors = {
+            tool for tool, _provider in _runs_of(history, "implement", table=table)
+        }
         tool = next(iter(authors)) if len(authors) == 1 else ""
         return _at(
             table,
@@ -438,7 +654,12 @@ def select_stage(
         tools = {
             tool
             for review_stage in review_stages
-            for tool, _provider in producer_runs(state, review_stage)
+            for tool, _provider in producer_runs(
+                state,
+                review_stage,
+                extra_producers=extra_producers,
+                table=table,
+            )
             if tool in table.harnesses
         }
         author_class = resolve_class(state, reviews, review_text or {}, as_of=as_of)
@@ -517,11 +738,175 @@ def selection_at(
     stage: str,
     stage_class: str,
     tool: str,
+    *,
+    reading: quota.Reading | None = None,
+    operator_build: str = "",
 ) -> Selection | None:
     """The record's current cell of `stage_class` on a harness already chosen:
     an author's own harness when its session is reopened, and the light cell
-    of that harness for a launch whose only job is presenting an approval."""
-    return _at(table, state, stage, stage_class, tool)
+    of that harness for a launch whose only job is presenting an approval.
+    With the driver's `reading`, an automatic harness at the cutoff yields as
+    in `select_stage`."""
+    return _move(
+        table,
+        state,
+        stage,
+        _at(table, state, stage, stage_class, tool),
+        reading,
+        operator_build,
+    )
+
+
+def is_installed(table: policy.Policy, tool: str) -> bool:
+    """Whether `tool` is a policy harness whose executable is on PATH."""
+    harness = table.harness(tool)
+    return bool(harness and which(harness.command))
+
+
+def build_pairs(
+    table: policy.Policy,
+    state: dict[str, Any],
+    stage_class: str,
+    excluded: tuple[str, ...],
+    *,
+    need: str = "",
+    installed_only: bool = False,
+) -> list[tuple[str, str]]:
+    """Each build harness outside `excluded`, in policy order, with its model
+    of the record's `stage_class` cell, or of the specification `need`."""
+    return [
+        (tool, candidate.model)
+        for tool in table.build_harness
+        if tool not in excluded
+        and (not installed_only or is_installed(table, tool))
+        and (candidate := _cell_candidate(table, state, tool, stage_class, need))
+    ]
+
+
+def _cell_candidate(
+    table: policy.Policy, state: dict[str, Any], tool: str, stage_class: str, need: str
+) -> policy.Candidate | None:
+    if need:
+        return table.specification_candidate(tool, need)
+    return table.candidate(tool, stage_class, policy.complexity_of(state))
+
+
+def most_quota(
+    table: policy.Policy,
+    state: dict[str, Any],
+    stage_class: str,
+    reading: quota.Reading,
+    excluded: tuple[str, ...],
+    *,
+    need: str = "",
+) -> str:
+    """The build harness outside `excluded` with the most remaining quota
+    below the cutoff, each judged at its own candidate of the cell (of the
+    `need`, for a specification); "" when none remains.
+
+    When one of them has no reading, the first in policy order below the
+    cutoff, because a missing reading keeps today's order (`model-policy.md`,
+    "Quota"); equal quota also goes to the policy order.
+    """
+    below = [
+        pair
+        for pair in build_pairs(
+            table, state, stage_class, excluded, need=need, installed_only=True
+        )
+        if not reading.at_cutoff(*pair)
+    ]
+    if not below:
+        return ""
+    if any(reading.remaining(*pair) is None for pair in below):
+        return below[0][0]
+    return max(below, key=lambda pair: reading.remaining(*pair) or 0)[0]
+
+
+def _move(
+    table: policy.Policy,
+    state: dict[str, Any],
+    stage: str,
+    chosen: Selection | None,
+    reading: quota.Reading | None,
+    operator_build: str,
+) -> Selection | None:
+    """`chosen`, or, when it is automatic and its harness and model are at the
+    quota cutoff, the same cell (or need) on the build harness with the most
+    quota left; None when none is below the cutoff.
+
+    The move saves no exclusion: a reading is a fact of one command, so the
+    harness is a candidate again when its window ends. An operator's choice
+    launches also at the cutoff (`_chosen_by_operator`).
+    """
+    if chosen is None or reading is None:
+        return chosen
+    runners = policy.runners_of(state)
+    pairs = build_pairs(
+        table,
+        state,
+        chosen.stage_class,
+        runners.excluded,
+        need=chosen.need,
+        installed_only=True,
+    )
+    text = reading.text([*pairs, (chosen.tool, chosen.model)])
+    over = reading.at_cutoff(chosen.tool, chosen.model)
+    installed = is_installed(table, chosen.tool)
+    if _chosen_by_operator(runners, stage, chosen, operator_build) or (
+        not over and installed
+    ):
+        return replace(chosen, quota=text)
+    tool = most_quota(
+        table, state, chosen.stage_class, reading, runners.excluded, need=chosen.need
+    )
+    candidate = _cell_candidate(table, state, tool, chosen.stage_class, chosen.need)
+    if candidate is None:
+        return None
+    move_reason = (
+        f"{chosen.tool} is at the quota cutoff ({over}); the most quota left"
+        if over
+        else f"{chosen.tool} executable is unavailable on PATH; the most quota left"
+    )
+    return replace(
+        chosen,
+        tool=tool,
+        model=candidate.model,
+        effort=candidate.effort,
+        reason="; ".join(
+            part
+            for part in (
+                chosen.reason,
+                move_reason,
+            )
+            if part
+        ),
+        quota=text,
+    )
+
+
+def _chosen_by_operator(
+    runners: policy.Runners, stage: str, chosen: Selection, operator_build: str
+) -> bool:
+    """Whether an operator's choice produced `chosen`: its harness is the
+    operator's build, or an exact stage choice, an explicit light or plan
+    model, or an operator's specification model names it while that harness
+    is not excluded (`_at` moves an excluded one to the effective build)."""
+    if operator_build and chosen.tool == operator_build:
+        return True
+    explicit = runners.stages.get(stage) or (
+        runners.light
+        if chosen.stage_class == "light"
+        else runners.plan
+        if chosen.stage_class == "plan"
+        else None
+    )
+    if explicit is None and chosen.source == "operator":
+        explicit = runners.specification
+    return (
+        explicit is not None
+        and explicit.tool == chosen.tool
+        and explicit.tool not in runners.excluded
+    )
 
 
 def _author_class(review_stages: list[str]) -> str:
@@ -624,7 +1009,7 @@ def _reviewer_refusal(
     runners: policy.Runners,
     tool: str,
     candidate: policy.Candidate | None,
-    producers: set[str],
+    runs: tuple[tuple[str, str], ...],
 ) -> str:
     """The ordered eligibility checks shared by selection and its hold reason."""
     harness = table.harness(tool)
@@ -641,7 +1026,7 @@ def _reviewer_refusal(
     provider = table.provider_of(tool, candidate.model)
     if provider == policy.UNKNOWN:
         return f"reviewer {tool} model provider is unknown"
-    if provider in producers:
+    if _shares_producer(table, tool, candidate.model, provider, runs):
         return f"reviewer {tool} shares a producer's provider ({provider})"
     return ""
 
@@ -653,7 +1038,13 @@ def _select_reviewer(
     phases: tuple[str, ...],
     target: str,
     runners: policy.Runners,
+    *,
+    extra_producers: tuple[tuple[str, str], ...] = (),
+    reading: quota.Reading | None = None,
 ) -> Selection | None:
+    """The explicit critic choice, else the independent reviewer the feature
+    used least; with a `reading`, reviewers at the cutoff drop out and, when
+    each remaining one has a reading, the most quota left goes first."""
     configured = runners.review or table.reviewers
     if not any(table.harness(tool) is not None for tool in configured):
         raise StateError(
@@ -662,13 +1053,19 @@ def _select_reviewer(
         )
     complexity = policy.complexity_of(state)
     stage_class = STAGE_CLASSES[stage]
-    runs = producer_runs(state, stage, phases, target)
-    producers = {p for _t, p in runs if p != policy.UNKNOWN}
+    runs = producer_runs(
+        state,
+        stage,
+        phases,
+        target,
+        extra_producers=extra_producers,
+        table=table,
+    )
     unproved = not runs or any(p == policy.UNKNOWN for _t, p in runs)
 
     if selected := runners.stage_selection(stage):
         candidate = policy.Candidate(selected.model, selected.effort)
-        reason = _reviewer_refusal(table, runners, selected.tool, candidate, producers)
+        reason = _reviewer_refusal(table, runners, selected.tool, candidate, runs)
         if reason:
             return None
         return _at(
@@ -683,17 +1080,7 @@ def _select_reviewer(
                 "a producer is unknown, so independence is unproved" if unproved else ""
             ),
         )
-    eligible = [
-        tool
-        for tool in configured
-        if not _reviewer_refusal(
-            table,
-            runners,
-            tool,
-            table.candidate(tool, stage_class, complexity),
-            producers,
-        )
-    ]
+    eligible = _independent_reviewers(table, runners, stage_class, complexity, runs)
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
     used = {
         tool: sum(
@@ -703,12 +1090,23 @@ def _select_reviewer(
             and e.get("tool") == tool
             and e.get("verdict") not in (None, "failed", "error")
         )
-        for tool in eligible
+        for tool, _model in eligible
     }
+    left: dict[str, float | None] = {}
+    text = ""
+    if reading is not None:
+        text = reading.text(eligible)
+        eligible = [pair for pair in eligible if not reading.at_cutoff(*pair)]
+        left = {tool: reading.remaining(tool, model) for tool, model in eligible}
+        if any(value is None for value in left.values()):
+            left = {}
     if not eligible:
         return None
-    chosen = min(eligible, key=lambda tool: (used[tool], configured.index(tool)))
-    return _at(
+    chosen = min(
+        (tool for tool, _model in eligible),
+        key=lambda tool: (-(left.get(tool) or 0), used[tool], configured.index(tool)),
+    )
+    selection = _at(
         table,
         state,
         stage,
@@ -717,6 +1115,24 @@ def _select_reviewer(
         independent=not unproved,
         reason="a producer is unknown, so independence is unproved" if unproved else "",
     )
+    return replace(selection, quota=text) if selection and text else selection
+
+
+def _independent_reviewers(
+    table: policy.Policy,
+    runners: policy.Runners,
+    stage_class: str,
+    complexity: str,
+    runs: tuple[tuple[str, str], ...],
+) -> list[tuple[str, str]]:
+    """The configured reviewers that pass `_reviewer_refusal`, with their
+    model of the cell, in list order."""
+    return [
+        (tool, candidate.model)
+        for tool in runners.review or table.reviewers
+        if (candidate := table.candidate(tool, stage_class, complexity))
+        and not _reviewer_refusal(table, runners, tool, candidate, runs)
+    ]
 
 
 def selection_hold_reason(
@@ -726,25 +1142,59 @@ def selection_hold_reason(
     *,
     phases: tuple[str, ...] = (),
     target: str = "",
+    extra_producers: tuple[tuple[str, str], ...] = (),
+    reading: quota.Reading | None = None,
 ) -> str:
-    if not policy.effective_build(table, policy.runners_of(state)):
-        return "usage-limit: every build harness is excluded"
+    """Why the selection of `stage` (else the record's next stage) with the
+    same arguments chose no harness. Every reason starts `usage-limit: `,
+    because each names harnesses that are excluded, at the quota cutoff, or
+    unavailable."""
     runners = policy.runners_of(state)
+    if not policy.effective_build(table, runners):
+        return "usage-limit: every build harness is excluded"
     if not stage:
         following = workflow_rules.derive_next_stage(state)
         stage, phases = following.stage, following.phases
+    if stage not in workflow_rules.CRITIC_STAGES:
+        # With a build harness left, only the quota move chooses none.
+        base = select_stage(table, state, stage, phases=phases, target=target)
+        stage_class = base.stage_class if base else ""
+        pairs = build_pairs(
+            table,
+            state,
+            "light" if stage == "present" else stage_class,
+            runners.excluded,
+            need=base.need if base else "",
+            installed_only=True,
+        )
+        return (
+            "usage-limit: every automatic build harness is excluded, unavailable, or "
+            f"at the cutoff ({(reading or quota.Reading()).text(pairs)})"
+        )
+    runs = producer_runs(
+        state, stage, phases, target, extra_producers=extra_producers, table=table
+    )
     selected = runners.stage_selection(stage)
-    if selected and stage in workflow_rules.CRITIC_STAGES:
+    if selected:
         reason = _reviewer_refusal(
             table,
             runners,
             selected.tool,
             policy.Candidate(selected.model, selected.effort),
-            set(producer_providers(state, stage, phases, target)),
+            runs,
         )
         if reason:
-            return reason
-    return "every eligible reviewer is excluded, unavailable, lacks headless support, or shares a producer's provider"
+            return f"usage-limit: {reason}"
+    reason = (
+        "usage-limit: every eligible reviewer is excluded, unavailable, lacks "
+        "headless support, or shares a producer's provider"
+    )
+    independent = _independent_reviewers(
+        table, runners, STAGE_CLASSES[stage], policy.complexity_of(state), runs
+    )
+    if reading is None or not independent:
+        return reason
+    return f"{reason}, or is at the cutoff ({reading.text(independent)})"
 
 
 def _at(

@@ -723,7 +723,7 @@ def _check_selected(
 def deferred_check_names(root: Path) -> tuple[str, ...]:
     """Configured check names that defer when prerequisites are unsatisfied."""
     return tuple(
-        c.name for c in config.load_config(root).checks if c.defer_on_missing_prerequisite
+        c.name for c in config.load_config(root).checks if bool(c.requires)
     )
 
 
@@ -746,12 +746,12 @@ def _selected_final_checks(
     deferred: bool | None = None,
 ) -> list[config.CheckConfig]:
     """Return selected final-scope `CheckConfig` entries, optionally filtered by
-    `defer_on_missing_prerequisite`."""
+    `requires`."""
     selected: list[config.CheckConfig] = []
     for cfg_check in config.load_config(root).checks:
         if cfg_check.scope != "final":
             continue
-        if deferred is not None and cfg_check.defer_on_missing_prerequisite != deferred:
+        if deferred is not None and bool(cfg_check.requires) != deferred:
             continue
         if _check_selected(
             cfg_check,
@@ -812,30 +812,6 @@ def _origin_answers(url: str) -> bool:
         return False
 
 
-def _prerequisite_command_passes(
-    root: Path,
-    command: Sequence[str],
-    env_overrides: Mapping[str, str] | None = None,
-) -> bool:
-    """Whether a deferred check's prerequisite command exits 0; its output is never kept."""
-    try:
-        return (
-            subprocess.run(
-                list(command),
-                cwd=root,
-                env=_disable_git_fsmonitor(
-                    _expand_env(root, env_overrides or {})
-                ),
-                capture_output=True,
-                check=False,
-                timeout=BROWSER_PREREQUISITE_SECONDS,
-            ).returncode
-            == 0
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-
 def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -868,20 +844,16 @@ def _missing_deferred_prerequisite(
     root: Path, cfg_check: config.CheckConfig
 ) -> str | None:
     """Return the first unsatisfied deferral condition for `cfg_check`, or None."""
-    if cfg_check.prerequisite and not _prerequisite_command_passes(
-        root, cfg_check.prerequisite, cfg_check.prerequisite_env
-    ):
-        return f"prerequisite failed ({' '.join(cfg_check.prerequisite)})"
-    if cfg_check.require_primary_checkout:
+    if cfg_check.requires.primary_checkout:
         not_primary = _checkout_is_primary(root)
         if not_primary:
             return not_primary
-    if cfg_check.required_urls:
-        silent = [url for url in cfg_check.required_urls if not _origin_answers(url)]
+    if cfg_check.requires.urls:
+        silent = [url for url in cfg_check.requires.urls if not _origin_answers(url)]
         if silent:
             return "no answer from " + ", ".join(silent)
-    if cfg_check.required_env:
-        unset = [name for name in cfg_check.required_env if not os.environ.get(name)]
+    if cfg_check.requires.env:
+        unset = [name for name in cfg_check.requires.env if not os.environ.get(name)]
         if unset:
             return ", ".join(unset) + " not set in the environment"
     return None
@@ -924,14 +896,23 @@ def _run_configured_command_check(
     cfg_check: config.CheckConfig,
     *,
     owned: bool = False,
+    prerequisite_results: dict | None = None,
 ) -> Check:
     """Execute one configured `CheckConfig` command, honoring deferral,
     `results_json`, and `redact_output`."""
     command_text = " ".join(cfg_check.command)
-    if cfg_check.defer_on_missing_prerequisite:
+    if bool(cfg_check.requires):
         missing = _missing_deferred_prerequisite(root, cfg_check)
         if missing:
             return _deferred_check_record(cfg_check.name, command_text, missing)
+    if cfg_check.prerequisite:
+        results = prerequisite_results if prerequisite_results is not None else {}
+        key = _prereq_key(cfg_check.prerequisite, _prerequisite_env(root))
+        if key not in results:
+            results.update(_run_prerequisites(root, [(cfg_check.prerequisite, _prerequisite_env(root))]))
+        prerequisite = results.get(key)
+        if prerequisite is not None and not prerequisite.passed:
+            return Check(cfg_check.name, command_text, returncode=prerequisite.returncode or 1)
     results_path = root / cfg_check.results_json if cfg_check.results_json else None
     if results_path is not None:
         results_path.unlink(missing_ok=True)
@@ -952,13 +933,35 @@ def run_browser_suites(
     selection_mode: str,
     *,
     owned: bool = False,
+    prerequisite_results: dict | None = None,
 ) -> list[Check]:
     """Run all configured deferred final-scope checks selected by `decision`."""
+    return _run_command_checks(
+        root, _selected_final_checks(root, decision, selection_mode, deferred=True),
+        owned=owned, prerequisite_results=prerequisite_results
+    )
+
+
+def _prerequisite_env(root: Path, suite: config.PytestSuiteConfig | None = None) -> dict[str, str]:
+    python = suite.python if suite is not None else config.DEFAULT_PYTEST_PYTHON
+    return {"VIRTUAL_ENV": str((root / python).parent.parent.absolute())}
+
+
+def _run_command_checks(
+    root: Path, checks: Sequence[config.CheckConfig], *, owned: bool = False,
+    prerequisite_results: dict | None = None,
+) -> list[Check]:
+    prerequisites = prerequisite_results if prerequisite_results is not None else {}
+    prerequisites.update(_run_prerequisites(root, [
+        (check.prerequisite, _prerequisite_env(root))
+        for check in checks
+        if check.prerequisite
+        and _prereq_key(check.prerequisite, _prerequisite_env(root)) not in prerequisites
+        and _missing_deferred_prerequisite(root, check) is None
+    ]))
     return [
-        _run_configured_command_check(root, cfg_check, owned=owned)
-        for cfg_check in _selected_final_checks(
-            root, decision, selection_mode, deferred=True
-        )
+        _run_configured_command_check(root, check, owned=owned, prerequisite_results=prerequisites)
+        for check in checks
     ]
 
 
@@ -981,12 +984,8 @@ def _run_prerequisites(
         if key in results:
             continue
         merged_env = _expand_env(root, env_overrides)
-        results[key] = run_check(
-            f"prerequisite:{command[-1]}",
-            command,
-            root,
-            env=merged_env,
-        )
+        check = run_check(f"prerequisite:{command[-1]}", command, root, env=merged_env)
+        results[key] = _redacted_check_record(check.name, check, "run" if check.passed else "failed", {})
     return results
 
 
@@ -1304,18 +1303,18 @@ def run_all(
                 )
             )
             continue
-        if cfg_check.prerequisite and not cfg_check.defer_on_missing_prerequisite:
-            prereq_specs.append((cfg_check.prerequisite, cfg_check.prerequisite_env))
+        if cfg_check.prerequisite and _missing_deferred_prerequisite(root, cfg_check) is None:
+            prereq_specs.append((cfg_check.prerequisite, _prerequisite_env(root)))
         static_plan.append((cfg_check.name, cfg_check.command, None, cfg_check))
     # Built-in `records` check is always included and exempt from `records_only`.
     static_plan.append((RECORDS_CHECK[0], RECORDS_CHECK[1], None, None))
     if scope == "final" and not records_only:
-        for cfg_check in selected_final_non_deferred:
-            if cfg_check.prerequisite:
-                prereq_specs.append((cfg_check.prerequisite, cfg_check.prerequisite_env))
+        for check in (*selected_final_non_deferred, *selected_final_deferred):
+            if check.prerequisite and _missing_deferred_prerequisite(root, check) is None:
+                prereq_specs.append((check.prerequisite, _prerequisite_env(root)))
         for suite_cfg in cfg.pytest_suites.values():
             if suite_cfg.prerequisite:
-                prereq_specs.append((suite_cfg.prerequisite, suite_cfg.prerequisite_env))
+                prereq_specs.append((suite_cfg.prerequisite, _prerequisite_env(root, suite_cfg)))
 
     prereq_results = _run_prerequisites(root, prereq_specs)
     checks: list[Check] = [
@@ -1328,9 +1327,9 @@ def run_all(
             command is not None
             and cfg_check is not None
             and cfg_check.prerequisite
-            and not cfg_check.defer_on_missing_prerequisite
+            and not bool(cfg_check.requires)
         ):
-            key = _prereq_key(cfg_check.prerequisite, cfg_check.prerequisite_env)
+            key = _prereq_key(cfg_check.prerequisite, _prerequisite_env(root))
             prereq_check = prereq_results.get(key)
             if prereq_check is not None and not prereq_check.passed:
                 tasks.append(
@@ -1361,7 +1360,7 @@ def run_all(
             if command is None:
                 future = None
             elif cfg_check is not None:
-                future = pool.submit(_run_configured_command_check, root, cfg_check)
+                future = pool.submit(_run_configured_command_check, root, cfg_check, prerequisite_results=prereq_results)
             else:
                 future = pool.submit(run_check, name, command, root)
             submitted.append((name, command, note, cfg_check, future))
@@ -1389,11 +1388,6 @@ def run_all(
         final_skipped: list[Check] = []
         for cfg_check in selected_final_non_deferred:
             skip_reason = None
-            if cfg_check.prerequisite:
-                key = _prereq_key(cfg_check.prerequisite, cfg_check.prerequisite_env)
-                prereq_check = prereq_results.get(key)
-                if prereq_check is not None and not prereq_check.passed:
-                    skip_reason = f"{' '.join(cfg_check.prerequisite)} failed"
             if skip_reason is None and failed:
                 skip_reason = f"{failed} failed"
             elif skip_reason is None and (
@@ -1461,6 +1455,7 @@ def run_all(
                 ):
                     if owned_waits and starts_tests:
                         owned_waits.open()
+                    prepared.prerequisite_results = prereq_results
                     suites, final_result, test_checks = run_selected_cases(
                         root,
                         slug,
@@ -1474,12 +1469,11 @@ def run_all(
                         and selection_mode == "reach",
                     )
                     if selection_mode == "full":
-                        for cfg_check in final_non_deferred_runnable:
-                            final_check = _run_configured_command_check(root, cfg_check)
-                            test_checks.append(final_check)
-                            if not final_check.passed:
-                                final_result = "failed"
-                        deferred_checks = run_browser_suites(root, decision, "full")
+                        command_checks = _run_command_checks(root, final_non_deferred_runnable, prerequisite_results=prereq_results)
+                        test_checks.extend(command_checks)
+                        if any(not check.passed for check in command_checks):
+                            final_result = "failed"
+                        deferred_checks = run_browser_suites(root, decision, "full", prerequisite_results=prereq_results)
                         test_checks.extend(deferred_checks)
                         if any(not check.passed for check in deferred_checks):
                             final_result = "failed"
@@ -1807,6 +1801,8 @@ def render(report: Report) -> str:
         + (", ".join(report.dirty) if report.dirty else "none"),
         f"  {_tree_line(report)}",
     ]
+    if report.root is not None and not reach.map_path(report.root).is_file():
+        lines.append("  warning: no reachability map; delivery requires every eligible unit module")
     if report.record_warning:
         lines.append(f"  {report.record_warning}")
     if not report.passed or report.scope == "base":
@@ -2488,6 +2484,7 @@ def _delivery_selection(
             for suite, value in resolve_suite_scopes(root, decision, "reach").items()
         },
         "qualified_readers": sorted(decision.qualified_readers),
+        "missing_map_units": list(reach.missing_map_unit_modules(root)),
     }
 
 
@@ -2497,7 +2494,7 @@ def _same_delivery_selection(previous: Any, current: dict[str, Any]) -> bool:
     readers = previous.get("qualified_readers", [])
     if not isinstance(readers, list) or not all(isinstance(m, str) for m in readers):
         return False
-    return {**previous, "qualified_readers": readers} == current
+    return {**previous, "qualified_readers": readers, "missing_map_units": previous.get("missing_map_units", [])} == current
 
 
 def _carried_check_environment(root: Path, check: Check) -> dict[str, Any] | None:
@@ -2513,7 +2510,7 @@ def _carried_check_environment(root: Path, check: Check) -> dict[str, Any] | Non
         (
             c
             for c in config.load_config(root).checks
-            if c.name == check.name and c.defer_on_missing_prerequisite
+            if c.name == check.name and bool(c.requires)
         ),
         None,
     )
@@ -3380,11 +3377,10 @@ def run_debug_cases(
                     environment=environment,
                 )
                 if frontend_tests and not delivery_shape:
-                    for cfg_check in selected_final_checks:
-                        final_check = _run_configured_command_check(root, cfg_check)
-                        checks.append(final_check)
-                        if not final_check.passed:
-                            result = "failed"
+                    command_checks = _run_command_checks(root, selected_final_checks)
+                    checks.extend(command_checks)
+                    if any(not check.passed for check in command_checks):
+                        result = "failed"
         except KeyboardInterrupt as error:
             if not heavy_run.stopping():
                 raise
@@ -4084,12 +4080,10 @@ def _base_input_scope(root: Path, suite: str, commit: str, base: str) -> BaseInp
             "packages/adlc/src/adlc/affected.py",
             "packages/adlc/src/adlc/reach.py",
             "packages/adlc/src/adlc/regression.py",
-            "packages/adlc/src/adlc/resources/references/regression.yml",
             "src/adlc/verify.py",
             "src/adlc/affected.py",
             "src/adlc/reach.py",
             "src/adlc/regression.py",
-            "src/adlc/resources/references/regression.yml",
         }
         if changed := sorted(owners.intersection(paths)):
             return BaseInputScope(
@@ -4164,11 +4158,6 @@ def _proof_tree(root: Path, tree: str) -> Iterator[Path]:
                     *(f"{t.rstrip('/')}/" for t in tm.source_trees if t),
                     *(f"{t.rstrip('/')}/" for t in tm.test_trees if t),
                     *(f"{t.rstrip('/')}/" for t in tm.adlc_code_trees if t and not t.endswith(" ")),
-                    *(
-                        [f"{tm.adlc_test_suite.rstrip('/')}/"]
-                        if tm.adlc_test_suite
-                        else []
-                    ),
                     "packages/adlc/",
                     "src/adlc/",
                 ]
@@ -4183,8 +4172,6 @@ def _proof_tree(root: Path, tree: str) -> Iterator[Path]:
                 "conftest.py",
                 config.CONFIG_PATH.as_posix(),
                 config.TEST_MAP_PATH.as_posix(),
-                "packages/adlc/src/adlc/resources/references/regression.yml",
-                "src/adlc/resources/references/regression.yml",
             )
         ]
         if not inputs:
@@ -4762,7 +4749,6 @@ def _tier_roots(root: Path | None = None) -> tuple[str, ...]:
         for item in (
             "",
             affected.full_suite(root),
-            tm.adlc_test_suite.rstrip("/"),
             *(tree.rstrip("/") for tree in tm.test_trees),
         )
         if item is not None
@@ -5009,7 +4995,7 @@ def _without_non_pytest_final_deferrals(
     final_checks = [
         c
         for c in config.load_config(root).checks
-        if c.scope == "final" and not c.defer_on_missing_prerequisite and c.paths
+        if c.scope == "final" and not bool(c.requires) and c.paths
     ]
     if not final_checks:
         return decision
@@ -5225,7 +5211,11 @@ def phase_test_problems(
     """
     root, slug = ws.root, ws.slug
     derive = f"./adlc verify {slug} --debug"
-    owed_at = phase_run_owed_at(ws, phases or [], assigned or [])
+    owed_at = (
+        None
+        if run.get("repair") is True
+        else phase_run_owed_at(ws, phases or [], assigned or [])
+    )
     if owed_at is not None:
         return PhaseTestCheck(
             accepted=[
@@ -5931,6 +5921,19 @@ def has_delivery_policy(
             or saved != sorted(decision.qualified_readers)
         ):
             return False
+    resolved_root = root or affected.repository_root()
+    missing_map_units = reach.missing_map_unit_modules(resolved_root)
+    if missing_map_units:
+        proof_selection = (run.get("delivery_proof") or {}).get("selection") or {}
+        if run.get("delivery_proof") and proof_selection.get("missing_map_units") != list(missing_map_units):
+            return False
+        unit = (run.get("suites") or {}).get("unit", {})
+        if any(
+            module not in unit.get("required_subjects", [])
+            or not any(_is_case_of(node, module) for node in unit.get("required_ids", []))
+            for module in missing_map_units
+        ):
+            return False
     suites = run.get("suites") or {}
     return (
         _audits_hold(run, root)
@@ -5948,12 +5951,7 @@ def has_delivery_policy(
 
 def _module_suite(module: str, root: Path | None = None) -> str:
     tm = affected._test_map(root)
-    adlc_suite = tm.adlc_test_suite.rstrip("/")
-    return (
-        "adlc"
-        if adlc_suite and module.startswith(adlc_suite + "/")
-        else "integration" if tm.is_integration_module(module) else "unit"
-    )
+    return "integration" if tm.is_integration_module(module) else "unit"
 
 
 def unfinished_delivery_work(suites: dict[str, Any]) -> list[str]:
@@ -6069,13 +6067,11 @@ def resolve_suite_scopes(
         "integration": decision.selection,
     }
     scopes: dict[str, Any] = {}
-    adlc_units = affected.adlc_unit_modules(root)
     integ_suite = affected.full_suite(root)
     for suite in SUITES:
         answer = selected[suite]
         whole = (
-            (suite == "adlc" and bool(adlc_units) and answer == adlc_units)
-            or (suite == "unit" and not decision.narrows_unit)
+            (suite == "unit" and not decision.narrows_unit)
             or (suite == "integration" and bool(integ_suite) and answer == (integ_suite,))
         )
         problem = (decision.suite_problems or {}).get(suite)
@@ -6115,11 +6111,9 @@ def select_changed_test_cases(
     end: str | None = None,
 ) -> list[str]:
     """Refine isolated test edits; shared inputs keep their module reader bound."""
-    adlc_suite = affected._test_map(root).adlc_test_suite.rstrip("/")
     relevant = [path for path in changed if not affected.is_inert(path, root=root)]
     if not relevant or not all(
         reach.is_test_module(path, root=root)
-        or (adlc_suite and path.startswith(adlc_suite + "/test_"))
         for path in relevant
     ):
         return ids
@@ -6622,14 +6616,6 @@ def _bounded_readers_of_paths(
                     (),
                     "ADLC evidence readers",
                     (),
-                    adlc_selection=(
-                        affected.adlc_unit_modules(endpoint)
-                        if any(
-                            affected.reaches_adlc_suite(path, root=endpoint)
-                            for path in paths
-                        )
-                        else ()
-                    ),
                     test_group="adlc",
                     changed=tuple(paths),
                 )
@@ -6987,23 +6973,6 @@ def retain_completed_case(
             continue
         if not facts.is_tree(origin):
             continue
-        # These audits observe existence even for files the tested tree excludes.
-        if node.split("::", 1)[-1] in {
-            "test_every_proved_safe_root_file_exists_and_is_mapped",
-            "test_every_declared_reader_still_exists",
-        }:
-            head = origin_run.get("head", "unknown")
-            if not isinstance(head, str) or not facts.is_tree(head):
-                return None
-            before = facts.audit_inputs(node, head)
-            after = facts.audit_inputs(node, "HEAD")
-            if before is None or before != after:
-                return None
-            for key, present in after.items():
-                if key.startswith("inventory:") and facts.inventory_present(
-                    key.removeprefix("inventory:")
-                ) != (present == "present"):
-                    return None
         if origin != tree:
             decision, paths, _ = facts.retention_change(
                 origin_run,
@@ -7108,6 +7077,7 @@ class PreparedCases:
     settings: regression.Settings | None
     tree: str
     facts: GitChangeFacts
+    prerequisite_results: dict = field(default_factory=dict)
     retention_profiles: dict[tuple[str, str], dict[str, Any]] = field(
         default_factory=dict
     )
@@ -7167,6 +7137,7 @@ def prepare_selected_cases(
                         *readers.get(suite, ()),
                         *fixed.get(suite, ()),
                         *smoke,
+                        *(reach.missing_map_unit_modules(root) if suite == "unit" else ()),
                     ]
                 )
             )
@@ -7198,6 +7169,10 @@ def prepare_selected_cases(
                         ]
                     )
                 )
+    if mode == "reach" and (retain_from == "final" or delivery_shape):
+        for module in reach.missing_map_unit_modules(root):
+            if module not in scopes["unit"]["modules"]:
+                scopes["unit"]["modules"].append(module)
     tree = affected.tree_hash(root, slug)
     # Share immutable-tree and module comparisons across cases, only for this run.
     prepared = PreparedCases(
@@ -7283,6 +7258,47 @@ def _retention_profiles(
                 if retained is not None:
                     profiles[(suite, node)] = profile
     return profiles
+
+
+def _pytest_configuration(root: Path, suite: str) -> Path | None:
+    """The explicit override or nearest applicable configuration for each test tree."""
+    cfg = config.load_config(root).pytest_suites.get(suite)
+    if cfg is not None and cfg.config_file:
+        return root / cfg.config_file
+    tm = config.load_test_map(root)
+    configurations: set[Path | None] = set()
+    modules = [
+        module for module in reach.application_test_modules(root)
+        if tm.is_integration_module(module) == (suite == "integration")
+    ]
+    for module in modules:
+        directory = (root / module).parent
+        found = None
+        while directory.is_relative_to(root):
+            for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
+                candidate = directory / name
+                if not candidate.is_file():
+                    continue
+                text = candidate.read_text(encoding="utf-8")
+                applicable = (
+                    name in {"pytest.ini", ".pytest.ini"}
+                    or (name == "pyproject.toml" and ("[tool.pytest.ini_options]" in text or "[tool.pytest]" in text))
+                    or (name == "tox.ini" and "[pytest]" in text)
+                    or (name == "setup.cfg" and "[tool:pytest]" in text)
+                )
+                if applicable:
+                    found = candidate
+                    break
+            if found is not None or directory == root:
+                break
+            directory = directory.parent
+        configurations.add(found)
+    if len(configurations) > 1:
+        raise StateError(
+            f"the {suite} test trees use incompatible pytest configurations",
+            f"set checks.pytest.{suite}.config_file to the intended configuration",
+        )
+    return next(iter(configurations), None)
 
 
 def suite_python(root: Path, *, configured: str | None = None) -> str:
@@ -7528,7 +7544,7 @@ def run_selected_cases(
 
     A final run in the `reach` mode is the delivery check. Each suite runs its
     required selection to completion: the changed test modules, the smoke set
-    of `references/regression.yml`, the named source audits, the qualified
+    of the regression settings, the named source audits, the qualified
     readers of changed content, and earlier failures. No other reader runs,
     and no time limit stops the run; unresolved paths and runner inputs keep
     their separate deferral reasons.
@@ -7748,6 +7764,7 @@ def run_selected_cases(
                 slug,
                 browser_tests,
                 continue_after_failure,
+                prepared.prerequisite_results,
             )
 
         collection_failed = False
@@ -7786,15 +7803,11 @@ def run_selected_cases(
             scope["ids"] = select_changed_test_cases(
                 root, collected, decision.changed, decision.baseline, refinements
             )
-            adlc_suite = affected._test_map(root).adlc_test_suite.rstrip("/")
             shared_modules = [
                 path
                 for path in decision.changed
                 if path in scope["modules"]
-                and (
-                    reach.is_test_module(path, root=root)
-                    or (adlc_suite and path.startswith(adlc_suite + "/test_"))
-                )
+                and reach.is_test_module(path, root=root)
                 and affected.find_isolated_test_edits(root, path, decision.baseline)
                 is None
             ]
@@ -7956,6 +7969,9 @@ def _required_delivery_subjects(
     retain_from: str = "final",
 ) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     required = {suite: list(additions[suite]) for suite in SUITES}
+    for module in reach.missing_map_unit_modules(root):
+        if module not in required["unit"]:
+            required["unit"].append(module)
     if retain_from == "final":
         for module in decision.qualified_readers:
             required[_module_suite(module, root)].append(module)
@@ -8046,6 +8062,7 @@ def _run_delivery_cases(
     slug: str = "",
     browser_tests: bool = False,
     continue_after_failure: bool = False,
+    prerequisite_results: dict | None = None,
 ) -> tuple[dict[str, Any], str, list[Check]]:
     """Run the required work of each suite to completion.
 
@@ -8339,6 +8356,8 @@ def _run_delivery_cases(
                 )
                 | (set(additions[suite]) - set(decision.changed))
             )
+            if suite == "unit":
+                always_whole_cache[suite].update(reach.missing_map_unit_modules(root))
             if retain_from == "final":
                 always_whole_cache[suite].update(decision.qualified_readers)
         always_whole = always_whole_cache[suite]
@@ -8388,16 +8407,14 @@ def _run_delivery_cases(
             blocked = True
             break
     if not blocked and frontend_tests:
-        for cfg_check in _selected_final_checks(
-            root, decision, "reach", deferred=False
-        ):
-            check = _run_configured_command_check(root, cfg_check, owned=True)
-            checks.append(check)
-            if not check.passed:
-                blocked = True
-                break
+        command_checks = _run_command_checks(
+            root, _selected_final_checks(root, decision, "reach", deferred=False), owned=True,
+            prerequisite_results=prerequisite_results,
+        )
+        checks.extend(command_checks)
+        blocked = any(not check.passed for check in command_checks)
     if not blocked and browser_tests:
-        browser = run_browser_suites(root, decision, "reach", owned=True)
+        browser = run_browser_suites(root, decision, "reach", owned=True, prerequisite_results=prerequisite_results)
         checks.extend(browser)
         blocked = any(not check.passed for check in browser)
     for scope in scopes.values():
@@ -8519,10 +8536,9 @@ def _build_pytest_invocation(
         "-p",
         "adlc_pytest_plugin",
     ]
-    if suite_cfg is not None and suite_cfg.config_file:
-        configuration = root / suite_cfg.config_file
-        if configuration.is_file():
-            command += ["-c", str(configuration)]
+    configuration = _pytest_configuration(root, suite)
+    if configuration is not None:
+        command += ["-c", str(configuration)]
     command += [
         "-n",
         ("0" if request.get("ordered") else os.environ.get("CASE_WORKERS", "auto")),
@@ -8535,9 +8551,8 @@ def _build_pytest_invocation(
         "-m",
         marker_expression(request.get("marker"), tier),
     ]
-    if suite_cfg is not None:
-        for ignored in suite_cfg.ignore_paths:
-            command.append(f"--ignore={ignored}")
+    for ignored in config.load_test_map(root).excluded_test_trees:
+        command.append(f"--ignore={ignored}")
     # One argument each: pytest 9 counts a separate option value that names an
     # existing path when it chooses the root directory, and so the case IDs.
     command += [

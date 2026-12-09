@@ -36,9 +36,11 @@ from adlc import (
     coordination,
     heavy_run,
     merge,
+    policy,
     prediction,
     reach,
     regression,
+    stage_selection,
     state,
     verify,
     workspace,
@@ -46,6 +48,58 @@ from adlc import (
 from adlc.state import StateError
 
 SLUG = "demo"
+
+
+@pytest.mark.parametrize("producer", ["close", "delivery-repair"])
+def test_ad597_post_close_coverage_rejects_possible_provider_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, producer: str
+) -> None:
+    """AD-597, keep-list 7: merge and selection agree on unattributed producers."""
+    ws = state.create(tmp_path, "demo", state.now())
+    closed = dict(
+        seq=1,
+        stage="close",
+        tool="antigravity",
+        model="unknown",
+        provider="unknown",
+        finished=state.now(),
+    )
+    ws.state.update(status="closed", stage="close", history=[closed])
+    if producer == "delivery-repair":
+        closed.update(tool="codex", model="gpt-6.1-sol", provider="openai")
+        ws.state["observations"] = [
+            dict(kind="delivery-repair", tool="antigravity", at=closed["finished"])
+        ]
+    table = policy.load(tmp_path)
+    monkeypatch.setattr(merge, "_rev", lambda *args: "a" * 40)
+    monkeypatch.setattr(merge, "_is_ancestor", lambda *args: True)
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    critic = dict(
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        provider="google",
+        effort="high",
+        verdict="ship",
+        findings=[],
+        base_commit="a" * 40,
+    )
+    assert not merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+    verdict = stage_selection.verdict_of(
+        table,
+        ws.state,
+        "code-review",
+        tool=critic["tool"],
+        model=critic["model"],
+        provider=critic["provider"],
+        effort=critic["effort"],
+    )
+    assert verdict.same_provider_as_producer
+    critic.update(model="unknown", provider="unknown")
+    assert not merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+    critic.update(tool="grok", model="grok-4.7", provider="xai", effort="xhigh")
+    assert merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+
 
 #: The real merge-candidate run, kept before a fixture replaces it.
 REAL_MERGE_RUN = merge._merge_run
@@ -1050,15 +1104,30 @@ def test_delivery_selection_follows_the_current_tree_and_target(
     assert targets == [target, target, source]
 
 
+def _reclose_at_head(feature: Path) -> None:
+    """Keep fixture-setup commits inside the closed feature rather than
+    leaving them as unreviewed post-close repairs."""
+    ws = state.load(feature, SLUG)
+    ws.state["history"][-1]["base_commit"] = _git(feature, "rev-parse", "HEAD")
+    state.save(ws)
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"close({SLUG}): fixture"], root=feature
+        )
+        == 0
+    )
+
+
 def test_a_mixed_feature_owes_both_groups_at_the_merge(
     checkouts: tuple[Path, Path], merge_run: _Checks
 ) -> None:
     """The test group comes from the whole feature, as in every selected run:
     a feature with ADLC and application code runs both groups at the merge."""
     _, feature = checkouts
-    _write(feature, "packages/adlc/src/adlc/extra.py", "X = 1\n")
+    _write(feature, ".adlc/rules/implement.md", "Project implementation rule.\n")
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "ADLC code too")
+    _reclose_at_head(feature)
 
     _prepare_after_go(feature)
 
@@ -1209,6 +1278,7 @@ def test_a_failed_frontend_command_blocks_the_merge(
     _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
     _git(feature, "add", "frontend/package.json", ".adlc/config.yml")
     _git(feature, "commit", "-qm", "add customer client")
+    _reclose_at_head(feature)
     monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
     calls: list[str] = []
     fail_frontend = False
@@ -1366,6 +1436,7 @@ def test_the_merge_type_check_covers_a_python_file_the_target_added(
     _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
     _git(feature, "add", ".adlc/config.yml")
     _git(feature, "commit", "-qm", "configure typecheck")
+    _reclose_at_head(feature)
     _record_selected_pass(feature)
     _move_target(primary, {"src/later.py": "LATER: int = 'not an int'\n"})
 
@@ -2186,7 +2257,7 @@ def _run_real_cases(
     venv_python.chmod(0o755)
     _write(
         feature,
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
+        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py",
         (SRC_ROOT / "adlc/resources/pytest_plugin/adlc_pytest_plugin.py").read_text(
             encoding="utf-8"
         ),
@@ -2219,6 +2290,7 @@ def test_real_delivery_requires_a_reader_omitted_by_prediction_and_retains_repai
     _write(feature, "tools/panel.py", "VALUE = 'changed'\n")
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "change content without its reader")
+    _reclose_at_head(feature)
     monkeypatch.setattr(
         prediction,
         "predict",
@@ -2239,6 +2311,15 @@ def test_real_delivery_requires_a_reader_omitted_by_prediction_and_retains_repai
     assert _git(origin, "show-ref") == refs
     _write(feature, "tools/panel.py", "VALUE = 'old'\n# corrected content\n")
     _git(feature, "commit", "-qam", "repair content")
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="codex",
+        model="gpt-6.1-sol",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-repair.md",
+    )
     repaired = _prepare_after_go(feature)
     assert repaired.eligible, repaired.lines()
     after = _merge_entry(feature)["suites"]["unit"]["cases"]
@@ -2297,10 +2378,12 @@ def test_a_shared_runner_input_defers_the_suites_and_a_failed_case_still_blocks(
     which has no saved answer that the failure could end."""
     primary, feature = checkouts
     module = "backend/tests/test_final_cases.py"
+    _git(feature, "restore", "--source=origin/main", "--", "src/app.py")
     _run_real_cases(feature, repo_root, monkeypatch)
     _write(feature, module, "def test_changed():\n    pass\n")
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "shared runner inputs")
+    _reclose_at_head(feature)
 
     prepared = _prepare_after_go(feature)
 
@@ -2315,7 +2398,7 @@ def test_a_shared_runner_input_defers_the_suites_and_a_failed_case_still_blocks(
     }
     unit = suites["unit"]
     assert unit["paths"] == [
-        "packages/adlc/src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py"
+        "src/adlc/resources/pytest_plugin/adlc_pytest_plugin.py"
     ]
     assert sorted(unit["cases"]) == [
         module + "::test_changed",
@@ -2811,6 +2894,7 @@ def test_a_child_exit_before_teardown_keeps_the_delivery_check_incomplete(
     )
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "child exits before teardown")
+    _reclose_at_head(feature)
     origin = primary.parent / "origin.git"
     remote_refs = _git(origin, "show-ref")
 
@@ -2890,6 +2974,7 @@ def test_frontend_tests_never_carry_forward_and_always_rerun(
     _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
     _git(feature, "add", ".adlc/config.yml")
     _git(feature, "commit", "-qm", "configure frontend-tests")
+    _reclose_at_head(feature)
     monkeypatch.setattr(verify, "run_browser_suites", lambda *a, **k: [])
     assert _prepare_after_go(feature).eligible
 
@@ -2918,6 +3003,7 @@ def test_changed_file_or_moved_target_does_not_reuse_and_takes_ordinary_path(
     _write(feature, module, "def test_selected():\n    assert 1 == 1\n")
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "selected cases")
+    _reclose_at_head(feature)
     _move_target(primary, {".dockerignore": "# old content\n"})
 
     def request(
@@ -2949,6 +3035,15 @@ def test_changed_file_or_moved_target_does_not_reuse_and_takes_ordinary_path(
     _write(feature, module, "def test_selected():\n    assert 2 == 2\n")
     _git(feature, "add", module)
     _git(feature, "commit", "-qm", "edit tracked file")
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="codex",
+        model="gpt-6.1-sol",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-edit.md",
+    )
     after_edit = _prepare_after_go(feature)
     assert after_edit.eligible, after_edit.lines()
     edited_entry = _merge_entry(feature)
@@ -3046,6 +3141,7 @@ def test_later_failed_frontend_check_supersedes_earlier_delivery_pass(
     _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
     _git(feature, "add", ".adlc/config.yml")
     _git(feature, "commit", "-qm", "configure frontend-tests")
+    _reclose_at_head(feature)
     monkeypatch.setattr(verify, "run_browser_suites", lambda *a, **k: [])
     monkeypatch.setenv("FAIL_FRONTEND", "0")
     assert _prepare_after_go(feature).eligible
@@ -3076,6 +3172,7 @@ def test_unproved_configuration_falls_back_to_current_collection_and_retention(
     _write(feature, module, "def test_selected():\n    pass\n")
     _git(feature, "add", "-A")
     _git(feature, "commit", "-qm", "selected cases")
+    _reclose_at_head(feature)
 
     def request(
         slug: str,
@@ -3434,3 +3531,550 @@ def test_candidate_subprocesses_pass_use_lock_pin_and_bypass_leased_pin(
         )
         assert candidate_run.returncode == 0, candidate_run.stderr
         assert json.loads(candidate_run.stdout.strip())["marker"] == "marker: pin-B"
+
+
+def _post_close_review_report(
+    feature: Path,
+    report_path: str,
+    findings: str = "",
+    verdict: str = "ship",
+) -> str:
+    from _coordination_double import _current_review_fixture
+
+    body = (
+        "# code-review review — demo\n\n"
+        "## Findings\n\n"
+        f"{findings}\n"
+        "## Verdict\n\n"
+        f"{verdict}.\n\n"
+        "## Simplicity result\n\n"
+        "Result: pass\n\n"
+        "- Clear checks: all.\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n"
+        "| --- | --- | --- |\n"
+    )
+    return _current_review_fixture(feature, report_path, body)
+
+
+def _run_post_close_critic(
+    feature: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stage: str,
+    tool: str,
+    model: str,
+    effort: str,
+    report_path: str,
+    findings: str = "",
+    verdict: str = "ship",
+) -> str:
+    """Open, write, finish, and commit one post-close critic entry."""
+    monkeypatch.setenv("ADLC_LAUNCH_TOOL", tool)
+    monkeypatch.setenv("ADLC_LAUNCH_MODEL", model)
+    monkeypatch.setenv("ADLC_LAUNCH_EFFORT", effort)
+    assert control.main(["begin", stage, SLUG, "--tool", tool], root=feature) == 0
+    _write(
+        feature,
+        report_path,
+        _post_close_review_report(feature, report_path, findings, verdict),
+    )
+    ws = state.load(feature, SLUG)
+    run_row = next(r for r in ws.state["execution"] if r.get("kind") == "run")
+    phases = ",".join(run_row.get("phases") or ["ph1-post-close-repair"])
+    assert (
+        control.main(
+            [
+                "finish",
+                SLUG,
+                "--verdict",
+                verdict,
+                "--notes",
+                f"post-close {stage} on {tool}",
+                "--tool",
+                tool,
+                "--phases",
+                phases,
+                "--review",
+                report_path,
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"{stage}({SLUG}): post-close review"],
+            root=feature,
+        )
+        == 0
+    )
+    return _git(feature, "rev-parse", "HEAD")
+
+
+def test_post_close_code_repair_refuses_merge_until_independent_review_and_resolve(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1, 2, and 7 (AD-90): a non-inert post-close code
+    repair refuses replacement proposal, `go`, and unattended `no-stops`
+    delivery — including after same-provider reviews sharing either the `close`
+    producer or a distinct `delivery-repair` producer — until independent
+    post-close review (and `resolve` / high-risk `code-security-review`)
+    completes while preserving `status: closed`."""
+    from adlc import execution
+
+    primary, feature = checkouts
+    main_before = _git(primary, "rev-parse", "origin/main")
+
+    # 1. Initial proposal + `go` answer, then a failed merge check that ends
+    # the saved merge answer.
+    first = merge.prepare(state.load(feature, SLUG))
+    assert first.eligible and first.proposal
+    merge.answer(
+        state.load(feature, SLUG),
+        prepared=first.proposal,
+        answer="go",
+        summary=SUMMARY,
+        reason="",
+    )
+    monkeypatch.setattr(
+        merge,
+        "_merge_run",
+        lambda checkout, slug, target: verify.Report(
+            [],
+            _git(feature, "rev-parse", "HEAD"),
+            "2026-09-22T00:00:00Z",
+            [],
+            tree_before="tree",
+            tree_after="tree",
+            test_group="adlc",
+            selection_mode="reach",
+            reused_from=None,
+            scope="final",
+            final_result="failed",
+            suites=_empty_suites(),
+        ),
+    )
+    failed = merge.prepare(state.load(feature, SLUG))
+    assert not failed.eligible
+    assert failed.proposal == ""
+
+    # Restore a passing merge check for subsequent assertions.
+    monkeypatch.setattr(
+        merge,
+        "_merge_run",
+        lambda checkout, slug, target: verify.Report(
+            [],
+            _git(feature, "rev-parse", "HEAD"),
+            "2026-09-22T00:00:00Z",
+            [],
+            tree_before="tree",
+            tree_after="tree",
+            test_group="adlc",
+            selection_mode="reach",
+            reused_from=7,
+            scope="final",
+            final_result="passed",
+            suites=_empty_suites(),
+        ),
+    )
+
+    # 2. Commit a post-close repair on `src/app.py` and record `delivery-repair`
+    # under a distinct delivery producer (`codex` / `openai`, while `close` was
+    # `claude-code` / `anthropic`).
+    _write(feature, "src/app.py", "print('repaired')\n")
+    _git(feature, "add", "src/app.py")
+    _git(feature, "commit", "-qm", "fix(demo): post-close app repair")
+    monkeypatch.setattr(
+        control.linear,
+        "publish_notes",
+        lambda _client, _ws: {"status": "skipped", "published": 0},
+    )
+    assert (
+        control.main(
+            [
+                "observe",
+                SLUG,
+                "--kind",
+                "delivery-repair",
+                "--tool",
+                "codex",
+                "--note",
+                "run 1: code repair: fix post-close defect",
+            ],
+            root=feature,
+        )
+        == 0
+    )
+
+    # Unreviewed repair: no replacement proposal, `go` raises StateError, and
+    # switching to `no-stops` refuses unattended delivery with origin/main untouched.
+    unreviewed = merge.prepare(state.load(feature, SLUG))
+    assert not unreviewed.eligible
+    assert unreviewed.proposal == ""
+    assert unreviewed.problems
+    with pytest.raises(StateError):
+        merge.answer(
+            state.load(feature, SLUG),
+            prepared=first.proposal,
+            answer="go",
+            summary=SUMMARY,
+            reason="",
+        )
+    ws_ns = state.load(feature, SLUG)
+    ws_ns.state["workflow"]["stops"] = "no-stops"
+    state.save(ws_ns)
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"workflow({SLUG}): no-stops"],
+            root=feature,
+        )
+        == 0
+    )
+    unattended_refused = merge.prepare(state.load(feature, SLUG))
+    assert unattended_refused.unattended is True
+    assert not unattended_refused.eligible
+    with pytest.raises(StateError):
+        merge.execute(
+            state.load(feature, SLUG),
+            source=unattended_refused.source,
+            target=unattended_refused.target,
+            open_failure="",
+            summary=SUMMARY,
+        )
+    assert _git(primary, "rev-parse", "origin/main") == main_before
+
+    # Switch back to attended stops (`start-and-end`) for review checks.
+    ws_att = state.load(feature, SLUG)
+    ws_att.state["workflow"]["stops"] = "start-and-end"
+    state.save(ws_att)
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"workflow({SLUG}): start-and-end"],
+            root=feature,
+        )
+        == 0
+    )
+
+    # 3. Same-provider review matching `close` (`claude-code` / `anthropic`) refuses.
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="claude-code",
+        model="claude-sonnet-5-5",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-same-close.md",
+    )
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+
+    # 4. Same-provider review matching the actual `delivery-repair` producer
+    # (`codex` / `openai`) also refuses.
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="codex",
+        model="gpt-6.1-sol",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-same-delivery.md",
+    )
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+
+    # 5. Control step (refusal proof): independent post-close `code-review` on
+    # `antigravity` (`google`) files F1; merge still refuses while F1 is open,
+    # while `status: closed` and `close_entry` stay intact.
+    finding_text = (
+        "### F1 — Medium — Guard repaired value\n\n"
+        "- Scope: code.\n"
+        "- Basis: required-result.\n"
+        "- Evidence: `src/app.py:1`.\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: fix now.\n"
+    )
+    review_path = f"docs/features/{SLUG}/code-review-independent.md"
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=review_path,
+        findings=finding_text,
+        verdict="ship with fixes",
+    )
+    ws_open = state.load(feature, SLUG)
+    assert ws_open.state["status"] == "closed"
+    assert ws_open.state["stage"] == "close"
+    assert execution.close_entry(ws_open.state) is not None
+    assert not merge.prepare(ws_open).eligible
+
+    # Resolve F1 with a code edit and `all-closed` committed via `./adlc commit`.
+    monkeypatch.setenv("ADLC_LAUNCH_TOOL", "claude-code")
+    monkeypatch.setenv("ADLC_LAUNCH_MODEL", "claude-opus-5-5")
+    monkeypatch.setenv("ADLC_LAUNCH_EFFORT", "xhigh")
+    assert control.main(["begin", "resolve", SLUG, "--tool", "claude-code"], root=feature) == 0
+    _write(feature, "src/app.py", "print('repaired-v2')\n")
+    report_file = feature / review_path
+    report_file.write_text(
+        report_file.read_text(encoding="utf-8") + "| F1 | fix now | default |\n",
+        encoding="utf-8",
+    )
+    assert (
+        control.main(
+            [
+                "decide",
+                SLUG,
+                "--question",
+                f"Decision for F1 in {Path(review_path).name}",
+                "--decision",
+                "fix now",
+                "--by",
+                "default",
+                "--review",
+                review_path,
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    assert (
+        control.main(
+            [
+                "resolve-pass",
+                SLUG,
+                "--reviews",
+                review_path,
+                "--outcome",
+                "all-closed",
+                "--summary",
+                "Guarded repaired value in src/app.py.",
+                "--tool",
+                "claude-code",
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    assert (
+        control.main(
+            [
+                "commit",
+                SLUG,
+                "--message",
+                f"resolve({SLUG}): close F1",
+                "--paths",
+                "src/app.py",
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    ws_resolved = state.load(feature, SLUG)
+    assert ws_resolved.state["status"] == "closed"
+    assert ws_resolved.state["stage"] == "close"
+    assert execution.close_entry(ws_resolved.state) is not None
+    assert control.validate_all(feature, slug=SLUG) == []
+
+    # At high risk, `code-security-review` is also required before merge.
+    ws_resolved.state["risk"] = "high"
+    state.save(ws_resolved)
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"risk({SLUG}): high"],
+            root=feature,
+        )
+        == 0
+    )
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-security-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-security-review-post-close.md",
+        verdict="security-approved",
+    )
+    ws_ready = state.load(feature, SLUG)
+    assert ws_ready.state["status"] == "closed"
+    assert ws_ready.state["stage"] == "close"
+    assert execution.close_entry(ws_ready.state) is not None
+
+    # Attended replacement proposal now succeeds.
+    replacement = merge.prepare(ws_ready)
+    assert replacement.eligible is True
+    assert replacement.proposal != ""
+
+    # And `no-stops` now delivers cleanly, advancing origin/main.
+    ws_ready = state.load(feature, SLUG)
+    ws_ready.state["workflow"]["stops"] = "no-stops"
+    ws_ready.state["risk"] = "low"
+    state.save(ws_ready)
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"workflow({SLUG}): no-stops final"],
+            root=feature,
+        )
+        == 0
+    )
+    unattended_ok = merge.prepare(state.load(feature, SLUG))
+    assert unattended_ok.eligible is True
+    executed = merge.execute(
+        state.load(feature, SLUG),
+        source=unattended_ok.source,
+        target=unattended_ok.target,
+        open_failure="",
+        summary=SUMMARY,
+    )
+    assert executed.merge_commit
+    assert _git(primary, "rev-parse", "origin/main") == executed.merge_commit
+    assert executed.merge_commit != main_before
+
+
+def test_post_close_target_advances_inert_and_proved_commits_need_no_review(
+    checkouts: tuple[Path, Path],
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-90): default-branch target advances,
+    inert/workspace commits, and `./adlc merge`'s own proved `target` and
+    `evidence` commits require no post-close `code-review`."""
+    primary, feature = checkouts
+
+    # Commit a workspace-only file and an inert doc file (docs/ is in safe_trees).
+    _write(feature, f"docs/features/{SLUG}/notes.md", "note\n")
+    _write(feature, "docs/guide.md", "guide\n")
+    _git(feature, "add", f"docs/features/{SLUG}/notes.md", "docs/guide.md")
+    _git(feature, "commit", "-qm", "docs(demo): inert post-close note")
+
+    # Advance origin/main so merge.prepare generates a proved `target` merge commit.
+    _move_target(primary, {"README.md": "main moved\n"})
+
+    ws = state.load(feature, SLUG)
+    assert merge.post_close_review_next(ws).stage == ""
+    first = merge.prepare(ws)
+    assert first.eligible is True
+    assert first.proposal != ""
+
+    merge.answer(
+        state.load(feature, SLUG),
+        prepared=first.proposal,
+        answer="go",
+        summary=SUMMARY,
+        reason="",
+    )
+    checked = merge.prepare(state.load(feature, SLUG))
+    assert checked.eligible is True
+    assert checked.candidate != ""
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
+
+
+def test_post_close_unknown_and_multi_provider_unattributed_critics_refuse(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-90, F5): a post-close critic with
+    `provider: unknown` on an unlisted tool or on a multi-provider harness
+    (`antigravity` with `model: unknown`) cannot satisfy post-close review
+    coverage, while an explicitly attributed independent model passes."""
+    from adlc import policy, stage_selection
+
+    _, feature = checkouts
+    table = policy.load(feature)
+    assert stage_selection.tool_provider(table, "antigravity", "") == policy.UNKNOWN
+    assert stage_selection.tool_provider(table, "antigravity", "unknown") == policy.UNKNOWN
+    assert stage_selection.tool_provider(table, "antigravity", "gemini-4-neon") == "google"
+    assert (
+        stage_selection.tool_provider(table, "antigravity", "claude-sonnet-5-5")
+        == "anthropic"
+    )
+    assert stage_selection.tool_provider(table, "codex", "unknown") == "openai"
+
+    _write(feature, "src/app.py", "print('post-close-f5')\n")
+    _git(feature, "add", "src/app.py")
+    _git(feature, "commit", "-qm", "fix(demo): post-close edit for F5")
+    repair_head = _git(feature, "rev-parse", "HEAD")
+
+    # 1. Multi-provider harness (`antigravity`) without launch model records
+    # `model: unknown`, `provider: unknown` and must be refused by `merge.prepare`.
+    monkeypatch.delenv("ADLC_LAUNCH_TOOL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_MODEL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_EFFORT", raising=False)
+    assert control.main(["begin", "code-review", SLUG, "--tool", "antigravity"], root=feature) == 0
+    unknown_ag_report = f"docs/features/{SLUG}/code-review-unknown-ag.md"
+    _write(
+        feature,
+        unknown_ag_report,
+        _post_close_review_report(feature, unknown_ag_report),
+    )
+    ws_run = state.load(feature, SLUG)
+    run_row = next(r for r in ws_run.state["execution"] if r.get("kind") == "run")
+    phases = ",".join(run_row.get("phases") or ["ph1-post-close-repair"])
+    assert (
+        control.main(
+            [
+                "finish",
+                SLUG,
+                "--verdict",
+                "ship",
+                "--notes",
+                "unattributed antigravity review",
+                "--tool",
+                "antigravity",
+                "--phases",
+                phases,
+                "--review",
+                unknown_ag_report,
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    assert (
+        control.main(
+            ["commit", SLUG, "--message", f"code-review({SLUG}): unknown ag"],
+            root=feature,
+        )
+        == 0
+    )
+    ws_ag = state.load(feature, SLUG)
+    assert ws_ag.state["history"][-1]["model"] == "unknown"
+    assert ws_ag.state["history"][-1]["provider"] == "unknown"
+    assert not merge.prepare(ws_ag).eligible
+
+    # 2. An unlisted tool with `model: unknown`, `provider: unknown` also refuses.
+    custom_entry = {
+        **ws_ag.state["history"][-1],
+        "seq": int(ws_ag.state["history"][-1]["seq"]) + 1,
+        "tool": "custom-unlisted",
+        "model": "unknown",
+        "provider": "unknown",
+        "base_commit": repair_head,
+    }
+    assert (
+        merge._critic_covers_post_close(
+            ws_ag,
+            custom_entry,
+            {repair_head: {"src/app.py"}},
+            set(),
+            {},
+            table,
+            (),
+        )
+        is False
+    )
+
+    # 3. Control step (refusal proof): an explicitly attributed independent
+    # model (`antigravity` / `gemini-4-neon` -> `google`) satisfies coverage.
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-attributed-ag.md",
+    )
+    ready = merge.prepare(state.load(feature, SLUG))
+    assert ready.eligible is True
+    assert ready.proposal != ""

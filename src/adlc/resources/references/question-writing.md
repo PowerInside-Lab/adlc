@@ -124,7 +124,7 @@ The same decision:
 > The assistant's guide text was tried in one conversation for each case, which shows that it can work, not how often it does.
 >
 > I recommend merging, because every review finding is fixed.
-> Details: <archive_dir>/feedback-reports-per-author/retrospective.md
+> Details: <features_dir>/archive/feedback-reports-per-author/retrospective.md
 
 - **Merge (Recommended):** I run the tests that every merge needs, and when they pass I publish the branch, merge it into main, push main, and close LT-640 without asking again. If a test fails, main conflicts with the branch, or the feature must change, nothing is merged and I ask you again.
 - **Do not merge yet:** No test runs, and nothing is merged or pushed. The branch waits until you tell me to continue.

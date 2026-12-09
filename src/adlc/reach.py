@@ -192,36 +192,29 @@ def is_always_full(path: str, *, root: Path | None = None) -> bool:
     normalized = path.removeprefix("./")
     always_full = _test_map(root).always_full
     return any(
-        normalized == entry or normalized.startswith(entry) for entry in always_full
+        normalized.startswith(entry) if entry.endswith("/") else normalized == entry for entry in always_full
     )
 
 
-def reverse_readers(
-    path: str, *, root: Path | None = None
-) -> tuple[str, ...] | None:
-    """The declared readers of a path, or None when it is unmapped.
-
-    The most specific entry answers: an exact entry first, then the longest
-    tree entry that contains the path.
-    """
+def reverse_entry(path: str, *, root: Path | None = None) -> config.ReverseMapEntry | None:
+    """The exact path, then the longest containing tree, owns both entry fields."""
     normalized = path.removeprefix("./")
-    reverse_map = _test_map(root).reverse_map
-    if normalized in reverse_map:
-        return reverse_map[normalized]
-    trees = [
-        entry
-        for entry in reverse_map
-        if entry.endswith("/") and normalized.startswith(entry)
-    ]
-    if not trees:
-        return None
-    return reverse_map[max(trees, key=len)]
+    entries = _test_map(root).reverse_map
+    if normalized in entries:
+        return entries[normalized]
+    trees = [entry for entry in entries if entry.endswith("/") and normalized.startswith(entry)]
+    return entries[max(trees, key=len)] if trees else None
+
+
+def reverse_readers(path: str, *, root: Path | None = None) -> tuple[str, ...] | None:
+    entry = reverse_entry(path, root=root)
+    return entry.readers if entry is not None else None
 
 
 def is_excluded_test_tree(path: str, *, root: Path | None = None) -> bool:
     normalized = path.removeprefix("./")
     excluded = _test_map(root).excluded_test_trees
-    return bool(excluded) and normalized.startswith(excluded)
+    return any(normalized == tree.rstrip("/") or normalized.startswith(tree.rstrip("/") + "/") for tree in excluded)
 
 
 def is_acceptance(path: str, *, root: Path | None = None) -> bool:
@@ -239,8 +232,12 @@ def is_test_module(path: str, *, root: Path | None = None) -> bool:
     test_trees = _test_map(root).test_trees
     return (
         bool(test_trees)
-        and normalized.startswith(test_trees)
+        and any(normalized == tree or normalized.startswith(tree.rstrip("/") + "/") for tree in test_trees)
         and not is_excluded_test_tree(normalized, root=root)
+        and not any(
+            normalized == path.rstrip("/") or normalized.startswith(path.rstrip("/") + "/")
+            for path in config.load_config(root if root is not None else resolve_repo_root()).pytest_direct_opt_ins.paths
+        )
         and normalized.rsplit("/", 1)[-1].startswith("test_")
         and normalized.endswith(".py")
     )
@@ -250,14 +247,24 @@ def application_test_modules(root: Path) -> list[str]:
     """Every test module an application test command collects: the
     prediction's candidates when the map cannot name them."""
     test_trees = _test_map(root).test_trees
-    return sorted(
-        relative
-        for tree in test_trees
-        if (root / tree).is_dir()
-        for candidate in (root / tree).rglob("test_*.py")
-        if is_test_module(
-            relative := candidate.relative_to(root).as_posix(), root=root
-        )
+    candidates = set()
+    for tree in test_trees:
+        base = root / tree
+        paths = [base] if base.is_file() else base.rglob("test_*.py") if base.is_dir() else []
+        candidates.update(path.relative_to(root).as_posix() for path in paths)
+    return sorted(module for module in candidates if is_test_module(module, root=root))
+
+
+def missing_map_unit_modules(root: Path) -> tuple[str, ...]:
+    """Eligible unit modules owed when no recorded reach map exists."""
+    if map_path(root).is_file() or any(shard_dir(root).glob("*.json")):
+        return ()
+    tm = _test_map(root)
+    from adlc import affected
+
+    return tuple(
+        module for module in application_test_modules(root)
+        if not tm.is_integration_module(module) and not affected.is_slow_case(root, module)
     )
 
 
@@ -303,11 +310,11 @@ def _module_name(path: str) -> str | None:
 
 def _repository_modules(root: Path) -> list[str]:
     modules: list[str] = []
-    for tree in _test_map(root).source_trees:
+    for tree in dict.fromkeys((*_test_map(root).source_trees, *_test_map(root).test_trees)):
         base = root / tree
-        if not base.is_dir():
+        if not base.exists():
             continue
-        for candidate in base.rglob("*.py"):
+        for candidate in ([base] if base.is_file() else base.rglob("*.py")):
             modules.append(str(candidate.relative_to(root)))
     return modules
 
@@ -406,17 +413,17 @@ def source_index(
 
 def _source_modules(root: Path) -> list[str]:
     modules: list[str] = []
-    for tree in _test_map(root).source_trees:
+    for tree in dict.fromkeys((*_test_map(root).source_trees, *_test_map(root).test_trees)):
         base = root / tree
-        if not base.is_dir():
+        if not base.exists():
             continue
-        for candidate in base.rglob("*.py"):
+        for candidate in ([base] if base.is_file() else base.rglob("*.py")):
             relative = candidate.relative_to(root).as_posix()
             if not is_excluded_test_tree(relative, root=root):
                 modules.append(relative)
     if (root / "conftest.py").is_file():
         modules.append("conftest.py")
-    return sorted(modules)
+    return sorted(set(modules))
 
 
 def named_paths(tree: ast.AST) -> set[str]:
@@ -678,17 +685,7 @@ class _ContentReads:
         self.paths: dict[ast.AST, str] = {}
         self.parents: dict[ast.AST, ast.AST] = {}
         self.bindings: dict[tuple[ast.AST, str], list[ast.AST | str]] = {}
-        adlc_suite = _test_map(index.root).adlc_test_suite.rstrip("/")
-        adlc_test_prefixes = tuple(
-            dict.fromkeys(
-                prefix
-                for prefix in (
-                    "packages/adlc/tests/",
-                    f"{adlc_suite}/" if adlc_suite else "",
-                )
-                if prefix
-            )
-        )
+        adlc_test_prefixes = ("tests/",) if (index.root / "src/adlc").is_dir() else ()
         for path, tree in index.trees.items():
             if tree is None:
                 continue

@@ -16,6 +16,66 @@ from adlc import control, coordination, orca_cli, policy, stage_selection, state
 from adlc.state import StateError
 
 
+def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AD-597, keep-list 7: unknown Antigravity authors cannot receive overlap."""
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    table = policy.load(repo)
+    author = dict(
+        seq=1,
+        stage="implement",
+        tool="antigravity",
+        model="unknown",
+        provider="unknown",
+    )
+    record = dict(
+        complexity="standard",
+        history=[author],
+        runners={"review": ["antigravity", "claude-code"]},
+    )
+    assert {"google", "anthropic"} <= set(
+        stage_selection.producer_providers(record, "code-review", table=table)
+    )
+    assert stage_selection.select_stage(table, record, "code-review") is None
+    # Change only attribution: a known Google author permits the Anthropic critic.
+    author["model"] = "gemini-4-neon"
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and chosen.tool == "claude-code"
+    author["model"] = "claude-sonnet-5-5"
+    assert stage_selection.producer_providers(record, "code-review", table=table) == (
+        "anthropic",
+    )
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and table.provider_of(chosen.tool, chosen.model) == "google"
+    author["model"] = "unknown"
+    record["runners"]["review"].append("codex")
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and chosen.tool == "codex"
+    assert stage_selection.tool_provider(table, "antigravity") == "unknown"
+    # The other harness can also run Google; its candidate, not its name, decides.
+    other = replace(
+        table.harnesses["codex"],
+        models=(
+            policy.ModelFamily("gemini-", "google"),
+            *table.harnesses["codex"].models,
+        ),
+    )
+    table = replace(table, harnesses={**table.harnesses, "codex": other})
+    record["runners"]["stages"] = {
+        "code-review": {"tool": "codex", "model": "gemini-4-neon", "effort": "high"}
+    }
+    assert stage_selection.select_stage(table, record, "code-review") is None
+    assert stage_selection.selection_hold_reason(table, record, "code-review")
+    verdict = stage_selection.verdict_of(
+        table, record, "code-review", tool="codex", model="unknown", effort="high"
+    )
+    assert verdict.same_provider_as_producer
+    record["runners"]["stages"]["code-review"]["model"] = "gpt-6.1-sol"
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and table.provider_of(chosen.tool, chosen.model) == "openai"
+
+
 def _stage_choice(repo: Path, stage: str, **options: object) -> None:
     ws = state.load(repo, "demo")
     control.set_runners(ws, state.now(), stage=stage, **options)
@@ -1005,3 +1065,244 @@ def test_lt1081_delivered_close_keeps_path_accounting_for_side_branch_edits(
         context=ctx,
     )
     assert accepted.accepted and not accepted.execution_failure, accepted.reasons
+
+
+def test_ad597_antigravity_transcript_records_served_model_and_blocks_provider_overlap(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 2 & 7 (AD-597): measured Antigravity transcript turns override
+    launch metadata on live model switches, prevent same-provider critics, and
+    fail closed on workspace mismatch or malformed session logs."""
+    import sqlite3
+
+    from _coordination_double import FakeOrca, _adlc, _plan_worker, _review_worker
+
+    from adlc import lifecycle, runtime_identity
+
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+    _plan_worker(repo, tool="codex")(FakeOrca())
+    _review_worker(repo, tool="codex")(FakeOrca())
+    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
+
+    app_dir = tmp_path / "agy-data"
+    app_dir.mkdir()
+    conv_id = "f0fddc09-da81-4005-94dd-4cfa12149d2d"
+    other_id = "11111111-2222-4333-8444-555555555555"
+    other_repo = tmp_path / "other-repo"
+    other_repo.mkdir()
+
+    db_path = app_dir / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (conv_id, json.dumps([repo.resolve().as_uri()])),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (other_id, json.dumps([other_repo.resolve().as_uri()])),
+        )
+
+    def write_transcript(cid: str, lines: list[str]) -> Path:
+        tpath = (
+            app_dir
+            / "brain"
+            / cid
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return tpath
+
+    transcript = write_transcript(
+        conv_id,
+        [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-xhigh",
+                }
+            )
+        ],
+    )
+    write_transcript(
+        other_id,
+        [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "claude-opus-5-5-high",
+                }
+            )
+        ],
+    )
+
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_dir))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", conv_id)
+    monkeypatch.setenv("ADLC_LAUNCH_TOOL", "antigravity")
+    monkeypatch.setenv("ADLC_LAUNCH_MODEL", "gemini-4-neon")
+    monkeypatch.setenv("ADLC_LAUNCH_EFFORT", "xhigh")
+
+    assert _adlc(repo, "begin", "implement", "demo", "--tool", "antigravity") == 0
+    opened = lifecycle.open_run(state.load(repo, "demo").state)
+    assert opened is not None
+    assert (opened["model"], opened["provider"], opened["effort"]) == (
+        "gemini-4-neon",
+        "google",
+        "xhigh",
+    )
+
+    # Mid-session switch to Anthropic inside Antigravity, followed by a canceled step.
+    write_transcript(
+        conv_id,
+        [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-neon-xhigh",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "claude-sonnet-5-5-medium",
+                }
+            ),
+            json.dumps(
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "CANCELED",
+                    "model": "gemini-4-neon-low",
+                }
+            ),
+        ],
+    )
+
+    assert _adlc(repo, "phase", "start", "demo", "ph1-first") == 0
+    assert _adlc(repo, "phase", "end", "demo", "ph1-first") == 0
+    (repo / "docs" / "features" / "demo" / "operator-note.md").write_text(
+        "# Operator note — demo\n\n## ph1-first — First\n\n### What shipped\n\nShipped.\n\n"
+        "### Deviations\n\nNone.\n\n### Verification\n\nVerified.\n",
+        encoding="utf-8",
+    )
+    assert (
+        _adlc(
+            repo,
+            "finish",
+            "demo",
+            "--tool",
+            "antigravity",
+            "--verdict",
+            "done",
+            "--notes",
+            "completed",
+            "--document",
+            "operator_note=docs/features/demo/operator-note.md",
+            "--phases",
+            "ph1-first",
+        )
+        == 0
+    )
+
+    record = state.load(repo, "demo").state
+    entry = record["history"][-1]
+    assert (entry["model"], entry["provider"], entry["effort"]) == (
+        "claude-sonnet-5-5",
+        "anthropic",
+        "medium",
+    )
+    table = policy.load(repo)
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    record["runners"] = {"review": ["claude-code", "codex"]}
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen is not None and chosen.tool == "codex"
+
+    # Unmapped effortless model neither borrows launch xhigh nor falls back to saved run.
+    saved = dict(
+        kind="run",
+        ended=None,
+        stage="implement",
+        tool="antigravity",
+        model="gemini-4-neon",
+        provider="google",
+        effort="xhigh",
+    )
+    write_transcript(
+        conv_id,
+        [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-pro-orchestrator",
+                }
+            )
+        ],
+    )
+    resolved_unmapped = runtime_identity.resolve(
+        repo, "antigravity", run=saved, stage="implement"
+    )
+    assert resolved_unmapped.identity == runtime_identity.RuntimeIdentity(
+        "gemini-pro-orchestrator", "unknown", "unknown"
+    )
+
+    # Corrupt transcript in a matching workspace fails closed even with launch and saved run present.
+    transcript.write_text("{not-json\n", encoding="utf-8")
+    assert runtime_identity.resolve(
+        repo, "antigravity", run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown")
+
+    # Malformed workspace URI in DB does not crash and supplies no evidence.
+    bad_uri_id = "22222222-3333-4444-8555-666666666666"
+    symlink_id = "33333333-4444-4555-8666-777777777777"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (bad_uri_id, json.dumps(["file://[broken/path", "file:///tmp/%00broken"])),
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (symlink_id, json.dumps([repo.resolve().as_uri()])),
+        )
+    (app_dir / "brain" / symlink_id).symlink_to(app_dir / "brain" / other_id)
+
+    monkeypatch.delenv("ADLC_LAUNCH_TOOL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_MODEL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_EFFORT", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", bad_uri_id)
+    assert runtime_identity.resolve(
+        repo, "antigravity", run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "xhigh")
+
+    # Symlinked conversation directory cannot borrow another conversation's transcript.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", symlink_id)
+    assert runtime_identity.resolve(
+        repo, "antigravity", run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "xhigh")
+
+    # Foreign-workspace conversation supplies no evidence for `repo`, allowing saved run fallback.
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", other_id)
+    assert runtime_identity.resolve(
+        repo, "antigravity", run=saved, stage="implement"
+    ).identity == runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "xhigh")

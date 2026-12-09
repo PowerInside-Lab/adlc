@@ -58,11 +58,43 @@ def _first_stage(state: dict[str, Any]) -> str:
         return ""
 
 
+#: Code critics permitted after a terminal `close` entry without reopening
+#: the closed feature (`AD-90`).
+POST_CLOSE_STAGES: frozenset[str] = frozenset({"code-review", "code-security-review"})
+
+
 def close_entry(state: dict[str, Any]) -> dict[str, Any] | None:
-    """The terminal `close` entry: the last history entry, when it is a close."""
+    """The terminal `close` entry: the latest `close` entry when only post-close
+    code critics follow it and no resolution pass on or after it ended `respecify`."""
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
-    if history and history[-1].get("stage") == "close":
-        return history[-1]
+    if not history:
+        return None
+    for index in range(len(history) - 1, -1, -1):
+        entry = history[index]
+        stage = entry.get("stage")
+        if stage == "close":
+            later = history[index + 1 :]
+            if not all(e.get("stage") in POST_CLOSE_STAGES for e in later):
+                return None
+            close_seq = entry.get("seq")
+            if any(
+                isinstance(result, dict)
+                and result.get("outcome") == "respecify"
+                and (
+                    after in later
+                    or (
+                        type(close_seq) is int
+                        and type(result.get("seq")) is int
+                        and result["seq"] >= close_seq
+                    )
+                )
+                for after in history
+                for result in after.get("resolution") or []
+            ):
+                return None
+            return entry
+        if stage not in POST_CLOSE_STAGES:
+            return None
     return None
 
 
@@ -214,8 +246,28 @@ OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
     # a plain restart or a reset writes none.
     # `context_check` is the decision `phase end` made at a boundary inside an
     # implement assignment (`CONTEXT_DECISIONS`), kept for `finish`.
-    "run": ("phases", "trial", "reviews", "replaces", "context_check"),
-    "abandoned": ("phases", "trial", "reviews", "replaces", "context_check"),
+    "run": (
+        "phases",
+        "trial",
+        "reviews",
+        "replaces",
+        "context_check",
+        "repair",
+        "model",
+        "provider",
+        "effort",
+    ),
+    "abandoned": (
+        "phases",
+        "trial",
+        "reviews",
+        "replaces",
+        "context_check",
+        "repair",
+        "model",
+        "provider",
+        "effort",
+    ),
     "human-wait": ("acceptance",),
     # `session_digest` names the harness session of the row without its
     # identity (`collector.session_digest`), so two rows with one digest are
@@ -438,8 +490,8 @@ def terminal_problems(state: Any) -> list[str]:
     - empty `history` is legal while the feature's first run, the
       specification, is open, because that run can ask its
       first question before the completion writes any entry, so the record is
-      legally empty from the moment the run opens until then; a Claude quota
-      repair can also seed an untitled record before that run or retain its
+      legally empty from the moment the run opens until then; a usage-limit
+      switch can also seed an untitled record before that run or retain its
       abandoned first attempt, with its cause decision, exclusion, and command
       observation, so the replacement claims no completed specification; a
       stage reset of the first specification does the same with its reset or
@@ -497,8 +549,7 @@ def terminal_problems(state: Any) -> list[str]:
             and state.get("stage") == "specification"
             and (
                 (state.get("title") == "" and not rows and (usage_limit or reset))
-                or (retained and usage_limit and "claude-code" in abandoned)
-                or (retained and reset and bool(abandoned))
+                or (retained and bool(abandoned) and (usage_limit or reset))
             )
         )
         opened = [r for r in rows if r.get("kind") == "run" and r.get("ended") is None]
@@ -741,6 +792,13 @@ def _row_value_problems(row: dict[str, Any], kind: str, where: str) -> list[str]
     if kind == "abandoned" and ended is not None:
         found.append(f"{where} an abandoned run has no end (ended: null)")
     if kind in RUN_KINDS:
+        for key, pattern in (
+            ("model", MODEL_TOKEN),
+            ("provider", SOURCE_TOKEN),
+            ("effort", MODEL_TOKEN),
+        ):
+            if key in row:
+                found.extend(_token_problems(row[key], pattern, f"{where}.{key}"))
         stage = row.get("stage")
         if stage not in stage_values():
             found.append(f"{where} stage {stage!r} is not a stage id")
@@ -764,6 +822,15 @@ def _row_value_problems(row: dict[str, Any], kind: str, where: str) -> list[str]
             or not 0 < row["replaces"] < row["seq"]
         ):
             found.append(f"{where}.replaces must name an earlier row's seq")
+        if "repair" in row:
+            if stage != "implement" or row["repair"] is not True:
+                found.append(
+                    f"{where}.repair must be true and belongs only to an implement run"
+                )
+            if "phases" in row:
+                found.append(
+                    f"{where}.phases does not belong to a repair implement run"
+                )
         if "context_check" in row:
             if stage != "implement":
                 found.append(f"{where}.context_check belongs only to an implement run")

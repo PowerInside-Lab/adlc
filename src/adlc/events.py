@@ -7,7 +7,8 @@ Claude Code or Codex session appends one JSON line to
 
 The common directory is outside every worktree, so the file of a worker stays
 after Orca deletes that worker's workspace, and every worktree of the
-repository writes into the same directory.
+repository writes into the same directory. `git_common_dir` reads it from the
+file system, so a recorded line starts no `git` process.
 
 The line holds only the named fields of `event_line`. The payload carries
 prompt text, tool input and output, notification text, and the last assistant
@@ -34,15 +35,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from adlc import clock, resolve_repo_root, runtime_identity
+from adlc import SESSION_ID, clock, git_common_dir, resolve_repo_root
 
 #: The first sentence of every ADLC stage-worker assignment.
 #: `WorkerCoordinator.preamble` opens with this text, so the prompt and the
@@ -84,20 +83,7 @@ def event_line(
 
 
 def _event_directory(root: Path) -> Path:
-    common = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    return Path(common) / EVENT_DIRECTORY
+    return git_common_dir(root, os.environ) / EVENT_DIRECTORY
 
 
 def main(argv: list[str], root: Path | None = None) -> int:
@@ -120,9 +106,9 @@ def record(
     A hook that sends attention after an event calls this first, because
     Claude Code runs the matching hooks of one event in parallel: a separate
     recorder could write the line after the send."""
-    if not isinstance(
-        payload.get("session_id"), str
-    ) or not runtime_identity._SESSION_ID.fullmatch(payload["session_id"]):
+    if not isinstance(payload.get("session_id"), str) or not SESSION_ID.fullmatch(
+        payload["session_id"]
+    ):
         raise ValueError("invalid session identity")
     line = event_line(
         payload,
@@ -146,8 +132,7 @@ def record(
         os.close(descriptor)
 
 
-@dataclass(frozen=True)
-class Turn:
+class Turn(NamedTuple):
     """The latest turn of one session, as its hook events show it.
 
     `status` is `active`, `protected` (the turn waits for the operator),
@@ -221,7 +206,7 @@ def reduce(rows: list[dict[str, Any]]) -> Turn | None:
 
 
 def observe(
-    root: Path, harness: str, terminal: str, since: str
+    root: Path, harness: str, terminal: str, since: str, *, session: str = ""
 ) -> tuple[Turn | None, str]:
     """The latest turn of the worker's session in `terminal` since the instant
     `since`, or why the events cannot tell.
@@ -231,10 +216,14 @@ def observe(
     the one that began first."""
     if harness not in ("codex", "claude-code") or not terminal or not since:
         return None, "the assignment has no event source"
+    import subprocess
+
     try:
         start = instant(since)
         turns = []
-        for path in _event_directory(root).glob("*.jsonl"):
+        paths = ([_event_directory(root) / f"{session}.jsonl"] if session and SESSION_ID.fullmatch(session)
+                 else _event_directory(root).glob("*.jsonl") if not session else [])
+        for path in paths:
             if path.stat().st_mtime < start.timestamp():
                 continue
             rows = []
@@ -252,6 +241,7 @@ def observe(
                     and row.get("terminal") == terminal
                     and row.get("harness") == harness
                     and isinstance(row.get("session"), str)
+                    and (not session or row.get("session") == session)
                 ):
                     rows.append((at, row))
             # Two hook processes can append out of order.

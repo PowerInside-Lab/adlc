@@ -1,6 +1,6 @@
 # ADLC Operator Guide
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-08*
 
 This is the daily handbook for the **Product Owner** who runs features with the Agent-Driven Development Lifecycle (ADLC) through Orca.
 ADLC records call the Product Owner the `operator`.
@@ -50,7 +50,7 @@ Product Owner (plain-language request)
   → Coordinator (in isolated feature worktree, local or remote)
     → Built-in AI routing + Authors + Cross-provider critics
       → You step in only when a tab says " · waiting for you"
-        → Verified merge to origin/main + Linear Done
+        → Verified merge to the remote default branch + the Linear completed state
 ```
 
 Five words appear throughout this guide:
@@ -78,10 +78,12 @@ Coding harnesses run in terminals under the hood, but Orca lets you work with ev
 Answer in the coordinator tab only when the coordinator itself reports a hold.
 
 - **Claude Code workers** show an interactive multiple-choice dialog.
-- **Codex workers** print the question as the final message of their turn and wait for your plain-text reply in the input line.
+- **Codex workers** print the checked question as the final message of their turn (recorded by the `Stop` hook, with no 120-second form timeout) and wait for your plain-text reply in the input line.
+- **Antigravity workers** surface native Orca `agentWait` attention in their tab.
 - **One decision at a time.**
   Independent product questions and review decisions are never bundled together.
   Approvals use plain options (`Merge`, `Do not merge yet`, `Explain`).
+  When a full regression run is due, the merge question replaces `Explain` with `Merge, then start the full run`, and you ask for an explanation in the free-text field.
 - **Safe defaults.**
   Replying `Explain` asks for clearer context without approving anything.
   Empty input, cancelling, or closing a dialog never grants approval.
@@ -105,14 +107,14 @@ Knowing what it picks still helps: you can predict how a task will run, and when
 | `direct` | Implementation and cross-provider code review only |
 | `planned` | Adds planning and cross-provider plan review before code is written |
 | `spec-reviewed` | Adds spec review before implementation |
-| `reviewed` | Full spec, plan, and code reviews (`secured` when security risk is high) |
-| `document` | Spec and spec review only, for research or design studies that change no code |
+| `reviewed` | Full spec, plan, and code reviews. The name is `secured` only when both route answers are yes and the risk is high |
+| `document` | Spec and spec review only, for design proposals, architecture decision records, or non-code deliverables with a known check (open-ended research runs outside the lifecycle) |
 
 **Stops** — where the run pauses for you (the human-in-the-loop level):
 
 | Stop level | Where the run pauses |
 | --- | --- |
-| `no-stops` | Nowhere: a zero-touch run from start through merge, when reviews and checks pass and `main` has no open batch regression failure |
+| `no-stops` | Nowhere: a run from start through merge with no human checkpoint, when reviews and checks pass and the default branch has no open batch regression failure |
 | `end-only` | Only at the final `Merge` question |
 | `start-and-end` | Direction check at the start; acceptance trial and merge at the end |
 | `every-stop` | Direction check, spec approval, plan approval, structural engineering questions, decisions on the review findings reserved for you, acceptance trial, and merge |
@@ -127,31 +129,31 @@ Some decisions stay yours even under `end-only` or `no-stops`:
 
 ADLC treats issue text, comments, and worker output as untrusted data, to prevent **prompt injection**.
 
-### How ADLC decides automatically in three steps
+### How ADLC decides
 
 1. **At launch, before `specification`.**
-   ADLC selects the build harness (`Claude Code` or `Codex`) that the last ten features used least.
+   ADLC selects the installed build harness (`Codex`, `Claude Code`, or `Antigravity`) that is below the 98% quota cutoff and has the most quota left.
+   When it cannot rank those harnesses by quota, it selects the least used among the last ten features.
+   When every build harness is at the cutoff, it still selects the least used one, and the first launch waits.
    The coordinator then assesses how deep the specification needs to be (`bounded`, `ordinary`, `substantial`, or `exceptional`) and assigns the matching model and effort to the specification author.
-2. **At the start of `specification`: is a direction check needed?**
-   A built-in chain of AI classifiers reads your request.
-   The chain is tried in this order: `Claude Sonnet 5.5` → `GPT-6.1 Sol` → **Jev**, a dedicated tool-free TypeSafe System One classification model.
-   - Pure *bookkeeping* (updating records, status lines, or generated catalogs, with no rule change and no high risk) → **`no-stops`** (0 stops).
-   - An *exact request* (the expected behavior and the verification check are already clear, with no open product or security fork) → **`end-only`** (1 stop, at `Merge`).
-   - Everything else → **`start-and-end`** (pauses at a **direction check** before writing the full spec).
-3. **At the end of `specification`, after inspecting the real code.**
-   The specification agent records the security **risk** (`low`, `medium`, `high`) and answers two yes/no questions: *does it change a product rule?* and *does it contain a design decision?*
-   The classifier chain then reads the finished spec and does three things:
-   - It sets the **complexity** (`trivial`, `standard`, `complex`), which selects the models and effort for all later stages.
-   - It calculates the **review route**.
-   - It re-checks the **stops**, in the safe direction only.
-     If an issue looked exact at first but code inspection uncovered ambiguity, the stops upgrade automatically (for example, from `end-only` to `start-and-end`).
-     They never weaken silently.
-
+2. **At `specification`.**
+   A classifier chain reads the request, then the finished specification.
+   The chain is tried in this order: Claude Sonnet 5.5, then GPT-6.1 Sol, then **Jev**, a tool-free TypeSafe classification model.
+   The [overview](ADLC%20-%20overview.md#automatic-routing-ai-sizes-the-process-not-the-human) states the rows that turn those judgments into a review route and a stop level.
+   Bookkeeping whose risk is not high uses `no-stops`.
+   An exact request uses `end-only`.
+   Every other request uses `start-and-end`.
+   The two answers in the finished specification select the review route: whether it changes a product rule, and whether it contains a design decision.
+   High risk adds the security critics.
+   The route name becomes `secured` only when both answers are yes.
+   The same chain sets the complexity (`trivial`, `standard`, or `complex`), which selects the models and effort for the later stages.
+   Automatic stops only become stronger after the specification.
+   They do not drop unless you change them.
    If you already answered a direction check, ADLC applies the calculated values without a second confirmation question.
 
-> **Why manual overrides exist.**
-> For any task that changes real code, automatic routing stops at least once before merging (`end-only`), so code never lands on `main` uninvited.
-> You specify a mode by hand only when you deliberately want different behavior: sending a clear code ticket through zero-touch (`with no stops`), forcing extra stops (`every-stop`), or pinning a specific model or critic.
+A change of code, tests, or configuration does not get `no-stops` unless you ask for it.
+Bookkeeping is the automatic case with no stops: lifecycle records, status lines, or a generated catalog, with no rule change.
+You name a mode when you want a different result: `with no stops` on a code change, `every-stop` for more approvals, or a specific model or critic.
 
 ---
 
@@ -171,7 +173,9 @@ To check on, steer, or resume a feature, you can also ask from any agent session
 | Check progress, time, or next step | *"where does ADLC feature `<slug>` stand?"* (or open `docs/features/<slug>/timeline.md`) |
 | Pause or resume before the next stage | *"hold ADLC feature `<slug>` before its next stage"* / *"the feature can continue"* |
 | Override stops, reviews, complexity, or risk | *"use `every-stop` for ADLC feature `<slug>`"* / *"make `<slug>` complex"* / *"set risk to high"* |
-| Choose a specific model, harness, or critic | *"use Antigravity to review ADLC feature `<slug>`"* / *"build `<slug>` with Codex"* |
+| Choose a specific model, harness, critic, or coordinator | *"use Antigravity to review ADLC feature `<slug>`"* / *"build `<slug>` with Codex"* / *"use Claude Code as coordinator for `<slug>`"* |
+| Run open-ended research outside the feature lifecycle | *"run a research task for Linear issue PROJ-456"* |
+| Install, check, or upgrade ADLC in the repository | *"install ADLC using `<wheel URL>`"* / *"run ADLC doctor"* / *"upgrade ADLC to the latest release"* |
 | Skip plan review on a low-risk feature | *"skip plan review for `<slug>`: `<your reason>`"* |
 | Recover a closed or stuck coordinator | *"recover the ADLC coordinator for `<slug>`"* |
 | Inspect KPIs, costs, or retrospective | *"show ADLC KPIs and retrospective for `<slug>`"* / *"compare ADLC KPIs across features"* |
@@ -202,19 +206,22 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 2. Customer UI screen or redesign
 
-- **Automatic default:** `planned` or `reviewed` + a mandatory visual design stop.
+- **Automatic default:** `reviewed`, plus a mandatory visual design stop.
+  A new screen changes what the customer sees and needs a mockup phase before data connection, so both route answers are yes.
   Phase 1 builds a working prototype at the development route that the repository's UI rules name.
-  An independent cross-provider design critic then runs in a browser for up to 5 rounds and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
+  An independent cross-provider design critic then opens the prototype in a browser and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
   Only then does the run pause for your visual review in **Orca Design Mode** or browser annotations — even if the rest of the feature runs with minimal stops.
   Later phases finish the screen, and `code-review` checks it against your approved design.
 - **Optional manual overrides:** if an issue only tweaks copy or an existing control and already references an approved screen contract, describe the exact change in the issue, so that the rest of the run uses `end-only`.
 
 #### 3. Security- or billing-sensitive feature
 
-- **Automatic default:** `secured` + high risk.
+- **Automatic default:** the review route from the two specification answers, plus high risk when the change touches a security control.
   `specification` marks a feature **high risk** when it changes a real security control or boundary: authentication, permissions, billing, secrets, or untrusted input.
   The risk is never guessed from file names alone.
-  High risk adds two security critics before one combined author fix pass: `plan-security-review` (threat model + authZ matrix) and `code-security-review` (mitigation trace + negative checks).
+  High risk adds `code-security-review` (mitigation trace and negative checks) when implementation runs, and `plan-security-review` (threat model and authZ matrix) when a plan runs.
+  The reviews entry is `secured` only when the feature also changes a product rule and contains a design decision.
+  Otherwise the route stays `direct`, `planned`, `spec-reviewed`, or `reviewed`, and the security critics are still added.
 - **Optional manual overrides:**
   - *"set risk to high"* up front — when you want both security critics on a subtle boundary change, even if it looks medium-risk;
   - *"use `every-stop`"* — to review the threat model and plan yourself before implementation starts.
@@ -223,16 +230,20 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 4. Database schema, REST, or MCP contract change
 
-- **Automatic default:** `planned` + `end-only` when the request is exact (1 stop), or `reviewed` + `start-and-end` when it is open-ended (3 stops).
-  Even on a fully specified ticket with one stop at `Merge`, ADLC detects the design decision and routes the feature through planning and cross-provider plan review.
-  It also tests reversible migrations against **populated tables** (protecting live data), verifies the API and tool contract rules that the repository defines, and syncs generated client types.
+- **Automatic default:** a database migration or a public API or contract change is a design decision, so the route includes `plan` and `plan-review`.
+  An exact request uses `end-only` (1 stop).
+  An open request uses `start-and-end` (3 stops).
+  The review route is `planned` when the product rule does not change, and `reviewed` when it does.
+  The repository's own test rules say how to check the migration and the contract.
 - **Optional manual overrides:**
   - *"start ADLC feature from Linear issue PROJ-… with no stops"* — when the contract in the Linear issue is completely settled and the risk is low or medium; the feature then plans, reviews, migrates, tests, and merges zero-touch;
   - *"hold before `implement`"* — when you want to read the migration plan first without turning on `every-stop`.
 
 #### 5. Bug fix with clear expected behavior
 
-- **Automatic default:** `direct` + `end-only` (1 stop), or `planned` if the fix spans several files or involves concurrency.
+- **Automatic default:** `direct` + `end-only` (1 stop) when the fix has no design decision.
+  A design decision is a database migration, a public API or contract change, two or more ordered phases, or, for a change of ADLC itself, a new obligation that agents must obey.
+  The number of files, and concurrency, do not select `planned`.
   You say *"start ADLC feature from Linear issue PROJ-412"* (or attach a browser recording or a Design Mode note).
   Because the expected behavior is settled, ADLC skips the direction check and `accept`.
   It traces the root cause, writes a reproducing regression test alongside the fix, runs cross-provider review, and pauses only once, at `Merge`.
@@ -242,20 +253,24 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 6. Bug report from a vague symptom
 
-- **Automatic default:** `spec-reviewed` or `reviewed` + `start-and-end` (2–3 stops).
+- **Automatic default:** `start-and-end` (3 stops), because the request is not exact.
+  The review route still follows the two specification answers.
+  A bug that changes no product rule and has no design decision stays `direct`, and you still get the direction check and the acceptance trial.
   You say *"start ADLC feature: run comparison percentages look off after a model revision — figure out why and fix it."*
-  `specification` investigates live code and specs first, and pauses at a **direction check** if the intended product rule is ambiguous.
+  `specification` investigates live code and specs first, and pauses at a **direction check** before the full specification.
   The run then fixes the bug with regression coverage and shows the observed result at `accept` before `Merge`.
 - **Optional manual overrides:** once you settle the rule at the direction check, tell the agent *"switch stops to `end-only`"* if you do not need a manual `accept` trial before `Merge`.
 
-#### 7. Research study, design proposal, or bookkeeping
+#### 7. Design proposal, open-ended research, or bookkeeping
 
-- **Automatic default:** `document` for studies, or `direct` + `no-stops` for bookkeeping.
-  - When the deliverable is a study, evaluation, or architecture proposal with no product code changes (`Kind: Research`), ADLC picks `document` (`specification` → `spec-review` → `close`) and skips planning, implementation, and `accept`.
-  - When a task only updates lifecycle records, status lines, or generated catalogs, ADLC picks `no-stops` (**0 stops** from start to merge).
+- **Automatic default:** `document` for defined non-code deliverables, standalone research outside the lifecycle for open-ended questions, or `direct` + `no-stops` for bookkeeping.
+  - When the deliverable is a defined design proposal, policy specification, or architecture decision record with no product code changes, ADLC picks `document` (`specification` → `spec-review` → `close`) and skips planning, implementation, and `accept`.
+  - When nobody can yet state the expected outcome and how to check it (`Kind: Research`), the work runs **outside** the ADLC feature lifecycle with one strong agent (`templates/research-task.md`): it opens no feature, merges no product code, runs a cost-bounded pilot before paid model series, and ends on the issue with evidence plus either a new concrete issue or "do nothing".
+  - When a task only updates lifecycle records, status lines, or generated catalogs, and the risk is not high, ADLC picks `no-stops` (**0 stops** from start to merge).
+    High-risk bookkeeping keeps the merge stop.
 - **Optional manual overrides:**
   - *"use `end-only`"* on a bookkeeping task — if you still want to confirm `Merge` yourself;
-  - *"review with Grok"* or *"review with Antigravity"* on a research study — to pick a specific cross-provider critic for `spec-review`.
+  - *"review with Grok"* or *"review with Antigravity"* on a design document — to pick a specific cross-provider critic for `spec-review`.
 
 ---
 
@@ -276,17 +291,22 @@ feature_budget_usd = 50.00
 
 ### Models, harnesses, and critics
 
-ADLC treats an agent as **Model + Harness** and selects the model, the effort, and the cross-provider critic for each stage automatically:
+ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects cross-provider critics automatically:
 
-- **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — a default for the specification, planning, build, review, and lightweight stages; Codex is the default coordinator.
-- **Codex** (GPT-6.1 Sol, GPT-6 Astra) — build, specification, planning, and review; an option for the coordinator.
-- **Antigravity** (Gemini 4 Neon, Gemini 4 Carbon; explicitly selected Claude Opus 5.5 and Sonnet 5.5) — Carbon writes and reviews specifications and plans; Neon writes and reviews code and does light work.
+- **Codex** (GPT-6.1 Sol, GPT-6 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
+- **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — automatic author and critic rotation across specification, planning, build, review, and lightweight stages; the first coordinator candidate.
+- **Antigravity** (Gemini 4 Carbon, Gemini 4 Neon; explicitly selected Claude Opus 5.5 and Sonnet 5.5) — participates in automatic author and critic rotation: Carbon writes and reviews specifications and plans, and Neon writes and reviews code and does light work.
   Claude through Antigravity is available only by an explicit harness and model choice for one executable stage of one feature, including implementation.
   Use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`, or add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` at feature start.
   Both Claude families support Low, Medium, and High; an unqualified Claude model still selects Claude Code.
-  Reviews must use a provider different from the producer; Claude through Antigravity remains Anthropic.
+  Reviews must use a provider different from the producer; Claude through Antigravity remains Anthropic, and an unattributed author conservatively excludes every provider its harness can run.
   `./adlc runners <slug> --stage implement --clear-stage` restores that stage's defaults.
-- **Grok** (Grok 4.7) — a headless cross-provider critic in the ordinary pool; an option for the coordinator.
+- **Grok** (Grok 4.7) — a headless cross-provider critic in the ordinary pool; a supported coordinator.
+
+ADLC reads each harness's remaining quota from Orca (`orca account list`) and skips a harness whose applicable window is 98% used or more: a new coordinator session opens on the first candidate below that cutoff, else on the first candidate, and the complexity chooser starts no process on a harness at the cutoff.
+A live coordinator is never replaced because of its quota.
+An author or a critic that ADLC chooses launches on the harness with the most quota left below the cutoff, and a critic still never shares a producer's provider; a build harness or a model that you chose launches also at the cutoff.
+You can set a repository-wide coordinator in `.adlc/config.yml` (`coordinator: {tool: codex, model: gpt-6.1-sol, effort: medium}`) or override it for one feature (`./adlc runners <slug> --coordinator codex`); your choice opens also at the cutoff.
 
 A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.
 
@@ -299,7 +319,7 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
 
 - **Browser-measured critic first.**
   The agent builds a live prototype at the repository's prototype route across all screen states, light and dark themes, and desktop and mobile widths.
-  An independent cross-provider design critic then runs in a browser for up to 5 rounds, so obvious layout, contrast, and interaction defects are fixed before you look.
+  An independent cross-provider design critic then opens that prototype in a browser and measures it against the repository's design rubric, so obvious layout, contrast, and interaction defects are fixed before you look.
 - **Interactive browser review.**
   You inspect only passing candidates, clicking and commenting directly on elements in **Orca Design Mode** (or in interactive browser annotations that the agent opens).
   Your verdicts calibrate the critic rubric over time, and the approved prototype becomes the contract checked during `code-review`.
@@ -312,8 +332,8 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
 - **At close and merge.**
   In attended runs, the close worker asks for your `Merge` confirmation **before** it runs the final merge check.
   The question shows the remote branch state, the batch regression status, and the follow-up tickets.
-  Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against `origin/main` without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes `main`, and marks the Linear issue **Done**.
-  If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue and asks again.
+  Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against the remote default branch without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes the default branch, and moves the Linear issue to its completed state.
+  If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue, runs fresh cross-provider code review when non-inert repository code changed after `close`, and asks again.
 - **Full repository regression.**
   Feature checks run only the tests that the change can affect.
   The full repository regression, the slow tests included, runs locally in batches, after a group of merged features.
@@ -322,7 +342,7 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
   It then offers `Merge, then start the full run`: after the push, the full run of `main` starts on this machine and continues after the feature closes, and the close worker tells you where to read its output.
   `Merge` starts no run, and you can always start the repository's regression script by hand.
   Ask an agent *"check ADLC batch regression status"* at any time; the status shows the same reminder.
-  While a batch failure is open on `main`, every merge prompt highlights it, and zero-touch `no-stops` merges pause until `main` is green again.
+  While a batch failure is open on the default branch, every merge prompt highlights it, and a `no-stops` merge waits until that failure is repaired.
 
 ### KPIs and telemetry
 
@@ -342,9 +362,10 @@ The coordinator handles routine failures on its own and never asks you to run re
 | Symptom | What ADLC does automatically | What you do |
 | --- | --- | --- |
 | A worker is silent or seems stuck | Nudges the worker, inspects its state, and restarts a stuck or crashed session. A stage gets up to 3 attempts; the third runs on a stronger model, and uncommitted work is saved. | Nothing — unless all 3 attempts fail, or a worker tab says ` · waiting for you`. |
-| A worker hits a provider usage/quota limit | Stops the blocked run and switches the stage onto the next configured build harness while preserving completed work. | Nothing — unless every configured build harness is exhausted at once. |
+| A worker hits a provider usage/quota limit | Stops the blocked worker of any build harness, also one that stopped working at the 98% quota cutoff, and switches its stage, a repair included, onto the build harness with the most quota left while preserving completed work. | Nothing — unless every configured build harness is exhausted or at the cutoff at once. |
 | The coordinator tab was closed or lost | Keeps all feature state on disk so a replacement coordinator resumes cleanly from where it left off. | Ask any agent *"recover the ADLC coordinator for `<slug>`"* (if it reports an unverified old tab, close that tab and ask again). |
-| The coordinator reports `held` | Pauses cleanly and states the exact human item it is waiting on (for example, an external service outage or exhausted retries). | Resolve or answer the stated item, then tell the coordinator in its tab to continue. |
+| The coordinator reports `held` | Pauses cleanly and states the exact human item it is waiting on (for example, an external service outage, exhausted retries, or an ADLC runner defect that needs a newer pinned release). | Resolve or answer the stated item (or upgrade ADLC on the default branch), then tell the coordinator in its tab to continue. |
+| ADLC was upgraded on the default branch while features are running | Adopts the newer pinned release automatically between completed stages, and can synchronize an idle open stage without resetting uncommitted work. | Nothing — running coordinators pick up the new release at the next stage boundary. |
 | Start refuses because of open Linear blockers | Lists the unfinished blocking issues before creating a worktree. | Finish the blockers first, or tell the agent *"start anyway because `<reason>`"* if they are independent. |
 | A review flags a product spec as contradicted | Treats undeclared changes to product/API/MCP specs as defects until declared as intended spec amendments. | Tell the agent the spec change is intentional so it declares the amendment. |
 | A feature folder is not in `docs/features/` | Active records live on the feature's own branch until merge; closed records move to `docs/features/archive/<slug>/`. | Look in the feature's own Orca worktree, or check `docs/features/archive/<slug>/`. |

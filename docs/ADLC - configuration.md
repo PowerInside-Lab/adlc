@@ -1,12 +1,13 @@
 # ADLC configuration
 
-*Last updated: 2026-12-06*
+*Last updated: 2026-12-08*
 
 This document states how to configure ADLC for a repository: `.adlc/config.yml`, `.adlc/test-map.yml`, the stage rules in `.adlc/rules/`, and the templates in `.adlc/templates/`.
 [ADLC setup](ADLC%20-%20setup.md) states how to install ADLC and how to upgrade it.
 
 `adlc init` writes a starter `config.yml` and a starter `test-map.yml` when the files do not exist.
-The starter files are valid, but they select no tests: edit them before the first feature.
+The setup agent replaces starter values with discovered repository facts and presents the actual draft for approval.
+Without recorded reach data, delivery requires every discovered eligible unit module.
 
 **Contents**
 
@@ -24,11 +25,12 @@ The starter files are valid, but they select no tests: edit them before the firs
 - Each file starts with `version: 1`, an integer.
   The text `'1'` and the number `1.0` are errors.
 - An unknown key is an error at each level.
-- An empty file is an error; a file with only `version: 1` gives the defaults.
-  A missing `config.yml` gives the defaults, and a missing `test-map.yml` gives an empty map.
+- An empty `config.yml` is an error; a file with only `version: 1` gives the defaults.
+  A missing `config.yml` gives the defaults.
+  A missing or empty `test-map.yml` uses the defaults and discovers tracked unit tests.
 - Each path is relative to the repository root: no leading `/`, no `..`, no `\`.
   ADLC does not check that a path exists.
-- In `paths` of a check, in `static_check_files`, and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
+- In `paths` of a check and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
 - In the trees of `test-map.yml`, an entry matches as a string prefix.
   End a directory entry with `/`, so that `backend/` does not also match `backend-tools/`.
 - ADLC counts a change to either file as a change to ADLC code, not to the application.
@@ -41,33 +43,19 @@ This example is for a Python repository with the application under `app/`, the t
 
 ```yaml
 version: 1
-
 paths:
-  features_dir: docs/features
-  archive_dir: docs/features/archive
   decisions_dir: docs/decisions
-
 linear:
   team: PROJ
-
+  flaky_labels: [Tests, Bug]
 checks:
   commands:
     - name: lint
       command: [uv, run, ruff, check, app, tests]
-      paths:
-        - app/
-        - tests/
-        - pyproject.toml
+      paths: [app/, tests/, pyproject.toml]
   pytest:
     unit:
-      python: .venv/bin/python
-      config_file: pyproject.toml
       prerequisite: [uv, sync, --quiet]
-
-pytest_direct_opt_ins:
-  markers:
-    - slow
-
 regression:
   runner_script: scripts/full-test-run.sh
   log_directory: myproject-regression-logs
@@ -77,51 +65,14 @@ regression:
 
 ```yaml
 version: 1
-
-source_trees:
-  - app/
-  - tests/
-test_trees:
-  - tests/
-reach_source_trees:
-  - app/
-
-always_full:
-  - pyproject.toml
-  - uv.lock
-  - tests/conftest.py
-
-safe_trees:
-  - docs/
-  - .adlc/
-  - .agents/
-  - .claude/
-  - .codex/
-safe_root_files:
-  - README.md
-  - AGENTS.md
-  - orca.yaml
-  - .gitignore
-  - adlc
+source_trees: [app/]
+test_trees: [tests/]
+safe_trees: [docs/]
+safe_root_files: [README.md]
 reverse_map:
-  docs/: []
-  README.md: []
-
-static_check_files:
-  - pyproject.toml
-static_check_python_trees:
-  - app/
-  - tests/
-
-adlc_code_trees:
-  - .adlc/
-  - .agents/skills/adlc/
-adlc_record_trees:
-  - docs/features/
-  - docs/decisions/
-adlc_code_files:
-  - AGENTS.md
-  - adlc
+  scripts/input.json:
+    readers: [tests/test_input.py]
+    declared_only: true
 ```
 
 Replace the paths, the team key, and the commands with the values of the repository.
@@ -134,10 +85,8 @@ The sections below state what each key does.
 | Key | Default | What it does |
 | --- | --- | --- |
 | `features_dir` | `docs/features` | The directory of the active feature workspaces. |
-| `archive_dir` | `<features_dir>/archive` | The directory to which `./adlc archive` moves closed workspaces. |
 | `decisions_dir` | none | The directory of the decision log. When it is set, `./adlc validate` refuses two decisions with the same number, and a merge from the default branch renumbers a decision that `main` took. |
 | `specifications` | `[]` | The authoritative specifications of the product, as text that the document path contains. Agents check product behavior against them, and a change to one of them is a behavior amendment that the operator approves. |
-| `agent_instructions` | `[AGENTS.md]` | The instruction files of the repository. ADLC uses this value only in its references. |
 
 ### `linear`
 
@@ -149,8 +98,6 @@ Without `linear`, ADLC works without Linear.
 | --- | --- | --- |
 | `team` | `""` | The team key for new issues. When it is empty, ADLC uses the one team that Orca connects. |
 | `project_id` | none | The default project for new issues and follow-ups. An empty value is no project. |
-| `area_projects` | `{}` | A project for each area; it overrides `project_id`. |
-| `suite_projects` | `{}` | A project for each test suite (`unit`, `integration`) for the issues that own flaky tests. |
 | `started_state`, `completed_state` | `""` | The state names, when the team has more than one state of the `started` or `completed` type. |
 | `areas`, `kinds` | `[]` | The allowed values of `--area` and `--kind`, and the labels that ADLC sets. An empty list allows any value. |
 | `flaky_labels` | `[]` | The labels of a new issue that owns a flaky test. |
@@ -168,15 +115,14 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `exclude_paths` | `[]` | Changed paths that do not start the check. |
 | `scope` | `static` | `static`: the check runs at each `./adlc verify`. `final`: the check runs only in the final and delivery checks, after the tests. |
 | `prerequisite` | none | A command that runs once before the checks, for example `[uv, sync, --quiet]`. When it fails, the verification fails. |
-| `prerequisite_env` | `{}` | Environment variables for the prerequisite only. `{root}` in a value becomes the absolute repository root. |
-| `defer_on_missing_prerequisite` | `false` | When a prerequisite or a condition below is not met, the check is `deferred` instead of failed. |
-| `require_primary_checkout` | `false` | A condition: the check runs only in the primary checkout, not in a feature worktree. |
-| `required_urls` | `[]` | A condition: each `http(s)` URL must answer with a 2xx status within 10 seconds. |
-| `required_env` | `[]` | A condition: each variable must be set and not empty. |
+| `requires` | `{}` | Execution conditions: `{primary_checkout: true, urls: [...], env: [...]}`. Missing conditions defer this check. |
 | `redact_output` | `false` | The record keeps the exit code and the counts, but not the output. Use it for a check whose output can contain secrets. |
 | `results_json` | none | A file with `{"cases": [{"status": ...}]}` that the command writes; ADLC deletes it before the run and reads the counts from it. |
 
-`require_primary_checkout`, `required_urls`, and `required_env` apply only together with `defer_on_missing_prerequisite: true`; without it, the configuration is an error.
+A `requires` block has optional `primary_checkout` (boolean), `urls` (HTTP(S) URLs), and `env` (nonempty environment variable names).
+ADLC defers the check when a declared condition is missing, without a separate defer switch.
+A failing prerequisite remains a failure.
+Prerequisites receive `VIRTUAL_ENV` for the applicable repository or suite environment without a separate prerequisite environment map.
 `{root}` is not replaced in `command`; use a path relative to the repository root.
 
 ### `checks.pytest`
@@ -187,9 +133,8 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 | Field | Default | What it does |
 | --- | --- | --- |
 | `python` | `.venv/bin/python` | The interpreter that runs pytest for the suite. It must exist. |
-| `config_file` | `""` | The pytest configuration file, which ADLC passes as `-c <file>`. |
-| `ignore_paths` | `[]` | One `--ignore=<path>` for each entry. |
-| `prerequisite`, `prerequisite_env` | none | As for `checks.commands`. |
+| `config_file` | discovered | Override the nearest pytest configuration for the suite's test trees; ADLC passes it as `-c <file>`. Ambiguous nearest configurations need an explicit override. |
+| `prerequisite` | none | Setup command, with the applicable virtual environment supplied by ADLC. |
 | `readiness_command` | none | A command that must succeed before the suite starts, for example a database connection test. The token `{python}` becomes the suite interpreter. |
 | `readiness_hint` | `""` | The text that ADLC shows when the readiness command fails, for example how to start the database. |
 | `env` | `{}` | Environment variables for pytest and for the readiness command. `{root}` in a value becomes the absolute repository root. |
@@ -200,56 +145,53 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 
 | Key | Default | What it does |
 | --- | --- | --- |
-| `pytest_direct_opt_ins` | none | `env_vars`, `markers`, and `paths` that allow a direct `pytest` run in an agent session of an open stage. Without a match, the ADLC plugin sends the run to `./adlc verify --debug`. Opt-in tiers, such as `slow`, belong here. |
-| `prediction` | `""` | The backend that predicts the tests of a change: `claude-code`, `jev`, or `off`. With `""`, ADLC uses `claude-code` when `claude` is on `PATH`. |
+| `pytest_direct_opt_ins` | none | `env_vars`, `markers`, and `paths` that allow a direct `pytest` run in an agent session of an open stage. Without a match, the ADLC plugin sends the run to `./adlc verify --debug`. The built-in `slow` opt-in needs no repeated declaration; add only project-specific opt-ins. |
 | `operator_note.required_lines` | `[]` | Lines that the operator note of each feature must contain, for example `"Migration impact:"`. |
-| `brief.conditional_reads` | `[]` | Extra reading for the `implement` stage: when a phase names a file under `paths`, the brief names the `skill` file and the related rows of `catalog`. |
-| `provenance_exclusions` | `[]` | Text sections, between `start` and `end`, in which `./adlc archive` does not rewrite links. |
+| `brief.conditional_reads` | `[]` | Extra reading for the `implement` stage. Each entry has `paths` and `skill`, and optional `catalog`, `owner_table_prefix`, and `reason`. When an assigned phase names a file under `paths`, the brief names the `skill` file and, when `catalog` is set, the catalogue rows whose owner cell names that file. `owner_table_prefix` is a path prefix removed before that match. `reason` is the line the brief shows; empty uses a built-in reason. |
+| `provenance_exclusions` | `[]` | Each entry has `paths`, `start`, `end`, and `reason`. In those files, `./adlc archive` does not rewrite links between the `start` and `end` markers. |
 | `spending.stop_file` | none | A file that ADLC writes during a paid run and deletes after it, so that the stack of the repository can stop paid calls. |
-| `browser` | off | `true` lets the coordinator retain a browser page for a feature (`./adlc orca browser`). |
+| `browser` | `false` | `true` lets the coordinator retain a browser page for a feature (`./adlc orca browser`). |
+| `coordinator` | none | The coordinator of the project's features: `tool`, and optional `model` and `effort`, for example `{tool: codex, model: gpt-6.1-sol, effort: medium}`. A feature's own choice (`./adlc runners <slug> --coordinator TOOL`) wins over it, and it wins over the model policy's `coordinator` list, also when its harness is at the quota cutoff. A feature reads it from its own worktree, so a change reaches an open feature when the feature's branch holds it. `./adlc validate` refuses a harness without a coordinator launch, and a model or an effort that the harness does not list. |
 | `regression.runner_script` and `regression.log_directory` | none | The full test run after a merge. ADLC runs the script, as it is at the merged commit, with `bash` in the primary checkout and the commit as its argument, and writes the log to `<parent of the primary checkout>/<log_directory>/`. Without both keys, no full run starts. |
-| `regression.batch_features` | `30` | The number of merges after which ADLC reminds the operator to run the full test run. |
-| `regression.evening_hour` | `23` | The hour (America/Toronto) from which the reminder is due when the last full run was on an earlier day. |
+| `regression.batch_features` | `30` | Merges since the last full run after which the merge question reminds you that a full run is due. |
+| `regression.evening_hour` | `23` | Hour in America/Toronto. After a full run that finished on an earlier day, the reminder starts at this hour. |
 
 ## `.adlc/test-map.yml`
 
 The test map tells ADLC which tests a change needs before the merge.
 ADLC selects the test modules that read a changed file, and leaves the full suite to the full test run after the merge (`regression`).
-With an empty test map, ADLC selects no application test before the merge; only the full run tests the change.
+A missing or empty map does not remove the unit-test obligation.
+Without reach data, delivery runs the whole discovered eligible unit suite; paid and excluded tiers remain excluded.
 
 ### Source and test trees
 
 | Key | What it does |
 | --- | --- |
-| `source_trees` | The trees that ADLC searches for the modules that import or name a changed file. Put the test trees here too: a test module outside `source_trees` is not found as a reader. |
-| `test_trees` | The trees of the test modules (`test_*.py`). These modules are the candidates of the selection and the set of `--full`. |
+| `source_trees` | Application sources for reader discovery and runtime reach recording. Test trees join reader discovery automatically. |
+| `test_trees` | Explicit test-tree override. Otherwise tracked `test_*.py` files establish test trees outside feature records, excluded trees, and opt-in tiers. |
 | `integration_tree` | The tree of the `integration` suite; the other test modules form the `unit` suite. Empty: no integration suite. |
 | `excluded_test_trees` | Opt-in test tiers that ADLC never selects, for example paid acceptance tests. |
-| `reach_source_trees` | The trees for which the ADLC pytest plugin records which test module reaches which file. The plugin records only when pytest runs with `ADLC_REACH_RECORD=1`; run your full suite so, for example in a `make` target, to build `.adlc-cache/reach.json`. |
 
 ### Readers and whole-suite inputs
 
 | Key | What it does |
 | --- | --- |
-| `always_full` | Inputs that every test reads, such as `pyproject.toml`, the lock file of the dependencies, and the root `conftest.py`. A change to one of them defers the whole suite to the full run. |
-| `reverse_map` | The test modules that read a file, for a file that no import shows, such as a `Makefile`, a Dockerfile, or a script that a test runs. The most specific entry applies. `[]` states that no test reads the file. |
-| `declared_reader_files` | Files that only their `reverse_map` readers read, in both suites. |
+| `always_full` | Additional whole-suite inputs. ADLC derives pytest configuration, dependency locks, root conftests, and pytest plugins. A change to such an input can require the whole tier. |
+| `reverse_map` | Readers of a path that imports cannot establish. Values are a reader list or `{readers: [...], declared_only: true}`; the mark makes that entry authoritative. The most specific entry owns both readers and mark. `[]` declares no readers. |
 | `mention_only_root_file_references` | `[module, path]` pairs: the module names the path but does not read it. |
 | `schema_trees` | For an ORM project: `migrations`, `models`, and `repositories` let a changed migration or model select the tests that read its tables; `migration_check` names an integration module that runs at each migration change. |
 
-### Safe files and static checks
+### Safe files and derived static inputs
 
 | Key | What it does |
 | --- | --- |
-| `safe_trees`, `safe_root_files` | Trees and files that no integration test reads, such as documentation and agent configuration. A change to them selects no integration test. |
-| `static_check_files`, `static_check_python_trees` | Files and Python trees that a check of `checks.commands` reads. A change to them keeps the checks current. |
+| `safe_trees`, `safe_root_files` | Additional trees and files that no integration test reads. ADLC derives its installed paths and agent settings; declare only project additions. |
 
 ### ADLC files of the repository
 
 | Key | What it does |
 | --- | --- |
-| `adlc_code_trees`, `adlc_code_files` | The ADLC files of the repository: `.adlc/`, `.agents/skills/adlc/`, `AGENTS.md`, and `adlc`. A change to them runs no application test unless `reverse_map` names a reader. |
-| `adlc_record_trees` | The feature records and the decision log. A change to them runs no test and keeps the earlier test results valid. |
+| `adlc_code_trees`, `adlc_code_files` | Project additions to the derived installed files, ADLC skill directories, managed hooks, rules/templates, and agent instruction files. These paths run no application test unless a reader is declared. |
 
 ### Delivery extras
 
@@ -257,10 +199,10 @@ With an empty test map, ADLC selects no application test before the merge; only 
 | --- | --- |
 | `smoke.application` | Unit test modules that every delivery check runs for an application change. Each must be a unit test module of the repository. |
 | `source_audits.all` | Test cases (`module::test`) that every delivery check runs, without their whole modules. |
-| `package_scans` | Advanced: a kept result of a test stays valid only while the Python files under the listed trees do not change. |
 
-`adlc_test_suite`, `smoke.adlc`, and `source_audits.adlc` apply only to the repository that develops ADLC itself.
-Leave them empty.
+ADLC recognizes its own repository by `src/adlc/` and derives its internal unit tests and package scans.
+Consumer configuration contains no separate ADLC suite or package-scan declaration.
+Feature and decision record trees derive from `paths`; static inputs derive from `checks.commands[].paths`.
 
 ## Stage rules and templates
 
@@ -278,6 +220,50 @@ State the project facts that every agent needs, such as how to run the tests, in
 ## Check the configuration
 
 1. Run `./adlc validate`.
-   It refuses an error in `config.yml` or `test-map.yml`, and it notes a test map that names no `test_trees`.
+   It refuses malformed or retired configuration and warns when runtime reach data is missing.
+   Check discovered test trees and record one full eligible run with `ADLC_REACH_RECORD=1` before calling reach recording complete.
 2. Start a small feature, and read the tests that its first `./adlc verify` selects.
 3. Commit `.adlc/config.yml`, `.adlc/test-map.yml`, `.adlc/rules/`, and `.adlc/templates/`.
+
+## Runtime reach recording
+
+After editing the test map, run `./adlc sync` to refresh the installed plugin's local source inputs.
+Then run the repository's full eligible test command with `ADLC_REACH_RECORD=1` and the installed ADLC pytest plugin.
+`source_trees` supplies the application coverage inputs.
+The agent merges the recorded shards with the installed release's `adlc.reach.merge_shards` reader, as the [setup procedure](../src/adlc/resources/references/setup.md#draft-the-repository-configuration) states.
+Inspect `.adlc-cache/reach.json` and the actual collected modules; exclude paid tiers before running.
+The setup procedure owns this run and adds declared readers that runtime coverage cannot establish.
+
+## Feature budget on a workstation
+
+The default feature budget is USD 50 for metered runs.
+An owner can set `feature_budget_usd = 50.00` in `$XDG_CONFIG_HOME/adlc/budget.toml`, or `~/.config/adlc/budget.toml` when that environment variable is unset.
+ADLC reads it before each metered run; zero is valid and invalid or unreadable content refuses the start.
+Repository configuration does not grant paid-tier authorization.
+The setup agent asks before a change to this workstation-wide budget.
+
+## Migrate an older configuration
+
+Migrate these keys in the same commit as the release pin and rewritten hooks.
+Current validation refuses the retired format; historical records remain readable.
+
+| Retired key | Current action |
+| --- | --- |
+| `paths.archive_dir` | Move archived workspaces explicitly to `<features_dir>/archive`, then remove the key. |
+| `paths.agent_instructions` | Remove it; ADLC derives instruction files. |
+| `linear.area_projects`, `linear.suite_projects` | Remove them; `linear.project_id` supplies the chosen project, including an empty project. |
+| `prediction` | Remove it; automatic prediction retains the machine override `ADLC_PREDICTION_BACKEND`. |
+| Command and pytest `prerequisite_env` | Remove them; ADLC supplies the applicable `VIRTUAL_ENV`. Keep suite execution variables in `env`. |
+| `defer_on_missing_prerequisite`, `require_primary_checkout`, `required_urls`, `required_env` | Replace conditions with `requires.primary_checkout`, `requires.urls`, and `requires.env`; remove the defer switch. |
+| Browser mapping `enabled` and `google_authorization_timeout_seconds` | Replace the mapping with `browser: true` or `false`. |
+| `checks.pytest.*.ignore_paths` | Merge paths into `excluded_test_trees`. |
+| `reach_source_trees` | Merge application coverage inputs into `source_trees`; test trees join reader discovery automatically. |
+| `declared_reader_files` | Mark the corresponding `reverse_map` entries with `declared_only: true` and their `readers`. |
+| `static_check_files`, `static_check_python_trees` | Put actual command inputs in `checks.commands[].paths`. |
+| `adlc_record_trees` | Remove it; record paths derive from configured feature and decision directories. |
+| `adlc_test_suite`, `smoke.adlc`, `source_audits.adlc`, `package_scans` | Remove them; ADLC derives its own verification inputs. |
+| `checks.pytest` suite names other than `unit` and `integration` | Move eligible settings to a supported suite. |
+| `checks.pytest.*.paths`, `smoke.frontend` | Remove obsolete settings; use discovered test trees and supported application smoke modules. |
+
+Keep `paths.decisions_dir`, `linear.flaky_labels`, and `regression.log_directory` explicit when needed.
+`regression.batch_features` and `regression.evening_hour` stay in the current format; the regression rows above state their defaults.

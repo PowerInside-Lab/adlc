@@ -10,6 +10,7 @@ with zero `adlc` or `yaml` imports; `--runtime-profile` runs without importing
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -23,6 +24,36 @@ import pytest
 from adlc import install, resources, state
 
 
+def test_sync_attaches_the_plugin_when_the_project_environment_is_created_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    git_template: Path, clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """ADLC item 6: late environment creation must not omit the verification recorder.
+
+    ADLC had been materialized before the project virtual environment existed.
+    Record: docs/features/adlc-agent-driven-setup/evidence.md, ph4 incomplete setup.
+    """
+    repo = tmp_path / "repo"
+    clone_repository(git_template, repo)
+    (repo / ".adlc").mkdir()
+    lock = repo / ".adlc/lock"
+    lock.write_text("version=0.1.0\n")
+    install._materialize_self_share(repo)
+    selected = tmp_path / "adlc/envs/selected"
+    launcher = install.local_bin_path(repo)
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(f'#!/bin/sh\nexec {selected}/bin/python -m adlc "$@"\n')
+    install.pin_stamp_path(repo).write_text(hashlib.sha256(lock.read_bytes()).hexdigest())
+    monkeypatch.setattr(install, "install_pin", lambda root: selected)
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(repo / ".venv")],
+                   check=True, capture_output=True)
+    probe = [str(repo / ".venv/bin/python"), "-I", "-c",
+             "import importlib.util; raise SystemExit(importlib.util.find_spec('adlc_pytest_plugin') is None)"]
+    assert subprocess.run(probe, capture_output=True).returncode == 1
+    assert install.sync_checkout(repo)["status"] == "synced"
+    assert subprocess.run(probe, capture_output=True).returncode == 0
+
+
 def _init_checkout(
     repo: Path,
     git_template: Path,
@@ -33,7 +64,7 @@ def _init_checkout(
     open_tool: str | None = "claude-code",
     driver_assignment: dict[str, Any] | None = None,
     direct_opt_ins: dict[str, list[str]] | None = None,
-    reach_source_trees: list[str] | None = None,
+    source_trees: list[str] | None = None,
 ) -> tuple[Path, Path]:
     """Create a Git checkout with a fake `.adlc/local/bin/adlc` and `state.json`."""
     clone_repository(git_template, repo)
@@ -62,8 +93,8 @@ def _init_checkout(
         local_state["open_tool"] = open_tool
     if direct_opt_ins is not None:
         local_state["pytest_direct_opt_ins"] = direct_opt_ins
-    if reach_source_trees is not None:
-        local_state["reach_source_trees"] = reach_source_trees
+    if source_trees is not None:
+        local_state["source_trees"] = source_trees
     (repo / ".adlc" / "local" / "state.json").write_text(
         json.dumps(local_state, indent=2) + "\n", encoding="utf-8"
     )
@@ -307,7 +338,7 @@ def test_operator_terminals_non_worker_states_and_opt_ins_run_pytest_directly(
                 "RUN_VALIDATOR_EVALUATION",
                 "CUSTOM_DIRECT_OPT_IN",
             ],
-            "markers": ["slow"],
+            "markers": [],
             "paths": ["tools/aws_emulator_tests"],
         },
     )
@@ -352,7 +383,7 @@ def test_reach_recorder_writes_shards_for_configured_trees_only_when_enabled(
     clone_repository: Callable[[Path, Path], None],
 ) -> None:
     """ADLC keep-list item 6: `ADLC_REACH_RECORD=1` records executed files
-    inside `reach_source_trees` into `.adlc-cache/reach.d/`; control with
+    inside `source_trees` into `.adlc-cache/reach.d/`; control with
     `ADLC_REACH_RECORD=0` writes no shard."""
     repo, _ = _init_checkout(
         tmp_path / "reach-repo",
@@ -360,7 +391,7 @@ def test_reach_recorder_writes_shards_for_configured_trees_only_when_enabled(
         clone_repository,
         open_stage=None,
         open_tool=None,
-        reach_source_trees=["custom_pkg"],
+        source_trees=["custom_pkg"],
     )
     pkg = repo / "custom_pkg"
     pkg.mkdir()
@@ -592,7 +623,7 @@ def test_materialization_settings_merge_stdlib_runtime_profile_and_state_mirrori
         "markers": [],
         "paths": [],
     }
-    assert mirrored["reach_source_trees"] == []
+    assert mirrored["source_trees"] == []
 
     # Configured opt-ins and reach trees mirror from `.adlc/config.yml` and `.adlc/test-map.yml`.
     (repo / ".adlc" / "config.yml").write_text(
@@ -604,7 +635,7 @@ def test_materialization_settings_merge_stdlib_runtime_profile_and_state_mirrori
         encoding="utf-8",
     )
     (repo / ".adlc" / "test-map.yml").write_text(
-        "version: 1\nreach_source_trees: [app, lib]\n", encoding="utf-8"
+        "version: 1\nsource_trees: [app, lib]\n", encoding="utf-8"
     )
     state.save(ws)
     configured = install.read_local_state(repo)
@@ -613,7 +644,7 @@ def test_materialization_settings_merge_stdlib_runtime_profile_and_state_mirrori
         "markers": ["slow"],
         "paths": ["tests/custom"],
     }
-    assert configured["reach_source_trees"] == ["app", "lib"]
+    assert configured["source_trees"] == ["app", "lib"]
 
     # Closing the run clears `open_stage` and `open_tool`.
     ws.state["execution"] = []

@@ -316,10 +316,18 @@ def phase_link_floor(state: dict[str, Any]) -> int | None:
     their identifiers name the plan of that cycle, readable at its commit;
     only the rows above it must resolve in the current plan document. A closed
     cycle's own rows sit above the previous end, so they keep binding its
-    plan whether or not its close recorded usage. None when no cycle end has
-    stage work after it: every stored identifier binds.
+    plan whether or not its close recorded usage. Post-close code reviews on a
+    still-closed feature belong to that same closed cycle, so the terminal
+    `close` entry itself is not a floor while the feature stays closed. None
+    when no cycle end has stage work after it: every stored identifier binds.
     """
-    return _last_end_before_work(state, _cycle_end_seqs(state))
+    ends = _cycle_end_seqs(state)
+    terminal = (
+        execution.close_entry(state) if state.get("status") == "closed" else None
+    )
+    if terminal is not None and type(terminal.get("seq")) is int:
+        ends = [seq for seq in ends if seq != terminal["seq"]]
+    return _last_end_before_work(state, ends)
 
 
 def respecify_floor(
@@ -355,6 +363,8 @@ def settled_inventory(state: dict[str, Any]) -> bool:
     """
     if not has_inventory(state):
         return False
+    if state.get("status") == "closed" and execution.close_entry(state) is not None:
+        return False
     boundary = last_cycle_end_seq(state)
     if boundary is None:
         return False
@@ -364,7 +374,11 @@ def settled_inventory(state: dict[str, Any]) -> bool:
 
 
 def crossing_problems(
-    state: dict[str, Any], stage: str, *, blocked: bool = False
+    state: dict[str, Any],
+    stage: str,
+    *,
+    blocked: bool = False,
+    repair: bool = False,
 ) -> list[str]:
     """What stops a stage no review may be open before from starting now.
 
@@ -384,9 +398,14 @@ def crossing_problems(
     the run is open, and the worker then ends that run blocked, claiming
     nothing done.
     """
-    if stage not in workflow_rules.NO_OPEN_REVIEW_STAGES:
-        return []
     problems: list[str] = []
+    if not repair and workflow_rules.coverage(state).repair_pending:
+        problems.append(
+            f"{stage} cannot start while a post-acceptance repair is pending: "
+            "complete the repair with `./adlc begin implement <slug> --repair` first"
+        )
+    if stage not in workflow_rules.NO_OPEN_REVIEW_STAGES:
+        return problems
     opened = workflow_rules.open_reviews(state)
     if opened:
         names = ", ".join(str(e.get("stage")) for e in opened)
@@ -397,6 +416,7 @@ def crossing_problems(
     if (
         stage == "implement"
         and not blocked
+        and not repair
         and not workflow_rules.plan_review_satisfied(state)
     ):
         problems.append(
@@ -875,14 +895,24 @@ def _lifecycle_problems(
     problems: list[str] = []
     if not history:
         return problems  # `execution.terminal_problems` owns the empty record
-    last_stage = history[-1].get("stage")
+    terminal_close = execution.close_entry(state)
+    if terminal_close is not None:
+        last_stage = "close"
+    else:
+        non_repair = [
+            e
+            for e in history
+            if not (e.get("stage") == "implement" and e.get("repair") is True)
+        ]
+        last_stage = (non_repair[-1] if non_repair else history[-1]).get("stage")
     if state.get("stage") != last_stage:
         problems.append(
             f"stage {state.get('stage')!r} is not the last history stage {last_stage!r}"
         )
     # The last entry decides the terminal pairing, not any entry: a feature
     # reopened after its close carries that close in its history and is
-    # active again the moment later work completes.
+    # active again the moment later work completes. Post-close code critics
+    # retain `close_entry`, keeping `stage: close` and `status: closed`.
     if open_run(state) is None:
         if last_stage == "close" and state.get("status") != "closed":
             problems.append("the last history entry is close but status is not closed")
@@ -894,21 +924,33 @@ def _lifecycle_problems(
             problems.append(
                 f"status is closed but the last history entry is {last_stage!r}"
             )
-        if last_stage == "close" and has_inventory(state):
-            phase_coverage = workflow_rules.coverage(state)
+        if last_stage == "close":
+            close_seq = (
+                terminal_close["seq"]
+                if terminal_close is not None
+                and type(terminal_close.get("seq")) is int
+                else None
+            )
+            phase_coverage = workflow_rules.coverage(state, before_seq=close_seq)
+            if phase_coverage.repair_pending:
+                problems.append(
+                    "closed record has a pending post-acceptance repair: complete "
+                    "the repair and its required review before closing"
+                )
             if phase_coverage.pending:
                 problems.append(
                     f"closed record has pending required phases "
                     f"{list(phase_coverage.pending)}: every required phase is "
                     "implemented or cancelled by a reviewed decision"
                 )
-            accepted = workflow_rules.accepted_skips(state)
-            for review_stage, phases in phase_coverage.review_due.items():
-                if review_stage in accepted:
-                    continue
-                problems.append(
-                    f"closed record has phases {list(phases)} due for {review_stage}"
-                )
+            if has_inventory(state) or phase_coverage.latest_repair > 0:
+                accepted = workflow_rules.accepted_skips(state)
+                for review_stage, phases in phase_coverage.review_due.items():
+                    if review_stage in accepted:
+                        continue
+                    problems.append(
+                        f"closed record has phases {list(phases)} due for {review_stage}"
+                    )
     for entry in history:
         entry_seq = entry.get("seq")
         if (
@@ -958,6 +1000,8 @@ def _security_review_problems(
     accepted = workflow_rules.accepted_skips(state)
     seqs = [e["seq"] for e in history if type(e.get("seq")) is int]
     for entry in history:
+        if entry.get("stage") == "implement" and entry.get("repair") is True:
+            continue
         seq = entry.get("seq")
         if type(seq) is not int:
             continue
@@ -967,7 +1011,9 @@ def _security_review_problems(
             )
         )
     row = open_run(state)
-    if row is not None:
+    if row is not None and not (
+        row.get("stage") == "implement" and row.get("repair") is True
+    ):
         # The run row's own `seq` is the event number the prerequisite is
         # checked at:
         # it counts resolution passes and execution rows, which a recomputed
@@ -1121,11 +1167,29 @@ def _entry_problems(entry: dict[str, Any], where: str) -> list[str]:
     for key in ("verdict", "notes"):
         if not isinstance(entry.get(key), str) or not entry[key]:
             problems.append(f"{where} missing {key}")
-    if stage in PHASED_STAGES:
+    is_repair = entry.get("repair") is True
+    if "repair" in entry and (stage != "implement" or not is_repair):
+        problems.append(
+            f"{where} repair must be true and belongs to implement entries only"
+        )
+    if "tree" in entry:
+        if not (stage == "implement" and is_repair):
+            problems.append(f"{where} tree belongs to repair implement entries only")
+        else:
+            from adlc import acceptance
+
+            tree = entry["tree"]
+            if not isinstance(tree, str) or not (
+                tree == "unknown" or acceptance.HASH.fullmatch(tree)
+            ):
+                problems.append(f"{where} tree must be a git tree hash or unknown")
+    if stage in PHASED_STAGES and not is_repair:
         if not _is_str_list(entry.get("phases")) or not entry["phases"]:
             problems.append(f"{where} {stage} entry needs phases: [ids]")
     elif "phases" in entry:
-        problems.append(f"{where} phases belongs to {sorted(PHASED_STAGES)} only")
+        problems.append(
+            f"{where} phases belongs to non-repair {sorted(PHASED_STAGES)} only"
+        )
     if "context_check" in entry:
         if stage != "implement":
             problems.append(f"{where} context_check belongs to implement entries only")

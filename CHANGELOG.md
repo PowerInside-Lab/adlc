@@ -4,6 +4,68 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.9 — 2026-12-08
+
+### Action needed
+
+- Upgrade on the default branch with `./adlc upgrade --version 0.1.9` and migrate `.adlc/config.yml` and `.adlc/test-map.yml` in the same commit as the new release pin, rewritten hooks, and project settings.
+  Run `./adlc validate` before committing.
+- From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url <url> --requirements-sha256 <sha256>` without `--update-hooks`, then run `./adlc upgrade --version 0.1.9`.
+- Remove `paths.archive_dir` after moving existing archives to `<features_dir>/archive`, and remove `paths.agent_instructions`.
+  ADLC derives instruction files and archive placement.
+- Replace `linear.area_projects` and `linear.suite_projects` with `linear.project_id`; an empty value means no Linear project.
+- Remove `prediction`; automatic prediction and the workstation `ADLC_PREDICTION_BACKEND` environment variable remain supported.
+- Remove command and pytest `prerequisite_env`; ADLC supplies the applicable `VIRTUAL_ENV`.
+  Keep suite execution variables in `checks.pytest.<suite>.env`.
+- Replace `require_primary_checkout`, `required_urls`, and `required_env` with `requires.primary_checkout`, `requires.urls`, and `requires.env` in each `checks.commands` entry, and remove `defer_on_missing_prerequisite`.
+- Replace the `browser` mapping with `browser: true` or `browser: false`, removing `enabled` and `google_authorization_timeout_seconds`.
+- Use only the `unit` and `integration` suite names under `checks.pytest`, remove `checks.pytest.*.paths`, and move `checks.pytest.*.ignore_paths` to `excluded_test_trees` in `.adlc/test-map.yml`.
+- Delete `smoke.frontend`, run frontend checks under `checks.commands`, and keep unit smoke modules under `smoke.application`.
+- Merge `reach_source_trees` into `source_trees` in `.adlc/test-map.yml`.
+  Test trees join reader discovery automatically.
+- Replace `declared_reader_files` with `reverse_map` entries containing `readers` and `declared_only: true`.
+- Move `static_check_files` and `static_check_python_trees` inputs to `checks.commands[].paths`.
+- Remove `adlc_record_trees`, `adlc_test_suite`, `smoke.adlc`, `source_audits.adlc`, and `package_scans`.
+  ADLC derives record directories and its own internal unit, smoke, audit, and package-scan inputs.
+- See [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md) and [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md) for the updated procedure and keys.
+
+### New
+
+- `./adlc doctor` reports installation state, hooks, project settings, Orca repository and base ref, harness sign-in coverage, Linear configuration, reach data, and remaining person-only actions without starting authentication or model calls.
+- The bundled setup procedure (`references/setup.md`) discovers repository checks and test inputs, records eligible reach data, preserves unrelated project settings, asks separately for optional Codex command-rule consent, and presents the configuration diff before committing.
+- Before selecting a coordinator, chooser candidate, author, or critic, ADLC reads remaining subscription quota from Orca (`orca account list --json`), skips installed harnesses at or above 98% usage unless extra usage is active and below its limit, and routes authors and critics to the eligible installed harness with the most remaining quota.
+  `./adlc orca switch-after-usage-limit <slug>` replaces a stopped worker after a usage limit on `claude-code`, `codex`, or `antigravity`, including multi-phase `implement` runs.
+- `coordinator: {tool, model, effort}` in `.adlc/config.yml`, `./adlc runners <slug> --coordinator`, and `./adlc orca start <slug> --coordinator` select the coordinator harness, model, and effort for the project or for one feature.
+  `./adlc orca coordinator <slug>` and `./adlc orca start <slug>` replace a live coordinator that differs from the choice on the same Orca Run.
+- `./adlc` measures the served model and effort directly from live Antigravity transcripts (`conversation_summaries.db` and `transcript.jsonl`) and live Grok sessions (`ADLC_GROK_SESSION_ID` or `active_sessions.json`).
+- A coordinator can assign a build-cell repair worker after an accepted non-close stage, and a post-close feature-code repair requires an independent `code-review` before `./adlc merge`.
+
+### Changed
+
+- The bundled `coordinator` and `chooser` candidate lists both place `claude-code` (`claude-sonnet-5-5`) ahead of `codex` (`gpt-6.1-sol`).
+- `adlc init` and `./adlc upgrade` merge ADLC setup and archive actions into `orca.yaml` and set the two repository Codex dialog settings in `.codex/config.toml` while preserving unrelated entries.
+  Optional Codex allow-rule consent is stored under `~/.codex/adlc/consent/` and never read from repository files or `.git`.
+- Linked `.venv` environments are supported without modifying their shared startup files.
+- Without `.adlc-cache/reach.json`, delivery requires all discovered eligible `unit` modules while keeping excluded and opt-in tiers excluded.
+- `./adlc orca launch` fetches the remote default branch between completed, committed stages, merges a later numbered release pin, synchronizes outside the earlier runtime lock, and aborts merge conflicts without automatic resolution.
+- `./adlc sync` activates a staged release while an open stage's worker turn is idle, retaining its open run, pending questions, and uncommitted work without `./adlc orca reset`.
+- Work whose required result and check cannot yet be stated runs as research outside the lifecycle with `templates/research-task.md`.
+- Stage guidance uses targeted lookup of current owning documents verified against code instead of broad operator-note scans.
+- ADLC hooks and light CLI commands resolve common Git directories from the file system and avoid loading command and coordinator modules on fast paths.
+
+### Fixed
+
+- `./adlc orca after-wake` resends a saved intake request under its existing request identity when Orca holds no record of it and no progress exists.
+- An allowed logged `Stop` event finishes an answered worker turn wait even if turn-end attention times out, and Claude Code and Codex worker `Stop` hook timeouts are raised to 120 seconds.
+- Codex worker `Stop` hooks invoke `./adlc hook operator-turn-end --tool codex` so a checked final-message question opens an operator wait.
+- `./adlc finish` and `./adlc resolve-pass` retain the open run's captured `model`, `provider`, and `effort` when current session identity evidence is absent, and critic selection excludes harnesses whose model families can share an unattributed author's provider.
+- Headless critic and chooser launches scrub parent coordinator session variables and bound Grok ancestor-PID matching so child runs do not inherit the coordinator's measured session.
+- Delivery selects bounded static readers and qualified content readers without `.adlc-cache/reach.json` when test prediction fails, and `claude-code` prediction parsing drops unknown paths when valid candidates remain.
+- `./adlc finish implement --verdict failed` commits failed implementation evidence while keeping the phase pending.
+- Recovering an exited repair worker via `./adlc orca start` or `./adlc orca drop-assignment` preserves an open operator question owned by that worker, abandons an unfinished repair run, and drops open `pause` rows alongside `system-wait` rows.
+- `./adlc upgrade` strips managed ADLC hook commands inside mixed `.claude/settings.json` hook groups without duplicating user hooks in the same group.
+- The `resolve` completion check inspects only the reviews owned by the active `resolve` run or explicit target, and `./adlc set-risk` records the active or latest review identifier on the decision.
+
 ## 0.1.8 — 2026-12-07
 
 ### Fixed
