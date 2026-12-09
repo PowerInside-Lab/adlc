@@ -24,10 +24,13 @@ import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from adlc import git_common_dir, resources, workspace
 from adlc.state import StateError
+
+if TYPE_CHECKING:
+    from adlc import coordination
 
 #: Closed metadata fields persisted in gitignored `.adlc/local/state.json`.
 STATE_FIELDS: tuple[str, ...] = (
@@ -1187,25 +1190,35 @@ def _default_orca_client() -> Any:
     return orca_cli.Orca()
 
 
+def _optional_orca_client() -> Any:
+    """Return the default Orca CLI client, or None when `orca` is unavailable."""
+    try:
+        return _default_orca_client()
+    except StateError:
+        return None
+
+
 def _antigravity_wait_hold(
-    assignment: dict[str, Any] | None,
+    assignment: coordination.Assignment | None,
     assigned_terminal: str,
     orca: Any,
 ) -> str:
     """Return a hold reason when an Antigravity author has an active or unknown Orca wait."""
-    dispatch_id = str((assignment or {}).get("dispatch_id") or "")
-    terminal = str((assignment or {}).get("terminal") or assigned_terminal or "")
+    dispatch_id = str(getattr(assignment, "dispatch_id", "") or "")
+    task_id = str(getattr(assignment, "task_id", "") or "")
+    assigned_handle = str(getattr(assignment, "terminal", "") or "")
+    terminal = assigned_handle or assigned_terminal
     if not dispatch_id and not terminal:
         return ""
-    client = _default_orca_client() if orca is None else orca
+    client = _optional_orca_client() if orca is None else orca
     shown = None
     closed = False
-    if dispatch_id:
+    if client is not None and dispatch_id:
         try:
             shown = client.worker_show(dispatch_id)
         except Exception:
             shown = None
-    if terminal:
+    if client is not None and terminal:
         try:
             closed = not any(t.handle == terminal for t in client.terminal_list())
         except Exception:
@@ -1213,8 +1226,16 @@ def _antigravity_wait_hold(
     if closed:
         return ""
     if shown is not None:
+        shown_dispatch = str(getattr(shown, "dispatch_id", "") or "")
+        shown_task = str(getattr(shown, "task_id", "") or "")
+        shown_terminal = str(getattr(shown, "terminal", "") or "")
+        matches = (
+            (not shown_dispatch or shown_dispatch == dispatch_id)
+            and (not task_id or not shown_task or shown_task == task_id)
+            and (not terminal or not shown_terminal or shown_terminal == terminal)
+        )
         receipt = getattr(shown, "receipt", None) or {}
-        if isinstance(receipt, dict):
+        if matches and isinstance(receipt, dict):
             # A proved process exit releases the Antigravity wait hold.
             from adlc import coordination
 
@@ -1231,13 +1252,18 @@ def _antigravity_wait_hold(
 def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[str]:
     """Return every active hold reason keeping `active_pin` locked in `.adlc/local/state.json`.
 
-    Owns the complete three-condition assignment-lease rule:
-    1. Driven worker assignment open or unaccepted in `.driver.json`.
+    Owns the complete stage-boundary hold rule:
+    1. Driven worker assignment open or unaccepted in `.driver.json`, or accepted
+       assignment still running an open hook turn or surviving writer child.
     2. Manual stage run open in `adlc.yml`.
     3. Operator question unanswered or awaiting the answering turn's completion
        (`.operator-question.json` open/unended entry, or Antigravity Orca
        `observation.agentWait` active/unknown prior to terminal closure or proved exit).
     """
+    from types import SimpleNamespace
+
+    from adlc import coordination, operator_record, worker_observation
+
     local_state = read_local_state(root)
     feature_slug = slug or str(local_state.get("slug") or "")
     if not feature_slug:
@@ -1251,19 +1277,19 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
 
     reasons: list[str] = []
     feature_dir = workspace.workspace_dir(root, feature_slug)
-    driver_path = feature_dir / ".driver.json"
-    assignment: dict[str, Any] | None = None
+    driver_path = feature_dir / coordination.STATE_FILE
+    assignment: coordination.Assignment | None = None
     if driver_path.is_file():
         try:
-            driver_data = json.loads(driver_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            driver_data = {}
-        if isinstance(driver_data, dict):
-            raw_assignment = driver_data.get("assignment")
-            if isinstance(raw_assignment, dict):
-                assignment = raw_assignment
-                if not assignment.get("accepted"):
-                    reasons.append("open driven assignment")
+            driver_state = coordination.DriverState.load(
+                driver_path, feature_slug, str(root.resolve())
+            )
+            assignment = driver_state.assignment
+        except Exception:
+            reasons.append("unreadable driver record")
+        else:
+            if assignment is not None and not assignment.accepted:
+                reasons.append("open driven assignment")
 
     state_file = feature_dir / workspace.STATE_FILE
     if state_file.is_file():
@@ -1278,8 +1304,6 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
             # Fail closed: an existing but unreadable stage record keeps the hold.
             reasons.append("unreadable stage record")
 
-    from adlc import operator_record
-
     entries = operator_record._read_entries(root, feature_slug)
     if any(operator_record._is_open(entry) for entry in entries):
         reasons.append("unanswered operator question")
@@ -1292,13 +1316,33 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
         reasons.append("answering turn in progress")
 
     assigned_tool = str(
-        local_state.get("assigned_tool") or (assignment or {}).get("tool") or ""
+        (assignment.tool if assignment is not None else "")
+        or local_state.get("assigned_tool")
+        or ""
     )
-    assigned_terminal = str(local_state.get("assigned_terminal") or "")
+    assigned_terminal = str(
+        (assignment.terminal if assignment is not None else "")
+        or local_state.get("assigned_terminal")
+        or ""
+    )
     if assigned_tool == "antigravity":
         ag_reason = _antigravity_wait_hold(assignment, assigned_terminal, orca)
         if ag_reason:
             reasons.append(ag_reason)
+
+    if assignment is not None and assignment.accepted:
+        try:
+            writer_reason = worker_observation.accepted_writer_hold(
+                SimpleNamespace(
+                    root=root,
+                    orca=_optional_orca_client() if orca is None else orca,
+                ),
+                assignment,
+            )
+        except Exception:
+            writer_reason = "worker or open-run observations are unavailable"
+        if writer_reason:
+            reasons.append(writer_reason)
 
     return reasons
 
@@ -1673,9 +1717,17 @@ def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> 
 
     local = read_local_state(root)
     slug = slug or str(local.get("slug") or "")
-    if not slug:
-        return ["worker identity is unavailable"] if local.get("active_pin") else []
+    if not slug and local.get("active_pin"):
+        return ["worker identity is unavailable"]
     try:
+        if not slug:
+            branch = (
+                workspace._git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or ""
+            )
+            if branch:
+                slug = workspace.slug_for_branch(root, branch)
+        if not slug:
+            return []
         path = workspace.workspace_dir(root, slug)
         record = state.load(root, slug) if (path / workspace.STATE_FILE).is_file() else None
         driver = coordination.DriverState.load(path / coordination.STATE_FILE, slug, str(root.resolve()))
@@ -1690,11 +1742,44 @@ def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> 
                 terminal=str(local.get("manual_terminal") or ""), native_session=str(local.get("manual_session") or ""),
                 started=run["started"], pid=int(local.get("manual_pid") or 0),
                 pid_started=str(local.get("manual_pid_started") or ""))
-        client = orca if orca is not None else _default_orca_client()
+        client = orca if orca is not None else _optional_orca_client()
         observation = worker_observation.activation_assessment(SimpleNamespace(root=root, orca=client), assignment)
         return [] if observation.status == "completed" else [observation.reason]
     except Exception:
         return ["worker or open-run observations are unavailable"]
+
+
+def _pin_stamp_matches(root: Path, lock_bytes: bytes) -> bool:
+    """Whether `.adlc/local/pin-stamp` matches `lock_bytes`."""
+    stamp = pin_stamp_path(root)
+    return (
+        stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == _sha256_bytes(lock_bytes)
+    )
+
+
+def _apply_activated_pin(
+    root: Path,
+    env_dir: Path,
+    *,
+    lock_bytes: bytes,
+    previous: dict[str, Any],
+    keep_opaque_override: bool = False,
+) -> dict[str, Any]:
+    """Materialize `env_dir` into `.adlc/local/` and update the lease pin fields."""
+    override = str(previous.get("adlc_bin") or "")
+    override_pin = _launcher_pin(Path(override)) if override else ""
+    keep_override = override_pin == env_dir.name or (
+        keep_opaque_override and bool(override) and not override_pin
+    )
+    materialize_for_env(root, env_dir, lock_bytes=lock_bytes)
+    update_local_state(
+        root,
+        active_pin=env_dir.name if previous.get("active_pin") else None,
+        staged_pin=None,
+        adlc_bin=override if keep_override else None,
+    )
+    return {"status": "synced", "pin": env_dir.name, "env": str(env_dir)}
 
 
 def activate_pin_if_idle(root: Path, env_dir: Path, *, slug: str = "", orca: Any = None) -> dict[str, Any]:
@@ -1712,10 +1797,116 @@ def activate_pin_if_idle(root: Path, env_dir: Path, *, slug: str = "", orca: Any
             update_local_state(root, staged_pin=env_dir.name,
                                active_pin=previous.get("active_pin") or _current_materialized_pin(root) or None)
             return {"status": "staged", "staged_pin": env_dir.name, "reasons": reasons}
-        materialize_for_env(root, env_dir, lock_bytes=(root / ".adlc/lock").read_bytes())
-        update_local_state(root, active_pin=env_dir.name if previous.get("active_pin") else None,
-                           staged_pin=None, adlc_bin=override if override_pin == env_dir.name else None)
-        return {"status": "synced", "pin": env_dir.name, "env": str(env_dir)}
+        return _apply_activated_pin(
+            root,
+            env_dir,
+            lock_bytes=(root / ".adlc/lock").read_bytes(),
+            previous=previous,
+        )
+
+
+def lock_differs_from_local(root: Path) -> bool:
+    """Whether `.adlc/lock` differs from `.adlc/local/pin-stamp` or `active_pin`."""
+    lock_file = root / ".adlc" / "lock"
+    if not lock_file.is_file():
+        return False
+    if not _pin_stamp_matches(root, lock_file.read_bytes()):
+        return True
+    local_state = read_local_state(root)
+    if local_state.get("staged_pin"):
+        return True
+    active_pin = str(local_state.get("active_pin") or "")
+    current_pin = _current_materialized_pin(root)
+    return bool(active_pin and current_pin and active_pin != current_pin)
+
+
+def _candidate_merge_hold_reasons(
+    root: Path, *, slug: str, previous: dict[str, Any]
+) -> list[str]:
+    """Hold reasons that block candidate-merge activation.
+
+    Builds on `lease_hold_reasons`, exempting only `slug`'s own unaccepted `close`
+    delivery worker (including its in-progress merge-approval answering turn and
+    Antigravity wait while that worker runs `./adlc merge`). An unanswered
+    operator question, an open stage run, an unreadable record, an accepted
+    worker with an active wait/turn/child, or a foreign `active_pin` lease holds.
+    """
+    from adlc import coordination
+
+    leased_slug = str(previous.get("slug") or "")
+    if previous.get("active_pin") and leased_slug and slug and leased_slug != slug:
+        return [f"checkout lease belongs to {leased_slug}"]
+    feature_slug = slug or leased_slug
+    if not feature_slug:
+        return ["worker identity is unavailable"] if previous.get("active_pin") else []
+    reasons = lease_hold_reasons(root, slug=feature_slug)
+    if not reasons:
+        return []
+    driver_path = workspace.workspace_dir(root, feature_slug) / coordination.STATE_FILE
+    exempt_close = False
+    if driver_path.is_file():
+        try:
+            assignment = coordination.DriverState.load(
+                driver_path, feature_slug, str(root.resolve())
+            ).assignment
+            exempt_close = bool(
+                assignment is not None
+                and not assignment.accepted
+                and assignment.stage == "close"
+            )
+        except Exception:
+            exempt_close = False
+    if not exempt_close:
+        return reasons
+    exempt = {
+        "open driven assignment",
+        "answering turn in progress",
+        "antigravity agentWait active",
+        "antigravity agentWait unknown",
+    }
+    return [reason for reason in reasons if reason not in exempt]
+
+
+def activate_merged_lock_pin(root: Path, *, slug: str = "") -> dict[str, Any]:
+    """Synchronize `.adlc/local/` and `slug`'s `close` lease pin to a merged `.adlc/lock`.
+
+    Called inside `./adlc merge` on a built merge candidate after merging the
+    default branch advances `.adlc/lock` (or when retrying `merge` on that built
+    candidate). Exempts only `slug`'s own `close` assignment hold while refusing
+    any non-`close` open stage or foreign feature lease.
+    """
+    _validate_install_targets(root)
+    lock_file = root / ".adlc" / "lock"
+    if not lock_file.is_file() or not lock_differs_from_local(root):
+        return {"status": "current", "pin": _current_materialized_pin(root)}
+
+    lock_bytes = lock_file.read_bytes()
+    env_dir = install_pin(root)
+    from adlc import runtime
+
+    with runtime.activation(root) as acquired:
+        if not acquired:
+            raise StateError(
+                "cannot activate the merged ADLC release while another command runs in this checkout",
+                "wait for the concurrent ADLC command to finish and run `./adlc merge` again",
+            )
+        previous = read_local_state(root)
+        reasons = _candidate_merge_hold_reasons(root, slug=slug, previous=previous)
+        if reasons:
+            raise StateError(
+                "cannot activate the merged ADLC release while another stage holds this checkout: "
+                + "; ".join(reasons),
+                "finish or settle the active stage before running `./adlc merge`",
+            )
+        result = _apply_activated_pin(
+            root,
+            env_dir,
+            lock_bytes=lock_bytes,
+            previous=previous,
+            keep_opaque_override=True,
+        )
+    sync_open_run_state(root)
+    return result
 
 
 def acquire_lease(
@@ -1852,9 +2043,10 @@ def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
     env_dir = install_pin(root)
     local_state = read_local_state(root)
     lock_bytes = lock_file.read_bytes()
-    already_materialized = (_current_materialized_pin(root) == env_dir.name
-                            and pin_stamp_path(root).is_file()
-                            and pin_stamp_path(root).read_text().strip() == _sha256_bytes(lock_bytes))
+    already_materialized = (
+        _current_materialized_pin(root) == env_dir.name
+        and _pin_stamp_matches(root, lock_bytes)
+    )
     if not already_materialized:
         activated = activate_pin_if_idle(root, env_dir, orca=orca)
         if activated["status"] == "staged":

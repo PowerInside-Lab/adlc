@@ -446,9 +446,9 @@ Declining continues with existing approvals and grants no lifecycle approval.
 
 ## Release changes in running features
 
-A coordinator automatically adopts a later release pinned by the configured remote default branch between completed, committed stages.
-It aborts conflicts and reports their paths; it starts no successor after an unsuccessful adoption or synchronization.
-An open stage can synchronize when positive evidence proves its worker turn ended and its commands stopped.
+`./adlc orca start` fetches the configured remote default branch before creating a new feature worktree, and `./adlc merge` synchronizes `.adlc/local/` when merging the default branch brings a new `.adlc/lock`.
+Running features stay on their worktree's pinned release across ordinary stage transitions.
+An open stage can synchronize after a manual default-branch merge when positive evidence proves its worker turn ended and its commands stopped.
 The same run and uncommitted work survive activation.
 An active or uncertain worker retains its old runtime and stages the target.
 No update requires interrupting a worker or resetting its stage.

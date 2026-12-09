@@ -1036,3 +1036,272 @@ def test_release_lease_switching_to_pin_b_materializes_pytest_plugin_pth_and_set
             (repo / ".claude" / "settings.local.json").read_text(encoding="utf-8")
         )
         assert "adlc_pytest_plugin" in settings["env"]["PYTEST_PLUGINS"]
+
+
+def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_lock(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC item 5: non-candidate `merge` (including a foreign slug argument)
+    preserves an active non-`close` worker's leased runtime when a newer pin is
+    staged and activates once that worker is idle, while a built merge candidate
+    re-enters `--use-lock-pin` before loading config and activates Pin B through
+    `merge._prepare_in_candidate`'s `runtime.suspended` handoff."""
+    import hashlib
+
+    from _repo import SRC_ROOT
+    from adlc import control, heavy_run
+    from adlc import merge as merge_operation
+    from adlc.state import Workspace
+
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    xdg_state = tmp_path / "xdg-state"
+    uv_cache = tmp_path / "uv-cache"
+    ag_observation: dict[str, Any] = {}
+
+    class _FakeOrca:
+        def worker_show(self, dispatch_id: str) -> Any:
+            return SimpleNamespace(
+                receipt={"observation": ag_observation},
+                liveness="unverifiable",
+                host_liveness="unverifiable",
+                liveness_reason="",
+            )
+
+        def terminal_list(self) -> list[Any]:
+            return [SimpleNamespace(handle="term-ag-worker")]
+
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, tree_a, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        env = boot_fixtures._offline_uv_env(
+            xdg_state, index_url=index_url, uv_cache=uv_cache
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        synced_a = install.sync_checkout(repo)
+        pin_a = synced_a["pin"]
+        slug = "close-upgrade"
+        driver_path = repo / "docs" / "features" / slug / ".driver.json"
+        driver_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def write_driver(stage: str, *, accepted: bool = False) -> None:
+            driver_path.write_text(
+                json.dumps(
+                    {
+                        "slug": slug,
+                        "assignment": {
+                            "stage": stage,
+                            "dispatch_id": "ctx_worker_1",
+                            "terminal": "term-ag-worker",
+                            "tool": "antigravity",
+                            "accepted": accepted,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        # 1) Refusal / non-candidate protection (P1 & P2-A): while an `implement`
+        #    worker holds Pin A and Pin B is staged, `./adlc merge` (for `slug` or
+        #    a foreign slug) must not switch `.adlc/local/` or `active_pin`.
+        write_driver("implement", accepted=False)
+        fake_orca = _FakeOrca()
+        monkeypatch.setattr(install, "_optional_orca_client", lambda: fake_orca)
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-ag-worker",
+            assigned_tool="antigravity",
+            orca=fake_orca,
+        )
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        boot_fixtures._write_source_lock(repo, tree_b)
+        pin_b_digest = hashlib.sha256((repo / ".adlc/lock").read_bytes()).hexdigest()
+
+        staged = install.sync_checkout(repo, orca=fake_orca)
+        assert staged["status"] == "staged"
+        pin_b = staged["staged_pin"]
+        assert pin_b != pin_a
+
+        for target_slug in ("foreign-slug", slug):
+            with runtime.command(repo, arguments=["merge", target_slug]):
+                assert control.main(["merge", target_slug], root=repo) == 1
+            during_impl = install.read_local_state(repo)
+            assert during_impl["active_pin"] == pin_a
+            assert during_impl["staged_pin"] == pin_b
+            assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        with pytest.raises(state.StateError):
+            install.activate_merged_lock_pin(repo, slug=slug)
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Same-input control: once `implement` is accepted and idle (`agentWait: None`),
+        # the identical non-candidate `merge` command activates Pin B.
+        write_driver("implement", accepted=True)
+        ag_observation["agentWait"] = None
+        with runtime.command(repo, arguments=["merge", "foreign-slug"]):
+            assert control.main(["merge", "foreign-slug"], root=repo) == 1
+        assert install.read_local_state(repo)["active_pin"] == pin_b
+        assert not install.read_local_state(repo).get("staged_pin")
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
+
+        # Reset checkout back to Pin A under an unaccepted `close` lease for step 2.
+        ag_observation.clear()
+        boot_fixtures._write_source_lock(repo, tree_a)
+        install.write_local_state(repo, {})
+        assert install.sync_checkout(repo, orca=fake_orca)["pin"] == pin_a
+        write_driver("close", accepted=False)
+        install.acquire_lease(
+            repo,
+            slug=slug,
+            assigned_terminal="term-ag-worker",
+            assigned_tool="antigravity",
+            orca=fake_orca,
+        )
+        boot_fixtures._write_source_lock(repo, tree_b)
+        assert install.sync_checkout(repo, orca=fake_orca)["status"] == "staged"
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+        before_sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        target_sha = subprocess.run(
+            ["git", "-C", str(repo), "commit-tree", f"{before_sha}^{{tree}}", "-m", "target"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        tree_sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        ws_stub = Workspace(root=repo, slug=slug, path=repo, state={})
+        merge_operation._record_generated_intent(
+            ws_stub,
+            kind="target",
+            parent=before_sha,
+            target=target_sha,
+            tree=tree_sha,
+        )
+        candidate_sha = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "commit-tree",
+                tree_sha,
+                "-p",
+                before_sha,
+                "-p",
+                target_sha,
+                "-m",
+                "Merge main into the feature: the merge candidate",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", "HEAD", candidate_sha],
+            check=True,
+        )
+        merge_operation._prove_generated_commit(ws_stub, candidate_sha)
+        assert merge_operation.has_built_candidate(repo, slug) is True
+
+        # Entering `merge` on Pin A without `--use-lock-pin` raises
+        # `RuntimeChanged(use_lock_pin=True)` before loading a Pin B `.adlc/config.yml`.
+        config_path = repo / ".adlc" / "config.yml"
+        original_config = (
+            config_path.read_text(encoding="utf-8") if config_path.is_file() else None
+        )
+        config_path.write_text("version: 1\nfuture_pin_b_key: true\n", encoding="utf-8")
+        with runtime.command(repo, arguments=["merge", slug]):
+            with pytest.raises(runtime.RuntimeChanged) as reenter_exc:
+                control.main(["merge", slug], root=repo)
+        assert reenter_exc.value.use_lock_pin is True
+        if original_config is None:
+            config_path.unlink()
+        else:
+            config_path.write_text(original_config, encoding="utf-8")
+
+        # 3) Real two-process `runtime.lock` proof through `control.main` and
+        #    `merge._prepare_in_candidate`:
+        child_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from adlc import control, install, merge, runtime\n"
+            "root = Path(sys.argv[1])\n"
+            "digest = sys.argv[2]\n"
+            "slug = sys.argv[3]\n"
+            "expected_pin = sys.argv[4]\n"
+            "argv = ['merge', slug, '--json', '--attempt-counted']\n"
+            "with runtime.command(root, lock_digest=digest, arguments=argv):\n"
+            "    rc = control.main(argv, root=root)\n"
+            "if install.read_local_state(root).get('active_pin') != expected_pin:\n"
+            "    raise SystemExit(rc or 1)\n"
+            "prepared = merge.Prepared(\n"
+            "    source_ref=slug,\n"
+            "    source='a' * 40,\n"
+            "    target_ref='main',\n"
+            "    target='b' * 40,\n"
+            "    remaining=('merge',),\n"
+            "    verification='passed',\n"
+            ")\n"
+            "sys.stdout.write(prepared.as_json() + '\\n')\n"
+        )
+        child_env = {**os.environ, **env, "PYTHONPATH": str(SRC_ROOT)}
+
+        # Refusal: while an outer `merge` holds `LOCK_SH` without `_prepare_in_candidate`,
+        # the child's `control.main` cannot acquire `LOCK_EX` and Pin A stays active.
+        with runtime.command(repo, arguments=["merge", slug]):
+            blocked = subprocess.run(
+                [sys.executable, "-c", child_code, str(repo), pin_b_digest, slug, pin_b],
+                capture_output=True,
+                text=True,
+                env=child_env,
+                check=False,
+            )
+        assert blocked.returncode != 0
+        assert install.read_local_state(repo)["active_pin"] == pin_a
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+
+        # Control: `merge._prepare_in_candidate` suspends the outer `LOCK_SH`,
+        # allowing the child's `control.main` branch to activate Pin B.
+        def run_child_holder(
+            _command: list[str],
+            *,
+            cwd: Path,
+            stdout: Any,
+            stderr: Any,
+            text: bool,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-c", child_code, str(cwd), pin_b_digest, slug, pin_b],
+                cwd=cwd,
+                stdout=stdout,
+                stderr=stderr,
+                text=text,
+                env=child_env,
+                check=False,
+            )
+
+        monkeypatch.setattr(heavy_run, "run_holder", run_child_holder)
+        with runtime.command(repo, arguments=["merge", slug]):
+            prepared = merge_operation._prepare_in_candidate(repo, slug, before_sha, "")
+        assert prepared.eligible is True
+
+        after_merge = install.read_local_state(repo)
+        assert after_merge["active_pin"] == pin_b
+        assert not after_merge.get("staged_pin")
+        assert after_merge["assigned_terminal"] == "term-ag-worker"
+        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"

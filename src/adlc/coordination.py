@@ -34,7 +34,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TextIO
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -3814,6 +3813,7 @@ def start_feature(
         stream.flush()
 
     asked = not linear_issue or bool(despite_blockers)
+    fetched_default = False
 
     def refuse_open_blockers() -> None:
         nonlocal asked
@@ -3857,6 +3857,10 @@ def start_feature(
         if not requested:
             raise missing_request()
         refuse_open_blockers()
+        nonlocal fetched_default
+        if not fetched_default:
+            fetched_default = True
+            _fetch_default_branch(root, say=say)
         created = orca.worktree_create(slug, linear_issue=linear_issue)
         say(f"worktree: done {created.path}")
         return created
@@ -7765,30 +7769,47 @@ def settle(
         if key in assignment.settlement
     }
     if assignment.accepted and assignment.dispatch_id:
-        # Abandonment settles ownership only after exact execution exit.
-        # It is independent of completion and never proves process exit.
+        # Abandonment settles an unreported or still-running Dispatch only after
+        # exact execution exit. A reported, Orca-settled Dispatch with no active
+        # hook turn or surviving writer child is ready for resource release or
+        # retention (`_terminal_protection` still guards it), because a
+        # `--keep-open` TUI worker exits only after `worker_release`.
         try:
+            from adlc import worker_observation
+
             shown = ctx.orca.worker_show(assignment.dispatch_id)
-            if not _agent_exit_proved(shown):
-                return assignment.settlement
-            if (
-                shown.state not in SETTLED_DISPATCHES
-                and assignment.report is None
-                and assignment.settlement.get("action") not in ("release", "retain")
-            ):
-                request = assignment.settlement.setdefault(
-                    "settlement_request", orca_cli.new_request_id()
-                )
-                basis["settlement_request"] = request
-                ctx.driver.save(ctx.state_path)
-                receipt = ctx.orca.worker_abandon(
-                    assignment.dispatch_id, retry_request=request
-                )
-                if (
-                    receipt.get("dispatchId") != assignment.dispatch_id
-                    or receipt.get("state") not in SETTLED_DISPATCHES
-                ):
+            try:
+                writer_hold = worker_observation.accepted_writer_hold(ctx, assignment)
+            except Exception:
+                writer_hold = "worker or open-run observations are unavailable"
+            settled_report = (
+                assignment.report is not None
+                and _dispatch_matches(assignment, shown)
+                and _finished_dispatch(shown)
+                and not writer_hold
+            )
+            if not settled_report:
+                if not _agent_exit_proved(shown):
                     return assignment.settlement
+                if (
+                    not _finished_dispatch(shown)
+                    and shown.state not in SETTLED_DISPATCHES
+                    and assignment.report is None
+                    and assignment.settlement.get("action") not in ("release", "retain")
+                ):
+                    request = assignment.settlement.setdefault(
+                        "settlement_request", orca_cli.new_request_id()
+                    )
+                    basis["settlement_request"] = request
+                    ctx.driver.save(ctx.state_path)
+                    receipt = ctx.orca.worker_abandon(
+                        assignment.dispatch_id, retry_request=request
+                    )
+                    if (
+                        receipt.get("dispatchId") != assignment.dispatch_id
+                        or receipt.get("state") not in SETTLED_DISPATCHES
+                    ):
+                        return assignment.settlement
         except orca_cli.OrcaError:
             assignment.settlement["cleanup"] = "settlement-unconfirmed"
             ctx.driver.save(ctx.state_path)
@@ -7797,7 +7818,11 @@ def settle(
         ctx,
         assignment.dispatch_id,
         assignment.terminal,
-        retain=bool(not failed and author and assignment.agent),
+        retain=bool(
+            not failed
+            and author
+            and (assignment.agent or author.get("owned_dispatch"))
+        ),
         failed=failed,
     )
     assignment.settlement.update(basis)
@@ -9266,82 +9291,54 @@ def _save_repair_assignment(
     )
 
 
-def _adopt_default_release(root: Path, slug: str, *, orca: Any) -> bool:
-    """Merge a later default-branch release only between committed, idle stages."""
-    lock = root / ".adlc/lock"
-    if not lock.is_file() or not (workspace.workspace_dir(root, slug) / workspace.STATE_FILE).is_file():
-        return False
-    ws = state.load(root, slug)
-    if not ws.state.get("history") or lifecycle.open_run(ws.state) is not None:
-        return False
-    driver = DriverState.load(ws.directory / STATE_FILE, slug, str(root.resolve()))
-    assignment = driver.assignment
-    if assignment is not None:
-        if not assignment.accepted:
-            return False
-        from adlc import worker_observation
-
-        observed = worker_observation.activation_assessment(
-            SimpleNamespace(root=root, orca=orca), assignment
-        )
-        if observed.status != "completed":
-            raise StateError(f"release adoption awaits worker idleness: {observed.reason}")
+def _fetch_default_branch(root: Path, *, say: Callable[[str], None]) -> None:
+    """Refresh `refs/remotes/origin/<default>` before creating a new feature worktree."""
+    if _git(root, "remote", "get-url", "origin").returncode != 0:
+        return
     default = workspace.default_branch_references(root)
     if default is None:
-        raise StateError("release adoption cannot resolve the configured default branch")
+        return
     branch, _ = default
     ref = f"refs/remotes/origin/{branch}"
-    fetched = _git(root, "fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{ref}")
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+    }
+    try:
+        fetched = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "core.fsmonitor=false",
+                "fetch",
+                "--no-tags",
+                "origin",
+                f"+refs/heads/{branch}:{ref}",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        say(
+            f"default branch: fetch of origin/{branch} timed out after 15s; "
+            f"continuing from local {ref}"
+        )
+        return
     if fetched.returncode:
-        raise StateError(f"release adoption fetch failed (exit {fetched.returncode})")
-    remote = _git(root, "show", f"{ref}:.adlc/lock")
-    if remote.returncode:
-        raise StateError("the default branch has no readable ADLC release pin")
-
-    def version(text: str) -> tuple[int, int, int]:
-        match = re.search(r"^version=(\d+)\.(\d+)\.(\d+)$", text, re.MULTILINE)
-        if match is None:
-            raise StateError("release adoption requires a numbered release pin")
-        return tuple(int(part) for part in match.groups())
-
-    if version(remote.stdout) <= version(lock.read_text()):
-        return False
-    dirty = _git(root, "status", "--porcelain")
-    if dirty.returncode:
-        raise StateError("release adoption cannot establish the checkout state")
-    if dirty.stdout.strip():
-        raise StateError("release adoption requires committed work; no merge was started")
-    merged = _git(root, "-c", "merge.autoStash=false", "merge", "--no-edit", ref)
-    if merged.returncode:
-        conflicts = _git(root, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
-        if _git(root, "rev-parse", "--verify", "MERGE_HEAD").returncode == 0:
-            aborted = _git(root, "-c", "merge.autoStash=false", "merge", "--abort")
-            if aborted.returncode:
-                raise StateError("release adoption merge failed and abort failed; successor not started")
-        raise StateError("release adoption merge failed; successor not started" +
-                         (": " + ", ".join(conflicts) if conflicts else ""))
-    return True
-
-
-def _sync_adopted_release(root: Path, arguments: list[str]) -> None:
-    """The merged wrapper loads its own parser, after both caller locks unwind."""
-    from adlc import runtime
-
-    with runtime.suspended(root, revalidate=False):
-        env = dict(os.environ)
-        env.pop("ADLC_BIN", None)
-        result = subprocess.run([str(root / "adlc"), "sync"], cwd=root, env=env, check=False)
-        if result.returncode:
-            raise StateError(f"adopted release synchronization failed (exit {result.returncode}); successor not started")
-        import hashlib
-
-        stamp = root / ".adlc/local/pin-stamp"
-        local = root / ".adlc/local/state.json"
-        metadata = json.loads(local.read_text()) if local.exists() else {}
-        if (not stamp.is_file() or stamp.read_text().strip() != hashlib.sha256((root / ".adlc/lock").read_bytes()).hexdigest()
-                or metadata.get("staged_pin")):
-            raise StateError("adopted release remains staged; successor not started")
-        runtime.reenter(root, arguments)
+        detail = " ".join(fetched.stderr.strip().split())
+        detail = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", detail)
+        detail = linear.redact_secret_shaped(detail)
+        suffix = f": {detail}" if detail else ""
+        say(
+            f"default branch: fetch of origin/{branch} failed "
+            f"(exit {fetched.returncode}){suffix}; continuing from local {ref}"
+        )
 
 
 def launch(
@@ -9371,16 +9368,6 @@ def launch(
             f"run `./adlc orca launch {slug} --repair --reason '<one line>'`",
         )
     path = workspace.workspace_dir(root, slug) / STATE_FILE
-    with coordination_lock(path):
-        _gate_locked(root, slug, path)
-        adopted = _adopt_default_release(root, slug, orca=orca)
-    if adopted:
-        arguments = ["orca", "launch", slug]
-        if deliver:
-            arguments.append("--deliver")
-        if repair:
-            arguments.extend(["--repair", "--reason", reason])
-        _sync_adopted_release(root, arguments)
     availability: _RecoveryAvailability | None = None
     with coordination_lock(path):
         caller = _gate_locked(root, slug, path)

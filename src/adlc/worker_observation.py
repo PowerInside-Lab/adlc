@@ -482,7 +482,7 @@ def _exit_evidence(
 
 
 def activation_assessment(ctx: Any, assignment: coordination.Assignment) -> ExecutionEvidence:
-    """An ended turn permits activation, including a still-unanswered question."""
+    """An ended turn permits activation during an open or unaccepted run, including a still-unanswered question."""
     manual = assignment.kind == "manual"
     if manual and not assignment.native_session:
         return ExecutionEvidence("unavailable", "", "manual native identity is unavailable")
@@ -500,6 +500,40 @@ def activation_assessment(ctx: Any, assignment: coordination.Assignment) -> Exec
             return ExecutionEvidence("active", child, CHILD_REASON)
         return ExecutionEvidence("completed", turn.session, "exact hook turn ended")
     return _exit_evidence(ctx, assignment)
+
+
+def accepted_writer_hold(ctx: Any, assignment: coordination.Assignment) -> str:
+    """Why an accepted assignment still holds the checkout or runtime, or "".
+
+    Accepted completion already proves that the stage work finished, and an
+    Orca terminal worker can remain open at an idle prompt without ADLC turn
+    hooks or a bound PID. Only an open hook turn that has not exited or a
+    surviving writer child process still holds the boundary."""
+    turn, gap = hook_turn(ctx, assignment)
+    if turn is not None and turn.status in ("active", "protected", "uncertain"):
+        gone = _exit_evidence(ctx, assignment, check_children=True)
+        if gone.status == "completed":
+            return ""
+        if gone.status == "active":
+            return gone.reason
+        return (
+            operator_hold(ctx, assignment, turn)
+            or (turn.reason if turn.status == "uncertain" else "")
+            or OPEN_TURN_REASON
+        )
+    if assignment.pid or assignment.writer_children:
+        processes = _processes()
+        if processes is None:
+            return PROCESS_TABLE_REASON
+        since = (
+            turn.first_tool
+            if turn is not None and not gap and turn.status == "ended"
+            else assignment.started
+        )
+        child = _live_child(assignment, processes, since, switching_pid=os.getpid())
+        if child:
+            return CHILD_REASON
+    return ""
 
 
 def manual_identity(tool: str) -> tuple[int, str]:

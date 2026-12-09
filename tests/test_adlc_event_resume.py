@@ -324,3 +324,216 @@ def test_ad595_same_second_answered_question_copies_once(repo: Path) -> None:
     ]
     assert len(waits) == 1
     assert waits[0]["ended"] == "2026-11-13T15:00:05Z"
+
+
+def test_accepted_assignment_hold_protects_live_turn_and_writer_child(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC item 5: accepted assignments hold runtime activation while an operator
+    wait, an open or uncertain hook turn, or a writer child runs, and release once idle."""
+    from adlc import install
+
+    ctx, claude_assignment = _hook_worker(repo, monkeypatch, tool="claude-code")
+
+    ag_assignment = coordination.Assignment(
+        stage="close",
+        step="dispatched",
+        tool="antigravity",
+        terminal="term_ag_close",
+        task_id="task_ag_close",
+        dispatch_id="ctx_ag_close",
+        accepted=True,
+        started="2026-11-13T15:00:00Z",
+    )
+    ctx.driver.assignment = ag_assignment
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.terminals["term_ag_close"] = orca_cli.Terminal("term_ag_close")
+
+    def set_ag_observation(obs: dict[str, Any]) -> None:
+        ctx.orca.shown["ctx_ag_close"] = orca_cli.Dispatch(
+            "ctx_ag_close",
+            task_id="task_ag_close",
+            terminal="term_ag_close",
+            state="failed",
+            stage="settled",
+            liveness="unverifiable",
+            terminal_state="retained",
+            receipt={"observation": obs},
+        )
+
+    for blocked_obs in ({"agentWait": {"kind": "question"}}, {}):
+        set_ag_observation(blocked_obs)
+        assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca)
+
+    # Control: agentWait cleared to None while retained terminal stays open -> idle.
+    set_ag_observation({"agentWait": None})
+    assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca) == []
+
+    # Accepted Claude worker in retained terminal: open turn and surviving child hold;
+    # ended turn with no child (even with unbound pid=0, as in `present`) is idle.
+    claude_assignment.accepted = True
+    ctx.driver.assignment = claude_assignment
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.shown[claude_assignment.dispatch_id] = orca_cli.Dispatch(
+        claude_assignment.dispatch_id,
+        task_id=claude_assignment.task_id,
+        terminal=claude_assignment.terminal,
+        state="succeeded",
+        stage="settled",
+        liveness="live",
+        terminal_state="retained",
+    )
+
+    _worker_events(repo, claude_assignment, [("PreToolUse", "Bash")])
+    assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca)
+
+    _worker_events(repo, claude_assignment, [("Interrupt", None)])
+    assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca)
+
+    started = _ps_start(15)
+    claude_assignment.writer_children = [{"pid": 500, "started": started}]
+    ctx.driver.save(ctx.state_path)
+    _worker_events(repo, claude_assignment, [("PreToolUse", "Bash"), ("Stop", None)])
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {400: (1, "original", "claude"), 500: (1, started, "python writer.py")},
+    )
+    assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca)
+
+    # Control: child gone and pid unbound (`present` / `--deliver`) -> idle.
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {400: (1, "original", "claude")})
+    claude_assignment.pid = 0
+    claude_assignment.pid_started = ""
+    claude_assignment.writer_children = []
+    ctx.driver.save(ctx.state_path)
+    assert install.activation_hold_reasons(repo, slug=SLUG, orca=ctx.orca) == []
+
+    # Missing slug under an active lease stays fail-closed even when the branch is idle;
+    # clearing `active_pin` is the same-input control.
+    install.write_local_state(repo, {"active_pin": "pin-a"})
+    assert install.activation_hold_reasons(repo, orca=ctx.orca)
+    install.write_local_state(repo, {})
+    assert install.activation_hold_reasons(repo, orca=ctx.orca) == []
+
+
+def test_settle_protects_live_worker_and_continued_author_while_releasing_idle_settled_worker(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC item 5: `settle()` keeps a terminal while an operator wait, an open hook
+    turn, or an author continuation is active, and releases a settled non-author once idle."""
+    ctx, hook_close = _hook_worker(repo, monkeypatch, tool="claude-code")
+    hook_close.stage = "close"
+    hook_close.agent = "claude"
+    hook_close.report = "Close committed."
+    hook_close.report_outcome = "succeeded"
+    hook_close.accepted = True
+    ctx.driver.assignment = hook_close
+    ctx.driver.authors = {}
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.terminals[hook_close.terminal] = orca_cli.Terminal(hook_close.terminal)
+    ctx.orca.shown[hook_close.dispatch_id] = orca_cli.Dispatch(
+        hook_close.dispatch_id,
+        task_id=hook_close.task_id,
+        terminal=hook_close.terminal,
+        state="succeeded",
+        stage="settled",
+        liveness="live",
+        terminal_state="retained",
+    )
+
+    # Refusal 1: worker reported `worker_done` mid-turn (`Stop` has not fired yet) -> do not release.
+    _worker_events(repo, hook_close, [("PreToolUse", "Bash")])
+    coordination.settle(ctx, hook_close)
+    assert ("worker_release", hook_close.dispatch_id) not in ctx.orca.calls
+
+    # Control 1: once `Stop` fires and no child runs, settle() releases the `--keep-open` terminal.
+    _worker_events(repo, hook_close, [("PreToolUse", "Bash"), ("Stop", None)])
+    coordination.settle(ctx, hook_close)
+    assert ("worker_release", hook_close.dispatch_id) in ctx.orca.calls
+
+    close_assignment = coordination.Assignment(
+        stage="close",
+        step="dispatched",
+        tool="antigravity",
+        agent="antigravity",
+        terminal="term_close",
+        task_id="task_close",
+        dispatch_id="ctx_close",
+        report="Close committed; post-close review required.",
+        report_outcome="failed",
+        accepted=True,
+        started="2026-11-13T15:00:00Z",
+    )
+    ctx.driver.assignment = close_assignment
+    ctx.driver.authors = {}
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.terminals["term_close"] = orca_cli.Terminal("term_close")
+
+    # Refusal 2: while native operator wait is active, settle() protects the terminal.
+    ctx.orca.shown["ctx_close"] = orca_cli.Dispatch(
+        "ctx_close",
+        task_id="task_close",
+        terminal="term_close",
+        state="failed",
+        stage="settled",
+        liveness="unverifiable",
+        terminal_state="retained",
+        receipt={"observation": {"agentWait": {"kind": "question"}}},
+    )
+    protected = coordination.settle(ctx, close_assignment)
+    assert protected.get("state") == "protected"
+    assert ("worker_release", "ctx_close") not in ctx.orca.calls
+
+    # Control 2: once agentWait is None, settle() releases the settled non-author terminal
+    # without demanding prior process exit.
+    ctx.orca.shown["ctx_close"] = replace(
+        ctx.orca.shown["ctx_close"],
+        receipt={"observation": {"agentWait": None}},
+    )
+    coordination.settle(ctx, close_assignment)
+    assert ("worker_release", "ctx_close") in ctx.orca.calls
+
+    # Active author continuation (`resolve` with `agent == ""` reusing `owned_dispatch` terminal):
+    # retains the author terminal while the author object remains upcoming.
+    upcoming = coordination._author_object(state.load(repo, SLUG))
+    assert upcoming
+    resolve_assignment = coordination.Assignment(
+        stage="resolve",
+        step="dispatched",
+        tool="antigravity",
+        agent="",
+        terminal="term_author",
+        task_id="task_res",
+        dispatch_id="ctx_res",
+        report="Resolved review findings.",
+        report_outcome="succeeded",
+        accepted=True,
+        started="2026-11-13T15:05:00Z",
+    )
+    ctx.driver.assignment = resolve_assignment
+    ctx.driver.authors = {
+        upcoming: {
+            "terminal": "term_author",
+            "tool": "antigravity",
+            "dispatch_id": "ctx_res",
+            "owned_dispatch": "ctx_orig_author",
+            "agent": "",
+        }
+    }
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.terminals["term_author"] = orca_cli.Terminal("term_author")
+    ctx.orca.shown["ctx_res"] = orca_cli.Dispatch(
+        "ctx_res",
+        task_id="task_res",
+        terminal="term_author",
+        state="succeeded",
+        stage="settled",
+        liveness="unverifiable",
+        terminal_state="retained",
+        receipt={"observation": {"agentWait": None}},
+    )
+    coordination.settle(ctx, resolve_assignment)
+    assert ("worker_retain", "ctx_res") in ctx.orca.calls
+    assert ("worker_release", "ctx_res") not in ctx.orca.calls

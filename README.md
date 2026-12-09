@@ -19,7 +19,7 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.1.10`)
+## Prerequisites (`v0.1.11`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12â€“3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
@@ -28,11 +28,11 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Direct push permission on the default branch:** `v0.1` delivers verified merge commits by direct push.
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.1.10`)
+## Quick Start (`v0.1.11`)
 
 Give an agent this request in your repository:
 
-> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.10/adlc-0.1.10-py3-none-any.whl and follow the bundled setup procedure.
+> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.11/adlc-0.1.11-py3-none-any.whl and follow the bundled setup procedure.
 > Show the configuration diff and wait for my approval before committing it or starting the first feature.
 
 The agent discovers repository settings and eligible tests, records reach data, and proves setup in an Orca worktree.
@@ -44,14 +44,14 @@ Both heavy-run forms retain prompts, which do not contain other ADLC-executed co
 To upgrade an existing ADLC repository to a later release, read the entries of [CHANGELOG.md](CHANGELOG.md) since the pinned release, then run:
 
 ```sh
-./adlc upgrade --version 0.1.10
+./adlc upgrade --version 0.1.11
 ```
 
 `./adlc upgrade` without `--version` pins the latest release.
-From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.10/adlc-0.1.10-requirements.txt --requirements-sha256 eca965f7384ed0077421f87096d676a348de298ee37a5dd6c6690d78ec2b6b2f` without `--update-hooks`, then run the versioned command above.
+From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.11/adlc-0.1.11-requirements.txt --requirements-sha256 c6c82217656e96280db04fb4f5908c33190a4163de886ecba6f84f2d7c5d0bc0` without `--update-hooks`, then run the versioned command above.
 Commit the pin, rewritten hooks, project settings, and required YAML migrations together.
-Coordinators adopt a later default-branch release between completed stages; an idle open stage can synchronize without a reset.
-The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.10/adlc-0.1.10-requirements.txt, with SHA-256 `eca965f7384ed0077421f87096d676a348de298ee37a5dd6c6690d78ec2b6b2f`.
+New features fetch the remote default branch at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and an idle open stage can synchronize after a manual default-branch merge without a reset.
+The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.1.11/adlc-0.1.11-requirements.txt, with SHA-256 `c6c82217656e96280db04fb4f5908c33190a4163de886ecba6f84f2d7c5d0bc0`.
 
 [ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps (person-only settings, sign-in, the Linear connection, and approval of the configuration) and the upgrade procedure, also for features that already run.
 [ADLC configuration](docs/ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`.

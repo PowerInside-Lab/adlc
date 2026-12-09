@@ -115,15 +115,12 @@ The second command runs the new release, records its version, and rewrites the h
 Validate the migrated configuration before committing.
 Release tags are immutable; never invent a public URL for an unpublished candidate.
 
-After the upgraded pin reaches the default branch, feature coordinators automatically fetch and adopt a later numbered release between completed, committed stages before launching a successor.
-A merge conflict is aborted and reported without automatic resolution.
-Dirty work, failed fetch or sync, and uncertain worker state prevent the next launch.
-This trusts the release selected by default-branch maintainers; the requirements digest verifies its pinned bytes.
+After the upgraded pin reaches the default branch, `./adlc orca start` fetches the remote default branch before creating new feature worktrees, and `./adlc merge` synchronizes `.adlc/local/` when merging the default branch advances `.adlc/lock`.
+Running features otherwise keep their worktree's pinned release across stage transitions.
 
-For an open stage whose worker turn has ended and whose commands have stopped, `./adlc sync` can activate the new pin without resetting the stage or discarding uncommitted work.
+For an open stage whose worker turn has ended and whose commands have stopped, `./adlc sync` can activate a merged pin without resetting the stage or discarding uncommitted work.
 Active turns, running commands, and unavailable idle evidence keep the target staged.
 A running harness keeps its loaded hooks until a new session starts.
 An agent does not interrupt work to change the release.
 
 To return to earlier tracked release files, revert the upgrade commit and synchronize; this restores the wrapper, pin, and hooks together.
-Automatic stage-boundary adoption selects later numbered releases, so a rollback is an explicit repository operation.

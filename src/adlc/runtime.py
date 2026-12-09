@@ -18,9 +18,18 @@ from typing import TextIO
 class RuntimeChanged(RuntimeError):
     """Unwind command and record locks before entering the selected runtime."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, use_lock_pin: bool | None = None) -> None:
         self.root = root
-        self.use_lock_pin = bool(_LOCK_PIN.get(_key(root)))
+        self.use_lock_pin = (
+            bool(_LOCK_PIN.get(_key(root)))
+            if use_lock_pin is None
+            else use_lock_pin
+        )
+
+
+def entered_with_lock_pin(root: Path) -> bool:
+    """Whether this command entered under an explicit `--use-lock-pin` digest."""
+    return bool(_LOCK_PIN.get(_key(root)))
 
 
 # Nested entry in one thread shares an open file description, not a second flock.
@@ -87,7 +96,7 @@ def command(
         if lock_digest:
             _LOCK_PIN[key] = lock_digest
         args = arguments or []
-        if args[:1] in (["sync"], ["upgrade"], ["init"]) or args[:2] in (
+        if args[:1] in (["sync"], ["upgrade"], ["init"], ["merge"]) or args[:2] in (
             ["worktree", "setup"],
             ["orca", "plan"],
             ["orca", "launch"],

@@ -1797,13 +1797,10 @@ Ten complete comparison members meet the literal High criterion only when their 
 Blocking and security action counts remain separate; this observational comparison establishes no causal result.
 The feature's retrospective uses the same comparison; ordinary timeline updates compute only their own object rounds.
 
-## Release activation and stage-boundary adoption
+## Release activation
 
-A coordinator checks the configured remote default branch before the next stage launch after a completed, committed stage.
-It adopts a later numbered release, synchronizes it outside the old command and coordination locks, and derives the next action with the new runtime.
-Dirty work, fetch failure, unresolved writer evidence, merge conflict, failed synchronization, or a staged target prevents successor dispatch.
-A conflicting merge is aborted and its paths are reported without automatic resolution.
-No separate per-release operator request is needed; default-branch maintainers select the release and its requirements digest verifies the pinned bytes.
+`./adlc orca start` fetches the configured remote default branch before creating a new feature worktree (falling back to the local remote-tracking ref when offline) so each new feature starts on the release pinned there.
+During final delivery, `./adlc merge` synchronizes `.adlc/local/` and updates the feature's active `close` lease pin on a built merge candidate when merging the default branch advances `.adlc/lock`.
 
 For an open stage, `./adlc sync` can activate a new pin after positive evidence that the worker turn ended and no command or child still runs.
 It preserves the run and uncommitted work.

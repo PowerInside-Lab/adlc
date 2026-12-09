@@ -877,6 +877,34 @@ def _prove_generated_commit(ws: Workspace, source: str) -> None:
     )
 
 
+def has_built_candidate(
+    root: Path, slug: str, *, attempt_counted: bool = False
+) -> bool:
+    """Whether `root` holds a built merge candidate or unfinished intent for `slug`."""
+    if attempt_counted:
+        return True
+    try:
+        _, record = _read_record(
+            Workspace(root=root, slug=slug, path=root, state={})
+        )
+        if record.get("intent") is not None:
+            return True
+        head = _rev(root, "HEAD")
+        if not head:
+            return False
+        for proof in record.get("proofs") or ():
+            if proof.get("kind") != "target":
+                continue
+            try:
+                if _is_ancestor(root, proof["commit"], head):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 def _recover_generated_commit(ws: Workspace) -> str:
     _, record = _read_record(ws)
     intent = record["intent"]
@@ -1292,7 +1320,9 @@ def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
         return replace(
             _prepare_in_candidate(checkout, ws.slug, before, invocation),
             candidate=f"merged {result.target_ref} into {result.source_ref}; "
-            f"`git -C {checkout} reset --hard {before}` undoes it",
+            f"`git -C {checkout} reset --hard {before} && {checkout}/adlc sync` "
+            "undoes it and restores the pre-candidate runtime when idle "
+            "(or stages it until an active turn ends)",
         )
     invalid = _candidate_record_problems(checkout)
     if invalid:
@@ -2209,9 +2239,12 @@ def _execute_in_candidate(
         "--summary",
         summary,
     ]
-    result = heavy_run.run_holder(
-        command, cwd=checkout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
+    from adlc import runtime
+
+    with runtime.suspended(checkout, revalidate=False):
+        result = heavy_run.run_holder(
+            command, cwd=checkout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
     sys.stderr.write(result.stderr)
     try:
         body = json.loads(result.stdout.strip().splitlines()[-1])
@@ -2583,13 +2616,16 @@ def _prepare_in_candidate(
             record["invocation"]["operation"],
         ]
     try:
-        result = heavy_run.run_holder(
-            command,
-            cwd=checkout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        from adlc import runtime
+
+        with runtime.suspended(checkout, revalidate=False):
+            result = heavy_run.run_holder(
+                command,
+                cwd=checkout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
     except OSError as error:
         stopped = f"its own `./adlc` did not start: {error}"
     else:
@@ -2616,7 +2652,9 @@ def _prepare_in_candidate(
     raise StateError(
         f"the merge candidate is built in {checkout}, but {stopped}",
         f"correct what it reported, then {continuation}; `git -C {checkout} reset "
-        f"--hard {before}` undoes the candidate",
+        f"--hard {before} && {checkout}/adlc sync` undoes the candidate and "
+        "restores the pre-candidate runtime when idle "
+        "(or stages it until an active turn ends)",
     )
 
 

@@ -4,6 +4,20 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.11 — 2026-12-09
+
+### Changed
+
+- `./adlc orca start` refreshes `refs/remotes/origin/<default>` once before creating a new feature worktree, continuing from the local remote-tracking ref when offline.
+  `./adlc orca launch` no longer fetches or merges the remote default branch between completed stages, so running features keep their worktree's pinned release across stage transitions.
+- `./adlc merge` enters the `.adlc/lock` runtime and synchronizes `.adlc/local/` and the feature's active `close` lease pin on a built merge candidate when merging the default branch advances `.adlc/lock`, while suspending the outer `merge` runtime lock across candidate verification and execution and preserving other stages' active leases.
+
+### Fixed
+
+- Accepted stage completions no longer hold `./adlc sync` or `./adlc orca launch` on an open `--keep-open` Orca TUI terminal that has no active, protected, or uncertain hook turn and no surviving writer child.
+- `./adlc orca after-wake` releases reported, Orca-settled non-author `--keep-open` terminals once idle without waiting for prior process exit, while retaining continued author terminals across `resolve` and approval presentations.
+- Runtime lease and activation checks parse `.driver.json` fail-closed, prefer the driver assignment's `tool` and `terminal` over stale local state, and verify Orca Dispatch identity before clearing an Antigravity `agentWait` hold.
+
 ## 0.1.10 — 2026-12-08
 
 ### Fixed

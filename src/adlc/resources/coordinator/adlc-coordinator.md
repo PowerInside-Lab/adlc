@@ -9,9 +9,6 @@ Answer `insufficient-evidence` when the evidence establishes no need or could no
 Then run the one command the answer names, `./adlc orca specification-model <slug> --need <answer> --reason '<one line>'`, with the reason in your own words and no quoted evidence, and run plan again.
 For a `close` action, `close_inputs` names its source documents and `before` names the inspection below; first apply that inspection; the runnable launch command alone does not establish its prerequisites.
 Use `./adlc orca launch <slug>` to start it and `./adlc orca after-wake <slug>` to check it.
-Before a successor launch, ADLC fetches the configured remote default branch, adopts a later numbered release, and synchronizes outside the old runtime and coordination locks.
-Dirty work, failed fetch or sync, conflicts, unresolved writer evidence, or a staged target prevents dispatch.
-The coordinator executes the new runtime before deriving the successor; no per-release operator request is needed.
 After an accepted completion, `after-wake` runs `./adlc orca record <slug>` before it prints the next action, except after close.
 
 Read the `summary` first: line 1 in YAML and line 2 in JSON.
@@ -70,9 +67,8 @@ The two exceptions are the proved usage-limit switch and the stage reset below: 
   ADLC is the release that `.adlc/lock` pins, outside the feature, and only a new ADLC release repairs it.
   Do not repair or work around it, and start no worker or worktree for it: no change of `.adlc/local/`, `.adlc/lock`, an ADLC record by hand, or a dependency version that would sidestep the refusal, and no stage reset, because the same release refuses the same way.
   Run `./adlc operator-hold <slug> --by coordinator`, record the process note, and report to the operator once: the refused command, its refusal, what the documented path expected, and the evidence that the change did not cause it; then end your turn.
-  When the operator says that a release with the repair is pinned on the default branch, run `./adlc sync` after the worker turn ends and no command runs, release the hold, and let the refused stage repeat the step.
-  For ordinary stage progression, `./adlc orca launch` adopts a later numbered release from the configured remote default branch before successor dispatch; do not repeat that operation with a raw merge.
-  A conflict is aborted and reported, and an active or uncertain worker keeps the target staged.
+  When the operator says that a release with the repair is pinned on the default branch, merge that default-branch commit, run `./adlc sync` after the worker turn ends and no command runs, release the hold, and let the refused stage repeat the step.
+  An active or uncertain worker keeps the target staged.
 - A held `usage-limit`: run `./adlc orca switch-after-usage-limit <slug>`.
   It stops only the assigned Dispatch of the build harness that its quota stopped, proves its exit, excludes that harness, abandons unfinished work, and launches the same target on the build harness with the most quota left, because the limited subscription cannot complete that attempt.
   It holds while the operator has a shown question, and answers no operator question.

@@ -5782,8 +5782,18 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
                 with coordination.coordination_lock(path):
                     return _run(args, root)
         if args.command == "merge":
-            from adlc import verify
+            from adlc import install, runtime, verify
+            from adlc import merge as merge_operation
 
+            if (root / ".adlc/lock").is_file() and install.lock_differs_from_local(root):
+                if merge_operation.has_built_candidate(
+                    root, args.slug, attempt_counted=args.attempt_counted
+                ):
+                    if not runtime.entered_with_lock_pin(root):
+                        raise runtime.RuntimeChanged(root, use_lock_pin=True)
+                    install.activate_merged_lock_pin(root, slug=args.slug)
+                else:
+                    install.activate_pin_if_idle(root, install.install_pin(root))
             with verify.delivery_selections():
                 return _run(args, root)
         return _run(args, root)

@@ -90,7 +90,7 @@ if [ -x "$local_bin" ] && [ -f "$local_share" ] && [ -f "$pin_stamp" ]; then
         fi
     fi
     if [ "$has_leased_bin" -eq 0 ]; then
-        if [ "$has_active_pin" -eq 1 ]; then
+        if [ "$has_active_pin" -eq 1 ] && [ "${1:-}" != "sync" ] && [ "${1:-}" != "install" ]; then
             export ADLC_CHECKOUT_ROOT="$root"
             exec "$local_bin" "$@"
         fi
