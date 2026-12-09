@@ -9878,14 +9878,36 @@ def drop_assignment(root: Path, slug: str, *, orca: Any) -> dict[str, Any]:
                 return {"dropped": False, "reason": refusal}
             if not _agent_exit_proved(shown):
                 waiting = _operator_wait(ctx, assignment)
-                if waiting or not assignment.created_terminal:
+                closed_antigravity = False
+                if (
+                    not waiting
+                    and assignment.tool == "antigravity"
+                    and assignment.terminal
+                    and not _assigned_worker_live(assignment, shown)
+                ):
+                    try:
+                        closed_antigravity = not any(
+                            t.handle == assignment.terminal
+                            for t in orca.terminal_list()
+                        )
+                    except orca_cli.OrcaError:
+                        closed_antigravity = False
+                if closed_antigravity:
+                    running = worker_observation.bound_process_runs(assignment)
+                    if running:
+                        return {"dropped": False, "reason": running}
+                    if shown.terminal_state == "retained":
+                        with contextlib.suppress(orca_cli.OrcaError):
+                            orca.worker_release(assignment.dispatch_id)
+                elif waiting or not assignment.created_terminal:
                     return {"dropped": False, "reason": waiting or refusal}
-                missing = _close_created_terminal(ctx, assignment.terminal)
-                if missing:
-                    return {
-                        "dropped": False,
-                        "reason": f"worker {_liveness_text(shown)}; {missing}",
-                    }
+                else:
+                    missing = _close_created_terminal(ctx, assignment.terminal)
+                    if missing:
+                        return {
+                            "dropped": False,
+                            "reason": f"worker {_liveness_text(shown)}; {missing}",
+                        }
         else:
             missing = _absent_start_proved(ctx, assignment)
             if missing:
@@ -11762,7 +11784,14 @@ def _evaluate_completion(
             or decision_status(ws.state, assignment.decision) == "answered"
         )
     elif _is_delivery(assignment):
-        candidate = execution.close_entry(ws.state) is not None
+        try:
+            observed = merge.observe(ws)
+            delivered = bool(observed.delivered and not observed.problems)
+        except (StateError, orca_cli.OrcaError):
+            delivered = False
+        candidate = delivered or (
+            assignment.report is not None and assignment.report_outcome == "succeeded"
+        )
     else:
         candidate = _completion_entry(ws.state, assignment) is not None or (
             assignment.report is not None and assignment.report_outcome == "succeeded"

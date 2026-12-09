@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.12 — 2026-12-09
+
+### Fixed
+
+- `./adlc orca after-wake` and `./adlc orca assignment drop` treat a delivery worker (`./adlc orca launch <slug> --deliver`) as a completion candidate only when delivery succeeded or the worker reported `succeeded`, so a failed delivery worker can be dropped when a post-close review or delivery retry is required.
+- `./adlc orca assignment drop` clears a non-live Antigravity assignment whose Orca terminal tab has been closed and whose bound writer processes have ended, releasing any retained Orca Dispatch state.
+
 ## 0.1.11 — 2026-12-09
 
 ### Changed

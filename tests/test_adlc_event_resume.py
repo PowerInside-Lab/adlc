@@ -537,3 +537,85 @@ def test_settle_protects_live_worker_and_continued_author_while_releasing_idle_s
     coordination.settle(ctx, resolve_assignment)
     assert ("worker_retain", "ctx_res") in ctx.orca.calls
     assert ("worker_release", "ctx_res") not in ctx.orca.calls
+
+
+def test_drop_assignment_drops_failed_delivery_worker_after_wait_clears_or_terminal_closes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC item 5: `drop_assignment` refuses an unfinished delivery assignment
+    while its terminal has an unknown/active operator wait or claims `succeeded`,
+    and drops a `failed` delivery assignment once its terminal is closed or idle."""
+    ctx, _ = _hook_worker(repo, monkeypatch, tool="claude-code")
+    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {})
+
+    ws = state.load(repo, SLUG)
+    template_entry = dict(ws.state["history"][-1])
+    ws.state["status"] = "closed"
+    ws.state["stage"] = "close"
+    ws.state["history"].append(
+        {
+            **template_entry,
+            "seq": int(template_entry["seq"]) + 1,
+            "stage": "close",
+            "verdict": "closed",
+            "notes": "Closed feature.",
+        }
+    )
+    state.save(ws)
+
+    def make_delivery(report_outcome: str) -> coordination.Assignment:
+        return coordination.Assignment(
+            stage="close",
+            step="dispatched",
+            phases=[coordination.DELIVERY],
+            tool="antigravity",
+            agent="antigravity",
+            terminal="term_deliv",
+            task_id="task_deliv",
+            dispatch_id="ctx_deliv",
+            report="Blocked on merge check.",
+            report_outcome=report_outcome,
+            accepted=False,
+            started="2026-11-13T15:00:00Z",
+        )
+
+    # Refusal 1: false `succeeded` report on unfinished delivery cannot be dropped.
+    ctx.driver.assignment = make_delivery("succeeded")
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.terminals["term_deliv"] = orca_cli.Terminal("term_deliv")
+    ctx.orca.shown["ctx_deliv"] = orca_cli.Dispatch(
+        "ctx_deliv",
+        task_id="task_deliv",
+        terminal="term_deliv",
+        state="succeeded",
+        stage="settled",
+        liveness="exited",
+        host_liveness="exited",
+    )
+    assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca)["dropped"] is False
+    assert coordination.DriverState.load(ctx.state_path, SLUG, str(repo)).assignment is not None
+
+    # Refusal 2: `failed` report with open terminal and unknown Antigravity wait stays held.
+    ctx.driver.assignment = make_delivery("failed")
+    ctx.driver.save(ctx.state_path)
+    ctx.orca.shown["ctx_deliv"] = orca_cli.Dispatch(
+        "ctx_deliv",
+        task_id="task_deliv",
+        terminal="term_deliv",
+        state="failed",
+        stage="settled",
+        liveness="unverifiable",
+        terminal_state="retained",
+        receipt={},
+    )
+    assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca)["dropped"] is False
+    assert coordination.DriverState.load(ctx.state_path, SLUG, str(repo)).assignment is not None
+
+    # Control: once the operator closes the worker's terminal (no bound writers),
+    # `drop_assignment` releases the retained Dispatch and clears the delivery assignment.
+    ctx.orca.terminals.pop("term_deliv", None)
+    assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca) == {"dropped": True}
+    assert coordination.DriverState.load(ctx.state_path, SLUG, str(repo)).assignment is None
+    assert ("worker_release", "ctx_deliv") in ctx.orca.calls
