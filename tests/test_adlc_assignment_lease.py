@@ -146,6 +146,108 @@ def test_bootstrap_can_sync_a_checkout_before_its_launcher_exists(
     assert dispatched == [previous if staged else selected]
 
 
+def test_direct_adlc_sync_enters_target_pin_without_reentry_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (v0.1.9 `./adlc sync` wrapper re-entry incident):
+    direct `./adlc sync` after `.adlc/lock` advances passes `_ADLC_LOCK_PIN`
+    and bypasses an older `active_pin` or materialized `.adlc/local/bin/adlc`
+    so `runtime.command` enters the target pin instead of looping on
+    `RuntimeChanged`, and `init` on an existing lock can acquire activation."""
+    import hashlib
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("trial_bootstrap_sync", boot_fixtures.BOOTSTRAP_SRC)
+    assert spec is not None and spec.loader is not None
+    bootstrap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bootstrap)
+
+    root = tmp_path / "checkout"
+    boot_fixtures._install_wrappers(root)
+    boot_fixtures._write_source_lock(root, "a" * 40)
+    selected = tmp_path / "adlc/envs/selected"
+    previous = tmp_path / "adlc/envs/previous"
+    for env_dir in (selected, previous):
+        (env_dir / "bin").mkdir(parents=True)
+        (env_dir / "bin/python").write_text("#!/bin/sh\n")
+        (env_dir / ".adlc-ready").touch()
+
+    # Stale `.adlc/local/bin/adlc` pointing at `previous`, new `.adlc/lock` pointing at `selected`.
+    launcher = root / ".adlc/local/bin/adlc"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(f'#!/bin/sh\nexec "{previous / "bin/python"}" -E -m adlc "$@"\n')
+    launcher.chmod(0o755)
+    (root / ".adlc/local/share/adlc").mkdir(parents=True)
+    (root / ".adlc/local/share/adlc/SKILL.md").write_text("# stub\n")
+    (root / ".adlc/local/pin-stamp").write_text("old-lock-digest\n")
+    boot_fixtures._write_source_lock(root, "b" * 40)
+    expected_lock_digest = hashlib.sha256((root / ".adlc/lock").read_bytes()).hexdigest()
+
+    monkeypatch.setattr(sys, "prefix", str(selected))
+    monkeypatch.setattr(bootstrap, "ensure_env", lambda *args, **kwargs: selected)
+    monkeypatch.setattr(bootstrap, "envs_dir", lambda: selected.parent)
+
+    entered: list[tuple[Path, str]] = []
+
+    def fake_exec_python(
+        env_dir: Path, checkout: Path, args: list[str], *, use_lock_pin: bool = False
+    ) -> int:
+        lock_digest = (
+            hashlib.sha256((checkout / ".adlc/lock").read_bytes()).hexdigest()
+            if use_lock_pin
+            else ""
+        )
+        with runtime.command(checkout, lock_digest=lock_digest, arguments=args):
+            entered.append((env_dir, lock_digest))
+        return 0
+
+    monkeypatch.setattr(bootstrap, "_exec_python", fake_exec_python)
+
+    # 1. No `active_pin`: `./adlc sync` enters `selected` with `_ADLC_LOCK_PIN` (no RuntimeChanged).
+    assert bootstrap._cmd_run(["--root", str(root), "--", "sync"]) == 0
+    assert entered == [(selected, expected_lock_digest)]
+
+    # 2. `active_pin` set to `previous`: `./adlc sync` still enters `selected` with `_ADLC_LOCK_PIN`,
+    # while an ordinary command (`status`) keeps running `previous`.
+    entered.clear()
+    install.write_local_state(root, {"active_pin": previous.name})
+    assert bootstrap._cmd_run(["--root", str(root), "--", "sync"]) == 0
+    assert entered == [(selected, expected_lock_digest)]
+
+    # Verify the shell wrapper `adlc` also routes `sync` to `bootstrap.py` when `active_pin` is set,
+    # while routing `status` to `local_bin`.
+    marker = tmp_path / "local-bin-called"
+    launcher.write_text(f'#!/bin/sh\nprintf "%s" "$1" > "{marker}"\n')
+    launcher.chmod(0o755)
+    subprocess.run([str(root / "adlc"), "status"], cwd=root, check=True)
+    assert marker.read_text() == "status"
+    marker.unlink()
+    fake_uv = tmp_path / "bin"
+    fake_uv.mkdir()
+    uv_called = tmp_path / "uv-called"
+    (fake_uv / "uv").write_text(f'#!/bin/sh\nprintf "%s" "$*" > "{uv_called}"\n')
+    (fake_uv / "uv").chmod(0o755)
+    subprocess.run(
+        [str(root / "adlc"), "sync"],
+        cwd=root,
+        env={**os.environ, "PATH": f"{fake_uv}:{os.environ.get('PATH', '')}"},
+        check=True,
+    )
+    assert not marker.exists()
+    assert uv_called.read_text().endswith(" -- sync")
+
+    # 3. `init` on a checkout that already has `.adlc/lock` enters without
+    # `RuntimeChanged`, releases its own shared lock for `activation`, and
+    # revalidates cleanly once `selected` is materialized.
+    with runtime.command(root, arguments=["init"]):
+        with runtime.activation(root) as acquired:
+            assert acquired is True
+            install.write_local_state(root, {})
+            launcher.write_text(
+                f'#!/bin/sh\nexec "{selected / "bin/python"}" -E -m adlc "$@"\n'
+            )
+
+
 def _setup_two_pin_repo(
     tmp_path: Path,
     git_template: Path,

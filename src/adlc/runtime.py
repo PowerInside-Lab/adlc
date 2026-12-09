@@ -87,14 +87,14 @@ def command(
         if lock_digest:
             _LOCK_PIN[key] = lock_digest
         args = arguments or []
-        if args[:1] in (["sync"], ["upgrade"]) or args[:2] in (
+        if args[:1] in (["sync"], ["upgrade"], ["init"]) or args[:2] in (
             ["worktree", "setup"],
             ["orca", "plan"],
             ["orca", "launch"],
         ):
             _SWITCHING.add(key)
         try:
-            if not _current(root):
+            if args[:1] != ["init"] and not _current(root):
                 raise RuntimeChanged(root)
             yield
         finally:

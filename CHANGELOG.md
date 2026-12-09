@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.10 — 2026-12-08
+
+### Fixed
+
+- `./adlc sync` and `./adlc install` pass the `.adlc/lock` digest to the target runtime and bypass an older `active_pin` or `.adlc/local/bin/adlc` launcher when `.adlc/lock` advances.
+  Before, running `./adlc sync` after `git pull` or `git merge` updated `.adlc/lock` from an earlier release re-entered `./adlc` until `uv run` reached its recursion limit, and an open stage's `active_pin` routed `./adlc sync` to the earlier release.
+- `adlc init` on a checkout that already has `.adlc/lock` enters without runtime re-entry and releases its shared runtime lock so synchronization can activate the initialized pin.
+
 ## 0.1.9 — 2026-12-08
 
 ### Action needed

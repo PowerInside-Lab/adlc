@@ -780,18 +780,20 @@ def _cmd_run(argv: list[str]) -> int:
     if env_adlc_bin:
         return _exec_bin(validate_adlc_bin(env_adlc_bin), root, adlc_args)
 
-    state_data = _read_local_state(root)
-    leased_bin = state_data.get("adlc_bin")
-    if (
-        isinstance(leased_bin, str)
-        and leased_bin.strip()
-        and state_data.get("active_pin")
-    ):
-        return _exec_bin(validate_adlc_bin(leased_bin.strip()), root, adlc_args)
+    is_lock_target = adlc_args[:1] in (["sync"], ["install"])
+    if not is_lock_target:
+        state_data = _read_local_state(root)
+        leased_bin = state_data.get("adlc_bin")
+        if (
+            isinstance(leased_bin, str)
+            and leased_bin.strip()
+            and state_data.get("active_pin")
+        ):
+            return _exec_bin(validate_adlc_bin(leased_bin.strip()), root, adlc_args)
 
-    leased_env = _resolve_active_env(root, state_data)
-    if leased_env is not None:
-        return _exec_python(leased_env, root, adlc_args)
+        leased_env = _resolve_active_env(root, state_data)
+        if leased_env is not None:
+            return _exec_python(leased_env, root, adlc_args)
 
     env_dir = ensure_env(root, lock, validate_checkout_wrappers=False)
     local_bin = root / ".adlc" / "local" / "bin" / "adlc"
@@ -807,7 +809,6 @@ def _cmd_run(argv: list[str]) -> int:
     if needs_sync and adlc_args[:1] not in (
         ["sync"],
         ["init"],
-        ["upgrade"],
         ["install"],
     ):
         sync_env = dict(os.environ)
@@ -831,7 +832,7 @@ def _cmd_run(argv: list[str]) -> int:
         active_env = _resolve_active_env(root, _read_local_state(root))
         if active_env is not None:
             return _exec_python(active_env, root, adlc_args)
-    return _exec_python(env_dir, root, adlc_args)
+    return _exec_python(env_dir, root, adlc_args, use_lock_pin=is_lock_target)
 
 
 def main(argv: list[str] | None = None) -> int:
