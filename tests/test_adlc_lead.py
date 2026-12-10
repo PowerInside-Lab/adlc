@@ -825,3 +825,51 @@ def test_unknown_producer_requires_removal_proof(
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
     accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
     assert not accepted["contributed"] and accepted["removed_input_fingerprint"]
+
+
+def test_antigravity_lead_start_passes_prompt_interactive(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive Antigravity Lead sessions receive the initial prompt via --prompt-interactive."""
+    from adlc import quota
+
+    root = feature.root
+    slug = "agy-lead"
+    workspace.workspace_dir(root, slug).mkdir(parents=True, exist_ok=True)
+    saved = coordination.DriverState(slug, str(root))
+    saved.start = {
+        "slug": slug,
+        "title": "Antigravity Lead",
+        "description": "Verify --prompt-interactive on Lead launch.",
+        "execution_mode": "lead",
+        "lead": {
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "high",
+        },
+    }
+    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
+    captured: list[str] = []
+
+    class FakeOrca:
+        def terminal_list(self) -> list[Any]:
+            return []
+
+        def terminal_create(self, command: str, title: str, *, worktree: str) -> Any:
+            captured.append(command)
+            return SimpleNamespace(handle="term_agy_1", title=title)
+
+    monkeypatch.setattr(quota, "read", lambda: quota.Reading())
+    monkeypatch.setattr(quota, "with_active", lambda _root, reading: reading)
+
+    result = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
+
+    import shlex
+
+    assert result["action"] == "opened"
+    assert len(captured) == 1
+    tokens = shlex.split(captured[0])
+    idx = tokens.index("--prompt-interactive")
+    assert tokens[idx + 1].startswith(
+        f"Use the adlc skill as the Lead Author of {slug}."
+    )

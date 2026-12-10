@@ -924,8 +924,11 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
         "operator waits. Resume an open run; never abandon it on recovery. "
         "Do not open a coordinator or dispatch a stage author."
     )
+    prompt_args = (
+        ("--prompt-interactive", prompt) if chosen.tool == "antigravity" else (prompt,)
+    )
     terminal = orca.terminal_create(
-        coordination.launch_text(table, chosen, root=root, argv=(*argv, prompt)),
+        coordination.launch_text(table, chosen, root=root, argv=(*argv, *prompt_args)),
         title,
         worktree=f"path:{root.resolve()}",
     )
