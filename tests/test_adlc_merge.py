@@ -2308,36 +2308,37 @@ def test_the_full_run_belongs_only_to_the_answer_go_on_a_merge(
         merge._validate_record_transition(record, {**stopped, "full_run": True})
 
 
-def test_a_no_stops_delivery_does_not_run_while_a_failure_is_open(
-    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+def test_an_unattended_delivery_runs_while_a_failure_is_open(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Case 12, the delivery half: a no-stops delivery asks nobody, so it
-    acknowledges no failure. A failure that origin receives after its prepare
-    refuses its execute before any write, and the next prepare is not
-    eligible. The attended route binds its proposal to the open failure."""
+    """Case 12, the delivery half: an unattended delivery prints an open batch
+    regression failure without stopping once its own delivery check passes,
+    while the attended route still binds its proposal to the open failure."""
     primary, feature = checkouts
-    _no_stops(feature)
-    prepared = merge.prepare(state.load(feature, SLUG))
-    assert prepared.eligible and prepared.unattended
-    failed = prepared.target
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    failed = _remote(primary, "main")
     _publish_batch(primary, failed, _batch_attempt(failed, "failed").line())
-    calls = _recorded_git(monkeypatch)
-    with pytest.raises(StateError):
-        _execute(feature, prepared)
-    assert _writes(calls) == []
 
-    waiting = merge.prepare(state.load(feature, SLUG))
-    assert not waiting.eligible and waiting.open_failure == failed
-
-    # The attended route.
-    assert control.main(["workflow", SLUG, "--stops", "end-only"], root=feature) == 0
-    message = f"workflow({SLUG}): attend the delivery"
-    assert control.main(["commit", SLUG, "--message", message], root=feature) == 0
+    # The attended route still binds its proposal to the open failure.
     attended = merge.prepare(state.load(feature, SLUG))
     assert attended.eligible and not attended.unattended
     assert attended.open_failure == failed
     _, record = merge._read_record(state.load(feature, SLUG))
     assert record["proposal"]["failure"] == failed
+
+    # Switching to unattended (`no-stops`) prepares as eligible and delivers.
+    _no_stops(feature)
+    unattended = merge.prepare(state.load(feature, SLUG))
+    assert unattended.eligible and unattended.unattended
+    assert unattended.open_failure == failed
+    capsys.readouterr()
+    assert control.main(["merge", SLUG], root=feature) == 0
+    assert f"regression: open failure at {failed}" in capsys.readouterr().out
+    assert len(merge_run.calls) == 1
+    assert merge.verified_merge(state.load(feature, SLUG)) == _remote(primary, "main")
 
 
 def test_a_failure_that_origin_receives_after_the_approval_refuses_the_execute(

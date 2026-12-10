@@ -617,7 +617,7 @@ A failed or incomplete final check, an unknown tested tree, or changed inputs wi
 Reused evidence supplies no approval: delivery rechecks its current authority and independent batch-regression state before writes.
 A failed delivery case that matches a valid base proof still stops the delivery, because failed evidence never authorizes merge; its message cites the base run and commit and directs the repair to `main`, or to the branch by merging `main`'s repair, instead of a finding against the feature.
 Every other failed case keeps the finding message, with a stale proof named beside it.
-An open regression failure of the selected target branch reaches the merge question, and the approval acknowledges it (`close.md`); a `no-stops` delivery waits for its repair, and unreadable batch results stop every delivery.
+An open regression failure of the selected target branch reaches an attended merge question, and the approval acknowledges it (`close.md`); an unattended delivery records the open failure without stopping, and unreadable batch results stop every delivery.
 Record post-close repairs in the existing feature record, re-apply affected review criteria, and prepare again without repeating close.
 The repository's agent instruction files (`AGENTS.md` and applicable harness instructions) own the validation invariants; this section owns the procedure.
 

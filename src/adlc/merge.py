@@ -2016,12 +2016,12 @@ def _delivery(ws: Workspace, prepared: Prepared) -> Prepared:
 def _regression(ws: Workspace, prepared: Prepared) -> Prepared:
     """`prepared` with origin's batch regression state at its target.
 
-    The merge question shows an open failure, so the operator's `go` decides
-    whether the feature joins the selected target branch before the repair. An unread
-    state is never "no failure", and a `no-stops` delivery, which asks nobody,
-    acknowledges nothing, so it waits for the repair. The reminder of a due
-    batch run is filled for a `no-stops` delivery too, where nobody reads it
-    and it starts nothing.
+    An attended merge question shows an open failure, so the operator's `go`
+    decides whether the feature joins the selected target branch before the
+    repair. An unread state is never "no failure" and stops every delivery,
+    while an unattended delivery records an open batch failure without blocking
+    the merge. The reminder of a due batch run is filled for an unattended
+    delivery too, where nobody reads it and it starts nothing.
     """
     try:
         found = regression.delivery_history(
@@ -2044,22 +2044,11 @@ def _regression(ws: Workspace, prepared: Prepared) -> Prepared:
         line = f"no open failure; last passed {found.last_passed.commit}"
     else:
         line = "no batch result yet"
-    problems = prepared.problems
-    if failure and prepared.unattended:
-        problems += (
-            f"the regression failure at {failure.commit[:12]} is open, and a "
-            "no-stops delivery acknowledges no failure: deliver the repair first, "
-            "or the operator sets an entry that approves the merge with "
-            f"`./adlc workflow {ws.slug} --stops end-only` and `./adlc commit "
-            f"{ws.slug} --message 'workflow({ws.slug}): attend the delivery'`, "
-            "prepares again, and answers the merge question",
-        )
     return replace(
         prepared,
         regression=line,
         open_failure=failure.commit if failure else "",
         reminder=regression.reminder(found, regression.load(ws.root), clock.utc_now()),
-        problems=problems,
     )
 
 
@@ -2098,7 +2087,11 @@ def _unattended_summary(ws: Workspace) -> str:
 def continue_prepared(ws: Workspace, prepared: Prepared) -> Executed:
     """Continue with the candidate's summary before interpreting changed policy."""
     summary = prepared.completion_summary
-    failure = prepared.acknowledged_failure or "none"
+    failure = (
+        prepared.acknowledged_failure
+        if prepared.approval == "valid for this refresh"
+        else prepared.open_failure
+    ) or "none"
     if prepared.candidate:
         return _execute_in_candidate(
             ws, prepared, prepared.continuation, summary, failure
@@ -2219,11 +2212,14 @@ def execute(
         # The report after the delivery names each suite the passed check
         # deferred and its reason, so no reader takes the merge for a full pass.
         checked = [f"verification: {fresh.verification}"] if fresh.verification else []
+        observed_regression = fresh.regression if fresh.open_failure else ""
         head = fresh.target
         refresh = False
         for write in fresh.remaining:
             current = _delivery(ws, _resolve(ws).prepared)
             _require_authority(ws, current, summary, open_failure, write=write)
+            if current.open_failure:
+                observed_regression = current.regression
             expected_target = (
                 head
                 if write == "post-completion" and "push-main" in fresh.remaining
@@ -2290,9 +2286,16 @@ def execute(
                 # write. Only a proved advancing target is a refresh signal.
                 seen = _delivery(ws, _resolve(ws).prepared)
                 if write == "post-completion" and seen.delivered and not seen.problems:
+                    if seen.open_failure:
+                        observed_regression = seen.regression
+                    tail = (
+                        [*checked, f"regression: {observed_regression}"]
+                        if observed_regression
+                        else checked
+                    )
                     return Executed(
                         verified_merge(ws),
-                        [*done, "completion confirmed by read-back", *checked],
+                        [*done, "completion confirmed by read-back", *tail],
                     )
                 if (
                     write == "push-main"
@@ -2319,6 +2322,8 @@ def execute(
             done += [
                 f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
             ]
+        if observed_regression:
+            checked.append(f"regression: {observed_regression}")
         return Executed(verified_merge(ws), [*done, *checked], attempts=fresh.attempts)
 
 

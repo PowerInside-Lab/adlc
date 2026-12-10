@@ -115,7 +115,7 @@ Knowing what it picks still helps: you can predict how a task will run, and when
 
 | Stop level | Where the run pauses |
 | --- | --- |
-| `no-stops` | Nowhere: a run from start through merge with no human checkpoint, when reviews and checks pass and the default branch has no open batch regression failure |
+| `no-stops` | Nowhere: a run from start through merge with no human checkpoint, when reviews and delivery checks pass |
 | `start-only` | Direction agreement and confirmation at the start; no acceptance trial or final merge answer |
 | `end-only` | Only at the final `Merge` question |
 | `start-and-end` | Direction check at the start; acceptance trial and merge at the end |
@@ -362,7 +362,7 @@ Separating Production from your integration trunk lets everyday low- and medium-
   It then offers `Merge, then start the full run`: after the push, the full run of `main` starts on this machine and continues after the feature closes, and the close worker tells you where to read its output.
   `Merge` starts no run, and you can always start the repository's regression script by hand.
   Ask an agent *"check ADLC batch regression status"* at any time; the status shows the same reminder.
-  While a batch failure is open on the default branch, every merge prompt highlights it, and a `no-stops` merge waits until that failure is repaired.
+  While a batch failure is open on the target branch, every attended merge prompt highlights it for confirmation, an unattended merge prints it in the delivery report without stopping, and unreadable batch results block every merge.
 
 ### KPIs and telemetry
 

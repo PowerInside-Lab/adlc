@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.15 — 2026-12-10
+
+### Changed
+
+- `./adlc merge` delivers unattended merges (`no-stops`, `start-only`, and `workflow.unattended_merge` below high risk on unprotected branches) when the target branch has an open batch-regression failure, once the candidate's own delivery checks pass.
+  The delivery output reports `regression: open failure at …` for the target branch.
+  Attended merge questions continue to highlight an open batch failure for operator confirmation, and unreadable batch-regression records continue to block every delivery.
+
 ## 0.1.14 — 2026-12-10
 
 ### Changed
