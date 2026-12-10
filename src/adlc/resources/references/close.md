@@ -157,7 +157,7 @@ The end of the run, in order:
    The command reads the form in any letter case and spacing, and takes the run from the local verification record when the note leaves out `run <seq>: ` and exactly one failed delivery check has no repair note.
    The local target branch is no delivery input: commits that origin lacks are reported as not part of the delivery, and a local branch that lags origin needs no action.
    A conflict stops the command before anything is written, also before the first merge question: resolve it on the feature branch through the lifecycle, then run `./adlc merge {{feature_slug}}` again.
-   Final ordinary delivery retries each complete failed or erroring case once immediately, under the same execution proof.
+   Final ordinary delivery retries the complete failed or erroring cases from each pytest execution together, under the same execution proof.
    A complete ordinary passing retry with a Linear repair owner and occurrence confirmed by read-back supplies the bounded flaky-case exception; both attempts and the original failed command exit remain visible.
    An unconfirmed owner leaves delivery incomplete and the printed `./adlc merge {{feature_slug}}` command resumes publication from retained attempts.
    This owner write is separate from the retrospective's follow-ups, because it owns the defect that permits this delivery exception.

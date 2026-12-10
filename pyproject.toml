@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adlc"
-version = "0.1.13"
+version = "0.1.14"
 description = "Agent-Driven Development Lifecycle control plane"
 license = "MIT"
 license-files = ["LICENSE"]

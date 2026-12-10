@@ -3985,7 +3985,13 @@ def test_retry_uncertainty_preserves_attempts_and_leaves_delivery_incomplete(
     monkeypatch.setenv("RETRY_COUNTER", str(counter))
     module = write_test(
         root,
-        "import os\nfrom pathlib import Path\ndef test_flaky():\n    path = Path(os.environ['RETRY_COUNTER'])\n    if not path.exists():\n        path.touch()\n        assert False, 'temporary'\n",
+        "import os\nfrom pathlib import Path\nimport pytest\n"
+        "@pytest.mark.parametrize('name', ['first', 'second'])\n"
+        "def test_flaky(name):\n"
+        "    path = Path(os.environ['RETRY_COUNTER']).with_suffix('.' + name)\n"
+        "    if not path.exists():\n"
+        "        path.touch()\n"
+        "        assert False, 'temporary'\n",
     )
     run_check = verify.run_check
     executions = []
@@ -4008,7 +4014,11 @@ def test_retry_uncertainty_preserves_attempts_and_leaves_delivery_incomplete(
                 rows = [
                     row
                     for row in rows
-                    if not (row["kind"] == "phase" and row["phase"] == "teardown")
+                    if not (
+                        row["kind"] == "phase"
+                        and row["phase"] == "teardown"
+                        and row["id"] == module + "::test_flaky[second]"
+                    )
                 ]
             elif defect == "cleanup":
                 check.stopped = "cleanup uncertainty"
@@ -4022,10 +4032,12 @@ def test_retry_uncertainty_preserves_attempts_and_leaves_delivery_incomplete(
         root, "fixture", selection(root, [module], changed=(module,)), [], "reach"
     )
     assert outcome == "incomplete"
-    case = suites["unit"]["cases"][module + "::test_flaky"]
     assert len(executions) == 2
-    assert case["attempts"][0]["outcome"] == "failed"
-    assert not verify.retry_passed(module + "::test_flaky", case, root=root)
+    for name in ("first", "second"):
+        node = f"{module}::test_flaky[{name}]"
+        case = suites["unit"]["cases"][node]
+        assert case["attempts"][0]["outcome"] == "failed"
+        assert not verify.retry_passed(node, case, root=root)
     assert not verify.has_complete_suite_results(suites, root=root)
 
 
@@ -4077,7 +4089,7 @@ def test_real_connection_failure_records_safe_type_and_errno_without_publishing_
     )
 
 
-def test_passing_retry_cannot_excuse_another_cases_repeated_failure(
+def test_delivery_batches_failed_cases_and_blocks_a_repeated_failure(
     case_repository, monkeypatch
 ):
     root = case_repository
@@ -4085,17 +4097,30 @@ def test_passing_retry_cannot_excuse_another_cases_repeated_failure(
     monkeypatch.setenv("RETRY_COUNTER", str(counter))
     module = write_test(
         root,
-        "import os\nfrom pathlib import Path\ndef test_flaky():\n    path = Path(os.environ['RETRY_COUNTER'])\n    if not path.exists():\n        path.touch()\n        assert False, 'temporary'\ndef test_broken():\n    assert False, 'persistent'\n",
+        "import os\nfrom pathlib import Path\ndef test_flaky():\n"
+        "    path = Path(os.environ['RETRY_COUNTER'])\n"
+        "    if not path.exists():\n"
+        "        path.touch()\n"
+        "        assert False, 'temporary'\n"
+        "def test_stable():\n    pass\n",
     )
-    suites, outcome, _ = verify.run_selected_cases(
-        root, "fixture", selection(root, [module]), [], "reach"
+    other = write_test(
+        root, "def test_broken():\n    assert False, 'persistent'\n", "test_other.py"
     )
-    flaky, broken = (
-        suites["unit"]["cases"][module + "::" + name]
-        for name in ("test_flaky", "test_broken")
+    flaky_id = module + "::test_flaky"
+    broken_id = other + "::test_broken"
+    suites, outcome, checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [module, other]), [], "reach"
     )
+    scope = suites["unit"]
+    flaky = scope["cases"][flaky_id]
+    broken = scope["cases"][broken_id]
     assert outcome == "failed"
-    assert verify.retry_passed(module + "::test_flaky", flaky, root=root)
+    assert len([check for check in checks if check.name == "tests"]) == 2
+    retry = flaky["attempts"][1]["invocation"]
+    assert broken["attempts"][1]["invocation"] == retry
+    assert scope["requests"][retry]["ids"] == sorted([flaky_id, broken_id])
+    assert verify.retry_passed(flaky_id, flaky, root=root)
     assert [a["outcome"] for a in broken["attempts"]] == ["failed", "failed"]
     assert not verify.has_complete_suite_results(suites, root=root)
 

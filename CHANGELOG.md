@@ -4,6 +4,15 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.14 — 2026-12-10
+
+### Changed
+
+- `./adlc merge` retries the failed or erroring cases from each completed pytest execution in a single pytest request.
+  ADLC still verifies each case on the same candidate tree with equivalent execution settings.
+  An incomplete retry or another failure blocks delivery.
+  A passing retry requires a confirmed repair owner before ADLC accepts it as flaky.
+
 ## 0.1.13 — 2026-12-10
 
 ### New

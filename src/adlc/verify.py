@@ -8142,9 +8142,9 @@ def _run_delivery_cases(
 ) -> tuple[dict[str, Any], str, list[Check]]:
     """Run the required work of each suite to completion.
 
-    The selection holds required subjects only: one collection and one
-    parallel execution per suite. No time limit stops the run, so an
-    unfinished case means an interruption or an execution error.
+    Collect and run the required subjects for each suite. At delivery, retry
+    all failures from an execution together. An unfinished case means an
+    interruption or an execution error.
     """
     facts = GitChangeFacts(root, invalidations, known_trees, refinements, audits)
     required, prior_failures = _required_delivery_subjects(
@@ -8290,59 +8290,51 @@ def _run_delivery_cases(
                     "failed": failed_nodes,
                 }
             )
+            retry_ids = set(failed_nodes)
+            retry_modules = sorted({node.split("::", 1)[0] for node in failed_nodes})
+            retry_check, retried = invoke(suite, failed_nodes, False, retry_modules)
+            checks.append(retry_check)
+            retry_failed = sorted(
+                set(retried["failures"])
+                | {
+                    node
+                    for node, value in retried["cases"].items()
+                    if value["outcome"] in ("failed", "error")
+                }
+            )
+            retry_check.failed_tests = retry_failed[:MAX_FAILED_TESTS]
+            retry_check.failed_tests_more = len(retry_failed) - len(
+                retry_check.failed_tests
+            )
+            retry_tree = affected.tree_hash(root, slug)
+            retry_profile = retried.get("profile")
+            complete_retry = (
+                retry_check.stopped is None
+                and retry_check.returncode is not None
+                and retried["valid"]
+                and retried["collected"]
+                and retried["session"]
+                and retried.get("exit") in (0, 1)
+                and ((retry_check.returncode == 0) == (retried.get("exit") == 0))
+                and set(retried["ids"]) == retry_ids
+                and set(retried["cases"]) == set(retried["started"]) == retry_ids
+                and retry_tree == tree
+            )
             for node in failed_nodes:
                 original = copy.deepcopy(events["cases"][node])
                 case = scope["cases"][node]
                 case["attempts"] = [
                     {**original, "tree": tree, "profile": events["profile"]}
                 ]
-                case["retry_complete"] = False
-                case["classification"] = "incomplete"
-                if affected.tree_hash(root, slug) != tree:
-                    scope.update(
-                        execution="incomplete",
-                        stopped="failed-case retry tree changed",
-                    )
-                    continue
-                retry_check, retried = invoke(
-                    suite, [node], False, [node.split("::", 1)[0]]
-                )
-                retry_failed = sorted(
-                    set(retried["failures"])
-                    | {
-                        name
-                        for name, value in retried["cases"].items()
-                        if value["outcome"] in ("failed", "error")
-                    }
-                )
-                retry_check.failed_tests = retry_failed[:MAX_FAILED_TESTS]
-                retry_check.failed_tests_more = len(retry_failed) - len(
-                    retry_check.failed_tests
-                )
-                checks.append(retry_check)
                 retry_case = retried["cases"].get(node)
                 if retry_case:
                     case["attempts"].append(
-                        {
-                            **retry_case,
-                            "tree": affected.tree_hash(root, slug),
-                            "profile": retried.get("profile"),
-                        }
+                        {**retry_case, "tree": retry_tree, "profile": retry_profile}
                     )
-                case["retry_complete"] = bool(
-                    retry_check.stopped is None
-                    and retried["valid"]
-                    and retried["collected"]
-                    and retried["session"]
-                    and retried.get("exit") in (0, 1)
-                    and ((retry_check.returncode == 0) == (retried.get("exit") == 0))
-                    and retried["ids"] == [node]
-                    and set(retried["cases"]) == set(retried["started"]) == {node}
-                    and affected.tree_hash(root, slug) == tree
+                case["retry_complete"] = (
+                    complete_retry
                     and equivalent_execution_profiles(
-                        events.get("profile"),
-                        retried.get("profile"),
-                        node.split("::", 1)[0],
+                        events["profile"], retry_profile, node.split("::", 1)[0]
                     )
                 )
                 case["classification"] = (

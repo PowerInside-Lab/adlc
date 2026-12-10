@@ -534,7 +534,9 @@ The recorder includes a validated exception type and integer errno when availabl
 The block prints these reports above the tail for a bounded number of cases and counts the rest.
 A failing case that printed more output than the tail held cost three debug runs to find one assertion, so the report is recorded and printed on the first run.
 
-Final ordinary delivery retries an identified failed or erroring case once, immediately before the next selected group, using its exact collected identity, unchanged tree, equivalent execution configuration, and existing worker mode.
+Final ordinary delivery retries the identified failed or erroring cases from one pytest execution in a single request before running the next group.
+The retry uses the exact collected case IDs, the same tree, equivalent execution settings, and the same worker mode.
+ADLC requires completed results for every requested case and verifies the execution profile for each case.
 Both attempts retain their phases, invocation profiles and measured durations; the original failed command exit and failure list remain recorded.
 Only a complete ordinary retry pass with a confirmed Linear repair owner and occurrence supplies the `flaky` result for delivery.
 A repeated failure, skip, expected failure or unexpected pass remains failed; missing identity or phases, changed tree or configuration, uncertain cleanup and an unfinished retry remain incomplete.
