@@ -21,6 +21,18 @@ from adlc import orca_cli, runtime_identity
 SEND_ATTEMPTS = 2
 SEND_TIMEOUT = 10.0
 SEND_DEADLINE = 20.0
+GROUP_OBSERVATION_SECONDS = 2.0
+
+
+def group_runs(pid: int) -> bool | None:
+    """The detached client's process group can outlive the client itself."""
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return None
+    return True
 
 
 def started(pid: int) -> str:
@@ -87,6 +99,7 @@ def notify(orca: orca_cli.Orca, value: dict[str, Any], path: Path) -> None:
                 pid=value["pid"],
                 pid_started=value["pid_started"],
                 retry_request=value["notification_request"],
+                terminal=str(value.get("lead_terminal") or ""),
             )
         except orca_cli.OrcaError as error:
             outcome["error"] = error.code or "unconfirmed"
@@ -104,6 +117,9 @@ def main() -> int:
     parser.add_argument("--orca", required=True)
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--ready-fd", type=int)
+    parser.add_argument("--lead-root", type=Path)
+    parser.add_argument("--lead-slug", default="")
+    parser.add_argument("--lead-terminal", default="")
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
@@ -121,6 +137,7 @@ def main() -> int:
             "runner_pid": os.getppid(),
             "runner_started": started(os.getppid()),
             "notification_request": str(uuid.uuid4()),
+            **({"lead_terminal": args.lead_terminal} if args.lead_terminal else {}),
         }
         save(process_path, value)
         if args.ready_fd is not None:
@@ -141,7 +158,18 @@ def main() -> int:
     if args.ready_fd is not None:
         os.close(args.ready_fd)
     code = child.wait()
+    if args.lead_root:
+        while group_runs(child.pid) is True:
+            time.sleep(GROUP_OBSERVATION_SECONDS)
     args.log.with_suffix(".exit").write_text(str(code), encoding="utf-8")
+    if args.lead_root and args.lead_slug:
+        from adlc import lead
+
+        try:
+            lead.finalize_child(args.lead_root, args.lead_slug, args.request)
+        except Exception:
+            # Exit evidence remains available; the Lead can retry collection.
+            pass
     value = identity(process_path, args.run, args.request)
     # The notifier cannot write a review. Close its log descriptors before the
     # send so an alive notifier is not confused with a remaining critic writer.

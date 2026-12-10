@@ -495,6 +495,9 @@ def _preflight_item(root: Path, slug: str) -> ArchiveItem:
     _regular_contained_directory(root, source, "active workspace")
     _safe_destination(root, destination)
     record = _read_record(root, source)
+    from adlc import lead, state
+
+    lead.require_writer(state.Workspace(root, slug, source / workspace.STATE_FILE, record))
     found = _terminal_problems(record, root=root)
     if found:
         raise StateError(

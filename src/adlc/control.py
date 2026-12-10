@@ -250,6 +250,16 @@ def start(
 
     run = lifecycle.open_run(ws.state)
     if run is not None:
+        from adlc import lead
+
+        if lead.enabled(ws.state):
+            lead.require_writer(ws)
+            if run.get("stage") == stage and tuple(run.get("phases") or ()) == phases:
+                return [f"the {stage} run continues under the current Lead"]
+            raise StateError(
+                "the Lead's existing run must finish before another run starts",
+                f"run `./adlc lead resume {ws.slug}` and continue its saved run",
+            )
         pause = _open_row(rows, "pause")
         if run.get("stage") == stage and (closed_wait or pause is not None):
             if pause is not None:
@@ -309,7 +319,7 @@ def finish(
     when the run began; the row is deleted because the entry now carries both
     instants.
     """
-    from adlc import collector, coordination, verify
+    from adlc import collector, coordination, lead, verify
 
     coordination.require_replacement_run(ws, writer)
     rows = ws.state.setdefault("execution", [])
@@ -330,6 +340,8 @@ def finish(
             "not known, for each run above; then run this command again",
         )
     stage = str(run.get("stage"))
+    if lead.enabled(ws.state) and stage in workflow_rules.CRITIC_STAGES and not lead._accepting.get():
+        raise StateError("a Lead imports a critic only through its bound child result", f"run `./adlc child accept {ws.slug} <request-id>`")
     if stage not in COMPLETABLE_STAGES:
         raise StateError(
             f"{stage!r} completes with `resolve-pass`, not `finish`: a resolve "
@@ -1021,7 +1033,7 @@ def _successor_policy(
     completion has no successor and needs no verdict.
     """
     from adlc import brief
-    if not successor or successor == "resolve":
+    if not successor or successor == "resolve" or ws.state.get("execution_mode") == "lead":
         return None
     return brief.evaluate(
         ws.root,
@@ -1167,7 +1179,9 @@ def _entry_extras(
     """The keys a review entry adds, with the findings read from its report."""
     from adlc import verify
 
-    if stage in PHASED_STAGES and not repair and not phases:
+    if stage in PHASED_STAGES and not repair and not phases and not (
+        ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state)
+    ):
         raise StateError(
             f"a {stage} entry lists the plan phases it covered: pass --phases",
             "run the same command again with --phases <the ids this run covered>",
@@ -1731,7 +1745,13 @@ def _collect_usage(
     assignment saved how it started (`start`), a row without `usage`, so the
     saved start is not lost.
     """
-    from adlc import collector
+    from adlc import collector, lead
+
+    if lead.enabled(ws.state):
+        if tool != ws.state["lead"]["owner"]["tool"]:
+            return []  # The child import collects the critic's exact session.
+        lead.collect_owner_usage(ws)
+        return ["updated the measured Lead session total; unavailable values remain unknown"]
     usage = collector.session_usage(ws.root, tool, started, ended)
     if usage is not None or start:
         collector.append_row(
@@ -4535,7 +4555,10 @@ def completion_command(
     is_repair = stage == "implement" and (
         repair or bool((run or {}).get("repair") is True)
     )
-    if stage in PHASED_STAGES and not is_repair:
+    if stage in PHASED_STAGES and not is_repair and not (
+        ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state)
+        and not (run or {}).get("phases") and not target.phases
+    ):
         persisted = tuple(str(p) for p in (run or {}).get("phases") or ())
         phases = (
             brief.implementation_phase_ids(ws, target)
@@ -4708,9 +4731,20 @@ def hook_operator_question(payload: dict[str, Any], root: Path) -> tuple[int, st
     (`operator_record.display`) without changing lifecycle records."""
     from adlc import operator_questions, operator_record
 
-    problem = operator_questions.validate(payload) or operator_record.display(
-        payload, root
-    )
+    problem = operator_questions.validate(payload)
+    if not problem:
+        from adlc import coordination, lead
+
+        slug = operator_record._slug(root)
+        if slug and workspace.state_path(root, slug).is_file():
+            ws = state.load(root, slug)
+            if lead.enabled(ws.state):
+                try:
+                    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+                        lead.checkpoint(state.load(root, slug))
+                except StateError as error:
+                    return 2, state.refusal(error)
+        problem = operator_record.display(payload, root)
     return (2, "adlc question: " + problem) if problem else (0, "")
 
 
@@ -5602,6 +5636,8 @@ def build_parser() -> argparse.ArgumentParser:
     orca_start.add_argument("--description", default="")
     orca_start.add_argument("--linear-issue", default="")
     orca_start.add_argument("--build", default=None)
+    orca_start.add_argument("--lead", default=None, metavar="[HARNESS:]MODEL")
+    orca_start.add_argument("--execution-mode", choices=("lead", "coordinator"), default=None)
     orca_start.add_argument("--critic", "--review", dest="review", default=None, action=_EquivalentAlias)
     orca_start.add_argument(
         "--route",
@@ -5629,6 +5665,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="the operator's stops entry of references/stops.yml; the first "
         "begin records it as the operator's decision instead of calculating one",
     )
+
+    lead_command = commands.add_parser("lead", help="inspect or resume the feature's Lead Author")
+    lead_actions = lead_command.add_subparsers(dest="action", required=True)
+    for action in ("status", "checkpoint", "resume"):
+        lead_actions.add_parser(action).add_argument("slug")
+
+    delegate = commands.add_parser("delegate", help="launch one bounded sequential coding task")
+    delegate.add_argument("slug")
+    delegate.add_argument("--prompt", required=True)
+    delegate.add_argument("--files", nargs="*", default=[])
+    critic = commands.add_parser("critic", help="launch the currently owed independent critic")
+    critic_actions = critic.add_subparsers(dest="action", required=True)
+    critic_actions.add_parser("launch").add_argument("slug")
+    child = commands.add_parser("child", help="observe and accept a saved child result")
+    child_actions = child.add_subparsers(dest="action", required=True)
+    for action in ("wait", "collect", "accept"):
+        operation = child_actions.add_parser(action)
+        operation.add_argument("slug")
+        operation.add_argument("request")
 
     regression_command = commands.add_parser(
         "regression",
@@ -6059,6 +6114,39 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command == "hook":
         return _run_hook(args.event, root, args.tool, args.hook_version)
 
+    from adlc import coordination, lead
+
+    if args.command in ("delegate", "critic", "child"):
+        result = lead.child_command(root, args.slug, args.request, args.action) if args.command == "child" else lead.launch_child(
+            root, args.slug, role="delegate" if args.command == "delegate" else "critic",
+            prompt=getattr(args, "prompt", ""), files=tuple(getattr(args, "files", ())))
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if args.command == "lead":
+        if args.action == "resume":
+            result = lead.resume(root, args.slug)
+        elif args.action == "status":
+            result = lead.status(root, args.slug)
+        else:
+            path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
+            with coordination.coordination_lock(path):
+                result = lead.checkpoint(state.load(root, args.slug))
+        print(json.dumps(result, indent=2))
+        return 0
+
+    # These commands change local verification or Git files before state.save.
+    if args.command in ("verify", "merge", "approve", "commit", "begin"):
+        if workspace.state_path(root, args.slug).is_file():
+            lead.register_command(state.load(root, args.slug))
+    if args.command == "orca" and args.action not in ("start", "assignment"):
+        if hasattr(args, "slug") and workspace.state_path(root, args.slug).is_file():
+            if lead.enabled(state.load(root, args.slug).state):
+                raise StateError(
+                    "a Lead feature uses its saved author rather than coordinator assignments",
+                    f"run `./adlc lead resume {args.slug}`",
+                )
+
     if args.command not in ("finish", "resolve-pass"):
         _resolve_audit_arguments(args, root)
     instant = state.now()
@@ -6453,6 +6541,8 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 stops_entry=args.stops,
                 route=args.route,
                 build=args.build,
+                execution_mode=args.execution_mode,
+                lead_model=args.lead,
                 review=_optional_list(args.review),
                 spec_model=args.spec_model,
                 spec_harness=args.spec_harness,
@@ -7286,7 +7376,13 @@ def _document_arguments(values: list[str]) -> dict[str, str]:
 
 
 def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
-    from adlc import brief
+    from adlc import brief, coordination, lead
+
+    startup = coordination.DriverState.load(
+        workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE, args.slug, str(root)
+    ).start
+    if startup.get("execution_mode") == "lead" and not workspace.state_path(root, args.slug).is_file():
+        raise StateError("claim the saved Lead before opening its first run", f"run `./adlc lead resume {args.slug}`")
     if (root / ".adlc").is_dir():
         from adlc import install
 
@@ -7312,6 +7408,9 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
             stage = _derived_stage(ws)
     else:
         stage = args.stage
+
+    if lead.enabled(ws.state) and stage in workflow_rules.CRITIC_STAGES:
+        raise StateError("the Lead launches its independent critic through the child boundary", f"run `./adlc critic launch {ws.slug}`")
 
     if repair:
         if stage != "implement":

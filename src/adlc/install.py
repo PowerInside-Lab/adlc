@@ -65,6 +65,8 @@ MANAGED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     "# never a lifecycle record.",
     ".driver.json",
     ".driver.lock",
+    ".lead.json",
+    ".lead.json.*.tmp",
     ".adlc.lock",
     ".adlc-locks/",
     ".critic-*.log",
@@ -1298,6 +1300,12 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
             from adlc import state as adlc_state
 
             ws = adlc_state.load(root, feature_slug)
+            from adlc import lead
+
+            if (
+                lead.enabled(ws.state) or lead.has_control(ws)
+            ) and lead.release_state(ws) != "exited":
+                reasons.append("Lead writer or child remains active or unresolved")
             if lifecycle.open_run(ws.state):
                 reasons.append("open stage run")
         except Exception:

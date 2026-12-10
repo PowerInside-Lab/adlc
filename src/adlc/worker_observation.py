@@ -541,7 +541,7 @@ def manual_identity(tool: str) -> tuple[int, str]:
     processes = _processes()
     if processes is None:
         return 0, ""
-    wanted = {"codex": "codex", "claude-code": "claude"}.get(tool)
+    wanted = {"codex": "codex", "claude-code": "claude", "grok": "grok", "antigravity": "agy"}.get(tool)
     pid = os.getppid()
     seen: set[int] = set()
     found = []

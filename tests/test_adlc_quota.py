@@ -355,6 +355,34 @@ def test_critic_independence_survives_the_quota_order(
     assert held.startswith("usage-limit: ")
     # The control step: only Grok is below the cutoff, and it is chosen.
     assert review(_reading(claude=1, codex=99, gemini=99, grok=97)) == "grok"
+    # A repository model preference cannot make its actual provider independent.
+    preference = {
+        "tool": "antigravity",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
+    }
+    reading = _reading(claude=1, codex=99, gemini=1, grok=98)
+    before = ws.path.read_bytes()
+    assert (
+        stage_selection.select_stage(
+            table,
+            ws.state,
+            "spec-review",
+            reading=reading,
+            review_preference=preference,
+        )
+        is None
+    )
+    assert ws.path.read_bytes() == before
+    # Only independent Codex capacity changes in the permitted control.
+    selected = stage_selection.select_stage(
+        table,
+        ws.state,
+        "spec-review",
+        reading=_reading(claude=1, codex=97, gemini=1, grok=98),
+        review_preference=preference,
+    )
+    assert selected is not None and selected.tool == "codex" and selected.independent
 
 
 def _harnesses_installed(monkeypatch: pytest.MonkeyPatch) -> None:

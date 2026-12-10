@@ -20,6 +20,19 @@ Notes do not create requirements or approvals; the existing route keeps optional
 
 Execution rules
 
+- In Lead mode, the same author runs each selected author stage and follows the derived next action after its completion commit.
+  The per-assignment dispatch, worker-report, and new-session instructions below apply to coordinator mode.
+  A direct-route Lead implementation with no phase inventory keeps that shape; it creates no phase rows merely to support recovery.
+  For planned phases, retain each phase's start, end, verification, completion, and separate commit.
+  When the context check requires replacement, save a checkpoint and reconcile ownership through `./adlc lead resume {{feature_slug}}`; a new session does not repeat a completed phase.
+  Before dispatch or an operator wait, persist HEAD, the pending action, decision references, and child references through the Lead commands or question hook.
+  After interruption or compaction, run `lead resume` before editing; follow its wait or collection command for an existing child.
+  A sequential coding delegate supplies only the requested edits and summary, because the Lead owns stage and record transitions and the Git index.
+  While that child can write, the Lead leaves the worktree and index to it; uncertain exit keeps that ownership pending.
+  Collect and inspect the bound result, reconcile partial edits, then accept it once before more coding.
+  The Lead verifies the accepted edits and completes the implementation; delegate acceptance alone completes no phase.
+  A required critic runs through `critic launch`, and the Lead imports its report with `child accept` rather than assigning a new stage owner.
+  See `commands.md`, "Default Lead ownership", for the commands and terminal-loss recovery.
 - Apply the plan review's remaining `Fix:` items in `## Author fixes` to the plan and code they name; decide `Note:` items addressed to implement.
 - Before writing code, read and apply `.adlc/local/share/adlc/references/simplicity.md` so design choices meet the shared simplicity criteria while they are made (the `simplicity-criteria` rule).
 - Follow the plan's phase order; each implement run covers one phase and ends in its own completion commit.

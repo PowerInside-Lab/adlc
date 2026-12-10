@@ -1,12 +1,12 @@
 # ADLC in Orca
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-10*
 
 This document states how ADLC features run in Orca, the agent development environment (ADE).
 Orca gives every feature its own Git worktree, an agent terminal in that worktree, a diff view, and an `orca` CLI that agents can drive.
 The `adlc` skill ([SKILL.md](../src/adlc/resources/SKILL.md)) owns the lifecycle; this document owns only the Orca mechanics around it.
 [ADLC setup](ADLC%20-%20setup.md) states the one-time Orca settings, and the [ADLC guide](ADLC%20-%20guide.md) states what the Product Owner says and answers.
-Most of these steps run automatically: the Product Owner asks in plain words, and the coordinator runs the commands.
+Most of these steps run automatically: the Product Owner asks in plain words, and the selected coordinator or Lead Author runs the commands.
 
 For an ADLC browser trial and worker continuation, follow [Retain and check a browser trial page](../src/adlc/resources/references/commands.md#retain-and-check-a-browser-trial-page).
 For a command that remains active, follow [Wait for the process that was started](../src/adlc/resources/references/commands.md#wait-for-the-process-that-was-started).
@@ -22,6 +22,35 @@ The agent runs one command, which you can also type yourself:
 ./adlc orca start <slug> --linear-issue <key> --base-branch batch/wave-1
 ./adlc orca start <slug> --linear-issue <key> --route plan --stops no-stops
 ```
+
+### Select one Lead Author
+
+Lead mode keeps one author session through the selected lifecycle instead of opening a coordinator and a new author for each stage.
+New features default to this mode on a compatible 0.2 runner.
+Repository `workflow.execution_mode` can select coordinator mode; explicit startup choices take precedence:
+
+```bash
+./adlc orca start <slug> --linear-issue <key> --lead codex:gpt-6.1-sol
+./adlc orca start <slug> --title "<name>" --description "<request>" --execution-mode lead
+./adlc orca start <slug> --title "<name>" --description "<request>" --execution-mode coordinator
+./adlc orca start <slug> --linear-issue <key> --lead gpt-6.1-sol --base-branch batch/wave-1 --route plan --stops start-only
+```
+
+`--lead [<harness>:]<model>` saves an explicit model selection.
+Without the harness prefix, installed policy harnesses are checked in policy order.
+`--execution-mode lead` selects the applicable author choice on the first start.
+Startup prints the chosen harness, model, and effort.
+Ordinary stage changes keep this choice; a stage recommendation does not replace the Lead or increase its model tier.
+Without either option, a new feature follows the repository mode, then the built-in Lead default.
+Startup assesses request need once and jointly recommends eligible Lead, optional delegate, and independent critic identities.
+Repository `lead.author`, `lead.delegate`, and `lead.critic` preferences rank after active work and complete quota readings, below explicit restrictions.
+Missing quota stays unknown; optional delegation yields before critic independence.
+The reported critic is provisional, and actual child launch checks current quota, declared complexity, and actual contributing providers again.
+The continuing Lead presents questions in its own terminal; routing, risk, spending, and merge authority retain their existing rules.
+An existing feature keeps its saved mode and model when you run `./adlc orca start <slug>` again.
+Conflicting mode options refuse before a launch; resume the saved mode instead of converting an active feature.
+
+### Route, stops, and base branch
 
 `--route` selects a route catalogue entry (`--reviews` is its alias) and saves it as an explicit user workflow choice, independently of `--stops`.
 The first specification imports each unset part once; resume preserves saved choices and later corrections.
@@ -40,7 +69,9 @@ Outside that transition, startup and recalculation at high risk promote only non
 Required reviews and delivery checks still run before any delivery.
 The [configuration guide](ADLC%20-%20configuration.md#workflow) includes a complete YAML example and a per-feature override.
 
-Codex, Claude Code, and Antigravity participate in automatic build and critic rotation, which prefers the harness with the most quota left below the 98% cutoff.
+Automatic build and critic selection applies the existing 98% quota cutoff, usable extra usage, and configured provider restrictions.
+Among eligible candidates, it prefers fewer active assignments on the applicable subscription and model windows, then most remaining quota when all readings exist, then the role's existing least-used rotation and policy order.
+Unavailable quota readings remain unknown.
 To pin one feature to Antigravity, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
 Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--critic codex` to select Codex as its critic.
 For an existing feature, `./adlc runners <slug> --build antigravity` changes its build choice and preserves explicit model overrides.
@@ -59,7 +90,8 @@ A first start from an issue reads the issues that block it, and refuses before i
 It finds the feature worktree on `<slug>`, or creates it from the base ref, and waits for setup and its environment.
 Before worktree creation it fetches the full selected remote branch and saves its normalized name and initial SHA in the common Git directory.
 A failed fetch refuses the start; a retry uses the saved identity and discovers an existing worktree before any create.
-It transfers the request into the feature worktree, opens or recovers one coordinator, and closes only unused startup shells.
+It transfers the request into the feature worktree, opens or recovers the selected coordinator or Lead, and closes only unused startup shells.
+The coordinator-specific recovery and dispatch details below apply to coordinator mode.
 A live coordinator terminal whose harness, model, or effort differs from your coordinator choice is replaced on the same Run: the start opens the new coordinator, then closes the earlier terminal.
 Otherwise a live coordinator terminal is the coordinator only when the process table proves its hooks loaded.
 Start answers `found` for that proof, opens a replacement for proof that a resumed session has no hooks, and answers `held` when nothing is proved; the answer names the terminal and the two ways to proceed.
@@ -106,7 +138,45 @@ To run the next stage by hand instead of with the coordinator, open the agent it
 
 ## Run the stages
 
-The default is `./adlc orca coordinator <slug>` on the feature workspace.
+### Continue in the Lead terminal
+
+The Lead reads `./adlc lead status <slug>`, runs the derived author stage, verifies it, completes it, and commits it through the existing lifecycle commands.
+It then follows the next action in the same terminal.
+A direct route needs no plan, and direct work without a phase inventory needs no phase rows.
+A planned implementation keeps its phase boundaries and separate completion commits.
+The route, security critics, stops, budget, selected base branch, and delivery approval still apply.
+
+For a bounded coding task, the Lead can run:
+
+```bash
+./adlc delegate <slug> --prompt "<bounded coding task>" --files <path> <path>
+./adlc child wait <slug> <request-id>
+./adlc child collect <slug> <request-id>
+./adlc child accept <slug> <request-id>
+```
+
+Dispatch saves a checkpoint and a unique request before launch.
+One coding child writes at a time, while the Lead leaves the child's worktree and Git index alone to preserve that contribution.
+Collection checks the request, revision, files, exact exit, and measured session.
+The Lead inspects and accepts the result once, then verifies and completes its own stage.
+A failed child retains partial edits; reconciliation decides what remains before another writer starts.
+When delegation would remove the last eligible independent critic, the command returns `author-directly` and the Lead continues coding.
+
+When the next action is a required review, the Lead runs `./adlc critic launch <slug>`.
+The launch performs Lead-owned verification and returns while the independent critic continues in the background.
+The critic writes its assigned report, and the supervisor saves its bound result after exit.
+Attention and `child wait` let the Lead inspect the existing request beyond a foreground call boundary.
+The Lead collects and accepts that result through the commands above, then follows the recorded findings into resolution.
+Another review does not replace an unfavorable report; the accepted findings keep their existing resolve procedure.
+
+Only the bound Lead invokes lifecycle record writes, including verification, questions, approvals, and review import.
+The question hook checkpoints pending work before a required decision.
+The operator answers in the Lead terminal, and dependent work waits for that actual answer.
+A notification, clarification, timeout, or suggested choice supplies no approval.
+
+### Continue with the coordinator
+
+For selected or saved coordinator work, run `./adlc orca coordinator <slug>` on the feature workspace.
 It opens or recovers the policy-selected coordinator terminal and starts each stage through ADLC's saved assignment commands.
 On `await`, end the turn and let Orca supply native attention.
 This instruction replaces the upstream orchestration guide's wake recipe and any suggested direct `check` command.
@@ -286,6 +356,26 @@ In an Orca terminal a completion whose next stage needs another harness prints t
 - **Review the diff in Orca.** Use the diff view and inline annotations to send fix requests to the agent in that worktree; a review report stays the ADLC record.
 
 
+## Recover a Lead after interruption
+
+Resume with `./adlc orca start <slug>` or the saved Lead's `./adlc lead resume <slug>` without changing execution mode.
+A changed repository profile does not reassess an existing request or replace its saved owner.
+Legacy missing-mode coordinator records remain coordinator work; explicit conversion starts no replacement.
+
+In the original Lead session, run `./adlc lead resume <slug>` before more work.
+After compaction, use the same command to reconstruct the pending action from the record rather than from conversation memory.
+After terminal loss or a quota replacement, run `./adlc orca start <slug>` with the saved slug.
+Startup preserves the mode and model selection and opens a replacement only after exact evidence proves release of the previous writer and its children.
+An unreadable process inventory, reused PID, missing exit evidence, or lost local runtime file keeps ownership unresolved; preserve the work and reconcile that evidence instead of starting another editor.
+
+Resume returns `child wait` for a running or unresolved child and `child collect` for a completed or failed unaccepted child.
+Use the existing request ID.
+For a completed result, inspect it and accept it once before starting new work.
+For a failed coding result, preserve partial edits until the Lead has reconciled the contribution.
+Repeated acceptance returns its saved reference without adding usage or repeating completion.
+An unanswered operator decision stays pending in the Lead terminal across recovery.
+`./adlc lead status <slug>` is read-only and opens no run or wait.
+
 ## A coordinator in a Claude Code background job
 
 
@@ -329,6 +419,11 @@ To recover:
 
 
 ## Finish a feature
+
+In Lead mode, the same Lead completes close and the delivery procedure below in its own terminal.
+It presents required merge approval there and retains the selected base branch as the delivery destination.
+Lead mode grants no extra merge, push, paid-run, archive, or worktree-removal authority.
+For coordinator mode, the close worker retains the delivery assignment described below.
 
 1. Complete `close`, including the final KPI copy and local commit, then push the feature branch without force.
 2. Run `./adlc merge <slug>` in the feature checkout: it fetches both branches from origin and shows conflicts.

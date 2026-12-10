@@ -14,7 +14,8 @@ every lifecycle record carries quoted UTC instants, and one `execution` list hol
 
 **`./adlc` is the writer of every lifecycle record here.**
 It validates the proposed state, writes it once, and regenerates `timeline.md` in the same process.
-Edit `adlc.yml` by hand only to correct something the commands cannot express, and run `./adlc validate` afterwards: a hand edit separates those three acts, and a record that fails one of them is found later by a test, after the invalid file and its rendered timeline are both committed.
+Outside Lead mode, edit `adlc.yml` by hand only to correct something the commands cannot express, and run `./adlc validate` afterwards: a hand edit separates those three acts, and a record that fails one of them is found later by a test, after the invalid file and its rendered timeline are both committed.
+In Lead mode, return an unsupported correction to the bound Lead and its documented runner-recovery procedure; a hand edit would bypass exclusive ownership and the validated record transaction.
 The `agent` usage rows are the one exception — only a verified collector writes them, because usage comes from the measured runtime boundary and no lifecycle command can declare it.
 Active `timeline.md` files carry a content fingerprint so checks can refresh changed inputs while preserving report edits.
 Normal validation, verification, Stop, and `./adlc timeline --check` refresh safe stale or missing active output and report each written path.
@@ -27,6 +28,32 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
 
 ## Rules
 
+- Optional schema-4 `execution_mode: lead` and `lead` metadata identify an opted-in Lead feature.
+  An absent key preserves the existing manual or coordinator interpretation, and historical schemas remain frozen.
+  `lead.selection` saves the harness, model, and effort.
+  `lead.owner` saves an opaque ownership ID, actual tool/model/provider/effort, and a session digest.
+  `lead.checkpoint` saves HEAD, an input content fingerprint, the pending action and next command, current run reference, open question and wait references, and child request references.
+  `lead.sessions` retains prior owners and their run and phase contribution references.
+  `lead.children` is empty for direct author work.
+  A child request stores its unique ID, role, stage and phase scope, author or critic run, starting HEAD and input fingerprint, permitted files, selected identity, result and report paths, verification run references, status, and start instant.
+  Acceptance stores the result digest, actual producer, measured usage reference, completed entry reference, retained-contribution flag, and any proved removal fingerprint.
+  A coding acceptance does not complete an implementation phase.
+  The result artifact binds the request and input revision to its output fingerprint, changed paths, report hash, actual identity, and measured usage.
+  The current Lead imports a critic's report through the existing lifecycle validators and records the actual critic as reviewer.
+  The report, usage row, contribution, and acceptance reference enter one validated save.
+  Repeated acceptance returns the same reference and adds no usage.
+  The bound Lead owns every lifecycle record save; a replacement receives a new ownership ID only after reconciliation proves writer release.
+  Ignored `.lead.json` holds terminal, native session, exact process evidence, launch reservations, and child input snapshots.
+  The shared Git directory retains an independent runtime copy and the complete record/timeline contents saved before child launch, under `adlc/lead/<checkout digest>/<slug>.json`.
+  Validated owner writes advance those snapshots from their rendered output, so a child edit after a write cannot replace the recovery evidence.
+  Child process logs and exit evidence also live beside that independent copy, outside the child worktree.
+  Collection, acceptance, and lifecycle writes refuse changes to the saved control files; altered or missing independent runtime evidence proves no writer release.
+  Retain changed files for inspection and restore the saved control files before continuing; do not create replacement ownership evidence from an unverified worktree copy.
+  Native locators, raw logs, and prompts stay local; losing local evidence leaves ownership unresolved.
+  Resume returns the derived pending action and preserves unanswered decisions and open runs.
+  Running and unresolved child requests return a wait action; completed or failed unaccepted requests return collection.
+  A completed stage, phase, or child acceptance remains evidence across session replacement and is not repeated.
+  A newly claimed Lead can save its initial checkpoint before the first specification run opens, without claiming a completed stage.
 - The active and archive trees share one slug namespace.
   A slug resolves to one location only, because two directories with the same slug select a feature by lookup order instead of by what the operator named.
   The slug `archive` is reserved for the terminal-record directory for the same reason.

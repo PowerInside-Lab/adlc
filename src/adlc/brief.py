@@ -261,6 +261,8 @@ def _derived_target(ws: Workspace, stage: str) -> Target:
                 True,
                 phase_coverage.pending,
             )
+        if ws.state.get("execution_mode") == "lead" and not plan:
+            return Target(str(declared.get("feature_spec") or declared.get("spec") or "the approved request"), True)
         return Target(plan or "no plan is declared yet", True, _declared_phases(ws))
     if stage in ("code-review", "code-security-review"):
         review_due = phase_coverage.review_due.get(stage, ())
@@ -500,6 +502,15 @@ def render(
     ]
     if not parsed.get("task"):
         lines.append("  " + linear.missing_notice(parsed, ws.slug))
+    if parsed.get("execution_mode") == "lead":
+        choice = parsed["lead"]["selection"]
+        lines += [
+            "  Execution mode: Lead Author; this session owns lifecycle writes.",
+            f"  Saved Lead: {choice['tool']} {choice['model']} effort {choice['effort']}.",
+            "  Keep this author through the selected lifecycle and present operator decisions here.",
+            "  Checkpoint before waits; reconcile with `./adlc lead resume` after interruption.",
+            "  A stage recommendation does not replace the saved Lead choice.",
+        ]
     if applied:
         lines += ["", "Applied:", *(f"  - {line}" for line in applied)]
     lines += ["", f"Next ids: {next_ids(parsed)}"]
@@ -620,6 +631,8 @@ def render(
 
 def implementation_phase_ids(ws: Workspace, target: Target) -> tuple[str, ...]:
     """Use the run's phase target, or suggest an identifier without saving it."""
+    if ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state) and not target.phases:
+        return ()
     run = lifecycle.open_run(ws.state)
     persisted = tuple(str(phase) for phase in (run or {}).get("phases") or ())
     return persisted or target.phases or ("ph1-implement-assigned-changes",)
@@ -628,12 +641,14 @@ def implementation_phase_ids(ws: Workspace, target: Target) -> tuple[str, ...]:
 def _implementation_sequence(ws: Workspace, target: Target) -> list[str]:
     """Print phase commands at the existing code-and-test completion boundary."""
     run = lifecycle.open_run(ws.state)
-    if (run or {}).get("repair") is True or target.text == "post-acceptance repair":
+    direct = ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state) and not target.phases
+    if ((run or {}).get("repair") is True or target.text == "post-acceptance repair"
+        or direct):
         return [
             "Implementation sequence:",
-            "  Post-acceptance repair run (no plan phase interval).",
-            "  1. Write the repair code and tests.",
-            "  2. Run static and record verification inside the repair run:",
+            "  Direct Lead implementation (no plan phase interval)." if direct else "  Post-acceptance repair run (no plan phase interval).",
+            "  1. Write the implementation and tests." if direct else "  1. Write the repair code and tests.",
+            "  2. Run static and record verification inside this run:",
             f"     ./adlc verify {ws.slug}",
             "  3. Run the derived cases of the change since the merge base:",
             f"     ./adlc verify {ws.slug} --debug",

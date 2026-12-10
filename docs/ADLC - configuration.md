@@ -87,11 +87,17 @@ This optional section supplies repository defaults.
 ```yaml
 version: 1
 workflow:
+  execution_mode: lead
   route: plan
   unattended_merge: true
 ```
 
 `route` selects stages; `stops` can fix an operator-stop preset; `unattended_merge` is a Boolean used only when stops remain automatic.
+`execution_mode` accepts only `lead` or `coordinator` when supplied and defaults to `lead` for new features on a compatible 0.2 runner.
+Saved feature and pending-start modes take precedence, including legacy missing-mode coordinator work.
+For new work, explicit `--lead` or `--execution-mode` takes precedence over this repository default.
+Coordinator-specific startup options imply coordinator mode unless an explicit conflicting mode refuses the request.
+Use `workflow: {execution_mode: coordinator}` to retain coordinator startup for new features in a repository.
 The route and stops names come from the workflow catalog, including its legacy route aliases.
 Unknown keys, unsupported names, a non-map section, and wrong types are configuration errors.
 An absent section or `unattended_merge: false` keeps the built-in calculation.
@@ -110,6 +116,43 @@ An explicit stops choice made while risk is already high remains effective.
 Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.
 Required security reviews and delivery verification still run.
 Existing stronger automatic stops and pending questions remain effective on resume.
+
+### `lead`
+
+This optional mapping configures soft role preferences for Lead execution.
+It requires a compatible 0.2 runner; finish active old-pin work before upgrading and activating these keys.
+Use an isolated candidate installation until that runner is published.
+
+```yaml
+version: 1
+workflow:
+  execution_mode: lead
+lead:
+  author:
+    tool: codex
+  delegate:
+    tool: antigravity
+  critic:
+    tool: claude-code
+```
+
+Only `author`, `delegate`, and `critic` are accepted.
+Each supplied role requires a nonempty policy harness `tool` and accepts optional supported `model` and `effort` strings.
+Author tools need complete author policy cells; delegate tools are `codex` or `antigravity`; critic tools must support review.
+Omitted roles use policy candidates, an omitted model uses the applicable cell, and an omitted effort uses that cell's effort or an explicit model family's default.
+An effort without a model must be supported by every applicable role candidate.
+Unknown keys, wrong types, empty values, and unsupported policy identities fail before a work launch, including an invalid `lead` mapping supplied with coordinator mode.
+A recognized uninstalled or quota-limited tool is an unavailable preference, not a malformed configuration.
+
+Startup assesses request need once: bounded uses `specification.bounded` for the Lead and trivial build/review cells for other roles; ordinary uses `specification.ordinary` and standard cells; substantial and exceptional use their specification cells and complex cells.
+An unavailable or invalid assessment uses the policy's specification fallback and records source `fallback` with its cause.
+It changes no route, risk, spending limit, or later specification complexity.
+Selection applies explicit restrictions first, then active assignments, complete quota readings, repository preference, and existing rotation/policy order.
+Missing readings remain unknown.
+A preference can substitute a supported model and effort on its harness; it cannot override an explicit feature restriction or a saved owner.
+Optional delegation is omitted before sacrificing an independent critic provider.
+Startup reports provisional roles, quota windows, and active counts; child launch refreshes them and uses actual declared complexity and contributing providers.
+These recommendations reserve no future child capacity and promise no speed, cost, or cache improvement.
 
 ### `paths`
 

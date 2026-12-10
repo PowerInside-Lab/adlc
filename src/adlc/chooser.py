@@ -1,6 +1,7 @@
 """Try policy candidates in order to answer one closed feature question.
 
-It answers two kinds of question. The complexity selects the model and effort
+It assesses initial specification need from a request and answers complexity
+and workflow questions. The complexity selects the model and effort
 of every later stage, and the preset table in `references/model-policy.yml` is
 the source of truth for what each value runs; the chooser proposes the value
 when the specification completes, from the finished feature specification,
@@ -124,9 +125,7 @@ JUDGMENTS: dict[str, Question] = {
         ("exact-request", "Exact request"),
     )
 }
-#: The specification need. The coordinator answers it before the first
-#: specification, from the criteria `./adlc orca plan` prints; no chooser call
-#: asks it.
+#: Initial specification need, judged from the request before author launch.
 SPECIFICATION_NEED = Question(
     "need",
     CRITERIA_PATH,
@@ -239,6 +238,16 @@ def judge(
     why there is none; `subject` names the text: the request or the
     specification."""
     return _ask(root, JUDGMENTS[name], text, subject, environ, transport, excluded)
+
+
+def assess_request(
+    root: Path,
+    text: str,
+    *,
+    excluded: tuple[str, ...] = (),
+) -> Proposal | Failure:
+    """Assess initial capability with the existing closed-question executor."""
+    return _ask(root, SPECIFICATION_NEED, text, "request", None, None, excluded)
 
 
 def _ask(

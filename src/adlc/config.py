@@ -48,6 +48,7 @@ _CONFIG_TOP_KEYS = frozenset(
         "browser",
         "regression",
         "coordinator",
+        "lead",
         "workflow",
         "base_branch",
         "protected_branches",
@@ -186,6 +187,7 @@ class WorkflowConfig:
     route: str = ""
     stops: str = ""
     unattended_merge: bool = False
+    execution_mode: str = "lead"
 
 
 @dataclass(frozen=True)
@@ -209,6 +211,7 @@ class ProjectConfig:
     #: The project's coordinator choice: `tool`, and optional `model` and
     #: `effort`; empty when absent.
     coordinator: dict[str, str] = field(default_factory=dict)
+    lead: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -995,14 +998,39 @@ def _parse_coordinator(raw: Any, source: str) -> dict[str, str]:
     return data
 
 
+def _parse_lead(raw: Any, source: str) -> dict[str, dict[str, str]]:
+    data = _require_mapping(raw, source, "lead")
+    for key in data:
+        _require_string(key, source, "lead role")
+    unknown = sorted(set(data) - {"author", "delegate", "critic"})
+    if unknown:
+        raise _fail(source, f"unknown `lead` role(s): {', '.join(unknown)}")
+    result = {}
+    for role, value in data.items():
+        fields = _require_string_map(value, source, f"lead.{role}")
+        if "tool" not in fields or set(fields) - {"tool", "model", "effort"}:
+            raise _fail(source, f"lead.{role} requires tool and optional model/effort")
+        result[role] = fields
+    return result
+
+
 def _parse_workflow(raw: Any, source: str) -> WorkflowConfig:
     from adlc import stops
 
     data = _require_mapping(raw, source, "workflow")
-    unknown = sorted(set(data) - {"route", "stops", "unattended_merge"})
+    unknown = sorted(
+        set(data) - {"route", "stops", "unattended_merge", "execution_mode"}
+    )
     if unknown:
         raise _fail(source, f"unknown `workflow` key(s): {', '.join(unknown)}")
     selected: dict[str, Any] = {}
+    if "execution_mode" in data:
+        mode = _require_string(
+            data["execution_mode"], source, "workflow.execution_mode"
+        )
+        if mode not in ("lead", "coordinator"):
+            raise _fail(source, "workflow.execution_mode must be lead or coordinator")
+        selected["execution_mode"] = mode
     for part in ("route", "stops"):
         if part not in data:
             continue
@@ -1093,6 +1121,7 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
         browser=browser,
         regression=regression,
         coordinator=coordinator,
+        lead=_parse_lead(data["lead"], source) if "lead" in data else {},
     )
 
 

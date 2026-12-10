@@ -13,6 +13,17 @@ Required-result failures and security actions remain blocking at every round; op
 
 Purpose: verify in code every mitigation the plan security review approved. Runs after the code review and is the last review of the feature: nothing changes the code after its verdict except the code's `resolve` cycle, which covers both code reviews and re-applies these criteria. Skip only with an explicit risk-acceptance note from the user, recorded as a decision.
 
+Execution mode
+
+In Lead mode, the bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
+The critic writes only the assigned report; the supervisor writes the request-bound result artifact after exit.
+Put verdict, findings, earlier-finding checks, and process observations in that report.
+The Lead collects the artifact and imports the report, its verdict and findings, measured identity, and usage once with `child accept`.
+Process observations remain in the bound report for the Lead to record through the existing observation command when needed.
+The critic runs no lifecycle command and makes no commit, because the Lead owns the validated record transaction; on a collision or missing check, return the evidence in the report for the Lead to resolve.
+The verification commands, record writes, and completion procedure in this guide and the generic brief apply to coordinator or manual mode; a Lead critic assesses the supplied checks and reports missing evidence instead.
+Review criteria and report format apply in every mode.
+
 Inputs
 
 - Feature slug: `{{feature_slug}}` — workspace `<features_dir>/{{feature_slug}}/`.
@@ -51,7 +62,7 @@ Output
 
 Boundaries
 
-- A critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
+- In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
   It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
 - Do NOT fix anything. Report only; the `resolve` cycle remediates.
 - If you cannot determine whether a mitigation is sufficient, flag it "needs human review"; do not guess.

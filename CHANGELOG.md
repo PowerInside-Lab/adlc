@@ -4,6 +4,19 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.0 — 2026-12-10
+
+### New
+
+- New features started through `./adlc orca start` now default to one continuing **Lead Author** session (`--execution-mode lead` or `--lead <tool[:model]>`) that carries `specification`, `plan`, `implement`, `resolve`, and `close` in the same session, with optional request-bound coding delegation (`./adlc lead delegate`, `child wait|collect|accept`) and independent background reviews (`./adlc lead review`, `checkpoint`, `resume`, `replace`) ([ADLC overview](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20overview.md) and [ADLC Orca](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20Orca.md)).
+- Optional `workflow.execution_mode` (`lead` or `coordinator`) and `lead` (`author`, `delegate`, and `critic` preferences with required `tool` and optional `model` and `effort`) in `.adlc/config.yml` configure repository defaults and role preferences ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md)).
+  Startup evaluates request need once, selects the Lead, optional delegate, and independent critic together under provider independence and live quota readings, and reserves the Lead under the repository allocation lock.
+
+### Changed
+
+- Existing features with saved records or pending startup requests retain their saved execution mode, including legacy coordinator records without an explicit mode, and refuse mode conversion before launch.
+  Pass `--execution-mode coordinator` (or any coordinator-specific option) to start a new feature under the multi-session coordinator.
+
 ## 0.1.17 — 2026-12-10
 
 ### New

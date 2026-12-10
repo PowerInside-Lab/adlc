@@ -89,7 +89,9 @@ No rule is installed or expanded merely because another rule already exists.
 ## Approve and verify the draft
 
 The agent shows the actual diff, chosen destinations and documents, excluded tests, budget, and doctor results.
-After you approve that draft, it commits the setup and proves worktree placement, branch naming, setup ordering, and the test feature's coordinator and issue link.
+After you approve that draft, it commits the setup and proves worktree placement, branch naming, setup ordering, and the test feature's configured execution mode and issue link.
+On a compatible 0.2 runner, omitted mode starts one continuing Lead terminal with no separate coordinator.
+The trial also checks explicit coordinator selection and resume of saved modes.
 It removes only its disposable trial resources after checking ownership and completion.
 `./adlc doctor` distinguishes completed checks, unresolved required checks, warnings, and person-only actions.
 A declined optional rule is not a required setup failure.
@@ -98,6 +100,10 @@ A missing connection or sign-in stays unresolved until you complete it.
 ## Upgrade ADLC
 
 Read the release's **Action needed** notes before upgrading.
+Finish active worktrees on the previous pin before activating `workflow.execution_mode` or repository `lead` preferences.
+These keys require a compatible 0.2 runner; validate them in a candidate installation until a compatible release is published.
+Existing Lead and coordinator features retain their saved mode and owner after a default change.
+Implementing these keys does not publish a release or upgrade a repository pin.
 Ask the agent to upgrade on the default branch and include the release pin, rewritten hooks, project settings, and required YAML migrations in one reviewable commit.
 It runs `./adlc upgrade --version <version>`; `./adlc upgrade` selects the latest published release.
 The command verifies the target before changing tracked files and rewrites managed hooks while retaining unrelated settings.

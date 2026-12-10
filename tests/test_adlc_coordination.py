@@ -897,9 +897,9 @@ def test_usage_limit_replacement_completes_and_commits_its_implement_target(
     third: str,
 ) -> None:
     """Keep-list item 5: the usage-limit switch of each build harness stops
-    only the old dispatch and keeps its uncommitted edit; the replacement is
-    the harness with the most quota left, not the next in policy order, and
-    completes the same phases after its own limit is switched again."""
+    only the old dispatch and keeps its uncommitted edit; the replacement uses
+    applicable active loads followed by remaining quota among eligible harnesses,
+    and completes the same phases after its own limit is switched again."""
     from _coordination_double import _implementation_worker
     from test_adlc_quota import _reading
 
@@ -962,6 +962,8 @@ def test_usage_limit_replacement_completes_and_commits_its_implement_target(
         ("worker_stop", old.dispatch_id),
         ("worker_stop", new.dispatch_id),
     ]
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", ctx.driver.assignment.terminal)
+    monkeypatch.setattr(orca_cli, "Orca", lambda *args, **kwargs: ctx.orca)
     delivery = _implementation_worker(repo, tool=third)(ctx.orca)
     verdict = coordination.verify_completion(
         repo,
@@ -1461,6 +1463,8 @@ class StartOrca(FakeOrca):
 
 
 def start_fixture(fake: StartOrca, **options: Any) -> tuple[int, str]:
+    # These retained coordinator tests exercise the explicit coordinator path.
+    options.setdefault("execution_mode", "coordinator")
     out = options.pop("out", io.StringIO())
     code = coordination.start_feature(
         fake.source,
@@ -1632,12 +1636,12 @@ def test_invalid_repository_workflow_starts_no_worker(tmp_path: Path, bad: Any) 
     before = path.read_bytes()
     fake.calls.clear()
     with pytest.raises(state.StateError):
-        coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", environment_ready=lambda _: True, sleep=lambda _: None)
+        coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", execution_mode="coordinator", environment_ready=lambda _: True, sleep=lambda _: None)
     assert path.read_bytes() == before
     assert not _driver_file(fake).exists()
     assert not any(call[0] in ("worktree_create", "terminal_create") for call in fake.calls)
     path.write_text(yaml.safe_dump({"version": 1, "workflow": {"route": "direct", "stops": "no-stops"}}))
-    assert coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", environment_ready=lambda _: True, sleep=lambda _: None) == 0
+    assert coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", execution_mode="coordinator", environment_ready=lambda _: True, sleep=lambda _: None) == 0
     saved = coordination.DriverState.load(_driver_file(fake), "new-thing", str(fake.path))
     temporary = coordination._feature_record(fake.path, "new-thing", saved.start).state
     assert temporary["workflow"] == {"route": "direct", "stops": "no-stops"}
@@ -2078,6 +2082,7 @@ def coordinator_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeOrc
 
     configured = policy.load(REPO_ROOT)
     monkeypatch.setattr(coordination.policy, "load", lambda root: configured)
+    _git_cmd(tmp_path, "init", "-q")
     # Coordinator instructions load via `adlc.resources` (LT-1083); only the
     # checkout's Codex hooks file needs to exist in `tmp_path`.
     target = tmp_path / coordination.CODEX_COORDINATOR_HOOKS

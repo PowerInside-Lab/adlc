@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from adlc import orca_cli
@@ -84,6 +85,60 @@ class Reading:
     entries: Mapping[str, Entry] = field(default_factory=dict)
     #: Epoch milliseconds of the read, which decides whether a window is active.
     taken: float = field(default_factory=lambda: time.time() * 1000)
+    active: Mapping[str, int] | None = None
+
+    def load(self, tool: str, model: str) -> int:
+        return max(
+            (
+                (self.active or {}).get(f"{tool}:{window}", 0)
+                for window in windows_of(tool, model)
+            ),
+            default=0,
+        )
+
+    def order(
+        self,
+        pairs: Iterable[tuple[str, str]],
+        *,
+        used: Mapping[str, int] | None = None,
+        preferred: str = "",
+    ) -> list[tuple[str, str]]:
+        """Compare active work before the existing quota and rotation order.
+
+        A missing reading keeps quota out of the comparison for every candidate;
+        it supplies no guessed capacity. Stable sorting preserves policy ties.
+        """
+        candidates = list(pairs)
+        left = {pair: self.remaining(*pair) for pair in candidates}
+        complete = all(value is not None for value in left.values())
+        return sorted(
+            candidates,
+            key=lambda pair: (
+                self.load(*pair),
+                -(left[pair] or 0) if complete else 0,
+                pair[0] != preferred if preferred else False,
+                (used or {}).get(pair[0], 0),
+            ),
+        )
+
+    def facts(self, tool: str, model: str) -> dict[str, Any]:
+        entry = self.entries.get(tool)
+        return {
+            "subscription": PROVIDERS.get(tool, tool),
+            "model": model,
+            "windows": {
+                name: asdict(entry.windows[name])
+                if entry and entry.ok and name in entry.windows
+                else None
+                for name in windows_of(tool, model)
+            },
+            "active_assignments": {
+                name: (self.active or {}).get(f"{tool}:{name}", 0)
+                for name in windows_of(tool, model)
+            }
+            if self.active is not None
+            else None,
+        }
 
     def _active(self, tool: str, model: str) -> dict[str, float]:
         """Used percentage by window, for the active applicable windows; empty
@@ -131,6 +186,17 @@ class Reading:
             return "quota: unavailable; the policy order and the rotation apply"
         suffix = "; the policy order and the rotation apply" if missing else ""
         return "quota: " + ", ".join(parts) + suffix
+
+
+def with_active(root: Path, reading: Reading) -> Reading:
+    from adlc import lead
+
+    counts: dict[str, int] = {}
+    for tool, model in lead.active_assignments(root):
+        for window in windows_of(tool, model):
+            key = f"{tool}:{window}"
+            counts[key] = counts.get(key, 0) + 1
+    return replace(reading, active=counts)
 
 
 def read() -> Reading:

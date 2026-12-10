@@ -722,6 +722,13 @@ def _attributed(state: dict[str, Any], ref: str, inputs: kpi.Inputs) -> tuple[st
     except StateError:
         complexity = UNAVAILABLE
     kind, _, rest = ref.partition("-")
+    if kind == "session" and state.get("execution_mode") == "lead":
+        roles = []
+        if any(f"{session['tool']}-{session.get('session_digest')}" == rest for session in state["lead"]["sessions"]):
+            roles.append("Lead")
+        roles += [child["role"] for child in state["lead"]["children"]
+                  if (child.get("accepted") or {}).get("usage_ref") == ref]
+        return ", ".join(dict.fromkeys(roles)) or "child", UNAVAILABLE
     number = rest.split("-", 1)[0]
     seq = int(number) if number.isdigit() else 0
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
@@ -1119,7 +1126,16 @@ def check_locked(
         if item is None:
             return None
         if item.status in ("stale", "missing"):
+            from adlc import lead, state
+
+            current = parsed if parsed is not None else state.load(root, state_path.parent.name).state
+            frame = state.Workspace(root, state_path.parent.name, state_path, current)
+            if isinstance(current, dict):
+                lead.require_writer(frame)
             workspace.write_text_atomically(root / item.path, item.content)
+            if isinstance(current, dict) and lead.enabled(current):
+                saved = lead.control_state(frame).get("files") or {}
+                lead.record_saved(frame, {**saved, TIMELINE_FILE: item.content})
             print(f"regenerated {item.path}", file=sys.stderr)
         return item
     except Exception as error:  # noqa: BLE001 - generation and filesystem boundary

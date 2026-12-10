@@ -13,6 +13,17 @@ Required-result failures and security actions remain blocking at every round; op
 
 Purpose: verify a specification or design document before a plan is built on it.
 
+Execution mode
+
+In Lead mode, the bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
+The critic writes only the assigned report; the supervisor writes the request-bound result artifact after exit.
+Put verdict, findings, earlier-finding checks, and process observations in that report.
+The Lead collects the artifact and imports the report, its verdict and findings, measured identity, and usage once with `child accept`.
+Process observations remain in the bound report for the Lead to record through the existing observation command when needed.
+The critic runs no lifecycle command and makes no commit, because the Lead owns the validated record transaction; on a collision or missing check, return the evidence in the report for the Lead to resolve.
+The verification commands, record writes, and completion procedure in this guide and the generic brief apply to coordinator or manual mode; a Lead critic assesses the supplied checks and reports missing evidence instead.
+Review criteria and report format apply in every mode.
+
 Inputs
 
 - Feature slug: `{{feature_slug}}` — workspace `<features_dir>/{{feature_slug}}/`.
@@ -91,13 +102,14 @@ Output
 - Verdict: approve / approve with changes / reject — one paragraph. Judge the proposed change only. Stale baseline text inside the declared supersession set is never a reason to reject; an undeclared, incomplete, or untestable supersession is.
 - Findings: evidence (`file:line` or quote) and a concrete fix for each.
 - Record debt — its own section, separate from findings: true divergence between the baseline documents and the shipped code that **this feature did not cause**. A passage an earlier feature was supposed to amend and did not, a numbering or supersession defect in `<decisions_dir>`, a reference that no longer resolves. Report each with evidence and a proposed decision for the resolve cycle — adopt into this feature's `spec_amendments`, or file as its own item. Record debt never counts toward this feature's verdict or its severity totals.
-- Open questions the user must decide, separate from findings; add them to `open_questions` in the state file.
+- Open questions the user must decide, separate from findings; in coordinator or manual mode, add them through the lifecycle commands.
+  A Lead critic returns them in its report for the Lead to record and present.
 
 Boundaries
 
-- A critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
+- In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
   It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
-- Do NOT edit any file. Analysis only.
+- Write the assigned review artifacts only; analysis does not authorize changes to the specification or product files.
 - If the question is spec-vs-code alignment, state exactly where they diverge.
 
 Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`"). No review is open before `plan` starts.

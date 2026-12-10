@@ -119,6 +119,9 @@ def run(
 
     with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
         ws = state.load(ws.root, ws.slug)
+        from adlc import lead
+
+        lead.require_writer(ws)
         if lifecycle.open_run(ws.state) is not None:
             raise StateError(
                 "a run is open: a completion commit closes a completed stage, and "
@@ -188,7 +191,8 @@ def run(
                 _git(ws.root, "--literal-pathspecs", "add", "--", report)
         trailers = (
             *feature_trailers(ws, selection),
-            *coordination.completion_trailers(ws),
+            *(lead.completion_trailers(ws) if lead.enabled(ws.state)
+              else coordination.completion_trailers(ws)),
         )
         next_step = coordination.next_phase_step(ws)
     result = commit_paths(ws.root, selection, message, trailers=trailers)

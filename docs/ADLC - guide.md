@@ -42,21 +42,22 @@ ADLC does four things on its own:
 1. It creates an isolated git worktree on its own branch, locally or on a paired remote machine in Orca.
    This is how one interface scales to dozens or hundreds of parallel features.
 2. It checks for open Linear blockers.
-3. It launches a background **coordinator** agent.
-4. It determines the right process for the task.
+3. It assesses request need and opens one continuing **Lead Author** on a compatible 0.2 runner.
+4. It determines the route and stops, and selects independent critics when the route requires them.
 
 ```text
 Product Owner (plain-language request)
-  → Coordinator (in isolated feature worktree, local or remote)
-    → Built-in AI routing + Authors + Cross-provider critics
+  → Lead Author (in isolated feature worktree, local or remote)
+    → Built-in AI routing + Optional sequential delegate + Cross-provider critics
       → You step in only when a tab says " · waiting for you"
         → Verified merge to the remote default branch + the Linear completed state
 ```
 
-Five words appear throughout this guide:
+These words appear throughout this guide:
 
 - **Worktree** — an isolated copy of the repository on its own branch; each feature gets one.
-- **Coordinator** — the background agent that drives one feature from start to merge.
+- **Lead Author** — the continuing author that owns the lifecycle and presents your decisions in one terminal.
+- **Coordinator** — the driver that dispatches stage workers when coordinator mode is explicitly selected or already saved.
 - **Worker** — an agent that the coordinator starts for one stage: an author that writes, or a critic that reviews.
 - **Stop** — a human checkpoint: a point where the run pauses and waits for your decision.
   The **stop level** sets how many stops a feature has.
@@ -73,9 +74,10 @@ It reads past feature statistics and can launch the next wave of features as blo
 
 ## Where and how you answer
 
-Once a feature starts, you step in only when a **worker** tab ends with ` · waiting for you`.
+Once a feature starts, you step in when its Lead or assigned worker tab ends with ` · waiting for you`.
 Coding harnesses run in terminals under the hood, but Orca lets you work with every agent tab as a clean chat or switch to its terminal view.
 Answer in the coordinator tab only when the coordinator itself reports a hold.
+In Lead mode, answer required questions and approvals in the same continuing Lead terminal, including after a background critic completes.
 
 - **Claude Code workers** show an interactive multiple-choice dialog.
 - **Codex workers** print the checked question as the final message of their turn (recorded by the `Stop` hook, with no 120-second form timeout) and wait for your plain-text reply in the input line.
@@ -94,6 +96,10 @@ Answer in the coordinator tab only when the coordinator itself reports a hold.
 ---
 
 ## How automatic routing works
+
+Initial request need selects the Lead's capability before the specification exists; it does not select route, stops, risk, or a larger spending limit.
+An unavailable assessment records the policy fallback and its cause.
+The completed specification still determines feature complexity and the review route.
 
 ADLC chooses the process on its own, so you configure no modes before starting work.
 Knowing what it picks still helps: you can predict how a task will run, and when to override it.
@@ -295,6 +301,17 @@ feature_budget_usd = 50.00
 
 ### Models, harnesses, and critics
 
+For new work, explicit `--lead` or `--execution-mode` takes precedence over repository `workflow.execution_mode`, then the built-in Lead default applies.
+Use `--execution-mode coordinator` for a separate coordinator; coordinator-specific startup options also select that mode.
+Saved Lead and coordinator features, including legacy records without a mode, retain their saved mode and owner after defaults change.
+Resume with `./adlc orca start <slug>`; a conversion attempt starts no second writer.
+Repository `lead.author`, `lead.delegate`, and `lead.critic` are soft preferences with `tool` and optional supported `model`/`effort`.
+Startup ranks active work, complete quota readings, preference, and existing rotation/policy order while preserving explicit restrictions and an independent critic provider.
+Missing readings stay unknown, and optional delegation yields before independent review.
+Bounded requests use bounded specification capability and trivial child cells; ordinary requests use ordinary/standard; substantial and exceptional requests use their specification cells and complex child cells.
+The author stays selected through stage changes, while actual children use completed-specification complexity and recheck quota at launch.
+The matched pilot supports this operating choice but establishes no general speed, cost, capability-equivalence, or cache guarantee.
+
 ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects cross-provider critics automatically:
 
 - **Codex** (GPT-6.1 Sol, GPT-6 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
@@ -309,7 +326,9 @@ ADLC treats an agent as **Model + Harness**, resolves effective model and effort
 
 ADLC reads each harness's remaining quota from Orca (`orca account list`) and skips a harness whose applicable window is 98% used or more: a new coordinator session opens on the first candidate below that cutoff, else on the first candidate, and the complexity chooser starts no process on a harness at the cutoff.
 A live coordinator is never replaced because of its quota.
-An author or a critic that ADLC chooses launches on the harness with the most quota left below the cutoff, and a critic still never shares a producer's provider; a build harness or a model that you chose launches also at the cutoff.
+In coordinator mode, automatic author and critic selection follows its existing quota policy, and an explicitly chosen author can launch at the cutoff.
+Lead role selection refuses known quota-cutoff assignments, including explicitly constrained ones, and retains the request for recovery when no pairing is eligible.
+An independent critic still uses a provider different from every retained author contribution.
 You can set a repository-wide coordinator in `.adlc/config.yml` (`coordinator: {tool: codex, model: gpt-6.1-sol, effort: medium}`) or override it for one feature (`./adlc runners <slug> --coordinator codex`); your choice opens also at the cutoff.
 
 A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.

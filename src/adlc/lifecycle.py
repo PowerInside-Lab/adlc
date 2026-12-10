@@ -578,7 +578,7 @@ def _lifecycle_shape_problems(state: dict[str, Any]) -> list[str]:
     if not isinstance(history, list):
         problems.append("history must be a list")
         history = []
-    problems.extend(_seq_problems(history))
+    problems.extend(_seq_problems(history, phase_free=state.get("execution_mode") == "lead" and not has_inventory(state)))
     problems.extend(_boundary_problems(history))
     problems.extend(_lifecycle_problems(state, history))
     problems.extend(_finding_id_problems(state, history))
@@ -755,14 +755,14 @@ def _open_question_problems(state: dict[str, Any]) -> list[str]:
     return problems
 
 
-def _seq_problems(history: list[Any]) -> list[str]:
+def _seq_problems(history: list[Any], *, phase_free: bool = False) -> list[str]:
     """Entry and pass shape, and one `seq` per event across both lists."""
     problems: list[str] = []
     seen_seq: dict[int, tuple[str, tuple[Any, ...]]] = {}
     last_entry_seq = 0
     for index, entry in enumerate(history):
         where = f"history[{index}]"
-        problems.extend(_entry_problems(entry, where))
+        problems.extend(_entry_problems(entry, where, phase_free=phase_free))
         seq = entry.get("seq")
         if type(seq) is int:
             if seq <= last_entry_seq:
@@ -1146,7 +1146,7 @@ def _finding_id_problems(
     return problems
 
 
-def _entry_problems(entry: dict[str, Any], where: str) -> list[str]:
+def _entry_problems(entry: dict[str, Any], where: str, *, phase_free: bool = False) -> list[str]:
     problems: list[str] = []
     stage = entry.get("stage")
     if "workflow_calculation" in entry:
@@ -1188,7 +1188,7 @@ def _entry_problems(entry: dict[str, Any], where: str) -> list[str]:
             ):
                 problems.append(f"{where} tree must be a git tree hash or unknown")
     if stage in PHASED_STAGES and not is_repair:
-        if not _is_str_list(entry.get("phases")) or not entry["phases"]:
+        if not _is_str_list(entry.get("phases")) or (not entry["phases"] and not phase_free):
             problems.append(f"{where} {stage} entry needs phases: [ids]")
     elif "phases" in entry:
         problems.append(

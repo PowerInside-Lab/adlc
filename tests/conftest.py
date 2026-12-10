@@ -216,6 +216,10 @@ def _turn_off_chooser(monkeypatch: pytest.MonkeyPatch) -> None:
     from adlc import chooser
 
     monkeypatch.setattr(
+        chooser, "assess_request",
+        lambda *args, **kwargs: chooser.Failure("the test suite makes no chooser call"),
+    )
+    monkeypatch.setattr(
         chooser,
         "propose",
         lambda *args, **kwargs: chooser.Failure("the test suite makes no chooser call"),

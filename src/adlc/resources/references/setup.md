@@ -25,6 +25,12 @@ Use [Operator questions](commands.md#operator-questions) and read [question-writ
 
 Discover static checks and their inputs from the repository's actual commands.
 When repository workflow defaults are requested, configure optional `workflow.route`, `workflow.stops`, and Boolean `workflow.unattended_merge`.
+On a compatible 0.2 runner, `workflow.execution_mode` accepts `lead` or `coordinator`; its omitted default is `lead` for new work.
+Offer optional `lead.author`, `lead.delegate`, and `lead.critic` mappings with required `tool` and optional `model`/`effort`, using the configuration guide's example.
+Validate policy compatibility before the trial; an effort without a model must work for every applicable role cell.
+Explain that these are soft preferences below explicit choices, installed capacity, quota, and independent review.
+Finish active old-pin work before upgrading the repository runner and activating these keys, because an older runner refuses unknown configuration.
+Exercise candidate keys in an isolated compatible installation when no compatible release is published.
 An explicit feature choice takes precedence over these defaults; their source remains a default decision, with no operator approval.
 Unattended merge affects only automatic stops and retains merge approval at high risk unless the operator overrides that feature.
 Use the configuration guide's unattended example and verify its effective stages and stops before the trial feature.
@@ -156,7 +162,9 @@ Run doctor again and distinguish unverified app settings from observations prove
 If a required sign-in or connection is unavailable, report that person-only action, keep completion unresolved, and resume after the real answer or action.
 
 Start the authorized small test feature with `./adlc orca start`, using the chosen Linear destination and normal ownership checks.
-Check its worktree, coordinator, branch, and issue link.
+Check its worktree, selected execution mode, branch, and issue link.
+For default Lead mode, observe one continuing Lead terminal and no separate coordinator; for configured coordinator mode, observe its coordinator.
+Also prove explicit coordinator selection and saved-mode resume without conversion.
 Clean up only the disposable resources that this setup owns after their agents have settled and their required work is retained; preserve uncertain or unrelated resources and report them.
 Retain the before/after doctor results, exact commands and exits, sanitized diff, actual decisions, reach recording, worktree observations, and cleanup result as setup evidence.
 Report success only for observed results; name any pending person action or trial explicitly.

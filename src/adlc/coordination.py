@@ -274,11 +274,11 @@ class CommitPending(Stop):
 
 
 class _RecoveryAvailability(Exception):
-    """Release the driver lock before waiting for the terminal that ADLC
-    created for a replacement on a harness with no Orca agent to be idle."""
+    """Release allocation and feature locks before waiting for a terminal."""
 
-    def __init__(self, terminal: str, request_id: str) -> None:
+    def __init__(self, terminal: str, request_id: str, *, ordinary: bool = False) -> None:
         self.terminal, self.request_id = terminal, request_id
+        self.ordinary = ordinary
 
 
 @dataclass
@@ -1845,7 +1845,7 @@ class WorkerCoordinator:
         same numbers after it, so one command starts `orca account list` at
         most once, and a selection and its re-validation judge alike."""
         if self._reading is None:
-            self._reading = quota.read()
+            self._reading = quota.with_active(self.root, quota.read())
         return self._reading
 
     def selecting(self, ws: Workspace) -> dict[str, Any]:
@@ -3851,6 +3851,8 @@ def start_feature(
     stops_entry: str = "",
     route: str = "",
     build: str | None = None,
+    execution_mode: str | None = None,
+    lead_model: str | None = None,
     review: tuple[str, ...] | None = None,
     spec_model: str | None = None,
     spec_harness: str | None = None,
@@ -3873,7 +3875,18 @@ def start_feature(
     arrives in `despite_blockers`, which the saved request keeps, so a resume
     never asks again.
     """
-    config.load_config(root)
+    from adlc import lead
+
+    if (lead_model is not None and execution_mode == "coordinator") or (
+        (lead_model is not None or execution_mode == "lead")
+        and any(v is not None for v in (coordinator, coordinator_model, coordinator_effort))
+    ):
+        raise StateError("Lead and coordinator startup options conflict", "choose one execution mode")
+    mode = "lead" if lead_model is not None else execution_mode
+    if mode is None and any(
+        v is not None for v in (coordinator, coordinator_model, coordinator_effort)
+    ):
+        mode = "coordinator"
     requested = bool(linear_issue or title or description)
     if spec_harness is not None and spec_model is None:
         raise StateError(
@@ -3915,7 +3928,11 @@ def start_feature(
         if coordinator_option
         else None
     )
-    choice_options = (*reviews_option, *review_option, *coordinator_option)
+    mode_options = (
+        ("--lead", lead_model) if lead_model is not None
+        else ("--execution-mode", mode) if mode else ()
+    )
+    choice_options = (*reviews_option, *review_option, *coordinator_option, *mode_options)
     if linear_issue:
         options: tuple[str, ...] = (
             "--linear-issue",
@@ -4016,13 +4033,31 @@ def start_feature(
             )
         say("blockers: none open")
 
-    def make_request(target: Path) -> dict[str, Any]:
+    def start_config(target: Path, commit: str = "") -> config.ProjectConfig:
+        # A new worktree starts at the selected commit, which can differ from
+        # the caller's checkout. Validate the text that selects its mode.
+        if commit:
+            target_config = config._parse_config_text(
+                workspace._git(target, "show", f"{commit}:.adlc/config.yml")
+                or "version: 1",
+                "",
+            )
+        else:
+            target_config = config.load_config(target)
+        lead.validate_preferences(target, profile=target_config.lead)
+        return target_config
+
+    def make_request(target: Path, commit: str = "") -> dict[str, Any]:
         nonlocal reading
         table = policy.load(target)
-        if build is None and reading is None:
+        target_config = start_config(target, commit)
+        selected_mode = mode or target_config.workflow.execution_mode
+        if selected_mode == "coordinator" and build is None and reading is None:
             reading = quota.read()
-        chosen_build, counts, reason, text = choose_start_build(
-            target, slug, table, reading or quota.Reading()
+        chosen_build, counts, reason, text = (
+            choose_start_build(target, slug, table, reading or quota.Reading())
+            if selected_mode == "coordinator"
+            else ("", {}, "initial Lead assessment pending", "")
         )
         if build is not None and build not in table.author_harnesses:
             raise StateError(
@@ -4065,6 +4100,17 @@ def start_feature(
             **({"stops": stops_entry} if stops_entry else {}),
             **({"route": route} if route else {}),
             **({"coordinator": asdict(chosen)} if chosen else {}),
+            "execution_mode": selected_mode,
+            **(
+                {"lead": lead.selection_for(target, lead_model, build or "codex")}
+                if lead_model is not None
+                else {}
+            ),
+            **(
+                {"lead_explicit": lead_model is not None}
+                if selected_mode == "lead"
+                else {}
+            ),
         }
         if reading is not None:
             say(text)
@@ -4080,7 +4126,6 @@ def start_feature(
                     "the feature branch does not name one non-primary Orca worktree",
                     f"resolve the worktree ownership and run `{recovery}`",
                 )
-            config.load_config(Path(matches[0].path) if matches else root)
             if route:
                 target_root = Path(matches[0].path) if matches else root
                 record = (
@@ -4123,6 +4168,23 @@ def start_feature(
                     if item is not None and (item is record or item)
                 ]
                 if identities:
+                    lead.validate_preferences(target)
+                    saved_mode = identities[0].get("execution_mode", "coordinator")
+                    if saved_mode == "lead" and chosen is not None:
+                        raise StateError("a saved Lead feature cannot select a coordinator", "resume its saved Lead")
+                    if mode is not None and mode != saved_mode:
+                        raise StateError("an existing feature retains its execution mode", "resume without a mode conversion")
+                    if lead_model is not None:
+                        earlier = identities[0].get("lead") or {}
+                        earlier_choice = earlier.get("selection") or earlier
+                        if (
+                            lead.selection_for(target, lead_model, build or "codex")
+                            != earlier_choice
+                        ):
+                            raise StateError(
+                                "an existing Lead retains its saved model choice",
+                                "resume with the saved selection",
+                            )
                     selected = workspace.selected_branch_name(
                         target, identities[0], explicit=base_branch
                     )
@@ -4198,12 +4260,35 @@ def start_feature(
                 raise StateError("an existing feature request has no matching Orca worktree", "recover the saved worktree identity before creating anything")
             saved = DriverState.load(pending, slug, str(root))
             if saved.start:
+                saved_mode = saved.start.get("execution_mode", "coordinator")
+                if mode is not None and mode != saved_mode:
+                    raise StateError(
+                        "an existing feature retains its execution mode",
+                        "resume without a mode conversion",
+                    )
+                if lead_model is not None and lead.selection_for(
+                    root, lead_model, build or "codex"
+                ) != saved.start.get("lead"):
+                    raise StateError(
+                        "an existing Lead retains its saved model choice",
+                        "resume with the saved selection",
+                    )
                 selected = workspace.selected_branch_name(
                     root, saved.start, explicit=base_branch
                 )
                 initial = str(saved.start.get("base_commit") or "")
-                if not initial or workspace._git(root, "rev-parse", "--verify", f"{initial}^{{commit}}") != initial:
-                    raise StateError("the saved initial commit cannot be verified", "preserve the pending request and fetch its commit before retrying")
+                if (
+                    not initial
+                    or workspace._git(
+                        root, "rev-parse", "--verify", f"{initial}^{{commit}}"
+                    )
+                    != initial
+                ):
+                    raise StateError(
+                        "the saved initial commit cannot be verified",
+                        "preserve the pending request and fetch its commit before retrying",
+                    )
+                start_config(root, initial)
             else:
                 if not requested:
                     raise missing_request()
@@ -4215,7 +4300,7 @@ def start_feature(
                 initial = workspace.selected_branch_head(
                     root, {"base_branch": selected}
                 )[1]
-                saved.start = make_request(root)
+                saved.start = make_request(root, initial)
                 saved.save(pending)
                 say("request: saved before worktree creation")
             created = orca.worktree_create(
@@ -4280,9 +4365,14 @@ def start_feature(
             sleep(SETUP_PAUSE_SECONDS)
             waited += SETUP_PAUSE_SECONDS
         recorded = (path.parent / workspace.STATE_FILE).is_file()
+        # Assessment can call a chooser; it must not hold the allocation lock.
+        with coordination_lock(path):
+            saved = DriverState.load(path, slug, str(target))
+            if not recorded and saved.start.get("execution_mode") == "lead":
+                lead.prepare_start(target, slug, saved, orca=orca)
         if chosen is not None and recorded:
             _record_coordinator_choice(target, slug, chosen, say)
-        with coordination_lock(path):
+        with allocation_lock(target), coordination_lock(path):
             saved = DriverState.load(path, slug, str(target))
             if chosen is not None and not recorded and saved.start:
                 saved.start["coordinator"] = asdict(chosen)
@@ -4299,11 +4389,21 @@ def start_feature(
                 record_observation(saved, "retry", state.now())
                 saved.save(path)
 
+            record = _feature_record(target, slug, saved.start)
+            lead_mode = (
+                lead.enabled(record.state)
+                or saved.start.get("execution_mode") == "lead"
+            )
+            owner_label = "Lead" if lead_mode else "coordinator"
             opened = retry_orca(
-                lambda: _coordinator(
-                    target, slug, orca=orca, saved=saved, path=path, reading=reading
+                lambda: (
+                    lead.start_terminal(target, slug, orca=orca, saved=saved)
+                    if lead_mode
+                    else _coordinator(
+                        target, slug, orca=orca, saved=saved, path=path, reading=reading
+                    )
                 ),
-                label="coordinator start",
+                label=f"{owner_label} start",
                 say=say,
                 sleep=sleep,
                 failed=retried,
@@ -4313,7 +4413,29 @@ def start_feature(
                     opened["reason"],
                     opened.get("next") or f"resolve the terminals and run `{recovery}`",
                 )
-            line = f"coordinator: {'found' if opened['action'] == 'found' else 'done'} {opened['terminal']}"
+            line = f"{owner_label}: {'found' if opened['action'] == 'found' else 'done'} {opened['terminal']}"
+            if lead_mode:
+                selection = (
+                    opened.get("selection")
+                    or (record.state.get("lead") or {}).get("selection")
+                    or saved.start["lead"]
+                )
+                line += f"; {selection['tool']} {selection['model']} effort {selection['effort']}"
+                line += (
+                    f"; active assignments {opened.get('active_load', 'unavailable')}"
+                )
+                if opened.get("quota"):
+                    say("quota windows: " + json.dumps(opened["quota"], sort_keys=True))
+                if saved.start.get("lead_assessment"):
+                    say(
+                        "initial need: "
+                        + json.dumps(saved.start["lead_assessment"], sort_keys=True)
+                    )
+                if saved.start.get("lead_pairing"):
+                    say(
+                        "provisional roles: "
+                        + json.dumps(saved.start["lead_pairing"], sort_keys=True)
+                    )
             if opened.get("reason"):
                 # Only a new session without the operator's choice read the
                 # quota; the line names the candidate it opened and why.
@@ -7884,6 +8006,15 @@ _HELD_LOCKS: set[tuple[int, str]] = set()
 
 
 @contextlib.contextmanager
+def allocation_lock(root: Path) -> Iterator[None]:
+    """Serialize launch selection across worktrees before a feature lock."""
+    from adlc import git_common_dir
+
+    with coordination_lock(git_common_dir(root, os.environ) / "adlc/allocation/state"):
+        yield
+
+
+@contextlib.contextmanager
 def coordination_lock(
     path: Path, *, wait_seconds: float | None = None
 ) -> Iterator[None]:
@@ -9306,15 +9437,7 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
         )
         ctx.driver.save(ctx.state_path)
     if assignment.step == "terminal":
-        waiting = ctx.orca.terminal_wait_idle(assignment.terminal, TUI_IDLE_MS)
-        if not waiting.satisfied and waiting.blocked_reason != "timeout":
-            return {
-                "action": "blocked",
-                "reason": f"terminal {assignment.title} ({assignment.terminal}): {waiting.blocked_reason}; answer it, then launch again",
-                "assignment": asdict(assignment),
-            }
-        assignment.step = "ready"
-        ctx.driver.save(ctx.state_path)
+        raise _RecoveryAvailability(assignment.terminal, assignment.request_id, ordinary=True)
     if assignment.step in ("planned", "ready", "requested"):
         if assignment.kind == "present" and assignment.step != "requested":
             ws = state.load(ctx.root, ctx.slug)
@@ -9709,7 +9832,7 @@ def launch(
         )
     path = workspace.workspace_dir(root, slug) / STATE_FILE
     availability: _RecoveryAvailability | None = None
-    with coordination_lock(path):
+    with allocation_lock(root), coordination_lock(path):
         caller = _gate_locked(root, slug, path)
         if (root / ".adlc").is_dir():
             from adlc import install
@@ -9720,6 +9843,7 @@ def launch(
                 raise StateError("runtime activation remains pending; successor not started")
         ctx = context or WorkerCoordinator(root, slug, orca=orca, out=io.StringIO())
         ctx.driver = DriverState.load(path, slug, str(root.resolve()))
+        ctx._reading = None
         try:
             if deliver:
                 _save_delivery(ctx)
@@ -9773,12 +9897,21 @@ def launch(
             }
     if availability is not None:
         idle = orca.terminal_wait_idle(availability.terminal, TUI_IDLE_MS)
-        if not idle.satisfied:
+        if not idle.satisfied and not (availability.ordinary and idle.blocked_reason == "timeout"):
             return {
                 "action": "held",
                 "reason": f"replacement terminal is not proved idle: {idle.blocked_reason}",
                 "next": f"./adlc orca launch {slug}",
             }
+        if availability.ordinary:
+            with coordination_lock(path):
+                saved = DriverState.load(path, slug, str(root.resolve()))
+                current = saved.assignment
+                if current is None or (current.request_id, current.terminal, current.step) != (availability.request_id, availability.terminal, "terminal"):
+                    return {"action": "held", "reason": "the assignment changed while checking terminal availability"}
+                current.step = "ready"
+                saved.save(path)
+            return launch(root, slug, orca=orca, context=context)
         with coordination_lock(path):
             saved = DriverState.load(path, slug, str(root.resolve()))
             pending = saved.interrupted_assignment.get("pending_replacement") or {}
@@ -9825,10 +9958,11 @@ def switch_after_usage_limit(
     decision proves completion even if the next driver write was lost.
     """
     path = workspace.workspace_dir(root, slug) / STATE_FILE
-    with coordination_lock(path):
+    with allocation_lock(root), coordination_lock(path):
         _gate_locked(root, slug, path)
         ctx = context or WorkerCoordinator(root, slug, orca=orca, out=io.StringIO())
         ctx.driver = DriverState.load(path, slug, str(root.resolve()))
+        ctx._reading = None
         answer = _switch_locked(ctx, orca)
     if answer["action"] != "launch":
         return answer
@@ -10032,6 +10166,15 @@ def _switch_locked(ctx: WorkerCoordinator, orca: Any) -> dict[str, Any]:
             saved.start["build"] = build
         if not retained:
             saved.start["build_source"] = "usage-limit replacement"
+        selected = stage_selection.select_stage(
+            ctx.policy, ws.state, str(cause["stage"]),
+            phases=tuple(cause["phases"]), reviews=tuple(cause["reviews"]),
+            operator_build=build,
+        ) if replacement else None
+        if selected:
+            saved.usage_limit_switch["replacement_selection"] = {
+                key: getattr(selected, key) for key in ("tool", "model", "effort")
+            }
         saved.save(path)
         instant = ctx.clock()
         control.decide(
@@ -13678,6 +13821,8 @@ def coordinator_session_start(payload: dict[str, Any], root: Path) -> tuple[int,
     its configuration passed (`COORDINATOR_HOOK_VERSION`; 0 for none), at
     every start, because a resumed session loads the configuration again.
     """
+    from adlc import worker_observation
+
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
         return 2, "adlc coordinator: session_id is missing or invalid."
@@ -13722,6 +13867,13 @@ def coordinator_session_start(payload: dict[str, Any], root: Path) -> tuple[int,
                 matched["registered"] = matched.get("registered") or state.now()
                 matched["hook_version"] = version
                 saved.save(path)
+        pid, started = worker_observation.manual_identity(tool)
+        matched = next(
+            (session for session in sessions if session.get("id") == session_id), None
+        )
+        if matched is not None and pid and started and not matched.get("pid"):
+            matched.update(pid=pid, pid_started=started)
+            saved.save(path)
     return 0, ""
 
 
@@ -13928,7 +14080,7 @@ def coordinator(
     `_coordinator` replaced closes last.
     """
     path = workspace.workspace_dir(root, slug) / STATE_FILE
-    with coordination_lock(path):
+    with allocation_lock(root), coordination_lock(path):
         saved = DriverState.load(path, slug, str(root.resolve()))
         refusal = foreign_identity(
             os.environ if environ is None else environ, saved.worktree
@@ -14069,7 +14221,7 @@ def _coordinator(
         if not sessions or sessions[-1].get("closed"):
             if not chosen:
                 configured, by_quota = _first_below_cutoff(
-                    table.coordinator, reading or quota.read()
+                    table.coordinator, quota.with_active(root, reading or quota.read())
                 )
             launch_id = orca_cli.new_request_id()
             register_session(
@@ -14127,13 +14279,16 @@ def _first_below_cutoff(
 ) -> tuple[policy.Coordinator, dict[str, str]]:
     """The first candidate not at the quota cutoff, else the first, with the
     quota line and the reason for the answer."""
-    below = next(
-        (c for c in candidates if not reading.at_cutoff(c.tool, c.model)), None
+    eligible = [c for c in candidates if not reading.at_cutoff(c.tool, c.model)]
+    ordered = reading.order((c.tool, c.model) for c in eligible)
+    below = (
+        next(c for c in eligible if (c.tool, c.model) == ordered[0])
+        if ordered else None
     )
     return below or candidates[0], {
         "quota": reading.text((c.tool, c.model) for c in candidates),
         "reason": (
-            "the first candidate below the cutoff"
+            "the fewest active assignments below the cutoff, then remaining quota and policy order"
             if below
             else "every candidate is at the cutoff"
         ),

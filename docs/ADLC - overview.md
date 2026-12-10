@@ -73,9 +73,12 @@ Only the Product Owner is a human; every other role below is an AI agent.
   Some engineering literacy helps when weighing technical trade-offs, but how technical the Product Owner is stays flexible by design, because AI agents handle architecture, coding, testing, and tooling.
   As Product Owner, you do not babysit edits or approve every step of a pipeline, and no agent asks you to run a command, repair tooling, or verify a technical fact it can check itself.
   You step in only where product judgment changes the outcome: confirming what the feature should do, settling product or security forks, trying the finished result, and approving the merge.
-- **Coordinator (AI agent) — drives each feature in the background.**
+- **Lead Author (AI agent) — continues through a feature by default.**
   Each feature runs in its own isolated copy of the repository on its own branch.
-  A dedicated coordinator agent dispatches each stage to the right specialist agent, checks every completion and commit, recovers stuck or failed workers automatically, and notifies you only when a decision belongs to a person.
+  One continuing Lead writes, invokes checked lifecycle commands, optionally delegates one coding contribution at a time, and presents required decisions in its terminal.
+  Independent critics run in separate background sessions; the Lead checks and accepts their request-bound results.
+- **Coordinator (AI agent) — dispatches workers when selected.**
+  Explicit coordinator selection and existing saved coordinator features retain the separate driver and stage-author workflow.
 - **Authors (AI agents) — build and converse.**
   Each deliverable — the specification, the implementation plan, and the code — has one author agent.
   The author of the current deliverable talks to you, answers review findings, and edits the work.
@@ -107,7 +110,7 @@ Take the fullest path — say, *"Let customers pause a scheduled monitor without
 Of its five steps, only three need you:
 
 1. **You write the request in plain words** (or point at an issue).
-   ADLC spins up an isolated workspace and a coordinator on its own branch, without touching anyone else's work.
+   ADLC opens an isolated workspace and one continuing Lead on its own branch.
 2. **Direction check (human checkpoint 1).**
    Before writing code or a full plan, the specification agent shows you the concrete customer experience, confirms what stays out of scope, and asks any product questions one at a time — before spending tokens on building the wrong thing.
 3. **Autonomous design, build, and cross-provider review.**
@@ -259,8 +262,13 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   Orca manages isolated git worktrees, agent sessions (viewable as clean chats or raw terminals), native attention notifications, issue-tracker integration, and worker dispatch.
   It runs feature workspaces across multiple machines, and the Product Owner operates the entire swarm of in-flight features from a single interface.
   ADLC therefore scales horizontally past one laptop's compute limits.
-- **One coordinator per feature.**
-  A coordinator agent orchestrates each feature and dispatches its stages: by default Claude Code, or Codex when Orca reports Claude's quota at the 98% cutoff, or Claude Code, Codex, or Grok configured per repository in `.adlc/config.yml` or per feature via `--coordinator`.
+- **One continuing Lead per new feature.**
+  On compatible 0.2 runners, startup defaults to Lead mode after the matched delivery and recovery pilot.
+  It assesses request need once, then jointly recommends a Lead, optional delegate, and independent critic using active work, complete quota readings, repository preferences, and existing policy order.
+  Unknown quota stays unknown; the startup recommendation reserves no future child capacity and changes no spending limit.
+  The saved Lead remains the author through stage changes, while actual children recheck launch eligibility and contributing providers.
+  Repository `workflow.execution_mode` or explicit `--execution-mode coordinator` can select the separate coordinator workflow; existing saved modes are never converted by a default change.
+  In coordinator mode, the coordinator dispatches stage workers under its existing configured policy.
   It reuses author sessions to preserve context across `resolve` and approval presentations when that session can be resumed, runs consecutive implementation phases in one session until the **context window** fills, and monitors workers through fast **hooks** that report activity, turn endings, and checked questions without carrying worker prose.
   New features fetch the remote default branch at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and idle open stages can synchronize without a reset.
   A stuck stage gets up to three attempts (the first, a restart, and a restart on a stronger model), failed attempts can commit diagnostic evidence (`--verdict failed`) while keeping phases pending, and post-acceptance defects run through dedicated repair workers (`--repair`) rather than unowned coordinator edits.

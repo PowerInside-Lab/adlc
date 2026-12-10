@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from shutil import which
 from typing import Any
@@ -392,6 +392,26 @@ def producer_runs(
                     )
                 )
     # Keep the unknown pair as evidence that attribution is unproved. Expand
+    lead = state.get("lead") or {}
+    author_stage = "specification" if stage == "spec-review" else "plan" if stage.startswith("plan-") else "implement"
+    relevant = {entry["seq"] for entry in history if entry.get("seq") is not None and entry.get("stage") == author_stage
+                and (not phases or set(entry.get("phases") or []) & set(phases))}
+    review_stages = {"spec-review"} if author_stage == "specification" else {"plan-review", "plan-security-review"} if author_stage == "plan" else {"code-review", "code-security-review", "accept"}
+    relevant |= {result["seq"] for entry in history if entry.get("stage") in review_stages
+                 for result in entry.get("resolution") or [] if result.get("seq") is not None}
+    opened = lifecycle.open_run(state)
+    if opened and opened.get("seq") is not None and opened.get("stage") == author_stage:
+        relevant.add(opened["seq"])
+    for session in lead.get("sessions") or []:
+        if relevant & set(session.get("run_seqs") or []):
+            found.add((session["tool"], tool_provider(policy_table, session["tool"], session.get("model", ""))))
+    for child in lead.get("children") or []:
+        accepted = child.get("accepted") or {}
+        if child.get("role") == "delegate" and (child.get("stage") == author_stage or accepted.get("entry_seq") in relevant) and accepted.get("contributed"):
+            if not phases or set(phases) & set(child.get("phases") or []):
+                producer = accepted["producer"]
+                found.add((producer["tool"], tool_provider(policy_table, producer["tool"], producer["model"])))
+    # Keep the unknown pair as evidence that attribution is unproved. Expand
     # its possible providers separately so every consumer rejects overlap.
     possible = {
         (tool, provider)
@@ -564,6 +584,7 @@ def select_stage(
     extra_producers: tuple[tuple[str, str], ...] = (),
     reading: quota.Reading | None = None,
     operator_build: str = "",
+    review_preference: dict[str, str] | None = None,
 ) -> Selection | None:
     """One shared selector for the brief, the completion advice, and the driver.
 
@@ -598,6 +619,7 @@ def select_stage(
             runners,
             extra_producers=extra_producers,
             reading=reading,
+            preference=review_preference,
         )
     return _move(
         table,
@@ -817,9 +839,7 @@ def most_quota(
     ]
     if not below:
         return ""
-    if any(reading.remaining(*pair) is None for pair in below):
-        return below[0][0]
-    return max(below, key=lambda pair: reading.remaining(*pair) or 0)[0]
+    return reading.order(below)[0][0]
 
 
 def _move(
@@ -1041,6 +1061,7 @@ def _select_reviewer(
     *,
     extra_producers: tuple[tuple[str, str], ...] = (),
     reading: quota.Reading | None = None,
+    preference: dict[str, str] | None = None,
 ) -> Selection | None:
     """The explicit critic choice, else the independent reviewer the feature
     used least; with a `reading`, reviewers at the cutoff drop out and, when
@@ -1080,7 +1101,9 @@ def _select_reviewer(
                 "a producer is unknown, so independence is unproved" if unproved else ""
             ),
         )
-    eligible = _independent_reviewers(table, runners, stage_class, complexity, runs)
+    eligible = _independent_reviewers(
+        table, runners, stage_class, complexity, runs, preference=preference
+    )
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
     used = {
         tool: sum(
@@ -1092,20 +1115,17 @@ def _select_reviewer(
         )
         for tool, _model in eligible
     }
-    left: dict[str, float | None] = {}
     text = ""
     if reading is not None:
         text = reading.text(eligible)
         eligible = [pair for pair in eligible if not reading.at_cutoff(*pair)]
-        left = {tool: reading.remaining(tool, model) for tool, model in eligible}
-        if any(value is None for value in left.values()):
-            left = {}
     if not eligible:
         return None
-    chosen = min(
-        (tool for tool, _model in eligible),
-        key=lambda tool: (-(left.get(tool) or 0), used[tool], configured.index(tool)),
-    )
+    chosen = (
+        reading.order(eligible, used=used, preferred=(preference or {}).get("tool", ""))
+        if reading is not None
+        else sorted(eligible, key=lambda pair: (used[pair[0]], configured.index(pair[0])))
+    )[0][0]
     selection = _at(
         table,
         state,
@@ -1114,7 +1134,24 @@ def _select_reviewer(
         chosen,
         independent=not unproved,
         reason="a producer is unknown, so independence is unproved" if unproved else "",
+        override=(
+            policy.ModelSelection(
+                chosen,
+                **asdict(
+                    preferred_candidate(
+                        table,
+                        chosen,
+                        table.candidate(chosen, stage_class, complexity),
+                        preference or {},
+                    )
+                ),
+            )
+            if preference and preference.get("tool") == chosen
+            else None
+        ),
     )
+    if selection and preference and chosen == preference.get("tool"):
+        selection = replace(selection, label="repository critic preference")
     return replace(selection, quota=text) if selection and text else selection
 
 
@@ -1124,15 +1161,50 @@ def _independent_reviewers(
     stage_class: str,
     complexity: str,
     runs: tuple[tuple[str, str], ...],
+    *,
+    preference: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """The configured reviewers that pass `_reviewer_refusal`, with their
     model of the cell, in list order."""
     return [
         (tool, candidate.model)
         for tool in runners.review or table.reviewers
-        if (candidate := table.candidate(tool, stage_class, complexity))
+        if (
+            candidate := preferred_candidate(
+                table,
+                tool,
+                table.candidate(tool, stage_class, complexity),
+                preference or {},
+            )
+        )
         and not _reviewer_refusal(table, runners, tool, candidate, runs)
     ]
+
+
+def preferred_candidate(
+    table: policy.Policy,
+    tool: str,
+    candidate: policy.Candidate | None,
+    preference: dict[str, str],
+) -> policy.Candidate | None:
+    """Substitute a repository identity only on its preferred harness."""
+    if not candidate or preference.get("tool") != tool:
+        return candidate
+    model = preference.get("model", candidate.model)
+    family = table.harness(tool).family_of(model)
+    effort = preference.get(
+        "effort",
+        (
+            family.default_effort or candidate.effort
+            if "model" in preference and family
+            else candidate.effort
+        ),
+    )
+    resolved = policy.resolve_model_selection(
+        table, model=model, effort=effort.strip().lower(), harness=tool,
+        stage_class="build", complexity="complex",
+    )
+    return policy.Candidate(resolved.model, resolved.effort)
 
 
 def selection_hold_reason(

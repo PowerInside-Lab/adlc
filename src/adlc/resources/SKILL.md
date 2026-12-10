@@ -15,8 +15,13 @@ It owns discovery, the configuration draft, separate informed optional-rule cons
 
 ## Workflow
 
-1. **Prepare the first command:** `./adlc begin <stage|next> <slug> --tool <tool>`; the command resolves the model and effort itself (`references/model-policy.md`, "Effective runtime identity"), and `--model`/`--effort` are only the fallback for a harness it cannot measure.
-   It records the start and prints the brief.
+1. **Start or resume the feature:** for a new Orca request, run `./adlc orca start <slug> --title <name> --description <request>` (or `--linear-issue <key>`) and follow its selected mode.
+   New work defaults to Lead mode; explicit choices and repository configuration take precedence, and saved work keeps its existing mode.
+   A selected Lead starts with `./adlc lead resume <slug>` and follows the returned action in that session.
+   **Open the owed author run:** `./adlc begin <stage|next> <slug> --tool <tool>`; the command resolves the model and effort itself (`references/model-policy.md`, "Effective runtime identity"), and `--model`/`--effort` are only the fallback for a harness it cannot measure.
+   The command records the start and prints the brief.
+   In Lead mode, the Lead opens author runs; it launches required critics with `./adlc critic launch <slug>`.
+   A child follows its bounded request instead of opening a stage, because the Lead owns the lifecycle transaction.
    A first stage also prepares the workspace, branch, and Linear issue (`references/linear.md`, "The link"): reuse the worktree's issue, or create one with `--title <name> --description <text>`.
    Use `--unlinked` only when the user explicitly says to use no issue, never to avoid setup or an approval prompt.
 2. **Read the brief's listed files and summary.**
@@ -26,7 +31,9 @@ It owns discovery, the configuration draft, separate informed optional-rule cons
    Browser trials use [Retain and check a browser trial page](references/commands.md#retain-and-check-a-browser-trial-page); process waits use [Wait for the process that was started](references/commands.md#wait-for-the-process-that-was-started).
    A feature request authorizes setup: reuse its slug, or announce a descriptive kebab-case slug; ask only for ambiguous identity or a `begin specification` conflict.
    Coordinator wakes use `./adlc orca after-wake <saved feature>` after saved Run/identity validation, never a wake-suggested direct check: intake must save the request before consuming mail.
-   `./adlc orca start <slug>` resumes setup in the feature's own worktree and opens its coordinator.
+   `./adlc orca start <slug>` resumes setup in the feature's own worktree and opens its saved Lead or coordinator.
+   A new feature defaults to one continuing Lead; repository `workflow.execution_mode` and explicit startup options can select coordinator mode.
+   Startup assesses the request once and reports a provisional Lead, optional delegate, and independent critic under current quota and repository `lead` preferences (`references/model-policy.md`).
    A first `begin` links that worktree to Linear and refuses elsewhere; later stages run in any checkout.
 4. **Verify** with `./adlc verify <slug>`: the stage's checks, the record check alone in a document stage; cite its run number in the owning document.
    The last phase of an implement assignment then runs `./adlc verify <slug> --debug`, which `finish` requires unless the selection is empty, unresolved, or whole-tier; an earlier phase of a multi-phase assignment runs none, because that run covers the change since the merge base.
@@ -90,8 +97,30 @@ The shared report template defines the explicit fields that completion checks; t
 
 ## Execution modes
 
+A new feature started with `./adlc orca start <slug>` defaults to one Lead Author in one terminal.
+Explicit `--lead [<harness>:]<model>` or `--execution-mode lead` also selects Lead mode.
+Saved mode comes first, then explicit options, then repository `workflow.execution_mode`, then the built-in Lead default.
+Coordinator-specific startup options imply coordinator mode; explicit `--execution-mode coordinator` remains available.
+Existing coordinator records, including records with no mode, keep coordinator mode after a repository default changes.
+The Lead runs the selected lifecycle commands in that session and presents required operator decisions there.
+The saved Lead selection survives ordinary stage changes; a stage recommendation does not select a new author.
+This mode removes separate coordinator and stage-author dispatch and completion-report obligations.
+The selected route, stops, spending admission, and merge authority still apply.
+Before an operator wait, the question hook saves a Lead checkpoint with the revision, pending action, and existing decision references.
+When the operator asks `explain`, repair and present that same pending question in the Lead terminal under `references/commands.md`, "Operator questions".
+An explanation without the question leaves the operator nothing to answer; a background result supplies no answer and does not replace this presentation.
+After interruption, run `./adlc lead resume <slug>` before further work.
+It reconciles ownership and returns the pending action without starting a successor stage or answering a decision.
+Only the bound Lead invokes record-writing commands, because a stale author or child could overwrite accepted lifecycle evidence.
+A child returns its result to that Lead; a foreign or unresolved writer leaves the record unchanged and resumes through the ownership check.
+`./adlc lead status <slug>` reads this evidence without opening a run or closing a wait.
+The Lead checkpoints before child dispatch and uses `child wait`, `child collect`, and `child accept` to reconcile the saved request before further work (`references/commands.md`, "Default Lead ownership").
+Coding acceptance supplies edits; the Lead still verifies and completes the author stage.
+The supervisor writes the bound child result artifact after exit; the child writes only its assigned product files or review report and returns observations there.
+When a child needs a lifecycle transition or encounters an ownership refusal, it returns the evidence to the Lead instead of attempting that write.
+
 A manual agent follows `Next →`, the effective stops, and the user's bounds.
-A driven worker completes only its assignment, including post-finish work and the completion commit, and never dispatches a successor (`references/commands.md`, "Coordinator contract").
+A coordinator-mode driven worker completes only its assignment, including post-finish work and the completion commit, and never dispatches a successor (`references/commands.md`, "Coordinator contract").
 `references/implement.md` owns assignment eligibility and per-phase completion: one worker takes the pending phases up to the next branch or issue precondition, an open question or a workflow stop keeps one phase per assignment, and `phase end` hands off to a new session when the context cannot hold the next phase.
 
 ## Stages
@@ -166,6 +195,7 @@ A completion is refused unless its document says these, so write them as you go:
 ## Record
 
 `./adlc` is the only writer of a lifecycle record: it validates the proposed record, writes it, and regenerates the timeline together.
+In Lead mode, only the bound Lead invokes those writes, including verification and critic-result import; a child report is not a stage completion.
 A hand edit separates these acts and can commit an invalid record or timeline before a test finds it.
 Only the verified collector writes `agent` usage rows (`finish`, `resolve-pass`, `present`, a critic's log): usage is measured, never declared.
 `./adlc verify` runs `./adlc validate` and the commit hooks do not, so a record hand-edited past `./adlc` surfaces at local verification.

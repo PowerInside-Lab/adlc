@@ -367,6 +367,9 @@ def save(ws: Workspace) -> None:
             "and run the command again",
         )
     with record_lock(ws.directory) as note:
+        from adlc import lead
+
+        lead.check_save(ws)
         _save_pair(ws)
         note.seek(0)
         note.truncate()
@@ -391,6 +394,9 @@ def write_timeline(ws: Workspace) -> Path | None:
         return None
     with record_lock(ws.directory):
         current = load(ws.root, ws.slug)
+        from adlc import lead
+
+        lead.require_writer(current)
         item = timeline.check_locked(ws.root, current.path, current.state)
         if item is not None and item.status == "invalid":
             return None
@@ -471,6 +477,9 @@ def _save_pair(ws: Workspace) -> None:
     ws.path.parent.mkdir(parents=True, exist_ok=True)
     workspace.write_text_atomically(ws.path, text)
     workspace.write_text_atomically(destination, rendered)
+    from adlc import lead
+
+    lead.record_saved(ws, {workspace.STATE_FILE: text, timeline.TIMELINE_FILE: rendered})
 
 
 def dumps(state: dict[str, Any], header_text: str = "") -> str:

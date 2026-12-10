@@ -969,6 +969,7 @@ class Orca:
         pid: int,
         pid_started: str,
         retry_request: str,
+        terminal: str = "",
     ) -> str:
         """Send attention to the saved Run without settling or consuming work."""
         payload = {
@@ -981,13 +982,14 @@ class Orca:
             "orchestration",
             "send",
             "--to",
-            f"run:{run_id}",
+            terminal or f"run:{run_id}",
             "--type",
             "status",
             "--subject",
             "ADLC critic process exited",
             "--body",
-            "Inspect the saved critic process and committed completion.",
+            "Inspect the saved child process and collect its result; this notice grants no answer or approval."
+            if terminal else "Inspect the saved critic process and committed completion.",
             "--payload",
             json.dumps(payload),
             *_retry(retry_request),

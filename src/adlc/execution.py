@@ -127,6 +127,8 @@ TOP_LEVEL: tuple[str, ...] = (
     "workflow",
     "stops",
     "runners",
+    "execution_mode",
+    "lead",
     "complexity",
     "created",
     "updated",
@@ -164,6 +166,8 @@ OPTIONAL_TOP_LEVEL: frozenset[str] = frozenset(
         "phases",
         "stops",
         "runners",
+        "execution_mode",
+        "lead",
         "complexity",
         "observations",
         "paid_runs",
@@ -552,6 +556,7 @@ def terminal_problems(state: Any) -> list[str]:
             and (
                 (state.get("title") == "" and not rows and (usage_limit or reset))
                 or (retained and bool(abandoned) and (usage_limit or reset))
+                or (not rows and state.get("execution_mode") == "lead" and bool(state.get("lead")))
             )
         )
         opened = [r for r in rows if r.get("kind") == "run" and r.get("ended") is None]
@@ -582,6 +587,10 @@ def terminal_problems(state: Any) -> list[str]:
 
 def _top_level_problems(state: dict[str, Any]) -> list[str]:
     found: list[str] = []
+    if "execution_mode" in state or "lead" in state:
+        from adlc import lead
+
+        found.extend(lead.record_problems(state))
     if "base_branch" in state and state["base_branch"] != "":
         from adlc.workspace import validate_branch
 

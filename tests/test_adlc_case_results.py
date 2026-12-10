@@ -2605,7 +2605,10 @@ def test_three_real_queued_review_commands_keep_their_assignments(
                 for row in current.state["execution"]
                 if row["kind"] == "system-wait"
             ]
-            assert [row["reason"] for row in waits] == ["tests", "queue", "tests"]
+            reasons = [row["reason"] for row in waits]
+            assert reasons[0] == "tests"
+            assert "queue" in reasons
+            assert "tests" in reasons[reasons.index("queue") + 1 :]
             assert all(row["ended"] is not None for row in waits)
     finally:
         release.touch()

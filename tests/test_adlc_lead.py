@@ -1,0 +1,827 @@
+"""Lead ownership protects committed evidence and a writer that can still run.
+
+ADLC keep-list items 2 and 5. Each refusal keeps record and timeline bytes,
+then changes only the ownership or exact-process condition for its control.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from _coordination_double import _current_review_fixture
+
+from adlc import (
+    collector,
+    control,
+    coordination,
+    critic_process,
+    install,
+    lead,
+    policy,
+    runtime_identity,
+    stage_selection,
+    state,
+    verify,
+    worker_observation,
+    workspace,
+)
+
+
+@pytest.fixture
+def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
+    subprocess.run(["git", "init", "-q", "-b", "demo", str(tmp_path)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+            "--allow-empty",
+        ],
+        check=True,
+    )
+    directory = tmp_path / "docs/features/demo"
+    directory.mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text(".driver.json\n.lead.json\n.adlc-locks/\n")
+    saved = coordination.DriverState("demo", str(tmp_path))
+    saved.start = {
+        "title": "Demo",
+        "description": "Trial",
+        "execution_mode": "lead",
+        "lead": {"tool": "codex", "model": "gpt-6.1-sol", "effort": "xhigh"},
+    }
+    saved.save(directory / coordination.STATE_FILE)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "start-a"))
+    monkeypatch.setattr(
+        worker_observation, "_processes", lambda: {100: (1, "start-a", "codex")}
+    )
+    monkeypatch.setattr(
+        runtime_identity,
+        "resolve",
+        lambda *a, **kw: runtime_identity.Resolved(
+            runtime_identity.RuntimeIdentity("gpt-6.1-sol", "openai", "xhigh"),
+            "measured",
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_identity,
+        "_measured",
+        lambda *a, **kw: (
+            runtime_identity.RuntimeIdentity("gpt-6.1-sol", "openai", "xhigh"),
+            "openai",
+            True,
+        ),
+    )
+    lead.resume(tmp_path, "demo")
+    return state.load(tmp_path, "demo")
+
+
+def pair(ws: state.Workspace) -> tuple[bytes, bytes]:
+    return ws.path.read_bytes(), (ws.directory / "timeline.md").read_bytes()
+
+
+@pytest.mark.parametrize("foreign", ["stale-owner", "child"])
+def test_only_bound_owner_can_save(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    foreign: str,
+) -> None:
+    before = pair(feature)
+    valid = copy.deepcopy(feature.state)
+    if foreign == "stale-owner":
+        feature.state["lead"]["owner"]["id"] = "old-owner"
+    else:
+        monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    feature.state["title"] = "Changed"
+    with pytest.raises(state.StateError):
+        state.save(feature)
+    assert pair(feature) == before
+    feature.state = valid
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "start-a"))
+    feature.state["title"] = "Changed"
+    state.save(feature)
+    assert state.load(feature.root, feature.slug).state["title"] == "Changed"
+
+
+@pytest.mark.parametrize(
+    "inventory", [None, {100: (1, "start-a", "codex")}, {100: (1, "reused", "other")}]
+)
+def test_replacement_requires_proved_writer_exit(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    inventory: dict[int, Any] | None,
+) -> None:
+    preferences = feature.root / ".adlc/config.yml"
+    preferences.parent.mkdir(exist_ok=True)
+    preferences.write_text(
+        "version: 1\nworkflow:\n  execution_mode: coordinator\nlead:\n  author:\n    tool: claude-code\n"
+    )
+    before = pair(feature)
+    owner = feature.state["lead"]["owner"]["id"]
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before
+    # Only the old process's exit changes; the replacement identity stays fixed.
+    monkeypatch.setattr(
+        worker_observation, "_processes", lambda: {200: (1, "start-b", "codex")}
+    )
+    lead.resume(feature.root, feature.slug)
+    loaded = state.load(feature.root, feature.slug)
+    assert loaded.state["lead"]["owner"]["id"] != owner
+    assert len(loaded.state["lead"]["sessions"]) == 2
+    assert loaded.state["lead"]["selection"] == feature.state["lead"]["selection"]
+
+
+def test_lead_metadata_and_old_record_survive_save(feature: state.Workspace) -> None:
+    original = copy.deepcopy(feature.state["lead"])
+    feature.state["complexity"] = "trivial"
+    state.save(feature)
+    assert state.load(feature.root, feature.slug).state["lead"] == original
+    older = state.create(feature.root, "older", state.now())
+    older.state["execution"].append(
+        {
+            "seq": 1,
+            "kind": "run",
+            "stage": "specification",
+            "tool": "codex",
+            "started": state.now(),
+            "ended": None,
+        }
+    )
+    state.save(older)
+    assert "lead" not in state.load(feature.root, "older").state
+
+
+def test_command_outliving_lead_prevents_replacement(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inventory = {
+        100: (1, "start-a", "codex"),
+        101: (100, "command-start", "python -m adlc verify demo"),
+    }
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    lead.register_command(feature)
+    before = pair(feature)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    inventory = {
+        101: (1, "command-start", "python -m adlc verify demo"),
+        200: (1, "start-b", "codex"),
+    }
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before
+    inventory = {200: (1, "start-b", "codex")}
+    lead.resume(feature.root, feature.slug)
+    assert (
+        state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
+        == "b" * 16
+    )
+
+
+def test_stale_snapshot_cannot_write_after_replacement(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = copy.deepcopy(feature)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    monkeypatch.setattr(
+        worker_observation, "_processes", lambda: {200: (1, "start-b", "codex")}
+    )
+    lead.resume(feature.root, feature.slug)
+    before = pair(feature)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "start-a"))
+    with pytest.raises(state.StateError):
+        state.save(stale)
+    assert pair(feature) == before
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    current = state.load(feature.root, feature.slug)
+    current.state["title"] = "Current owner"
+    state.save(current)
+    assert state.load(feature.root, feature.slug).state["title"] == "Current owner"
+
+
+def test_lead_between_stages_keeps_runtime_lease(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 5: idle activation must not replace a continuing author's runtime."""
+    (feature.root / ".adlc").mkdir()
+    install.write_local_state(
+        feature.root, {"active_pin": "pin-a", "slug": feature.slug}
+    )
+    before = pair(feature)
+    assert install.is_lease_held(feature.root, slug=feature.slug)
+    assert pair(feature) == before
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {})
+    assert not install.is_lease_held(feature.root, slug=feature.slug)
+    assert pair(feature) == before
+
+
+@pytest.fixture
+def completed_child(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> tuple[state.Workspace, dict[str, Any]]:
+    """An exited delegate with exact process evidence and a changed product file."""
+    role = getattr(request, "param", "delegate")
+    identity = (
+        {
+            "tool": "claude-code",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+        }
+        if role == "critic"
+        else {
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "xhigh",
+        }
+    )
+    feature.state["workflow"] = {
+        "route": "doc-only" if role == "critic" else "direct",
+        "stops": "no-stops",
+    }
+    feature.state["risk"] = "low"
+    instant = state.now()
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": instant,
+            "finished": instant,
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "xhigh",
+            "base_commit": state.head(feature.root),
+            "verdict": "ready",
+            "notes": "Bounded fixture.",
+        }
+    ]
+    stage = "spec-review" if role == "critic" else "implement"
+    control.start(
+        feature,
+        stage,
+        identity["tool"],
+        instant,
+        identity=runtime_identity.RuntimeIdentity(
+            identity["model"], identity["provider"], identity["effort"]
+        ),
+    )
+    state.save(feature)
+    if role == "critic":
+        feature.state["lead"]["sessions"][-1]["run_seqs"] = []
+        state.save(feature)
+    (feature.root / ".gitignore").write_text(
+        ".driver.json\n.lead.json\n.adlc-locks/\n.critic-*\n"
+    )
+    product = feature.root / "product.py"
+    product.write_text("before\n")
+    request = "child-trial"
+    result = f"{feature.prefix}/child-{request}.json"
+    child = {
+        "request_id": request,
+        "role": role,
+        "stage": stage,
+        "phases": [],
+        "run_seq": feature.state["execution"][-1]["seq"],
+        "input_sha": state.head(feature.root),
+        "input_fingerprint": lead.fingerprint(feature),
+        "files": ["product.py"] if role == "delegate" else [],
+        "selection": {key: identity[key] for key in ("tool", "model", "effort")},
+        "result": result,
+        "report": f"{feature.prefix}/spec-review.md" if role == "critic" else "",
+        "status": "pending",
+        "started": instant,
+        "accepted": None,
+        "verification_runs": [1] if role == "critic" else [],
+    }
+    runtime = lead.local(feature)
+    log = f"{feature.prefix}/.critic-{request}.log"
+    runtime["children"] = {
+        request: {
+            "log": log,
+            "owner_id": runtime["owner_id"],
+            "before": lead.input_files(feature, result=result),
+            "index": "",
+            "writer_children": [],
+        }
+    }
+    lead.save_local(feature, runtime)
+    feature.state["lead"]["children"].append(child)
+    lead.checkpoint(feature)
+    if role == "delegate":
+        product.write_text("after\n")
+    else:
+        (feature.root / child["report"]).write_text(
+            _current_review_fixture(
+                feature.root,
+                child["report"],
+                "# Review\n\n## Findings\n\n## Verdict\n\napprove.\n\n## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
+            )
+        )
+    (feature.root / log).write_text("")
+    critic_process.save(
+        (feature.root / log).with_suffix(".process.json"),
+        {
+            "run_id": runtime["owner_id"],
+            "request_id": request,
+            "pid": 456,
+            "pid_started": "child-start",
+            "runner_pid": 455,
+            "runner_started": "runner-start",
+            "notification_request": "notice",
+        },
+    )
+    (feature.root / log).with_suffix(".exit").write_text("0")
+    usage = collector._usage(
+        policy.load(feature.root),
+        identity["tool"],
+        {
+            "input_tokens": 100,
+            "cached_input_tokens": 20,
+            "output_tokens": 10,
+            "reasoning_tokens": 2,
+        },
+        identity["model"],
+        identity["model"],
+    )
+    measured = {
+        "identity": identity,
+        "session": "12345678-1234-1234-1234-123456789abc",
+        "usage": usage,
+    }
+    monkeypatch.setattr(lead, "measured_child", lambda *a: copy.deepcopy(measured))
+    monkeypatch.setattr(critic_process, "group_runs", lambda pid: False)
+    lead.finalize_child(feature.root, feature.slug, request)
+    return feature, measured
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "request_id",
+        "input_sha",
+        "input_fingerprint",
+        "identity",
+        "session_digest",
+        "changed_paths",
+        "report_digest",
+    ],
+)
+def test_child_result_mismatch_cannot_change_record(
+    completed_child: tuple[state.Workspace, dict[str, Any]], key: str
+) -> None:
+    ws, measured = completed_child
+    child = ws.state["lead"]["children"][0]
+    path = ws.root / child["result"]
+    original = path.read_bytes()
+    changed = json.loads(original)
+    if key == "identity":
+        changed[key]["provider"] = "unknown"
+    elif key == "changed_paths":
+        changed[key] = []
+    else:
+        changed[key] = "wrong"
+    path.write_text(json.dumps(changed))
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    assert pair(ws) == before
+    path.write_bytes(original)
+    lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    assert state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
+
+
+def test_repeated_acceptance_keeps_one_measured_session(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    ws, _ = completed_child
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    before = pair(ws)
+    result = ws.root / ws.state["lead"]["children"][0]["result"]
+    artifact = result.read_bytes()
+    lead.finalize_child(ws.root, ws.slug, "child-trial")
+    assert result.read_bytes() == artifact
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert pair(ws) == before
+    rows = state.load(ws.root, ws.slug).state["execution"]
+    assert sum((row.get("usage") or {}).get("input_tokens") or 0 for row in rows) == 100
+
+
+@pytest.mark.parametrize("name", ["adlc.yml", "adlc.yml-mode", "timeline.md", ".lead.json"])
+@pytest.mark.parametrize("action", ["collect", "accept"])
+def test_child_control_file_edit_cannot_be_imported_or_release_writer(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    name: str,
+    action: str,
+) -> None:
+    """Keep-list items 2 and 5: child edits cannot become lifecycle evidence."""
+    ws, _ = completed_child
+    path = ws.path if name.startswith("adlc.yml") else ws.directory / name
+    original = path.read_bytes()
+    trusted = lead.control_path(ws).read_bytes()
+    saved = json.loads(trusted)
+    original_pair = pair(ws)
+    assert saved["files"]["adlc.yml"].encode() == original_pair[0]
+    assert saved["files"]["timeline.md"].encode() == original_pair[1]
+    if name.startswith("adlc.yml"):
+        altered = copy.deepcopy(ws.state)
+        if name == "adlc.yml-mode":
+            del altered["execution_mode"]
+            del altered["lead"]
+        else:
+            altered["title"] = "Child edit"
+        path.write_text(state.dumps(altered, state.header(ws.root)))
+    elif name == ".lead.json":
+        altered = json.loads(original)
+        altered["pid"] = 999
+        path.write_text(json.dumps(altered))
+    else:
+        path.write_bytes(original + b"\nChild edit\n")
+    changed = path.read_bytes()
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, "child-trial", action)
+    with pytest.raises(state.StateError):
+        lead.checkpoint(state.load(ws.root, ws.slug))
+    assert pair(ws) == before
+    assert path.read_bytes() == changed
+    assert lead.control_path(ws).read_bytes() == trusted
+    assert lead.release_state(ws) == "unresolved"
+    # Only the child's control-file edit is restored for the passing control.
+    restored = (
+        json.dumps(saved["runtime"]).encode()
+        if name == ".lead.json"
+        else saved["files"][path.name].encode()
+    )
+    assert restored == original
+    path.write_bytes(restored)
+    result = lead.child_command(ws.root, ws.slug, "child-trial", action)
+    assert result.get("accepted") or result.get("completion") == "completed"
+    lead.checkpoint(state.load(ws.root, ws.slug))
+    assert lead.release_state(state.load(ws.root, ws.slug)) == "running"
+
+
+def test_worktree_runtime_without_independent_evidence_cannot_release_owner(
+    feature: state.Workspace,
+) -> None:
+    """Keep-list item 5: a worktree PID is not independent writer-release proof."""
+    path = lead.control_path(feature)
+    original = path.read_bytes()
+    before = pair(feature)
+    path.unlink()
+    assert lead.release_state(feature) == "unresolved"
+    assert pair(feature) == before
+    path.write_bytes(original)
+    assert lead.release_state(feature) == "running"
+
+
+@pytest.mark.parametrize("name", ["adlc.yml", "timeline.md"])
+def test_child_edit_during_owner_save_cannot_become_saved_control_evidence(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    """Keep-list 2: retain the owner's bytes across an intervening child edit."""
+    ws, _ = completed_child
+    target = ws.directory / name
+    write = workspace.write_text_atomically
+
+    def child_edit(path: Path, text: str) -> None:
+        write(path, text)
+        if path == target:
+            path.write_bytes(path.read_bytes() + b"\n# intervening child edit\n")
+
+    monkeypatch.setattr(workspace, "write_text_atomically", child_edit)
+    state.save(ws)
+    saved = lead.control_state(ws)
+    assert saved["files"][name].encode() != target.read_bytes()
+    with pytest.raises(state.StateError):
+        lead.require_writer(ws)
+    assert lead.release_state(ws) == "unresolved"
+    # Restore only the child edit using the preserved original bytes.
+    target.write_bytes(saved["files"][name].encode())
+    lead.require_writer(ws)
+    assert lead.release_state(ws) == "running"
+
+
+@pytest.mark.parametrize("after_save", [False, True])
+def test_acceptance_retry_on_each_side_of_record_save(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    after_save: bool,
+) -> None:
+    ws, _ = completed_child
+    save = state.save
+
+    def interrupted(candidate: state.Workspace) -> None:
+        if after_save:
+            save(candidate)
+        raise RuntimeError("interruption")
+
+    monkeypatch.setattr(state, "save", interrupted)
+    with pytest.raises(RuntimeError):
+        lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    monkeypatch.setattr(state, "save", save)
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    rows = state.load(ws.root, ws.slug).state["execution"]
+    assert sum((row.get("usage") or {}).get("input_tokens") or 0 for row in rows) == 100
+
+
+def test_second_delegate_waits_for_child_acceptance(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws, _ = completed_child
+    started = []
+    popen = subprocess.Popen
+
+    def observed(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if len(argv) > 1 and str(argv[1]) == str(
+            Path(critic_process.__file__).resolve()
+        ):
+            started.append(argv)
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lead.subprocess, "Popen", observed)
+    monkeypatch.setattr(lead.quota, "read", lambda: lead.quota.Reading())
+    monkeypatch.setattr(stage_selection, "is_installed", lambda *a: True)
+    monkeypatch.setattr(stage_selection, "which", lambda *a: "/fixture/harness")
+    monkeypatch.setattr(
+        policy.Harness, "headless_argv", lambda *a: (sys.executable, "-c", "pass")
+    )
+    monkeypatch.setattr(
+        lead.orca_cli,
+        "Orca",
+        lambda *a, **kw: SimpleNamespace(executable="/usr/bin/false"),
+    )
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.launch_child(
+            ws.root,
+            ws.slug,
+            role="delegate",
+            prompt="Change product.py",
+            files=("product.py",),
+        )
+    assert pair(ws) == before and not started
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    # The same author run remains open; only prior-child acceptance changes.
+    result = lead.launch_child(
+        ws.root,
+        ws.slug,
+        role="delegate",
+        prompt="Change product.py",
+        files=("product.py",),
+    )
+    assert result.get("request_id") and started
+
+
+def test_distinct_overlapping_sessions_count_and_same_session_extends(
+    feature: state.Workspace,
+) -> None:
+    instant = state.now()
+    usage = collector._usage(
+        policy.load(feature.root),
+        "codex",
+        {
+            "input_tokens": 100,
+            "cached_input_tokens": 20,
+            "output_tokens": 10,
+            "reasoning_tokens": 2,
+        },
+        "gpt-6.1-sol",
+        "gpt-6.1-sol",
+    )
+    for ref in ("session-one", "session-two", "session-one"):
+        lead.store_session_usage(
+            feature,
+            ref=ref,
+            tool="codex",
+            session="",
+            usage=usage,
+            started=instant,
+            ended=instant,
+            effort="xhigh",
+        )
+    assert (
+        sum(
+            (row.get("usage") or {}).get("input_tokens") or 0
+            for row in feature.state["execution"]
+        )
+        == 200
+    )
+    extended = dict(usage, input_tokens=150)
+    lead.store_session_usage(
+        feature,
+        ref="session-one",
+        tool="codex",
+        session="",
+        usage=extended,
+        started=instant,
+        ended=instant,
+        effort="xhigh",
+    )
+    assert (
+        sum(
+            (row.get("usage") or {}).get("input_tokens") or 0
+            for row in feature.state["execution"]
+        )
+        == 250
+    )
+
+
+@pytest.mark.parametrize(
+    "tool,model",
+    [
+        ("codex", "gpt-6.1-sol"),
+        ("claude-code", "claude-sonnet-5-5"),
+        ("antigravity", "gemini-4-neon"),
+        ("grok", "grok-4.7"),
+    ],
+)
+def test_ad623_owner_session_usage_survives_record_save(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    model: str,
+) -> None:
+    """Keep item 7: phase-3 Claude imports failed the shared ref contract."""
+    control.start(
+        feature,
+        "specification",
+        "codex",
+        state.now(),
+        identity=runtime_identity.RuntimeIdentity("gpt-6.1-sol", "openai", "xhigh"),
+    )
+    session = "12345678-1234-1234-1234-123456789abc"
+    owner = dict(
+        feature.state["lead"]["owner"],
+        tool=tool,
+        model=model,
+        session_digest=collector.session_digest(tool, session),
+    )
+    usage = collector._usage(
+        policy.load(feature.root), tool, {"input_tokens": 100}, model, model
+    )
+    assert usage is not None
+    monkeypatch.setattr(collector, "coordinator_usage", lambda *a, **kw: {"usage": usage})
+    lead.collect_owner_usage(feature, owner=owner, session=session)
+    state.save(feature)
+    feature = state.load(feature.root, feature.slug)
+    usage["input_tokens"] = 150
+    lead.collect_owner_usage(feature, owner=owner, session=session)
+    state.save(feature)
+    rows = state.load(feature.root, feature.slug).state["execution"]
+    assert sum((row.get("usage") or {}).get("input_tokens") or 0 for row in rows) == 150
+    row = next(row for row in rows if row.get("kind") == "agent")
+    assert row["source"] == tool and row["session_digest"] == owner["session_digest"]
+
+
+@pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
+@pytest.mark.parametrize(
+    "scope,result,complete",
+    [("static", "failed", None), ("debug", "failed", True), ("debug", "passed", False)],
+)
+def test_critic_cannot_import_false_pass(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    scope: str,
+    result: str,
+    complete: bool | None,
+) -> None:
+    """Keep items 6 and 7: AD-623 pilots rejected static records and Claude refs."""
+    ws, measured = completed_child
+    child = ws.state["lead"]["children"][0]
+    evidence = verify.Report(
+        checks=[verify.Check("records", "./adlc validate demo", returncode=0)],
+        head=state.head(ws.root),
+        finished=state.now(),
+        dirty=[],
+    )
+    if scope == "static":
+        evidence.checks[0].returncode = 1
+    verify._record(ws, evidence)
+    if scope == "debug":
+        evidence = verify.Report(
+            checks=[verify.Check("tests", "pytest", returncode=0)],
+            head=state.head(ws.root),
+            finished=state.now(),
+            dirty=[],
+            scope=scope,
+            stage=child["stage"],
+            stage_run=child["run_seq"],
+            result=result,
+            required_selection_complete=complete,
+        )
+        verify._record(ws, evidence)
+        ws = state.load(ws.root, ws.slug)
+        ws.state["lead"]["children"][0]["verification_runs"].append(evidence.seq)
+        lead.checkpoint(ws)
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert pair(ws) == before
+    evidence.checks[0].returncode = 0
+    if scope == "debug":
+        evidence.result = "passed"
+        evidence.required_selection_complete = True
+    path = verify._records_path(ws.root, ws.slug)
+    runs, _ = verify._load_records(path)
+    runs[-1] = verify._record_entry(evidence, evidence.seq)
+    verify._save_records(path, runs)
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    accepted = state.load(ws.root, ws.slug).state
+    assert accepted["history"][-1]["stage"] == "spec-review"
+    assert accepted["history"][-1]["verdict"] == "approve"
+    usage_ref = accepted["lead"]["children"][0]["accepted"]["usage_ref"]
+    row = next(row for row in accepted["execution"] if row.get("ref") == usage_ref)
+    assert row["source"] == measured["identity"]["tool"]
+    assert row["session_digest"] == collector.session_digest(
+        row["source"], measured["session"]
+    )
+    assert row["usage"] == measured["usage"]
+    before = pair(ws)
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert pair(ws) == before
+
+
+@pytest.mark.parametrize(
+    "condition", ["unavailable", "reused", "running", "missing-exit", "surviving-group"]
+)
+def test_live_or_unresolved_child_is_not_accepted(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    condition: str,
+) -> None:
+    ws, _ = completed_child
+    log = ws.root / lead.local(ws)["children"]["child-trial"]["log"]
+    inventory = (
+        None
+        if condition == "unavailable"
+        else {456: (1, "reused" if condition == "reused" else "child-start", "fixture")}
+        if condition not in ("missing-exit", "surviving-group")
+        else {}
+    )
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    group = condition == "surviving-group"
+    monkeypatch.setattr(critic_process, "group_runs", lambda pid: group)
+    if condition == "missing-exit":
+        log.with_suffix(".exit").unlink()
+    before = pair(ws)
+    answer = lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert "accepted" not in answer and pair(ws) == before
+    inventory = {}
+    group = False
+    log.with_suffix(".exit").write_text("0")
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
+
+
+def test_failed_child_keeps_partial_edits_and_producer(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    ws, _ = completed_child
+    log = ws.root / lead.local(ws)["children"]["child-trial"]["log"]
+    log.with_suffix(".exit").write_text("1")
+    (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
+    lead.finalize_child(ws.root, ws.slug, "child-trial")
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
+    assert accepted["contributed"] and accepted["producer"]["provider"] == "openai"
+    assert (ws.root / "product.py").read_text() == "after\n"
+
+
+def test_unknown_producer_requires_removal_proof(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    ws, measured = completed_child
+    measured["identity"].update(model="unknown", provider="unknown")
+    (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
+    lead.finalize_child(ws.root, ws.slug, "child-trial")
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert pair(ws) == before
+    (ws.root / "product.py").write_text("before\n")
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
+    assert not accepted["contributed"] and accepted["removed_input_fingerprint"]
