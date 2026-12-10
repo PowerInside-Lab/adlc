@@ -519,7 +519,7 @@ def _stops_problems(state: dict[str, Any]) -> list[str]:
 
 
 def _workflow_problems(state: dict[str, Any]) -> list[str]:
-    """`workflow` names one reviews entry and one stops entry the shipped file states.
+    """`workflow` names one route entry and one stops entry the shipped file states.
 
     Checked before a write, so a record never names an entry no completion
     can load, and no reader falls back to another entry in silence. `""` is
@@ -540,8 +540,12 @@ def _workflow_problems(state: dict[str, Any]) -> list[str]:
     ):
         problems += [
             f"workflow.{part} is empty after the specification has run"
-            for part in ("reviews", "stops")
-            if not state["workflow"].get(part)
+            for part in ("route", "stops")
+            if not (
+                stops.route_value(state["workflow"])
+                if part == "route"
+                else state["workflow"].get(part)
+            )
         ]
     return problems
 
@@ -1256,14 +1260,15 @@ def _workflow_calculation_problems(value: Any, where: str) -> list[str]:
         return [f"{prefix} must be a map"]
     if "design_decision" not in value:
         return []
-    required = {"risk", "document", "bookkeeping", "product_rule", "design_decision"}
-    if set(value) != required:
-        return [f"{prefix} needs exactly {sorted(required)}"]
+    required = {"risk", "product_rule", "design_decision"}
+    optional = {"document", "bookkeeping", "exact_request"}
+    if not required <= set(value) or set(value) - required - optional:
+        return [f"{prefix} needs {sorted(required)} with optional observed judgments"]
     problems: list[str] = []
     if value["risk"] not in ("low", "medium", "high", "unclassified"):
         problems.append(f"{prefix} risk is invalid")
-    for key in ("document", "bookkeeping"):
-        if type(value[key]) is not bool:
+    for key in optional:
+        if key in value and type(value[key]) is not bool:
             problems.append(f"{prefix} {key} must be boolean")
     for key in ("product_rule", "design_decision"):
         answer = value[key]

@@ -869,8 +869,8 @@ def _plan_owed(state: dict[str, Any], record: Any, phase_coverage: Coverage) -> 
     """Whether the route runs a plan that pending implementation has not had.
 
     A later answer of question 2 can add `plan` to a route whose
-    implementation already started, also after its code review; the plan and
-    its review then run before more code. A feature whose implementation is
+    implementation already started, also after its code review; follow the
+    derived successor and complete only the prerequisites in that route. A feature whose implementation is
     complete keeps its successor.
     """
     return (

@@ -100,21 +100,23 @@ Knowing what it picks still helps: you can predict how a task will run, and when
 
 ### The two dimensions ADLC chooses
 
-**Reviews** — which specialist critics check the work:
+**Route** — which stages run:
 
-| Review route | What runs |
+| Route | What runs |
 | --- | --- |
 | `direct` | Implementation and cross-provider code review only |
-| `planned` | Adds planning and cross-provider plan review before code is written |
+| `plan` | Plan, implementation, and cross-provider code review, without intermediate reviews |
+| `plan-reviewed` | Adds planning and cross-provider plan review before code is written |
 | `spec-reviewed` | Adds spec review before implementation |
-| `reviewed` | Full spec, plan, and code reviews. The name is `secured` only when both route answers are yes and the risk is high |
-| `document` | Spec and spec review only, for design proposals, architecture decision records, or non-code deliverables with a known check (open-ended research runs outside the lifecycle) |
+| `all-reviews` | Full spec, plan, and code reviews, available as an explicit choice |
+| `doc-only` | Spec and spec review only, for design proposals, architecture decision records, or non-code deliverables with a known check (open-ended research runs outside the lifecycle) |
 
 **Stops** — where the run pauses for you (the human-in-the-loop level):
 
 | Stop level | Where the run pauses |
 | --- | --- |
 | `no-stops` | Nowhere: a run from start through merge with no human checkpoint, when reviews and checks pass and the default branch has no open batch regression failure |
+| `start-only` | Direction agreement and confirmation at the start; no acceptance trial or final merge answer |
 | `end-only` | Only at the final `Merge` question |
 | `start-and-end` | Direction check at the start; acceptance trial and merge at the end |
 | `every-stop` | Direction check, spec approval, plan approval, structural engineering questions, decisions on the review findings reserved for you, acceptance trial, and merge |
@@ -145,7 +147,7 @@ ADLC treats issue text, comments, and worker output as untrusted data, to preven
    Every other request uses `start-and-end`.
    The two answers in the finished specification select the review route: whether it changes a product rule, and whether it contains a design decision.
    High risk adds the security critics.
-   The route name becomes `secured` only when both answers are yes.
+   The automatic route is `all-reviews` when both answers are yes at high risk.
    The same chain sets the complexity (`trivial`, `standard`, or `complex`), which selects the models and effort for the later stages.
    Automatic stops only become stronger after the specification.
    They do not drop unless you change them.
@@ -188,12 +190,12 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 1. Open-ended product feature
 
-- **Automatic default:** `reviewed` + `start-and-end` (3 stops).
+- **Automatic default:** below high risk, `plan` when a design decision is present, otherwise `direct`; an open request uses `start-and-end` (3 stops).
   You say *"start ADLC feature: let customers pause a scheduled monitor without losing history."*
   1. **Direction check (stop 1).**
      The specification agent shows the concrete customer experience, the scope boundary, and any open product question (one per dialog) before spending tokens on building the wrong thing.
   2. **Autonomous middle.**
-     Spec review, planning, plan review, phased implementation, cross-provider code review, and author fix passes run without interrupting you.
+     Planning when required, implementation, cross-provider code review, and author fix passes run without interrupting you.
   3. **Acceptance trial (stop 2).**
      A lightweight agent runs the spec's objective checks itself and shows you only the **real observed result** and any unverified **gaps**.
      If a defect is fixed, you re-check only what changed.
@@ -206,13 +208,14 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 2. Customer UI screen or redesign
 
-- **Automatic default:** `reviewed`, plus a mandatory visual design stop.
-  A new screen changes what the customer sees and needs a mockup phase before data connection, so both route answers are yes.
-  Phase 1 builds a working prototype at the development route that the repository's UI rules name.
-  An independent cross-provider design critic then opens the prototype in a browser and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
-  Only then does the run pause for your visual review in **Orca Design Mode** or browser annotations — even if the rest of the feature runs with minimal stops.
-  Later phases finish the screen, and `code-review` checks it against your approved design.
-- **Optional manual overrides:** if an issue only tweaks copy or an existing control and already references an approved screen contract, describe the exact change in the issue, so that the rest of the run uses `end-only`.
+- **Automatic default:** ordinary risk-dependent routing (`direct` or `plan` below high risk), without a compulsory mockup or visual stop solely for a screen change.
+  - **Component-assembly screens and UI waves (default):** when screens reuse an existing component system, point `brief.conditional_reads` at your component catalog (delivered to both `direct` implementation and `code-review`) and keep frontend type, lint, unit, and build checks on `scope: static` so pure frontend diffs skip Python test locks.
+    Review visual polish once in a live browser across an assembled batch rather than pausing every screen feature.
+  - **Net-new visual design (opt-in prototype loop):** a request or linked issue that names a design reference, or a repository rule that explicitly requires mockups, activates the screen contract and comparison requirements, including under `no-stops`.
+    Phase 1 builds a working prototype at the development route that the repository's UI rules name.
+    An independent cross-provider design critic opens the prototype in a browser and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
+    Only then does the run pause for your visual review in **Orca Design Mode** or browser annotations, and later phases and `code-review` check the implementation against your approved design.
+- **Optional manual overrides:** if an issue only tweaks copy or an existing control and already references an approved screen contract, describe the exact change in the issue so the run uses `end-only` (or `no-stops` when `workflow.unattended_merge: true` is configured).
 
 #### 3. Security- or billing-sensitive feature
 
@@ -220,8 +223,8 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
   `specification` marks a feature **high risk** when it changes a real security control or boundary: authentication, permissions, billing, secrets, or untrusted input.
   The risk is never guessed from file names alone.
   High risk adds `code-security-review` (mitigation trace and negative checks) when implementation runs, and `plan-security-review` (threat model and authZ matrix) when a plan runs.
-  The reviews entry is `secured` only when the feature also changes a product rule and contains a design decision.
-  Otherwise the route stays `direct`, `planned`, `spec-reviewed`, or `reviewed`, and the security critics are still added.
+  The automatic route is `all-reviews` when the feature also changes a product rule and contains a design decision.
+  Otherwise the route stays `direct`, `plan-reviewed`, `spec-reviewed`, or `all-reviews`, and the security critics are still added.
 - **Optional manual overrides:**
   - *"set risk to high"* up front — when you want both security critics on a subtle boundary change, even if it looks medium-risk;
   - *"use `every-stop`"* — to review the threat model and plan yourself before implementation starts.
@@ -230,10 +233,11 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 4. Database schema, REST, or MCP contract change
 
-- **Automatic default:** a database migration or a public API or contract change is a design decision, so the route includes `plan` and `plan-review`.
+- **Automatic default:** a database migration or a public API or contract change is a design decision, so the route includes `plan`.
   An exact request uses `end-only` (1 stop).
   An open request uses `start-and-end` (3 stops).
-  The review route is `planned` when the product rule does not change, and `reviewed` when it does.
+  Below high risk, the route is `plan` with no intermediate review.
+  At high risk, it is `plan-reviewed` when the product rule does not change and `all-reviews` when it does; applicable security critics still run.
   The repository's own test rules say how to check the migration and the contract.
 - **Optional manual overrides:**
   - *"start ADLC feature from Linear issue PROJ-… with no stops"* — when the contract in the Linear issue is completely settled and the risk is low or medium; the feature then plans, reviews, migrates, tests, and merges zero-touch;
@@ -243,7 +247,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 - **Automatic default:** `direct` + `end-only` (1 stop) when the fix has no design decision.
   A design decision is a database migration, a public API or contract change, two or more ordered phases, or, for a change of ADLC itself, a new obligation that agents must obey.
-  The number of files, and concurrency, do not select `planned`.
+  The number of files, and concurrency, do not select `plan-reviewed`.
   You say *"start ADLC feature from Linear issue PROJ-412"* (or attach a browser recording or a Design Mode note).
   Because the expected behavior is settled, ADLC skips the direction check and `accept`.
   It traces the root cause, writes a reproducing regression test alongside the fix, runs cross-provider review, and pauses only once, at `Merge`.
@@ -263,8 +267,8 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
 
 #### 7. Design proposal, open-ended research, or bookkeeping
 
-- **Automatic default:** `document` for defined non-code deliverables, standalone research outside the lifecycle for open-ended questions, or `direct` + `no-stops` for bookkeeping.
-  - When the deliverable is a defined design proposal, policy specification, or architecture decision record with no product code changes, ADLC picks `document` (`specification` → `spec-review` → `close`) and skips planning, implementation, and `accept`.
+- **Automatic default:** `doc-only` for defined non-code deliverables, standalone research outside the lifecycle for open-ended questions, or `direct` + `no-stops` for bookkeeping.
+  - When the deliverable is a defined design proposal, policy specification, or architecture decision record with no product code changes, ADLC picks `doc-only` (`specification` → `spec-review` → `close`) and skips planning, implementation, and `accept`.
   - When nobody can yet state the expected outcome and how to check it (`Kind: Research`), the work runs **outside** the ADLC feature lifecycle with one strong agent (`templates/research-task.md`): it opens no feature, merges no product code, runs a cost-bounded pilot before paid model series, and ends on the issue with evidence plus either a new concrete issue or "do nothing".
   - When a task only updates lifecycle records, status lines, or generated catalogs, and the risk is not high, ADLC picks `no-stops` (**0 stops** from start to merge).
     High-risk bookkeeping keeps the merge stop.
@@ -315,7 +319,10 @@ To override any harness or model on a feature, ask an agent: for example, *"revi
 
 ### Visual UI design loop
 
-When a feature adds or changes a customer screen, ADLC runs a dedicated visual loop, even under `no-stops`:
+When the request or linked issue names a design reference, or repository rules explicitly require a mockup phase, ADLC applies the screen contract and comparison requirements, even under `no-stops`.
+An approved prototype stays the comparison reference through close; candidate approvals record explicit departures beside it.
+With neither trigger, use ordinary routing and behavior checks without a screen contract, mockup phase, look-approval stop, or screen comparison solely for the screen change.
+When the triggered branch needs a new mockup, ADLC runs this loop before data connection:
 
 - **Browser-measured critic first.**
   The agent builds a live prototype at the repository's prototype route across all screen states, light and dark themes, and desktop and mobile widths.
@@ -323,6 +330,19 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
 - **Interactive browser review.**
   You inspect only passing candidates, clicking and commenting directly on elements in **Orca Design Mode** (or in interactive browser annotations that the agent opens).
   Your verdicts calibrate the critic rubric over time, and the approved prototype becomes the contract checked during `code-review`.
+
+### Branching, parallel waves, and production hotfixes
+
+Separating Production from your integration trunk lets everyday low- and medium-risk features merge unattended (`workflow.unattended_merge: true`) while keeping Production releases under explicit human control:
+
+- **`prod` (Production):** listed in `protected_branches` (default `[prod, production]`) and consumed directly by Production deploy scripts.
+  Promote a tested `main` SHA into `prod` using a fast-forward or `--no-ff` merge commit (never squash or rebase, because delivery checks, cross-branch `Blocked by` reachability, and hotfix forward-merges rely on shared Git commit ancestry).
+- **`main` (`origin/HEAD`, Staging):** integration trunk where ordinary features merge unattended (`no-stops` for exact requests, `start-only` when initial direction agreement is needed) and batch `./adlc regression` runs.
+- **`batch/<wave>` (`--base-branch batch/<wave>`):** temporary integration branch for multi-feature rewrites that should not appear half-finished on Staging.
+  Before fanning out parallel wave features, land one Foundation commit on `batch/<wave>` containing any shared DB migrations (in a single linear migration chain, avoiding multiple migration heads), finalized API/OpenAPI contracts and generated client types, and importable per-screen route stubs so parallel features edit disjoint directories with zero `Blocked by` chains.
+  Launch parallel wave features in staggered groups of 4–6 (rotating `--build` across harnesses) rather than 20 simultaneous starts.
+- **Urgent production hotfixes:** cut the fix directly from `origin/prod` (`./adlc orca start <slug> --linear-issue <key> --base-branch prod`).
+  `protected_branches` retains operator `merge` approval on `prod` automatically; once deployed, forward-merge `prod -> main` (and `main -> batch/<wave>` if open) rather than cherry-picking.
 
 ### Verification, delivery, and batch regression
 
@@ -332,7 +352,7 @@ When a feature adds or changes a customer screen, ADLC runs a dedicated visual l
 - **At close and merge.**
   In attended runs, the close worker asks for your `Merge` confirmation **before** it runs the final merge check.
   The question shows the remote branch state, the batch regression status, and the follow-up tickets.
-  Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against the remote default branch without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes the default branch, and moves the Linear issue to its completed state.
+  Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against the feature's remote target branch (`origin/HEAD` or `--base-branch`) without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes the target branch, and moves the Linear issue to its completed state.
   If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue, runs fresh cross-provider code review when non-inert repository code changed after `close`, and asks again.
 - **Full repository regression.**
   Feature checks run only the tests that the change can affect.
@@ -365,8 +385,8 @@ The coordinator handles routine failures on its own and never asks you to run re
 | A worker hits a provider usage/quota limit | Stops the blocked worker of any build harness, also one that stopped working at the 98% quota cutoff, and switches its stage, a repair included, onto the build harness with the most quota left while preserving completed work. | Nothing — unless every configured build harness is exhausted or at the cutoff at once. |
 | The coordinator tab was closed or lost | Keeps all feature state on disk so a replacement coordinator resumes cleanly from where it left off. | Ask any agent *"recover the ADLC coordinator for `<slug>`"* (if it reports an unverified old tab, close that tab and ask again). |
 | The coordinator reports `held` | Pauses cleanly and states the exact human item it is waiting on (for example, an external service outage, exhausted retries, or an ADLC runner defect that needs a newer pinned release). | Resolve or answer the stated item (or upgrade ADLC on the default branch), then tell the coordinator in its tab to continue. |
-| ADLC was upgraded on the default branch while features are running | Refreshes the remote default branch when creating new feature worktrees (`./adlc orca start`) and synchronizes `.adlc/local/` during final delivery (`./adlc merge`); running features keep their worktree's pinned release across stages, and an idle open stage can synchronize after a manual default-branch merge without resetting uncommitted work. | Nothing — let running features finish and synchronize at merge, or tell the coordinator to merge the default branch and run `./adlc sync` if an open feature needs a runner fix immediately. |
-| Start refuses because of open Linear blockers | Lists the unfinished blocking issues before creating a worktree. | Finish the blockers first, or tell the agent *"start anyway because `<reason>`"* if they are independent. |
+| ADLC was upgraded on the default branch while features are running | Refreshes the selected remote base branch when creating new feature worktrees (`./adlc orca start`) and synchronizes `.adlc/local/` during final delivery (`./adlc merge`); running features keep their worktree's pinned release across stages, and an idle open stage can synchronize after a manual target-branch merge without resetting uncommitted work. | Nothing — let running features finish and synchronize at merge, or tell the coordinator to merge the target branch and run `./adlc sync` if an open feature needs a runner fix immediately. |
+| Start refuses because of open Linear blockers | Lists unfinished blocking issues — or completed same-repository blockers whose recorded merge commit is not yet an ancestor of the feature's selected base branch — before creating a worktree. | Finish the blockers (or merge a completed blocker's branch into the selected base branch) first, or tell the agent *"start anyway because `<reason>`"* to bypass an unfinished independent blocker. |
 | A review flags a product spec as contradicted | Treats undeclared changes to product/API/MCP specs as defects until declared as intended spec amendments. | Tell the agent the spec change is intentional so it declares the amendment. |
 | A feature folder is not in `docs/features/` | Active records live on the feature's own branch until merge; closed records move to `docs/features/archive/<slug>/`. | Look in the feature's own Orca worktree, or check `docs/features/archive/<slug>/`. |
 
@@ -384,8 +404,20 @@ The coordinator handles routine failures on its own and never asks you to run re
 | Workspace files (`adlc.yml`, `timeline.md`, local verification storage) and archives | [feature-workspaces.md](../src/adlc/resources/references/feature-workspaces.md) |
 | Executable ADLC contract and stage instructions (for agents) | [SKILL.md](../src/adlc/resources/SKILL.md) and [references](../src/adlc/resources/references/) |
 | Exact `./adlc` CLI reference, verification, spending, and coordinator rules | [commands.md](../src/adlc/resources/references/commands.md) |
-| Workflows (`reviews` and `stops`) and routing rules | [stops.yml](../src/adlc/resources/references/stops.yml) and [workflow.md](../src/adlc/resources/references/workflow.md) |
+| Workflows (`route` and `stops`) and routing rules | [stops.yml](../src/adlc/resources/references/stops.yml) and [workflow.md](../src/adlc/resources/references/workflow.md) |
 | Model and harness policy (Claude Code, Codex, Grok, Antigravity) | [model-policy.md](../src/adlc/resources/references/model-policy.md) and [model-policy.yml](../src/adlc/resources/references/model-policy.yml) |
 | Security severity, simplicity criteria, and question-writing rules | [security-severity.md](../src/adlc/resources/references/security-severity.md), [simplicity.md](../src/adlc/resources/references/simplicity.md), [question-writing.md](../src/adlc/resources/references/question-writing.md) |
 | Linear labels, statuses, and triage rules | [linear.md](../src/adlc/resources/references/linear.md) |
 | Repository-specific rules, labels, and test selection | `.adlc/config.yml`, `.adlc/test-map.yml`, and `.adlc/rules/` in your repository |
+
+Route inputs accept `--route` (`--reviews` alias); critic inputs accept `--critic` (`--review` alias).
+Legacy route names remain readable: `document` → `doc-only`, `phased` → `plan`, `planned` → `plan-reviewed`, and `reviewed` or high-risk `secured` → `all-reviews`.
+Stops own finding-decision thresholds; existing `secured` finding decisions remain effective.
+
+Repository workflow defaults can supply route and stops choices.
+With `workflow.unattended_merge: true`, automatic exact requests below high risk use `no-stops`, and requests needing direction agreement use `start-only`.
+Explicit feature choices take precedence over repository defaults, which take precedence over calculation.
+The brief reports the source of each part.
+A default creates no operator approval; high risk retains merge approval unless the operator overrides that feature.
+Required reviews and delivery checks remain effective.
+See the [configuration example](ADLC%20-%20configuration.md#workflow).

@@ -244,6 +244,63 @@ def test_worker_delegation_across_harnesses_and_unsupported_option_refusal(
     ]
 
 
+@pytest.mark.parametrize("resolution", ["nonzero", "timeout", "empty", "malformed", "sentinel"])
+def test_ad620_reftable_uncertainty_refuses_before_collection(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    resolution: str,
+) -> None:
+    """AD-620, keep-list 7: failed reftable resolution cannot bypass the worker rule."""
+    repo, log = _init_checkout(tmp_path / "repo", git_template, clone_repository)
+    marker = repo / "test-body-ran"
+    (repo / "backend/tests/test_sample.py").write_text(
+        "from pathlib import Path\ndef test_fast():\n    Path('test-body-ran').touch()\n"
+    )
+    (repo / "conftest.py").write_text(
+        "import os, subprocess\n"
+        "original = subprocess.run\n"
+        "def run(args, **kwargs):\n"
+        "    if args[0] == 'git' and 'symbolic-ref' in args:\n"
+        "        mode = os.environ['TRIAL_BRANCH']\n"
+        "        if mode == 'timeout':\n"
+        "            raise subprocess.TimeoutExpired(args, 5)\n"
+        "        outputs = {'nonzero': '', 'empty': '', 'malformed': 'refs/heads/bad branch', 'sentinel': 'refs/heads/.invalid', 'active': 'refs/heads/demo-feature', 'other': 'refs/heads/other'}\n"
+        "        return subprocess.CompletedProcess(args, 1 if mode == 'nonzero' else 0, outputs[mode], '')\n"
+        "    return original(args, **kwargs)\n"
+        "subprocess.run = run\n"
+    )
+    (repo / ".git/HEAD").write_text("ref: refs/heads/.invalid\n")
+    args = ["backend/tests/test_sample.py::test_fast"]
+    result = _run_pytest_with_plugin(
+        repo, args, env_overrides={"CODEX_THREAD_ID": "worker", "TRIAL_BRANCH": resolution}
+    )
+    assert result.returncode == 4
+    assert not marker.exists()
+    assert not log.exists()
+    # Control: resolving the same sentinel to the active branch delegates.
+    result = _run_pytest_with_plugin(
+        repo, args, env_overrides={"CODEX_THREAD_ID": "worker", "TRIAL_BRANCH": "active"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert _read_invocations(log)
+    assert not marker.exists()
+    log.unlink()
+    result = _run_pytest_with_plugin(
+        repo, args, env_overrides={"CODEX_THREAD_ID": "worker", "TRIAL_BRANCH": "other"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.exists()
+    assert not log.exists()
+    marker.unlink()
+    result = _run_pytest_with_plugin(
+        repo, args, env_overrides={"ORCA_TERMINAL_HANDLE": "operator", "TRIAL_BRANCH": resolution}
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.exists()
+    assert not log.exists()
+
+
 def test_operator_terminals_non_worker_states_and_opt_ins_run_pytest_directly(
     tmp_path: Path,
     git_template: Path,

@@ -27,6 +27,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
@@ -336,6 +337,7 @@ def finish(
             f"run `./adlc resolve-pass {ws.slug} --reviews <paths> --outcome "
             "<outcome> --summary <one line>`",
         )
+    previous_risk = ws.state.get("risk")
     if risk:
         if risk not in lifecycle.RISKS:
             raise StateError(
@@ -349,6 +351,14 @@ def finish(
             "(the `security-classification` rule): pass --risk low|medium|high",
             "run the same `./adlc finish` again with --risk low, medium, or high",
         )
+    if stage == "specification" or risk:
+        problems = stops.workflow_problems(ws.state)
+        if problems:
+            raise StateError(
+                "; ".join(problems),
+                f"select another route with `./adlc workflow {ws.slug} --route <entry>` "
+                "or correct the risk classification before retrying",
+            )
     if stage == workflow_rules.ACCEPT and verdict not in workflow_rules.ACCEPT_VERDICTS:
         raise StateError(
             f"the operator's review ends {workflow_rules.ACCEPT_VERDICTS[0]!r} or "
@@ -608,7 +618,26 @@ def finish(
     ws.state["updated"] = instant
     if stage == "specification" and verdict != "dropped":
         extra_applied += _classify_specification(ws, instant)
-        extra_applied += _calculate_workflow(ws, instant, route)
+        extra_applied += _calculate_workflow(
+            ws, instant, route,
+            high_risk_transition=previous_risk != "high" and ws.state.get("risk") == "high",
+        )
+    elif previous_risk != "high" and ws.state.get("risk") == "high":
+        extra_applied += _repository_workflow(ws, instant)
+        if "route" not in stops.fixed_parts(ws.state):
+            calculation = stops.effective_answers(ws.state)
+            if not stops.route_facts_available(calculation):
+                extra_applied.append(
+                    "selected route retained: route judgments are unavailable"
+                )
+            else:
+                chosen_route, reason = stops.calculate_route(
+                    stops.calculation_facts(calculation, "high")
+                )
+                extra_applied += _set_part(ws, instant, "route", chosen_route, reason)
+        extra_applied += _promote_high_risk_stops(
+            ws, instant, high_risk_transition=True
+        )
     extra_applied += _collect_usage(
         ws, tool=tool, started=started, ended=instant, ref=f"entry-{entry['seq']}"
     )
@@ -2964,11 +2993,11 @@ def _set_part(
     ws: Workspace, instant: str, part: str, value: str, reason: str
 ) -> list[str]:
     """Write one calculated part and record it as a default decision."""
-    current = dict(ws.state.get("workflow") or {})
+    current = stops.canonical_workflow(ws.state)
     previous = str(current.get(part) or "")
     current[part] = value
     ws.state["workflow"] = {
-        "reviews": str(current.get("reviews") or ""),
+        "route": str(current.get("route") or ""),
         "stops": str(current.get("stops") or ""),
     }
     change = (
@@ -3002,80 +3031,160 @@ def _request_text(ws: Workspace, args: argparse.Namespace) -> str:
     return "\n".join(part for part in parts if part)
 
 
-def _start_workflow(ws: Workspace, instant: str, args: argparse.Namespace) -> list[str]:
-    """At a feature's first `begin specification`: the stops part, from the request.
+def _repository_workflow(ws: Workspace, instant: str) -> list[str]:
+    """Apply repository defaults without granting operator authority."""
+    defaults = adlc_config.load_config(ws.root).workflow
+    applied: list[str] = []
+    for part in ("route", "stops"):
+        value = getattr(defaults, part)
+        if not value or part in stops.explicit_parts(ws.state):
+            continue
+        source = f"repository workflow.{part}"
+        current = ws.state.get("workflow") or {}
+        previous = (
+            stops.route_value(current)
+            if part == "route"
+            else str(current.get(part) or "")
+        )
+        if part == "stops":
+            value = stops.high_risk_stops(value, str(ws.state.get("risk") or ""))
+            value = stops.stronger_stops(previous or value, value)
+        comparison = stops.normalize_route(previous) if part == "route" else previous
+        if (
+            comparison == stops.normalize_route(value)
+            and stops.part_source(ws.state, part) == source
+        ):
+            continue
+        applied += set_workflow(
+            ws,
+            instant,
+            **{"route" if part == "route" else "stops_entry": value},
+            by="default",
+            source=source,
+        )
+    return applied
 
-    It decides whether the direction check happens, so it runs before the
-    specification exists; it asks only the bookkeeping and exact-request
-    judgments, and the fallback row applies when both answers are no.
-    """
-    if str((ws.state.get("workflow") or {}).get("stops") or ""):
+
+def _workflow_judgments(
+    ws: Workspace,
+    instant: str,
+    *,
+    route_needed: bool,
+    stops_needed: bool,
+    text: str,
+    subject: str,
+) -> tuple[dict[str, bool], list[str]]:
+    """Ask only facts that can still change a workflow part."""
+    answers: dict[str, bool] = {}
+    applied: list[str] = []
+
+    def ask(name: str) -> None:
+        found, notes = _judgments(ws, instant, (name,), text, subject=subject)
+        answers.update(found)
+        applied.extend(notes)
+
+    if route_needed:
+        ask("document")
+    if stops_needed or (route_needed and not answers.get("document")):
+        ask("bookkeeping")
+    if stops_needed and not (
+        answers.get("bookkeeping") and ws.state.get("risk") != "high"
+    ):
+        ask("exact-request")
+    return answers, applied
+
+
+def _promote_high_risk_stops(
+    ws: Workspace, instant: str, *, high_risk_transition: bool = False
+) -> list[str]:
+    if not high_risk_transition and "stops" in stops.explicit_parts(ws.state):
         return []
-    answers, applied = _judgments(
+    previous = str((ws.state.get("workflow") or {}).get("stops") or "")
+    promoted = stops.high_risk_stops(previous, str(ws.state.get("risk") or ""))
+    if promoted == previous:
+        return []
+    source = stops.part_source(ws.state, "stops")
+    return _set_part(
         ws,
         instant,
-        ("bookkeeping", "exact-request"),
-        _request_text(ws, args),
+        "stops",
+        promoted,
+        f"a high-risk delivery keeps the merge approval; {source}",
+    )
+
+
+def _start_workflow(ws: Workspace, instant: str, args: argparse.Namespace) -> list[str]:
+    """Resolve startup defaults before reading text or asking judgments."""
+    applied = _repository_workflow(ws, instant)
+    if str((ws.state.get("workflow") or {}).get("stops") or ""):
+        return applied + _promote_high_risk_stops(ws, instant)
+    answers, notes = _workflow_judgments(
+        ws,
+        instant,
+        route_needed=False,
+        stops_needed=True,
+        text=_request_text(ws, args),
         subject="request",
     )
-    entry, reason = stops.calculate_stops(_record_facts(ws, **answers))
-    return applied + _set_part(ws, instant, "stops", entry, reason)
+    entry, reason = stops.calculate_stops(
+        _record_facts(ws, **answers),
+        unattended_merge=adlc_config.load_config(ws.root).workflow.unattended_merge,
+    )
+    return applied + notes + _set_part(ws, instant, "stops", entry, reason)
 
 
 def _calculate_workflow(
-    ws: Workspace, instant: str, route: dict[str, dict[str, Any]]
+    ws: Workspace, instant: str, route: dict[str, dict[str, Any]],
+    *, high_risk_transition: bool = False,
 ) -> list[str]:
-    """At the specification's completion: the reviews part, and the stops part again.
-
-    The reviews part follows the two route answers that the specification
-    states and the judgments of the finished specification. It is calculated
-    only where the operator chose none, as the complexity is. Explicit stops
-    remain effective; automatic stops can only gain stops.
-    """
-    path = str((ws.state.get("documents") or {}).get("feature_spec") or "")
-    try:
-        text = (ws.root / path).read_text(encoding="utf-8") if path else ""
-    except OSError:
-        text = ""
-    current = dict(ws.state.get("workflow") or {})
-    explicit = stops.explicit_parts(ws.state)
-    answers, applied = _judgments(
+    """Resolve fixed parts, then obtain only their remaining dependencies."""
+    applied = _repository_workflow(ws, instant)
+    fixed = stops.fixed_parts(ws.state)
+    text = ""
+    if len(fixed) < 2:
+        path = str((ws.state.get("documents") or {}).get("feature_spec") or "")
+        try:
+            text = (ws.root / path).read_text(encoding="utf-8") if path else ""
+        except OSError:
+            pass
+    answers, notes = _workflow_judgments(
         ws,
         instant,
-        ("document", "bookkeeping", "exact-request"),
-        text,
+        route_needed="route" not in fixed,
+        stops_needed="stops" not in fixed,
+        text=text,
         subject="specification",
     )
+    applied += notes
     calculation = {
         "risk": str(ws.state.get("risk") or "unclassified"),
-        "document": answers["document"],
-        "bookkeeping": answers["bookkeeping"],
         "product_rule": route["product_rule"],
         "design_decision": route["design_decision"],
+        **{name.replace("-", "_"): value for name, value in answers.items()},
     }
     entry = next(
         row for row in reversed(ws.state["history"]) if row["stage"] == "specification"
     )
     entry.setdefault("workflow_calculation", calculation)
-    facts = stops.calculation_facts(calculation, calculation["risk"])
-    if "reviews" not in explicit:
-        entry, reason = stops.calculate_reviews(facts)
-        applied += _set_part(ws, instant, "reviews", entry, reason)
-    applied += stops.calculation_lines(ws.state)
-    calculated, reason = stops.calculate_stops(_record_facts(ws, **answers))
-    previous = str(current.get("stops") or "")
-    if "stops" in explicit:
-        return applied + [
-            f"workflow stops {previous} stays: the operator selected it; "
-            f"the calculation recommends {calculated} ({reason})"
-        ]
-    chosen = stops.stronger_stops(previous or calculated, calculated)
-    if chosen != calculated:
-        reason = (
-            f"{reason} gives {calculated}, and {chosen} stays: after the "
-            "specification the stops part only gains stops"
+    if "route" not in fixed:
+        value, reason = stops.calculate_route(
+            stops.calculation_facts(calculation, calculation["risk"])
         )
-    return applied + _set_part(ws, instant, "stops", chosen, reason)
+        applied += _set_part(ws, instant, "route", value, reason)
+    if "stops" not in fixed:
+        value, reason = stops.calculate_stops(
+            _record_facts(ws, **answers),
+            unattended_merge=adlc_config.load_config(ws.root).workflow.unattended_merge,
+        )
+        previous = str((ws.state.get("workflow") or {}).get("stops") or "")
+        chosen = stops.stronger_stops(previous or value, value)
+        if chosen != value:
+            reason += f" gives {value}; retained stronger stops {chosen}"
+        applied += _set_part(ws, instant, "stops", chosen, reason)
+    applied += _promote_high_risk_stops(
+        ws, instant, high_risk_transition=high_risk_transition
+    )
+    return applied + stops.calculation_lines(ws.state)
 
 
 def confirmation_owed(record: dict[str, Any]) -> bool:
@@ -3286,14 +3395,14 @@ def confirmation_lines(ws: Workspace) -> list[str]:
         + (_latest_decision(ws.state, COMPLEXITY_QUESTION) or "recorded")
         + f"; effect: the model and effort of every later stage; correct it with "
         f"`./adlc complexity {ws.slug} <trivial|standard|complex>`",
-        f"reviews {workflow.reviews} — "
+        f"route {workflow.route} — "
         + (
-            _latest_decision(ws.state, WORKFLOW_QUESTION, "reviews")
+            _latest_decision(ws.state, WORKFLOW_QUESTION, "route")
             or "the operator's choice"
         )
         + "; effect: the stages that follow are "
         + ", ".join(s for s in record.stages if s != stops.SPECIFICATION)
-        + f"; correct it with `./adlc workflow {ws.slug} --reviews <entry>`",
+        + f"; correct it with `./adlc workflow {ws.slug} --route <entry>`",
         f"stops {workflow.stops} — "
         + (
             _latest_decision(ws.state, WORKFLOW_QUESTION, "stops")
@@ -3335,11 +3444,11 @@ def confirm(ws: Workspace, instant: str) -> list[str]:
             "then confirm",
             "direction-check",
         )
-    reviews, stops_entry = stops.selected(ws.state)
+    route, stops_entry = stops.selected(ws.state)
     complexity = str(ws.state.get("complexity") or "complex")
-    values = f"complexity {complexity}; reviews {reviews}; stops {stops_entry}"
+    values = f"complexity {complexity}; route {route}; stops {stops_entry}"
     record = stops.for_record(ws.state)
-    # A specification no critic reviews ends at its own completion, so the
+    # A specification no critic route ends at its own completion, so the
     # confirmation is the one question the operator answers about it.
     approves = stops.SPECIFICATION in record.workflow.approvals and not (
         record.object_critics(stops.SPECIFICATION)
@@ -3364,12 +3473,13 @@ def set_risk(ws: Workspace, instant: str, risk: str) -> list[str]:
 
     Only a completion writes the class otherwise, so a class that a later
     stage proves wrong needs a recorded correction. A change to high
-    recomputes automatic reviews from the latest specification's route answers,
-    and selects `end-only` in place of automatic `no-stops`, so a
-    high-risk delivery keeps the merge approval. The class selects no other
-    stops entry. Explicit parts remain effective;
+    recomputes automatic route from the latest specification's route answers,
+    and selects `end-only` in place of pre-classification `no-stops`, so a
+    high-risk delivery keeps the merge approval.
+    A pre-classification start-only becomes start-and-end, retaining direction agreement.
+    An explicit stops choice made while already high remains effective;
     the risk still adds mandatory security critics. Lowering the class of a
-    `secured` record is refused until the operator names another reviews
+    `secured` record is refused until the operator names another route
     entry, because `secured` below high risk would claim security reviews the
     record no longer runs.
     """
@@ -3385,11 +3495,11 @@ def set_risk(ws: Workspace, instant: str, risk: str) -> list[str]:
             "nothing to do; the record already says what you asked for",
         )
     current = dict(ws.state.get("workflow") or {})
-    if risk != "high" and current.get("reviews") == stops.SECURED:
+    if risk != "high" and stops.route_value(current) == stops.SECURED:
         raise StateError(
-            f"the reviews entry is {stops.SECURED!r}, which needs risk high",
-            f"name another reviews entry first: `./adlc workflow {ws.slug} "
-            "--reviews <entry>`",
+            f"the route entry is {stops.SECURED!r}, which needs risk high",
+            f"name another route entry first: `./adlc workflow {ws.slug} "
+            "--route <entry>`",
         )
     ws.state["risk"] = risk
     applied = decide(
@@ -3401,27 +3511,20 @@ def set_risk(ws: Workspace, instant: str, risk: str) -> list[str]:
         klass="engineering-structural",
         review=_current_review(ws),
     )
+    applied += _repository_workflow(ws, instant)
     if risk == "high":
-        explicit = stops.explicit_parts(ws.state)
-        if "reviews" not in explicit:
+        if "route" not in stops.fixed_parts(ws.state):
             calculation = stops.effective_answers(ws.state)
-            if calculation is None:
+            if not stops.route_facts_available(calculation):
                 applied.append(
-                    "selected reviews retained: the latest specification has no saved route answers"
+                    "selected route retained: route judgments are unavailable"
                 )
             else:
-                entry, reason = stops.calculate_reviews(
+                entry, reason = stops.calculate_route(
                     stops.calculation_facts(calculation, risk)
                 )
-                applied += _set_part(ws, instant, "reviews", entry, reason)
-        if "stops" not in explicit and current.get("stops") == "no-stops":
-            applied += _set_part(
-                ws,
-                instant,
-                "stops",
-                "end-only",
-                "a high-risk delivery keeps the merge approval",
-            )
+                applied += _set_part(ws, instant, "route", entry, reason)
+        applied += _promote_high_risk_stops(ws, instant, high_risk_transition=True)
     return [f"risk {previous} -> {risk}", *applied, *stops.calculation_lines(ws.state)]
 
 
@@ -3429,10 +3532,11 @@ def design_decision(ws: Workspace, instant: str, named: str) -> list[str]:
     """Record a later stage's answer yes to question 2, and recalculate the route.
 
     A plan or implement worker whose work shows a design decision that the
-    specification answered no records it here, so the route runs the plan and
-    its review before more code. Only yes is recorded: a later no would remove
+    specification answered no records it here, then follows the derived next
+    stage. The route requires a plan review only when it includes that stage.
+    Only yes is recorded: a later no would remove
     a review that the specification's route already holds. The operator's
-    explicit reviews choice stays effective.
+    explicit route choice stays effective.
     """
     named = " ".join(named.split())
     if not named:
@@ -3448,8 +3552,8 @@ def design_decision(ws: Workspace, instant: str, named: str) -> list[str]:
             "the latest specification has no saved route answers, so no answer "
             "can change",
             "ask the operator one `engineering-structural` question: which "
-            "reviews entry the feature runs; record the answer with "
-            f"`./adlc workflow {ws.slug} --reviews <entry>`",
+            "route entry the feature runs; record the answer with "
+            f"`./adlc workflow {ws.slug} --route <entry>`",
             "question",
         )
     applied = decide(
@@ -3461,20 +3565,25 @@ def design_decision(ws: Workspace, instant: str, named: str) -> list[str]:
         klass=lifecycle.AGENT_CLASS,
         review=_current_review(ws),
     )
-    calculated, reason = stops.calculate_reviews(
-        replace(
-            stops.calculation_facts(saved, str(ws.state.get("risk") or "unclassified")),
-            design_decision=True,
-        )
-    )
-    current = str((ws.state.get("workflow") or {}).get("reviews") or "")
-    if "reviews" in stops.explicit_parts(ws.state):
+    applied += _repository_workflow(ws, instant)
+    if "route" in stops.fixed_parts(ws.state) or not stops.route_facts_available(saved):
         applied.append(
-            f"workflow reviews {current} stays: the operator selected it; the "
-            f"calculation gives {calculated} ({reason})"
+            "selected route retained: fixed selection or unavailable judgments"
         )
-    elif calculated != current:
-        applied += _set_part(ws, instant, "reviews", calculated, reason)
+    else:
+        calculated, reason = stops.calculate_route(
+            replace(
+                stops.calculation_facts(
+                    saved, str(ws.state.get("risk") or "unclassified")
+                ),
+                design_decision=True,
+            )
+        )
+        current = stops.normalize_route(
+            stops.route_value(ws.state.get("workflow") or {})
+        )
+        if calculated != current:
+            applied += _set_part(ws, instant, "route", calculated, reason)
     return [*applied, *stops.calculation_lines(ws.state)]
 
 
@@ -3482,29 +3591,29 @@ def set_workflow(
     ws: Workspace,
     instant: str,
     *,
-    reviews: str = "",
+    route: str = "",
     stops_entry: str = "",
     by: str = "user",
     source: str = "",
 ) -> list[str]:
-    """Change this feature's reviews entry, stops entry, or both, and record it.
+    """Change this feature's route entry, stops entry, or both, and record it.
 
     Each named entry is loaded first, so an unknown name or malformed entry
     data is refused before anything is written, and never replaced by another
-    one. `secured` is refused below high risk, because the risk class adds the
+    one. `secured` is refused at classified low or medium risk, because the class adds the
     security reviews it stands for; another stops entry on a `secured` record
     is the operator's recorded decision, so it is accepted. `source` names
     where an imported choice came from; it follows the change after a `;`,
     which `stops.explicit_parts` ignores.
     """
-    if not reviews and not stops_entry:
+    if not route and not stops_entry:
         raise StateError(
-            "a workflow change names what it changes: pass --reviews, --stops, or both",
+            "a workflow change names what it changes: pass --route, --stops, or both",
             "run the same command again with one of them",
         )
-    current = dict(ws.state.get("workflow") or {})
+    current = ws.state.get("workflow") or {}
     wanted = {
-        "reviews": reviews or str(current.get("reviews") or ""),
+        "route": route or stops.route_value(current),
         "stops": stops_entry or str(current.get("stops") or ""),
     }
     stops.load(*stops.selected({"workflow": wanted}))
@@ -3517,24 +3626,39 @@ def set_workflow(
             "; ".join(problems),
             hint,
         )
+    candidate = {**deepcopy(ws.state), "workflow": dict(wanted)}
+    # Preserve the legacy policy from the requested stops, before replacing
+    # the literal route that supplies its severity addition.
+    if stops.route_value(current) == stops.SECURED:
+        candidate["workflow"]["route"] = stops.SECURED
+        stops.canonical_workflow(candidate)
+        candidate["workflow"]["route"] = wanted["route"]
+    wanted = stops.canonical_workflow(candidate)
+    if candidate.get("stops"):
+        ws.state["stops"] = candidate["stops"]
     changed = [
         f"{part} {current.get(part) or '(unset)'} -> {wanted[part]}"
-        for part in ("reviews", "stops")
+        for part in ("route", "stops")
         if wanted[part] != str(current.get(part) or "")
     ]
     newly_explicit = [
-        f"{part} {wanted[part]} (explicit selection)"
-        for part, selected in (("reviews", reviews), ("stops", stops_entry))
+        f"{part} {wanted[part]} ({'explicit' if by == 'user' else 'default'} selection)"
+        for part, selected in (("route", route), ("stops", stops_entry))
         if selected
-        and part not in stops.explicit_parts(ws.state)
         and wanted[part] == str(current.get(part) or "")
-        and by == "user"
+        and (
+            (by == "user" and part not in stops.explicit_parts(ws.state))
+            or (
+                by == "default"
+                and source
+                and stops.part_source(ws.state, part) != source
+            )
+        )
     ]
     changed += newly_explicit
     if not changed:
         raise StateError(
-            f"the workflow is already reviews {wanted['reviews']}, "
-            f"stops {wanted['stops']}",
+            f"the workflow is already route {wanted['route']}, stops {wanted['stops']}",
             "nothing to do; the record already says what you asked for",
         )
     ws.state["workflow"] = wanted
@@ -4142,6 +4266,12 @@ def status(ws: Workspace) -> str:
         *("  " + line for line in _workflow_lines(ws)),
         "  " + _recommendation_line(ws),
     ]
+    try:
+        lines.append(
+            f"  destination: origin/{workspace.selected_branch_name(ws.root, parsed)}"
+        )
+    except ValueError as error:
+        lines.append(f"  destination: unresolved ({error})")
     lines.extend(spending.status_lines(parsed))
     run = lifecycle.open_run(parsed)
     if run is not None:
@@ -4324,7 +4454,7 @@ def _next_text(ws: Workspace) -> str:
 
 def _workflow_lines(ws: Workspace) -> list[str]:
     try:
-        return stops.render_lines(ws.state)
+        return stops.render_lines(ws.state, root=ws.root)
     except StateError as error:
         return [f"Workflow: unreadable — {error.args[0]}"]
 
@@ -4437,7 +4567,7 @@ def completion_command(
     return command
 
 
-def validate_all(root: Path, *, slug: str = "") -> list[str]:
+def validate_all(root: Path, *, slug: str = "", feature: str = "") -> list[str]:
     """Validate records and refresh eligible active output under exclusive locks."""
     found: list[str] = []
     paths = workspace.state_paths(root)
@@ -4472,12 +4602,15 @@ def validate_all(root: Path, *, slug: str = "") -> list[str]:
                     ]
         except Exception as error:  # noqa: BLE001 - record and filesystem boundary
             found.append(f"{name}: {state.unreadable_record(error)}")
-    if not slug:
-        found += _duplicate_decision_numbers(root)
+    if feature or not slug:
+        record = state.load(root, feature).state if feature else None
+        found += _duplicate_decision_numbers(root, feature=record)
     return list(dict.fromkeys(found))
 
 
-def _duplicate_decision_numbers(root: Path) -> list[str]:
+def _duplicate_decision_numbers(
+    root: Path, *, feature: dict[str, Any] | None = None
+) -> list[str]:
     """One problem for each decision number that names more than one file,
     here or between a new file here and the default branch on origin.
 
@@ -4503,7 +4636,7 @@ def _duplicate_decision_numbers(root: Path) -> list[str]:
         for number, names in sorted(files.items())
         if len(names) > 1
     ]
-    merged = _default_branch_decisions(root, decisions_label)
+    merged = _target_branch_decisions(root, decisions_label, feature=feature)
     if merged is None:
         return problems
     ref, remote, at_base = merged
@@ -4527,14 +4660,12 @@ def _duplicate_decision_numbers(root: Path) -> list[str]:
     return problems
 
 
-def _default_branch_decisions(
-    root: Path, decisions_dir: str
+def _target_branch_decisions(
+    root: Path, decisions_dir: str, *, feature: dict[str, Any] | None = None
 ) -> tuple[str, set[str], set[str]] | None:
     """The default branch's remote-tracking ref, the decision file names it
     holds, and the names the merge base with it holds; None when the
     repository has no such ref to compare with."""
-    from adlc import affected
-
     def names(revision: str) -> set[str]:
         listed = subprocess.run(
             [
@@ -4554,7 +4685,7 @@ def _default_branch_decisions(
         return {Path(entry).name for entry in listed.split("\0") if entry}
 
     try:
-        ref = affected.default_branch(root)
+        ref = f"refs/remotes/origin/{workspace.selected_branch_name(root, feature)}"
         remote = names(ref)
         base = subprocess.run(
             ["git", "merge-base", "HEAD", ref],
@@ -4762,6 +4893,25 @@ class RefusingParser(argparse.ArgumentParser):
         )
 
 
+class _EquivalentAlias(argparse.Action):
+    """Refuse conflicting aliases before any command effect."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        previous = getattr(namespace, "_alias_" + self.dest, None)
+        if previous is not None:
+            equivalent = (
+                stops.normalize_route(previous) == stops.normalize_route(values)
+                if self.dest == "route"
+                else _identifiers(previous) == _identifiers(values)
+            )
+            if not equivalent:
+                parser.error(f"conflicting values for {' / '.join(self.option_strings)}")
+            if self.dest == "route" and stops.SECURED in (previous, values):
+                values = stops.SECURED
+        setattr(namespace, "_alias_" + self.dest, values)
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = RefusingParser(prog="adlc", description="The ADLC lifecycle command.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -4778,6 +4928,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="implement only: open a post-acceptance build-cell repair run without a phase target",
     )
     begin.add_argument("--title", default="")
+    begin.add_argument(
+        "--base-branch",
+        default="",
+        help="first specification: remote base and delivery branch; saved choices take precedence",
+    )
     begin.add_argument(
         "--unlinked",
         action="store_true",
@@ -4852,11 +5007,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     workflow_command = commands.add_parser(
         "workflow",
-        help="change this feature's reviews entry, stops entry, or both",
+        help="change this feature's route, stops, or critic harnesses",
     )
     workflow_command.add_argument("slug")
-    workflow_command.add_argument("--reviews", default="")
+    workflow_command.add_argument("--route", "--reviews", dest="route", default="", action=_EquivalentAlias)
     workflow_command.add_argument("--stops", default="")
+    workflow_command.add_argument("--critic", "--review", dest="review", default=None, action=_EquivalentAlias)
 
     design_decision_command = commands.add_parser(
         "design-decision",
@@ -5161,8 +5317,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="the default author harness, including implementation",
     )
     runners_command.add_argument(
+        "--critic",
         "--review",
+        dest="review",
         default=None,
+        action=_EquivalentAlias,
         help="comma-separated ordered harnesses that review this feature",
     )
     for option in (
@@ -5434,11 +5593,25 @@ def build_parser() -> argparse.ArgumentParser:
         "start", help="a new worktree whose specification runs at the policy's model"
     )
     orca_start.add_argument("slug")
+    orca_start.add_argument(
+        "--base-branch",
+        default="",
+        help="remote base and delivery branch; default: repository base_branch, then origin/HEAD",
+    )
     orca_start.add_argument("--title", default="")
     orca_start.add_argument("--description", default="")
     orca_start.add_argument("--linear-issue", default="")
     orca_start.add_argument("--build", default=None)
-    orca_start.add_argument("--review", default=None)
+    orca_start.add_argument("--critic", "--review", dest="review", default=None, action=_EquivalentAlias)
+    orca_start.add_argument(
+        "--route",
+        "--reviews",
+        dest="route",
+        default="",
+        action=_EquivalentAlias,
+        help="the operator's route entry of references/stops.yml; selects stages, "
+        "while --critic selects reviewer harnesses",
+    )
     orca_start.add_argument("--spec-model", default=None)
     orca_start.add_argument("--spec-harness", default=None)
     orca_start.add_argument("--spec-effort", default=None)
@@ -5618,7 +5791,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--all",
         dest="all_features",
         action="store_true",
-        help="check every feature record on disk",
+        help="check every feature record; an optional slug supplies selected-branch context",
     )
 
     hook = commands.add_parser("hook", help="a native hook entry point")
@@ -5656,7 +5829,9 @@ def build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("--requirements-sha256", default="")
 
     commands.add_parser("install", help="Build and verify the pinned ADLC environment.")
-    commands.add_parser("doctor", help="Read setup checks and remaining person actions.")
+    commands.add_parser(
+        "doctor", help="Read setup checks and remaining person actions."
+    )
     commands.add_parser(
         "sync", help="Materialize local ADLC binaries, guides, and coordinator files."
     )
@@ -5950,15 +6125,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         return 0
 
     if args.command == "validate":
-        if args.all_features and args.slug:
-            raise StateError(
-                "validate takes either a slug or --all, not both",
-                "run `./adlc validate --all` or `./adlc validate <slug>`",
-            )
         if args.slug:
             state.load(root, args.slug)
         found = [
-            *validate_all(root, slug="" if args.all_features else args.slug),
+            *validate_all(root, slug="" if args.all_features else args.slug, feature=args.slug),
             *adlc_config.retired_keys(root),
         ]
         key = adlc_config.load_config(root).coordinator
@@ -5977,8 +6147,12 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         # verification of a feature.
         adlc_config.load_test_map(root)
         from adlc import reach
+
         if not reach.map_path(root).is_file():
-            print("adlc: warning: no reachability map; delivery requires every eligible unit module.", file=sys.stderr)
+            print(
+                "adlc: warning: no reachability map; delivery requires every eligible unit module.",
+                file=sys.stderr,
+            )
         print("adlc: the records on disk are valid.")
         return 0
 
@@ -6260,8 +6434,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 title=args.title,
                 description=args.description,
                 linear_issue=args.linear_issue,
+                base_branch=args.base_branch,
                 despite_blockers=args.despite_blockers,
                 stops_entry=args.stops,
+                route=args.route,
                 build=args.build,
                 review=_optional_list(args.review),
                 spec_model=args.spec_model,
@@ -6541,9 +6717,17 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             )
         )
     elif args.command == "workflow":
-        applied = set_workflow(
-            ws, instant, reviews=args.reviews, stops_entry=args.stops
-        )
+        applied = []
+        if args.route or args.stops:
+            applied += set_workflow(
+                ws, instant, route=args.route, stops_entry=args.stops
+            )
+        if args.review is not None:
+            applied += set_runners(ws, instant, review=_optional_list(args.review))
+        if not applied:
+            raise StateError(
+                "no workflow choice supplied", "pass --route, --stops, or --critic"
+            )
     elif args.command == "design-decision":
         applied = design_decision(ws, instant, args.named)
     elif args.command == "hold":
@@ -7320,13 +7504,18 @@ def _import_start_selection(ws: Workspace, stage: str, instant: str) -> list[str
             coordinator_effort=chosen["effort"],
             source="explicit start --coordinator",
         )
-    if request.get("stops") and not (ws.state.get("workflow") or {}).get("stops"):
+    for part in ("route", "stops"):
+        value = stops.route_value(request) if part == "route" else request.get(part)
+        current = ws.state.get("workflow") or {}
+        held = stops.route_value(current) if part == "route" else current.get(part)
+        if not value or held:
+            continue
         applied += set_workflow(
             ws,
             instant,
-            stops_entry=request["stops"],
+            **{"stops_entry" if part == "stops" else part: value},
             by="user",
-            source="explicit start --stops",
+            source=f"explicit start --{part}",
         )
     return applied
 
@@ -7344,6 +7533,15 @@ def _startup(
     task were settled then.
     """
     if stage != stops.for_record(ws.state).first_stage() or ws.state.get("history"):
+        if getattr(args, "base_branch", ""):
+            try:
+                workspace.selected_branch_name(
+                    ws.root, ws.state, explicit=args.base_branch
+                )
+            except ValueError as error:
+                raise StateError(
+                    str(error), "retain the feature's saved base branch"
+                ) from None
         if args.unlinked or args.description or args.team or getattr(args, "area", ""):
             raise StateError(
                 "--unlinked, --description, --team, and --area belong to a feature's "
@@ -7353,6 +7551,39 @@ def _startup(
         return []
     require_own_orca_worktree(ws.root, ws.slug)
     applied: list[str] = []
+    from adlc import coordination
+
+    request = coordination.DriverState.load(
+        ws.directory / coordination.STATE_FILE, ws.slug, str(ws.root)
+    ).start
+    try:
+        selected = workspace.selected_branch_name(
+            ws.root,
+            (request or ws.state) if created else ws.state,
+            explicit=getattr(args, "base_branch", ""),
+            new=created and not request,
+        )
+        if not created and request:
+            if workspace.selected_branch_name(ws.root, request) != selected or (request.get("base_commit") and ws.state.get("base_commit") and request["base_commit"] != ws.state["base_commit"]):
+                raise ValueError("the saved start request conflicts with the feature record")
+        if request.get("base_branch") and (created or not ws.state.get("base_commit")):
+            if (
+                not request.get("base_commit")
+                or workspace._git(ws.root, "rev-parse", "HEAD")
+                != request["base_commit"]
+            ):
+                raise ValueError(
+                    "the new worktree does not match the saved initial base commit"
+                )
+            ws.state["base_commit"] = request["base_commit"]
+        if created or request.get("base_branch"):
+            ws.state["base_branch"] = selected
+        if created and not request.get("base_branch") and (getattr(args, "base_branch", "") or adlc_config.load_config(ws.root).base_branch):
+            coordination._fetch_selected_branch(ws.root, selected, say=applied.append)
+    except ValueError as error:
+        raise StateError(
+            str(error), "retain the saved destination and resolve the startup conflict"
+        ) from None
     if args.unlinked:
         if ws.state.get("task"):
             raise StateError(
@@ -7374,9 +7605,10 @@ def _startup(
         applied += workspace.prepare_branch(
             ws.root,
             ws.slug,
-            workspace_exists=not created,
+            workspace_exists=not created or bool(request.get("base_commit")),
             base_recorded=bool(ws.state.get("base_commit")),
             recorded_branch=str(ws.state.get("branch") or ""),
+            base_branch=selected,
         )
     except ValueError as error:
         # An issue created or linked is already in the record: a rerun after the
@@ -7395,7 +7627,7 @@ def _startup(
     )
     if active_branch:
         ws.state["branch"] = active_branch
-    if created or not ws.state.get("base_commit"):
+    if (created and not request.get("base_commit")) or not ws.state.get("base_commit"):
         ws.state["base_commit"] = state.head(ws.root)
     return applied
 

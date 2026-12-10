@@ -882,8 +882,8 @@ def convergence_boundary(root: Path) -> tuple[str, datetime | None, str]:
             or _comparison_git(root, "status", "--porcelain", "--", relative) != ""
         ):
             return commit, None, f"boundary artifact is uncommitted: {relative}"
-        default = workspace.default_branch_head(root)
-        remote = f"refs/remotes/origin/{default[0]}" if default else ""
+        name = workspace.selected_branch_name(root, REVIEW_CONVERGENCE_FEATURE)
+        remote = f"refs/remotes/origin/{name}"
         if (
             not remote
             or _comparison_git(root, "show", f"{remote}:{relative}") != committed
@@ -946,15 +946,18 @@ def _specification_workflow(
         at = _instant(decision.get("at"))
         if decision.get("question") != "workflow" or at is None or at <= finished:
             continue
-        for part in ("reviews", "stops"):
+        for part in ("route", "reviews", "stops"):
             match = re.search(
                 rf"(?:^|;\s*){part} ([\w-]+|\(unset\)) -> ([\w-]+)",
                 str(decision.get("decision") or ""),
             )
             if match:
+                if part in ("route", "reviews"):
+                    chosen.pop("route", None)
+                    chosen.pop("reviews", None)
                 chosen[part] = "" if match[1] == "(unset)" else match[1]
     try:
-        stops.load(str(chosen.get("reviews") or ""), str(chosen.get("stops") or ""))
+        stops.load(*stops.selected({"workflow": chosen}))
     except StateError:
         return None
     return {**record, "workflow": chosen}

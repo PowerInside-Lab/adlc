@@ -134,7 +134,7 @@ Of its five steps, only three need you:
   When the route includes a plan, they also get a threat model and an authorization matrix.
 - **Visual UI design built into the loop.**
   Visual design is notoriously hard for AI agents to get right on their own.
-  Instead of static design-tool handoffs, or an agent shipping an unreviewed screen, ADLC builds a live interactive prototype in code.
+  When the request names a design reference or repository rules require mockups, ADLC preserves that reference or builds the required live prototype before data connection.
   A cross-provider design critic measures it in a browser against the repository's design rubric, and you review the candidate before data connection.
 - **KPIs designed to reduce human load, plus transparent economics.**
   ADLC treats the Product Owner's attention as a measurable KPI, not an afterthought.
@@ -189,15 +189,22 @@ The **AI specification agent** reads the codebase and answers two yes/no questio
 1. *Does this change a rule of the product (what a user gets, pays, sees, or is allowed to do)?*
 2. *Does it contain a design decision (a schema migration, a public API/contract change, multi-phase work, or a new standing rule for agents)?*
 
-| Product rule changes? | Design decision? | Stages that run | Route |
+| Product rule changes? | Design decision? | Route below high risk | Route at high risk |
 | --- | --- | --- | --- |
-| No | No | `implement` → `code-review` → `close` | `direct` |
-| No | Yes | `plan` → `plan-review` → `implement` → `code-review` → `close` | `planned` |
-| Yes | No | `spec-review` → `implement` → `code-review` → `close` | `spec-reviewed` |
-| Yes | Yes | `spec-review` → `plan` → `plan-review` → `implement` → `code-review` → `close` | `reviewed` (or `secured` at high risk) |
+| No | No | `direct` | `direct` |
+| No | Yes | `plan` | `plan-reviewed` |
+| Yes | No | `direct` | `spec-reviewed` |
+| Yes | Yes | `plan` | `all-reviews` |
 
-A design proposal, architecture decision record, or non-code analysis whose deliverable and verification check are already defined uses the `document` route (`specification` → `spec-review` → `close`); open-ended research whose outcome cannot yet be stated runs outside the feature lifecycle.
-Every route that writes a plan also reviews that plan, and if implementation later uncovers an unexpected design decision, the worker escalates into planning rather than improvising.
+`direct` runs implementation, code review, and close.
+`plan` adds a plan, without an intermediate review.
+`plan-reviewed` also reviews that plan; `spec-reviewed` adds specification review to `direct`; `all-reviews` includes both intermediate reviews.
+High risk adds the applicable security critics independently.
+Explicit choices remain effective; the legacy `secured` alias requires high risk, while `all-reviews` is valid at every risk.
+Select stages at startup with `./adlc orca start <slug> --route <entry>`; `--critic` selects reviewer harnesses instead.
+
+A design proposal, architecture decision record, or non-code analysis whose deliverable and verification check are already defined uses the `doc-only` route (`specification` → `spec-review` → `close`); open-ended research whose outcome cannot yet be stated runs outside the feature lifecycle.
+If implementation later uncovers an unexpected design decision, the worker records it and follows the plan and reviews required by the effective route.
 
 ### 2. Human-in-the-loop (HITL) stops
 
@@ -208,6 +215,7 @@ The zero, one, and three checkpoints of Part 1 are the first three levels below.
 | Stop level | When it applies | Where the Product Owner steps in |
 | --- | --- | --- |
 | `no-stops` | Automatic for bookkeeping when the risk is not high, and selectable when the Product Owner wants a change to run with no stops | Nowhere: the feature runs through merge when reviews and delivery checks pass and no repository-wide regression failure is open |
+| `start-only` | Direction agreement and confirmation at the start; no acceptance trial or final merge answer |
 | `end-only` | Automatic when the request already states exact behavior and checks | The final merge approval |
 | `start-and-end` | Automatic for open-ended requests | Direction check at the start; acceptance trial and merge approval at the end |
 | `every-stop` | Manual high-oversight mode | Adds explicit spec and plan approvals, structural engineering questions, and the finding decisions reserved for the Product Owner |
@@ -323,7 +331,8 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   - it asks to add something new, in which case the default is "do not add" and only the Product Owner can decide otherwise;
   - it exposes a wrong requirement, which sends the feature back to `specification`.
 - **Visual UI design loop.**
-  ADLC treats a screen's visual design as a formal, verifiable step, even under `no-stops`.
+  This loop applies when the request or linked issue names a design reference, or repository rules explicitly require a mockup phase, including under `no-stops`.
+  With neither trigger, screen work uses ordinary routing and behavior checks without compulsory mockups or visual approval.
   The agent builds a working prototype in code, using the shared design system, for every screen state, theme, and screen size.
   A cross-provider design critic then opens the running page in a real browser (Playwright) and measures it against the repository's design rubric.
   Only a passing candidate reaches the Product Owner, who clicks and comments directly on live elements in the browser, through Orca Design Mode or interactive browser annotations.
@@ -456,3 +465,14 @@ Cite a rule by its name, not its number, so that a renumbered list never sends a
 13. `plain-language` — every question to the Product Owner opens with one clear question in ordinary words, states only facts that change the answer (including anything unchecked or failed), and omits internal codes, run numbers, and commit hashes.
 14. `process-budget` — any change that adds a rule, stop, stage, or record obligation must remove one or prove the time it saves on measured runs.
 15. `model-and-provider-policy` — match harness, model, and effort to each stage's role and feature complexity, review on a different provider from the producer, never ask the Product Owner to identify a harness or model, and record effective identity and deviations.
+
+Route inputs accept `--route` (`--reviews` alias); critic inputs accept `--critic` (`--review` alias).
+Legacy route names remain readable: `document` → `doc-only`, `phased` → `plan`, `planned` → `plan-reviewed`, and `reviewed` or high-risk `secured` → `all-reviews`.
+Stops own finding-decision thresholds; existing `secured` finding decisions remain effective.
+
+Optional repository workflow defaults reduce repeated feature flags.
+An explicit feature choice overrides a repository default; otherwise the built-in calculation applies.
+With unattended merge enabled, a request below high risk that needs direction agreement uses `start-only`: initial agreement remains, then required reviews and checks run before delivery without a final merge answer.
+High risk keeps merge approval unless the operator makes an explicit feature override.
+The brief names the source of each choice.
+See the [configuration guide](ADLC%20-%20configuration.md#workflow).

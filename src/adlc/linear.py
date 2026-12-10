@@ -622,6 +622,44 @@ def _has_completion(result: dict[str, Any], slug: str) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class CompletionData:
+    slug: str
+    commit: str
+    target: str = ""
+    problem: str = ""
+
+
+def completion_data(result: dict[str, Any]) -> tuple[CompletionData, ...]:
+    """Read completion identities as data; marker text grants no authority.
+
+    A legacy comment without a merge line has no additional ancestry contract.
+    """
+    found: list[CompletionData] = []
+    for comment in result.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        lines = str(comment.get("body") or "").splitlines()
+        if len(lines) < 2 or not lines[0].startswith("🤖 adlc — "):
+            continue
+        slug = lines[0].removeprefix("🤖 adlc — ")
+        if workspace.slug_problems(slug) or not lines[1].startswith("Merged in "):
+            continue
+        matched = re.fullmatch(r"Merged in ([0-9a-f]{4,64})\.", lines[1])
+        target, problem = "", "" if matched else "the completion commit is unreadable"
+        if len(lines) > 2 and lines[2].startswith("Target branch: "):
+            try:
+                target = workspace.validate_branch(
+                    lines[2].removeprefix("Target branch: ")
+                )
+            except ValueError:
+                problem = "the completion target branch is invalid"
+        row = CompletionData(slug, matched[1] if matched else "", target, problem)
+        if row not in found:
+            found.append(row)
+    return tuple(found)
+
+
 def _current(
     orca: orca_cli.Orca, ws: Workspace, action: str, extra: tuple[str, ...]
 ) -> tuple[Issue, dict[str, Any]]:
@@ -947,8 +985,14 @@ def post_completion(
         rendered, notes = report() if callable(report) else (report, pending or [])
         _validated_notes(notes)
         head = f"{marker(ws.slug)}\nMerged in {commit}."
+        try:
+            target = workspace.selected_branch_name(ws.root, ws.state)
+        except ValueError as error:
+            raise StateError(
+                str(error), "fetch the selected remote branch and retry"
+            ) from None
         body = _bounded_completion(
-            f"{head}\n\n{summary}\n\n",
+            f"{head}\nTarget branch: {target}\n\n{summary}\n\n",
             rendered,
             ws.slug,
             features_dir=workspace.features_dir(ws.root).as_posix(),

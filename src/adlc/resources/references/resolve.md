@@ -106,6 +106,7 @@ Method
    The bound deferral must cite its user decision ID in the report cell and satisfy the existing answered-question proof for the matching finding, review, and class; a report row or unbound `decide --by user` proves no operator answer.
    A later refusal, fix, rejection, or invalid proof revokes an older permission across either subject.
    Preserve the original failed or incomplete evidence and cite the authorizing ID; this permission claims neither passed tests nor merge permission.
+   Evidence from an earlier resolve run does not meet the current-run requirement.
    For findings that still need a rerun, run `./adlc verify {{feature_slug}} --debug --feature <the combined reader modules>` inside this resolve, which must cover those reviews.
    Supply exactly the deduplicated union of their original readers, excluding findings with an accepted closure answer or a bound deferral, including an empty union when the remaining cited lists are empty.
    The command derives the current feature selection and retains only valid completed cases; it refuses an unrelated citation or a changed reader list.
@@ -122,7 +123,8 @@ Method
    An explanation request or no answer records nothing: the question stays open, and the worker repairs the explanation or follows the restoration rules of "Operator questions".
    Follow the verification output's `next action`: the run has no time limit, so when an interruption alone left required work unfinished on one known unchanged tree, invoke the printed repeat inside the same open resolve.
    Completed cases are retained, so another worker adds dispatch work without adding evidence.
-   If the action names a cause instead, because evidence failed, stalled, or is uncertain, keep the finding open, cite the latest attempt, and record one `partial` pass with its reason.
+   If the action confirms sufficient current evidence, close the covered evidence finding and cite the matched base proof; the failed result remains failed, and final delivery needs its own successful evidence.
+   Otherwise, if the action names a cause because evidence failed, stalled, or is uncertain, keep the finding open, cite the latest attempt, and record one `partial` pass with its reason.
    Do not reset the stage or repeat other review criteria; a defect follows the existing repair procedure.
    When a covered finding requires paid work, start it with `./adlc spend start` against the retained feature budget and record its cost with `./adlc spend end` ([Feature spending budget](commands.md#feature-spending-budget)).
    Ask a `paid-run:` product question only for a needed increase; a refusal or postponement records `--blocked <finding>=<operator decision ID>` for each stopped finding, so the coordinator derives one disposition decision instead of repeating unchanged passes.

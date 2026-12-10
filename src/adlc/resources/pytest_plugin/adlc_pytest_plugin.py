@@ -170,9 +170,12 @@ def _read_json_mapping(path: Path) -> dict[str, Any] | None:
 
 
 def _git_branch(root: Path) -> str | None:
-    """Read the checked-out branch name from `.git/HEAD` without spawning `git`.
+    """Read the checked-out branch name from `.git/HEAD`, falling back to
+    `git symbolic-ref` only when `.git/HEAD` holds Git's `reftable` sentinel
+    (`ref: refs/heads/.invalid`).
 
     Returns `None` on a detached `HEAD` or unreadable Git metadata.
+    An unresolved reftable sentinel raises before a worker can start pytest.
     """
     dot_git = root / ".git"
     if dot_git.is_file():
@@ -203,6 +206,56 @@ def _git_branch(root: Path) -> str | None:
     if not head.startswith(prefix):
         return None
     branch = head.removeprefix(prefix).strip()
+    if branch == ".invalid":
+        clean_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"}
+        }
+        try:
+            result = subprocess.run(
+                ["git", "--git-dir", str(git_dir), "symbolic-ref", "--quiet", "HEAD"],
+                cwd=root,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            # Reftable keeps the sentinel for a detached HEAD too. Confirm
+            # that state separately, so a failed branch lookup is no exemption.
+            if result.returncode == 1 and not result.stdout.strip():
+                detached = subprocess.run(
+                    ["git", "--git-dir", str(git_dir), "rev-parse", "--symbolic-full-name", "HEAD"],
+                    cwd=root,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if detached.returncode == 0 and detached.stdout.strip() == "HEAD":
+                    return None
+        except (OSError, subprocess.SubprocessError):
+            result = None
+        resolved = result.stdout.strip() if result is not None else ""
+        if (
+            result is None
+            or result.returncode != 0
+            or not resolved.startswith("refs/heads/")
+            or not (name := resolved.removeprefix("refs/heads/"))
+            or name == ".invalid"
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in name)
+            or any(char in name for char in "~^:?*[\\")
+            or ".." in name
+            or "@{" in name
+            or any(part.startswith(".") or part.endswith((".", ".lock")) or not part for part in name.split("/"))
+        ):
+            raise pytest.UsageError(
+                "adlc: cannot resolve the worker's reftable branch; "
+                "next (caller): run the selected tests through ./adlc verify"
+            )
+        branch = resolved.removeprefix("refs/heads/").strip()
     return branch or None
 
 
@@ -277,10 +330,6 @@ def worker_context(
     ):
         return None
 
-    branch = _git_branch(root)
-    if not branch or branch != state_branch:
-        return None
-
     if open_tool == "antigravity":
         features_path = (
             root / features_dir.strip()
@@ -304,6 +353,10 @@ def worker_context(
         if claude_or_codex is None:
             return None
         variable = claude_or_codex
+
+    branch = _git_branch(root)
+    if not branch or branch != state_branch:
+        return None
 
     return WorkerContext(
         variable=variable,

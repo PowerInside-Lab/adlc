@@ -1063,7 +1063,9 @@ def _preparation_identity(
     baseline = arguments["baseline"]
     if not arguments.get("cases") and (not initial or arguments["mode"] != "reach"):
         try:
-            baseline = affected.selection_base(root, arguments.get("target"))
+            baseline = affected.selection_base(
+                root, arguments.get("target"), feature=slug
+            )
         except (ValueError, OSError, subprocess.SubprocessError):
             baseline = "unresolved"
     return _fingerprint(
@@ -1187,7 +1189,7 @@ def _prepared_lock(
     expected_tree: str | None = None,
     target: str | None = None,
     records_snapshot: dict[str, str | None] | None = None,
-) -> Iterator[tuple[heavy_run.Waited, PreparedCases]]:
+) -> Iterator[tuple[heavy_run.Waited | None, PreparedCases]]:
     prepared, unchanged = _prepare_unchanged(
         root,
         slug,
@@ -1205,6 +1207,28 @@ def _prepared_lock(
     )
     if expected_tree is not None and prepared.tree != expected_tree or not unchanged():
         raise StalePreparation
+    required = {suite: list(scope["modules"]) for suite, scope in prepared.scopes.items()}
+    if prepared.settings is not None:
+        required, _ = _required_delivery_subjects(
+            root, decision, prepared.scopes, prepared.additions,
+            prepared.settings.source_audits, runs, retain_from,
+        )
+    final_checks = (
+        _selected_final_checks(root, decision, mode, deferred=False)
+        + _selected_final_checks(root, decision, mode, deferred=True)
+    )
+    if (
+        decision.baseline != "unresolved"
+        and affected.python_independent_paths(decision.changed, root=root)
+        and not any(required.values())
+        and not any((cases or {}).values())
+        and not any((readers or {}).values())
+        and not final_checks
+    ):
+        if not unchanged():
+            raise StalePreparation
+        yield None, prepared
+        return
     with heavy_run.held(command, slug, on_wait=on_wait, budget=budget) as waited:
         if not unchanged():
             raise StalePreparation
@@ -1307,7 +1331,7 @@ def run_all(
             prereq_specs.append((cfg_check.prerequisite, _prerequisite_env(root)))
         static_plan.append((cfg_check.name, cfg_check.command, None, cfg_check))
     # Built-in `records` check is always included and exempt from `records_only`.
-    static_plan.append((RECORDS_CHECK[0], RECORDS_CHECK[1], None, None))
+    static_plan.append((RECORDS_CHECK[0], (*RECORDS_CHECK[1], slug, "--all"), None, None))
     if scope == "final" and not records_only:
         for check in (*selected_final_non_deferred, *selected_final_deferred):
             if check.prerequisite and _missing_deferred_prerequisite(root, check) is None:
@@ -1496,13 +1520,13 @@ def run_all(
             finally:
                 if owned_waits:
                     owned_waits.close()
-            waited_seconds = waited.seconds
-            admission = waited.evidence()
+            waited_seconds = waited.seconds if waited is not None else None
+            admission = waited.evidence() if waited is not None else None
             for check in test_checks:
                 if check.name == "tests":
                     check.decision.append(
                         f"queue: waited {waited.seconds} s for {waited.holder}"
-                        if waited.holder
+                        if waited is not None and waited.holder
                         else "queue: no wait"
                     )
                     break
@@ -3745,7 +3769,7 @@ def run_base_cases(ws: Workspace, ids: list[str]) -> Report:
     cases = _base_case_selection(ws, ids)
     phase = _attributed_phase(ws.state.get("execution") or [], run)
     try:
-        base = affected.selection_base(root)
+        base = affected.selection_base(root, feature=slug)
     except ValueError as error:
         raise StateError(
             f"the feature has no base: {error}",
@@ -4251,7 +4275,7 @@ def proof_lines(
     failed = failed_cases(suites)
     if not failed:
         return []
-    base, unresolved = _current_base(root)
+    base, unresolved = _current_base(root, slug)
     moved = tested_lines(root, tree)
     input_scopes: BaseInputScopes = {}
     lines: list[str] = []
@@ -4266,11 +4290,11 @@ def proof_lines(
     return lines
 
 
-def _current_base(root: Path) -> tuple[str | None, str]:
+def _current_base(root: Path, slug: str) -> tuple[str | None, str]:
     """The feature's current base, or `None` and the reason it cannot be
     resolved, which makes every proof stale."""
     try:
-        return affected.selection_base(root), ""
+        return affected.selection_base(root, feature=slug), ""
     except ValueError as error:
         return None, str(error)
 
@@ -4673,7 +4697,23 @@ def require_resolved_test_evidence(
     )
     if not required:
         return list(dict.fromkeys(citations))
+    supplied = _resolved_test_evidence(ws, required, runs)
+    if supplied is None:
+        raise StateError(
+            f"missing test evidence from verification run {required[0]['seq']} remains open",
+            "cite the rerun and record a partial resolve pass, or supply feature-selected evidence inside the current resolve with the original readers, a completed required selection, and valid base proof for every failure",
+        )
+    return list(dict.fromkeys([*citations, *supplied]))
+
+
+def _resolved_test_evidence(
+    ws: Workspace, required: list[dict[str, Any]], runs: list[dict[str, Any]]
+) -> list[str] | None:
+    """Assess the evidence shared by resolve closure and its next action."""
     run = lifecycle.open_run(ws.state)
+    if run is None or run.get("stage") != "resolve":
+        return None
+    decision, _ = _request(ws.slug, "reach", ws.root, predict=False)
     tree = affected.tree_hash(ws.root, ws.slug)
     readers = sorted(
         {
@@ -4682,7 +4722,7 @@ def require_resolved_test_evidence(
             for module in original["feature_reader_modules"]
         }
     )
-    base, _ = _current_base(ws.root)
+    base, _ = _current_base(ws.root, ws.slug)
     moved = tested_lines(ws.root, tree)
     input_scopes: BaseInputScopes = {}
     for candidate in reversed(runs):
@@ -4723,21 +4763,17 @@ def require_resolved_test_evidence(
                 or case_outcome(node, case, root=ws.root) == "flaky"
                 for suite, node, case in failed_cases(suites)
             )
-            and _audits_hold(candidate, ws.root)
+            and _audits_hold(candidate, ws.root, decision=decision)
         ):
             continue
-        citations.extend(
-            f"verification run {candidate['seq']} supplies missing evidence from run {original['seq']}"
-            for original in required
-        )
-        citations.extend(proofs)
-        break
-    else:
-        raise StateError(
-            f"missing test evidence from verification run {required[0]['seq']} remains open",
-            "cite the rerun and record a partial resolve pass, or supply feature-selected evidence with the original readers, a completed required selection, and valid base proof for every failure",
-        )
-    return list(dict.fromkeys(citations))
+        return [
+            *(
+                f"verification run {candidate['seq']} supplies missing evidence from run {original['seq']}"
+                for original in required
+            ),
+            *proofs,
+        ]
+    return None
 
 
 def _tier_roots(root: Path | None = None) -> tuple[str, ...]:
@@ -4753,6 +4789,7 @@ def _tier_roots(root: Path | None = None) -> tuple[str, ...]:
         )
         if item is not None
     )
+
 
 #: A dotted module name, such as `backend.tests.test_health`.
 DOTTED_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
@@ -4956,7 +4993,7 @@ def _select_cases_of_feature(
             "not a checkout with a commit, or a git command failed",
             f"name the cases with `./adlc verify {slug} --debug <node-id>`",
         )
-    base = _merge_base(root)
+    base = _merge_base(root, slug)
     decision, paths = select_bounded_readers_of_change(root, base, tree)
     return replace(
         decision,
@@ -5096,11 +5133,11 @@ def derive_change_selection(root: Path, base: str, tree: str) -> ChangeSelection
     )
 
 
-def _merge_base(root: Path) -> str:
+def _merge_base(root: Path, slug: str) -> str:
     """The merge base of `HEAD` and the default branch, the start of the
     feature's own change."""
     try:
-        return affected.selection_base(root)
+        return affected.selection_base(root, feature=slug)
     except ValueError as error:
         raise StateError(
             f"the feature's change has no base: {error}",
@@ -5117,7 +5154,7 @@ def _select_cases_of_change(
     change with no bound is refused before any pytest process starts: a suite
     that started anyway would repeat cases the change cannot affect.
     """
-    base = "" if tree == "unknown" else _merge_base(root)
+    base = "" if tree == "unknown" else _merge_base(root, slug)
     selection = derive_change_selection(root, base, tree)
     if selection.kind == "unknown-tree":
         raise StateError(
@@ -5227,7 +5264,7 @@ def phase_test_problems(
     head = state.head(root)
     tree = affected.tree_hash(root, slug)
     try:
-        base = "" if tree == "unknown" else affected.selection_base(root)
+        base = "" if tree == "unknown" else affected.selection_base(root, feature=slug)
     except ValueError as error:
         return PhaseTestCheck(
             [f"the feature's change has no base: {error}"],
@@ -5302,7 +5339,7 @@ def phase_test_problems(
         return PhaseTestCheck(
             coverage, f"run `{derive}`, then run this completion again"
         )
-    base, unresolved = _current_base(root)
+    base, unresolved = _current_base(root, slug)
     moved = tested_lines(root, tree)
     accepted = [f"derived debug run {entry['seq']} tested the change of {of_phase}"]
     labels: list[list[str]] = []
@@ -5860,7 +5897,10 @@ def _uncollected_modules(value: dict[str, Any]) -> list[str]:
     return list(uncollected)
 
 
-def _audits_hold(run: dict[str, Any], root: Path | None = None) -> bool:
+def _audits_hold(
+    run: dict[str, Any], root: Path | None = None,
+    *, decision: affected.Decision | None = None,
+) -> bool:
     """The delivery shape and the source audits of a run's suites.
 
     Merge preparation and the closure of a covered resolve read the same
@@ -5873,7 +5913,11 @@ def _audits_hold(run: dict[str, Any], root: Path | None = None) -> bool:
         settings = regression.load(resolved_root)
     except StateError:
         return False
-    expected = [*settings.source_audits["all"]]
+    independent = (
+        decision is not None and decision.baseline != "unresolved"
+        and affected.python_independent_paths(decision.changed, root=resolved_root)
+    )
+    expected = [] if independent else [*settings.source_audits["all"]]
     if run.get("test_group") in ("adlc", "mixed"):
         expected += list(settings.source_audits["adlc"])
     suites = run.get("suites") or {}
@@ -5922,7 +5966,11 @@ def has_delivery_policy(
         ):
             return False
     resolved_root = root or affected.repository_root()
-    missing_map_units = reach.missing_map_unit_modules(resolved_root)
+    independent = (
+        decision is not None and decision.baseline != "unresolved"
+        and affected.python_independent_paths(decision.changed, root=resolved_root)
+    )
+    missing_map_units = () if independent else reach.missing_map_unit_modules(resolved_root)
     if missing_map_units:
         proof_selection = (run.get("delivery_proof") or {}).get("selection") or {}
         if run.get("delivery_proof") and proof_selection.get("missing_map_units") != list(missing_map_units):
@@ -5936,7 +5984,7 @@ def has_delivery_policy(
             return False
     suites = run.get("suites") or {}
     return (
-        _audits_hold(run, root)
+        _audits_hold(run, root, decision=decision)
         and all(
             module in value.get("required_subjects", [])
             and any(_is_case_of(node, module) for node in value.get("required_ids", []))
@@ -5989,6 +6037,26 @@ def delivery_next_action(
         for node, case in value.get("cases", {}).items()
     ):
         return f"flaky-test owner publication is unconfirmed; retry `./adlc merge {slug}` to confirm the saved occurrence without repeating its completed retry"
+    if (
+        report is not None and report.stage == "resolve"
+        and report.scope == "debug" and report.feature_reader_modules is not None
+        and report.root is not None
+    ):
+        try:
+            ws = state.load(report.root, slug)
+            runs, _ = _load_records(_records_path(ws.root, slug))
+            required = missing_evidence_requirements(
+                ws, (lifecycle.open_run(ws.state) or {}).get("reviews") or [], runs
+            )
+            supplied = _resolved_test_evidence(ws, required, runs) if required else None
+        except (StateError, OSError, ValueError):
+            supplied = None
+        if supplied is not None:
+            return (
+                "close the covered missing-test-evidence finding with "
+                + "; ".join(supplied)
+                + "; verification remains failed; final delivery still requires its own successful evidence"
+            )
     repair = ""
     if report is not None and report.stage == "resolve":
         repair = "; record a partial resolve pass with the latest verification run and keep the finding open"
@@ -7103,6 +7171,10 @@ def prepare_selected_cases(
     cases = cases or {}
     readers = readers or {}
     scopes = resolve_suite_scopes(root, decision, mode)
+    independent = (
+        decision.baseline != "unresolved"
+        and affected.python_independent_paths(decision.changed, root=root)
+    )
     if decision.baseline == "unresolved":
         for scope in scopes.values():
             scope.update(
@@ -7127,7 +7199,7 @@ def prepare_selected_cases(
             members = set(affected.suite_test_modules(root, suite))
             smoke = (
                 settings.smoke.get(suite, ())
-                if suite in SMOKE_SUITES[decision.test_group]
+                if not independent and suite in SMOKE_SUITES[decision.test_group]
                 else ()
             )
             additions[suite] = list(
@@ -7137,7 +7209,7 @@ def prepare_selected_cases(
                         *readers.get(suite, ()),
                         *fixed.get(suite, ()),
                         *smoke,
-                        *(reach.missing_map_unit_modules(root) if suite == "unit" else ()),
+                        *(reach.missing_map_unit_modules(root) if suite == "unit" and not independent else ()),
                     ]
                 )
             )
@@ -7169,7 +7241,7 @@ def prepare_selected_cases(
                         ]
                     )
                 )
-    if mode == "reach" and (retain_from == "final" or delivery_shape):
+    if not independent and mode == "reach" and (retain_from == "final" or delivery_shape):
         for module in reach.missing_map_unit_modules(root):
             if module not in scopes["unit"]["modules"]:
                 scopes["unit"]["modules"].append(module)
@@ -7969,13 +8041,17 @@ def _required_delivery_subjects(
     retain_from: str = "final",
 ) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     required = {suite: list(additions[suite]) for suite in SUITES}
-    for module in reach.missing_map_unit_modules(root):
+    independent = (
+        decision.baseline != "unresolved"
+        and affected.python_independent_paths(decision.changed, root=root)
+    )
+    for module in (() if independent else reach.missing_map_unit_modules(root)):
         if module not in required["unit"]:
             required["unit"].append(module)
     if retain_from == "final":
         for module in decision.qualified_readers:
             required[_module_suite(module, root)].append(module)
-    for node in audits["all"]:
+    for node in (() if independent else audits["all"]):
         required[_module_suite(node.split("::", 1)[0], root)].append(node)
     if decision.test_group in ("adlc", "mixed"):
         for node in audits["adlc"]:

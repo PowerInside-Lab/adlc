@@ -385,7 +385,7 @@ def _feature_paths_differ(
                     "--name-only",
                     "--no-renames",
                     "-z",
-                    affected.selection_base(root, tip=commit),
+                    affected.selection_base(root, tip=commit, feature=record),
                     commit,
                     "--",
                 ),
@@ -446,7 +446,7 @@ def _not_kept(
     ):
         return None
     try:
-        base = affected.selection_base(root)
+        base = affected.selection_base(root, feature=record)
         if not _feature_paths_differ(root, record, base, current, old):
             return None
     except (subprocess.CalledProcessError, ValueError, OSError) as error:

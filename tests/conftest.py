@@ -503,7 +503,9 @@ def _build_feature(
     saved = state.load(root, SLUG)
     saved.state["runners"] = {"build": "claude-code"}
     state.save(saved)
-    assert _adlc(root, "workflow", SLUG, "--stops", "every-stop") == 0
+    assert _adlc(
+        root, "workflow", SLUG, "--reviews", "reviewed", "--stops", "every-stop"
+    ) == 0
     assert (
         _adlc(
             root,

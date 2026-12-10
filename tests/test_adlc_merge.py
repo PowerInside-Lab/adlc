@@ -84,7 +84,9 @@ def test_ad597_post_close_coverage_rejects_possible_provider_overlap(
         findings=[],
         base_commit="a" * 40,
     )
-    assert not merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+    assert not merge._critic_covers_post_close(
+        ws, critic, {}, set(), {}, table, (), source="", merged_bases=[]
+    )
     verdict = stage_selection.verdict_of(
         table,
         ws.state,
@@ -96,9 +98,13 @@ def test_ad597_post_close_coverage_rejects_possible_provider_overlap(
     )
     assert verdict.same_provider_as_producer
     critic.update(model="unknown", provider="unknown")
-    assert not merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+    assert not merge._critic_covers_post_close(
+        ws, critic, {}, set(), {}, table, (), source="", merged_bases=[]
+    )
     critic.update(tool="grok", model="grok-4.7", provider="xai", effort="xhigh")
-    assert merge._critic_covers_post_close(ws, critic, {}, set(), {}, table, ())
+    assert merge._critic_covers_post_close(
+        ws, critic, {}, set(), {}, table, (), source="", merged_bases=[]
+    )
 
 
 #: The real merge-candidate run, kept before a fixture replaces it.
@@ -205,7 +211,7 @@ def checkouts(
             suites=_empty_suites(),
         ),
     )
-    monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout: [])
+    monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout, slug: [])
     monkeypatch.setattr(
         merge,
         "_prepare_in_candidate",
@@ -458,6 +464,56 @@ def _approve(feature: Path, prepared: merge.Prepared) -> None:
         )
         == 0
     )
+
+
+@pytest.mark.parametrize("interruption", ["confirmation", "completion"])
+def test_publication_sha_survives_delayed_completion(
+    checkouts: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    """Keep-list 2: interruption and later target movement cannot replace publication."""
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    ws.state["task"] = TASK
+    state.save(ws)
+    _git(feature, "add", f"docs/features/{SLUG}")
+    _git(feature, "commit", "-qm", "link the delivery fixture")
+    monkeypatch.setattr(
+        merge.linear, "completion_posted",
+        lambda *args: merge.linear.Completion("ENG-12", False, "Done", True),
+    )
+    prepared = _prepare_after_go(feature)
+    original, save = merge.complete, merge._save_record
+    if interruption == "completion":
+        monkeypatch.setattr(merge, "complete", lambda *args, **kwargs: (_ for _ in ()).throw(InterruptedError()))
+    else:
+        def interrupted_save(ws: state.Workspace, event: str, **changes: Any) -> dict[str, Any]:
+            if event == "publication" and changes["publication"]["confirmed"]:
+                raise InterruptedError()
+            return save(ws, event, **changes)
+        monkeypatch.setattr(merge, "_save_record", interrupted_save)
+    with pytest.raises(InterruptedError):
+        _execute(feature, prepared)
+    publication = _remote(primary, "main")
+    record = merge._read_record(state.load(feature, SLUG))[1]
+    assert record["publication"]["commit"] == publication
+    assert record["publication"]["confirmed"] is (interruption == "completion")
+    monkeypatch.setattr(merge, "_save_record", save)
+    _git(primary, "merge", "-q", "--ff-only", publication)
+    _git(primary, "commit", "-q", "--allow-empty", "-m", "later feature")
+    _git(primary, "push", "-q", "origin", "main")
+    later = _remote(primary, "main")
+    assert later != publication
+    monkeypatch.setattr(merge, "complete", original)
+    fake = Fake(tmp_path, monkeypatch)
+    orca = fake.play(
+        _issue_read("Done", "completed"),
+        _step("linear", "comment", "add"),
+    )
+    monkeypatch.setattr(merge.linear, "client", lambda: orca)
+    assert merge.verified_merge(state.load(feature, SLUG)) == publication
+    assert _execute(feature, prepared).merge_commit == publication
+    assert merge._read_record(state.load(feature, SLUG))[1]["publication"]["commit"] == publication
+    assert fake.bodies()
 
 
 def _prepare_after_go(feature: Path) -> merge.Prepared:
@@ -1339,7 +1395,7 @@ def test_invalid_candidate_records_stop_the_merge_before_the_merge_run(
     before = evidence.read_bytes() if evidence.exists() else None
     reported = ["other: workflow.reviews 'weekly' is not one of"]
 
-    def validate(checkout: Path) -> list[str]:
+    def validate(checkout: Path, slug: str) -> list[str]:
         # The candidate exists when its records are judged: `--is-ancestor`
         # exits 1, and `_git` raises, when the target is not merged in.
         _git(checkout, "merge-base", "--is-ancestor", target, "HEAD")
@@ -1475,8 +1531,7 @@ _BUNDLE = Path("packages/adlc")
 
 #: Static command stubs; the candidate's collector and case runner stay real.
 _PASSING_MAKEFILE = (
-    "install-dev lint typecheck check-inline-sql check-api-types:\n"
-    "\t@:\n"
+    "install-dev lint typecheck check-inline-sql check-api-types:\n\t@:\n"
 )
 
 
@@ -1665,18 +1720,17 @@ def test_a_target_that_changes_the_stops_format_is_judged_by_the_candidates_code
     assert validated.returncode == 0, validated.stderr
 
 
+@pytest.mark.parametrize("preset", ["no-stops", "start-only"])
 def test_a_failed_merge_run_stops_a_no_stops_delivery(
-    checkouts: tuple[Path, Path], merge_run: _Checks
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    preset: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The run that cannot pass its merge verification stops and never merges,
     whatever the stops entry."""
     primary, feature = checkouts
-    record = state.load(feature, SLUG)
-    record.state["workflow"] = {"reviews": "reviewed", "stops": "no-stops"}
-    state.save(record)
-    assert (
-        control.main(["commit", SLUG, "--message", "workflow(demo)"], root=feature) == 0
-    )
+    _inherited_stops(feature, preset, monkeypatch)
     merge_run.passed = False
     main = _remote(primary, "main")
     prepared = merge.prepare(state.load(feature, SLUG))
@@ -1685,6 +1739,10 @@ def test_a_failed_merge_run_stops_a_no_stops_delivery(
         _execute(feature, prepared)
     assert _remote(primary, "main") == main
     assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+    merge_run.passed = True
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible and prepared.unattended, prepared.lines()
+    assert _execute(feature, prepared).merge_commit == _remote(primary, "main")
 
 
 # --- the merge question before the merge check -----------------------------------------
@@ -1858,6 +1916,49 @@ def _no_stops(feature: Path) -> None:
     )
 
 
+def _inherited_stops(
+    feature: Path, preset: str, monkeypatch: pytest.MonkeyPatch, *, high: bool = False
+) -> None:
+    """Replay repository selection on the existing closed delivery fixture."""
+    path = feature / ".adlc/config.yml"
+    cfg = yaml.safe_load(path.read_text())
+    cfg["workflow"] = {"route": "direct", "stops": preset}
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    ws = state.load(feature, SLUG)
+    # This fixture began with an explicit every-stop choice; model the inherited case.
+    ws.state["decisions"] = [
+        d for d in ws.state["decisions"] if d.get("question") != "workflow"
+    ]
+    ws.state["workflow"] = {"route": "", "stops": ""}
+    if high:
+        ws.state["risk"] = "high"
+    control._repository_workflow(ws, state.now())
+    state.save(ws)
+    assert (
+        control.main(
+            [
+                "commit",
+                SLUG,
+                "--message",
+                "workflow(demo): inherit policy",
+                "--paths",
+                ".adlc/config.yml",
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="codex",
+        model="gpt-6.1-sol",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-inherited.md",
+    )
+
+
 def _merge_into_main(primary: Path, name: str) -> str:
     """One merge of another feature into origin's `main`: a first-parent merge
     commit, as each delivery makes one; returns the new target."""
@@ -1942,18 +2043,74 @@ def test_the_merge_proposal_reminds_in_the_evening_and_after_a_failure(
     assert _reminds(prepared) and prepared.open_failure == merged
 
 
+@pytest.mark.parametrize("preset", ["no-stops", "start-only"])
 def test_a_no_stops_delivery_with_a_reminder_delivers_and_asks_nothing(
     checkouts: tuple[Path, Path],
+    preset: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A `no-stops` delivery asks nobody: the reminder that its proposal
     holds starts nothing, and the delivery runs as before."""
     primary, feature = checkouts
-    _no_stops(feature)
+    _inherited_stops(feature, preset, monkeypatch)
     prepared = merge.prepare(state.load(feature, SLUG))
     assert prepared.reminder, "no concluded run"
-    assert prepared.eligible and prepared.unattended and not prepared.proposal
+    assert prepared.eligible and prepared.unattended and not prepared.proposal, (
+        prepared.lines()
+    )
     executed = _execute(feature, prepared)
     assert executed.merge_commit == _remote(primary, "main")
+
+
+@pytest.mark.parametrize("preset", ["no-stops", "start-only"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_inherited_high_risk_delivery_needs_the_operator_answer(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str,
+    explicit: bool,
+) -> None:
+    """Keep-list 1: repository policy cannot waive the high-risk merge answer."""
+    primary, feature = checkouts
+    _inherited_stops(feature, preset, monkeypatch, high=True)
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-security-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-security-review-inherited.md",
+        verdict="security-approved",
+    )
+    if explicit:
+        assert (
+            control.main(["workflow", SLUG, "--stops", "no-stops"], root=feature) == 0
+        )
+        assert (
+            control.main(
+                ["commit", SLUG, "--message", "workflow(demo): explicit override"],
+                root=feature,
+            )
+            == 0
+        )
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible, prepared.lines()
+    assert prepared.unattended is explicit
+    if not explicit:
+        before = _remote(primary, "main")
+        with pytest.raises(StateError):
+            merge.execute(
+                state.load(feature, SLUG),
+                source=prepared.source,
+                target=prepared.target,
+                open_failure="none",
+                summary=SUMMARY,
+            )
+        assert _remote(primary, "main") == before
+        assert _git(feature, "ls-remote", "origin", f"refs/heads/{SLUG}") == ""
+        _approve(feature, prepared)
+    assert _execute(feature, prepared).merge_commit == _remote(primary, "main")
 
 
 #: The batch script of the fixture's pushed commits. No test starts it: the
@@ -3468,7 +3625,7 @@ def test_candidate_subprocesses_pass_use_lock_pin_and_bypass_leased_pin(
     executed = merge._execute_in_candidate(ws, prepared, "inv-1", "go", "")
     assert executed.merge_commit == "a" * 40
     monkeypatch.setattr(merge.subprocess, "run", fake_subprocess_run)
-    assert merge._candidate_record_problems(tmp_path) == []
+    assert merge._candidate_record_problems(tmp_path, "demo") == []
 
     assert len(seen_commands) == 3
     for cmd in seen_commands:
@@ -4060,6 +4217,8 @@ def test_post_close_unknown_and_multi_provider_unattributed_critics_refuse(
             {},
             table,
             (),
+            source=repair_head,
+            merged_bases=[],
         )
         is False
     )
@@ -4078,3 +4237,76 @@ def test_post_close_unknown_and_multi_provider_unattributed_critics_refuse(
     ready = merge.prepare(state.load(feature, SLUG))
     assert ready.eligible is True
     assert ready.proposal != ""
+
+
+def test_post_close_whole_tree_convergence_skips_review_while_partial_revert_refuses(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-90): post-close commits whose complete
+    non-inert tree matches `close` (or a reviewed post-close baseline) merged
+    cleanly with the integrated default branch need no new review, while a
+    partial revert after a post-close review still refuses delivery until reviewed."""
+    primary, feature = checkouts
+    app_path = feature / "src/app.py"
+    app_at_close = app_path.read_text(encoding="utf-8") if app_path.is_file() else None
+
+    # 1. Post-close edit on `src/shared_lint.py` refuses before `origin/main` converges.
+    _write(feature, "src/shared_lint.py", "VALUE = 1\n")
+    _git(feature, "add", "src/shared_lint.py")
+    _git(feature, "commit", "-qm", "chore(demo): format shared_lint")
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == "code-review"
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+
+    # Control 1: once `origin/main` carries the identical file and is merged into
+    # the feature branch, the whole non-inert tree matches `close + origin/main`.
+    _move_target(primary, {"src/shared_lint.py": "VALUE = 1\n"})
+    _git(feature, "fetch", "-q", "origin")
+    _git(feature, "merge", "--no-edit", "-q", "origin/main")
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
+    assert merge.prepare(state.load(feature, SLUG)).eligible is True
+
+    # 2. Coupled two-file post-close repair covered by an independent critic `R1`.
+    _write(feature, "src/app.py", "print('coupled-v1')\n")
+    _write(feature, "src/coupled_guard.py", "GUARD = True\n")
+    _git(feature, "add", "src/app.py", "src/coupled_guard.py")
+    _git(feature, "commit", "-qm", "fix(demo): coupled post-close repair")
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-coupled.md",
+    )
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
+    assert merge.prepare(state.load(feature, SLUG)).eligible is True
+
+    # Refusal 2 (`K4` partial revert): reverting only `src/app.py` back to `close`
+    # while `src/coupled_guard.py` stays at `C1` matches neither `close` nor `R1`.
+    if app_at_close is None:
+        _git(feature, "rm", "-qf", "src/app.py")
+    else:
+        _write(feature, "src/app.py", app_at_close)
+        _git(feature, "add", "src/app.py")
+    _git(feature, "commit", "-qm", "revert(demo): partial revert of app.py only")
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == "code-review"
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+
+    # Control 2a: restoring `src/app.py` to `R1`'s reviewed content matches `R1` again.
+    _write(feature, "src/app.py", "print('coupled-v1')\n")
+    _git(feature, "add", "src/app.py")
+    _git(feature, "commit", "-qm", "fix(demo): restore coupled-v1")
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
+    assert merge.prepare(state.load(feature, SLUG)).eligible is True
+
+    # Control 2b: reverting both files back to `close` matches `close + origin/main`.
+    if app_at_close is None:
+        _git(feature, "rm", "-qf", "src/app.py")
+    else:
+        _write(feature, "src/app.py", app_at_close)
+        _git(feature, "add", "src/app.py")
+    _git(feature, "rm", "-qf", "src/coupled_guard.py")
+    _git(feature, "commit", "-qm", "revert(demo): full revert back to close")
+    assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
+    assert merge.prepare(state.load(feature, SLUG)).eligible is True

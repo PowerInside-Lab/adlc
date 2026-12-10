@@ -8,13 +8,13 @@ resolve-pass validator calls `asks` on every finding. The skill's prose points
 at the same file and restates nothing, so one edit moves the instruction and the
 enforcement together, and no second successor table can disagree with the first.
 
-A workflow is one entry of `reviews` and one entry of `stops`. A reviews entry
+A workflow is one entry of `route` and one entry of `stops`. A route entry
 states the stages that follow the specification; a stops entry states the
 direction check, the confirmation, the trial, the objects the operator
 approves, and which finding decisions and question classes reach the operator.
 An entry is a named set of values and has no behaviour of its own, so renaming
 an entry with equal values changes no decision. `for_record` is the one writer
-of a record's stage list: the specification, the reviews entry's stages, the
+of a record's stage list: the specification, the route entry's stages, the
 security critics the risk class adds, and the trial the stops entry adds.
 
 A stop exists to put one decision in front of the operator. A rule stated only
@@ -52,12 +52,12 @@ _TOP_KEYS: tuple[str, ...] = (
     "flow",
     "objects",
     "security_critics",
-    "reviews",
+    "route",
     "stops",
     "structural_triggers",
 )
-#: The keys every reviews entry states.
-_REVIEWS_KEYS: tuple[str, ...] = ("stages", "ask_severity")
+#: The keys every route entry states.
+_ROUTE_KEYS: tuple[str, ...] = ("stages",)
 #: The keys every stops entry states.
 _STOPS_KEYS: tuple[str, ...] = (
     "direction_check",
@@ -87,13 +87,20 @@ SECURITY = "security"
 #: The entries `""` reads as: a record exists before its specification
 #: completes and its workflow is calculated, and a default that fails toward
 #: more process cannot carry a feature past a review or a stop it needed.
-FULLEST_REVIEWS = "reviewed"
+FULLEST_ROUTE = "all-reviews"
 FULLEST_STOPS = "every-stop"
-#: The reviews entry high risk selects. Below high risk it is refused: the
+#: The route entry high risk selects. Below high risk it is refused: the
 #: risk class is what adds the security reviews, so a lower class with this
 #: entry would claim reviews the record never runs.
 SECURED = "secured"
-#: The stage the record always runs first: every reviews entry follows it.
+ROUTE_ALIASES = {
+    "document": "doc-only",
+    "phased": "plan",
+    "planned": "plan-reviewed",
+    "reviewed": "all-reviews",
+    SECURED: "all-reviews",
+}
+#: The stage the record always runs first: every route entry follows it.
 SPECIFICATION = "specification"
 #: The stage the trial adds, and the stage it needs: a trial tries code.
 ACCEPT = "accept"
@@ -176,13 +183,13 @@ class Flow:
 
 @dataclass(frozen=True)
 class Workflow:
-    """One reviews entry and one stops entry, with the feature's override applied.
+    """One route entry and one stops entry, with the feature's override applied.
 
-    `stages` are the reviews entry's stages, which follow the specification;
+    `stages` are the route entry's stages, which follow the specification;
     `for_record` derives the record's whole list from them.
     """
 
-    reviews: str
+    route: str
     stops: str
     stages: tuple[str, ...] = ()
     direction_check: bool = False
@@ -202,7 +209,7 @@ class Workflow:
 
 @dataclass(frozen=True)
 class RecordFlow:
-    """The flow as it applies to one record: the specification, its reviews
+    """The flow as it applies to one record: the specification, its route
     entry's stages, the security critics its risk adds, and the trial its
     stops entry adds."""
 
@@ -353,13 +360,48 @@ def flow() -> Flow:
 
 
 def names(part: str) -> tuple[str, ...]:
-    """The entry names the shipped file states for `part`: reviews or stops."""
+    """The entry names the shipped file states for `part`: route or stops."""
     entries = _document()[part]
     return tuple(entries) if isinstance(entries, dict) else ()
 
 
-def load(reviews: str, stops: str) -> Workflow:
-    """The shipped entries `reviews` and `stops`, with no feature override."""
+def normalize_route(route: str) -> str:
+    """Interpret saved route names without rewriting their records."""
+    return ROUTE_ALIASES.get(route, route)
+
+
+def route_value(chosen: dict[str, Any]) -> str:
+    """Read either route key and refuse conflicting saved choices."""
+    if "route" in chosen and "reviews" in chosen:
+        if normalize_route(chosen["route"]) != normalize_route(chosen["reviews"]):
+            raise StateError(
+                "workflow.route and workflow.reviews conflict",
+                "select the intended route before saving the record",
+            )
+    if SECURED in (chosen.get("route"), chosen.get("reviews")):
+        return SECURED
+    return str(chosen.get("route", chosen.get("reviews")) or "")
+
+
+def canonical_workflow(state: dict[str, Any]) -> dict[str, str]:
+    """Prepare a workflow write, retaining legacy finding decisions."""
+    chosen = state.get("workflow") or {}
+    route = route_value(chosen)
+    if route == SECURED and state.get("risk") in (None, "", "unclassified"):
+        return {"route": route, "stops": str(chosen.get("stops") or "")}
+    if route == SECURED:
+        policy = effective(state).finding_decisions
+        canonical = load(
+            normalize_route(route), str(chosen.get("stops") or FULLEST_STOPS)
+        )
+        if policy.ask_severity != canonical.finding_decisions.ask_severity:
+            override = state.setdefault("stops", {}).setdefault("finding_decisions", {})
+            override["ask_severity"] = list(policy.ask_severity)
+    return {"route": normalize_route(route), "stops": str(chosen.get("stops") or "")}
+
+
+def load(route: str, stops: str) -> Workflow:
+    """The shipped entries `route` and `stops`, with no feature override."""
     parsed = _document()
     lifecycle_flow = flow()
     triggers = parsed.get("structural_triggers")
@@ -369,13 +411,10 @@ def load(reviews: str, stops: str) -> Workflow:
             "a list of strings",
             f"repair {stops_path()}",
         )
-    review_body = _entry(parsed, "reviews", reviews)
+    review_body = _entry(parsed, "route", normalize_route(route))
     stops_body = _entry(parsed, "stops", stops)
     problems = [
-        *(
-            f"reviews.{reviews}: {p}"
-            for p in reviews_problems(review_body, lifecycle_flow)
-        ),
+        *(f"route.{route}: {p}" for p in route_problems(review_body, lifecycle_flow)),
         *(
             f"stops.{stops}: {p}"
             for p in stops_entry_problems(stops_body, lifecycle_flow)
@@ -388,15 +427,10 @@ def load(reviews: str, stops: str) -> Workflow:
         )
     finding_decisions = stops_body["finding_decisions"]
     severities = tuple(finding_decisions["ask_severity"])
-    if severities:
-        # A reviews entry adds severities only where the stops entry already
-        # reserves finding decisions by severity: an entry that gives every
-        # finding decision to the agent keeps doing so.
-        severities += tuple(
-            s for s in review_body["ask_severity"] if s not in severities
-        )
+    if severities and route == SECURED and "Medium" not in severities:
+        severities += ("Medium",)
     return Workflow(
-        reviews=reviews,
+        route=normalize_route(route),
         stops=stops,
         stages=tuple(review_body["stages"]),
         direction_check=stops_body["direction_check"],
@@ -428,16 +462,22 @@ def _entry(parsed: dict[str, Any], part: str, name: str) -> Any:
 
 
 def selected(state: dict[str, Any]) -> tuple[str, str]:
-    """The record's reviews and stops entries; `""` reads as the fullest."""
+    """The record's route and stops entries; `""` reads as the fullest."""
     chosen = state.get("workflow")
     chosen = chosen if isinstance(chosen, dict) else {}
     return (
-        str(chosen.get("reviews") or FULLEST_REVIEWS),
+        route_value(chosen) or FULLEST_ROUTE,
         str(chosen.get("stops") or FULLEST_STOPS),
     )
 
 
-def effective(state: dict[str, Any]) -> Workflow:
+def effective(
+    state: dict[str, Any],
+    *,
+    root: Path | None = None,
+    destination: str = "",
+    source: str | None = None,
+) -> Workflow:
     """The workflow this feature runs under: the shipped entries, plus its override.
 
     The override is merged key by key, so a feature that changes one rule keeps
@@ -446,20 +486,32 @@ def effective(state: dict[str, Any]) -> Workflow:
     """
     base = load(*selected(state))
     override = state.get("stops")
-    if not override:
-        return base
-    if not isinstance(override, dict):
+    if override and not isinstance(override, dict):
         raise StateError(
             "the workspace `stops` override is not a map of stop keys",
             "remove the key with a hand edit and run `./adlc validate`",
         )
-    return _merged(base, override)
+    result = _merged(base, override) if override else base
+    if root is not None:
+        from adlc import config
+
+        if not destination:
+            try:
+                destination = workspace.selected_branch_name(root, state)
+            except ValueError:
+                destination = ""
+        protected = config.load_config(root).protected_branches
+        if destination in protected or (state.get("branch") if source is None else source) in protected:
+            result = replace(
+                result, approvals=tuple(dict.fromkeys((*result.approvals, MERGE)))
+            )
+    return result
 
 
 def for_record(state: dict[str, Any]) -> RecordFlow:
     """The flow one record runs, from its one writer of the stage list.
 
-    The order is fixed: the specification, always first; the reviews entry's
+    The order is fixed: the specification, always first; the route entry's
     stages; each security critic once, at high risk, when its object's author
     stage is in that list; and the trial, only when the stops entry has it and
     the list includes `implement`. No entry names a security critic or the
@@ -486,44 +538,50 @@ def workflow_problems(state: dict[str, Any]) -> list[str]:
     """Every way a record's `workflow` key is malformed; [] when valid.
 
     Two string values, each an entry the shipped file states or `""`; and
-    `secured` only at high risk, because the risk class adds the security
-    reviews that entry stands for. Completed features retain the workflow that
+    `secured` stays pending before classification and requires high risk once
+    classified, because risk adds its security reviews. Completed features retain the workflow that
     records their finished execution.
     """
     chosen = state.get("workflow")
     if not isinstance(chosen, dict):
-        return ["workflow must be a map with the keys reviews and stops"]
+        return ["workflow must be a map with the keys route and stops"]
     problems = [
-        f"workflow key {key!r} is not one of ('reviews', 'stops')"
-        for key in sorted(set(chosen) - {"reviews", "stops"})
+        f"workflow key {key!r} is unsupported"
+        for key in sorted(set(chosen) - {"route", "reviews", "stops"})
     ]
-    for part in ("reviews", "stops"):
+    for part in ("route", "reviews", "stops"):
+        if part in ("route", "reviews") and part not in chosen:
+            continue
         value = chosen.get(part)
         if not isinstance(value, str):
             problems.append(f'workflow.{part} must be an entry name or ""')
-        elif value and value not in names(part):
-            problems.append(
-                f"workflow.{part} {value!r} is not one of {list(names(part))}"
-            )
-    if chosen.get("reviews") == SECURED and state.get("risk") != "high":
-        problems.append(secured_refusal(state.get("risk")))
+        elif value and (
+            normalize_route(value) if part != "stops" else value
+        ) not in names("stops" if part == "stops" else "route"):
+            problems.append(f"workflow.{part} {value!r} is not a supported entry")
+    if "route" not in chosen and "reviews" not in chosen:
+        problems.append('workflow.route must be an entry name or ""')
+    if not problems:
+        try:
+            raw_route = route_value(chosen)
+        except StateError as error:
+            problems.append(str(error))
+        else:
+            if raw_route == SECURED and state.get("risk") in ("low", "medium"):
+                problems.append(secured_refusal(state.get("risk")))
     return problems
 
 
 def secured_refusal(risk: Any) -> str:
-    """Why `secured` is refused below high risk, naming the command that corrects it."""
+    """Why classified low or medium risk refuses `secured`, naming its correction."""
     return (
-        f"workflow.reviews {SECURED!r} needs risk high, and the risk is {risk!r}: "
+        f"workflow.route {SECURED!r} needs risk high, and the risk is {risk!r}: "
         "the risk class adds the security reviews; correct the class with "
         "`./adlc risk <slug> high`"
     )
 
 
 # --- the calculation (references/workflow.md) -----------------------------------------
-
-#: Stops entries, fewest stops first: the order in which the completion's
-#: re-evaluation may only move a record upward.
-STOPS_ORDER: tuple[str, ...] = ("no-stops", "end-only", "start-and-end", "every-stop")
 
 
 @dataclass(frozen=True)
@@ -543,25 +601,29 @@ def _yes_no(answer: bool) -> str:
     return "yes" if answer else "no"
 
 
-def calculate_reviews(facts: Facts) -> tuple[str, str]:
-    """The reviews entry and the row that gave it: the first row that matches."""
+def calculate_route(facts: Facts) -> tuple[str, str]:
+    """The route entry and the row that gave it: the first row that matches."""
     if facts.document:
-        return "document", "row 1: the deliverable is the specification itself"
+        return "doc-only", "row 1: the deliverable is the specification itself"
     if facts.bookkeeping:
         return "direct", "row 2: the change is bookkeeping only"
     answers = (
         f"rule of the product {_yes_no(facts.product_rule)}; "
         f"design decision {_yes_no(facts.design_decision)}"
     )
+    if facts.risk != "high":
+        return (
+            "plan" if facts.design_decision else "direct",
+            f"row 3: {answers}; risk below high",
+        )
     if not facts.product_rule:
-        if not facts.design_decision:
-            return "direct", f"row 3: {answers}"
-        return "planned", f"row 4: {answers}"
+        return (
+            "plan-reviewed" if facts.design_decision else "direct",
+            f"row 4: {answers}; risk high",
+        )
     if not facts.design_decision:
         return "spec-reviewed", f"row 5: {answers}"
-    if facts.risk == "high":
-        return SECURED, f"row 6: {answers}; risk high"
-    return FULLEST_REVIEWS, f"row 7: {answers}"
+    return "all-reviews", f"row 6: {answers}; risk high"
 
 
 #: The section that holds the two route answers.
@@ -733,8 +795,54 @@ def calculation_facts(calculation: dict[str, Any], risk: str) -> Facts:
         risk=risk,
         product_rule=calculation["product_rule"]["answer"],
         design_decision=calculation["design_decision"]["answer"],
-        document=calculation["document"],
-        bookkeeping=calculation["bookkeeping"],
+        document=calculation.get("document", False),
+        bookkeeping=calculation.get("bookkeeping", False),
+        exact_request=calculation.get("exact_request", False),
+    )
+
+
+def route_facts_available(calculation: dict[str, Any] | None) -> bool:
+    """Only observed judgments can justify recalculating a saved route."""
+    return calculation is not None and (
+        calculation.get("document") is True
+        or ("document" in calculation and "bookkeeping" in calculation)
+    )
+
+
+def part_source(state: dict[str, Any], part: str) -> str:
+    """Read selection authority from existing workflow decisions."""
+    for decision in reversed(state.get("decisions") or []):
+        if decision.get("question") != "workflow":
+            continue
+        text = str(decision.get("decision") or "")
+        aliases = ("route", "reviews") if part == "route" else (part,)
+        if not any(
+            clause.strip().startswith(alias + " ")
+            for clause in text.split(";")
+            for alias in aliases
+        ):
+            continue
+        if decision.get("decided_by") == "user":
+            return "operator"
+        source = f"repository workflow.{part}"
+        return source if source in text else "calculation"
+    return "saved record"
+
+
+def fixed_parts(state: dict[str, Any]) -> frozenset[str]:
+    return explicit_parts(state) | frozenset(
+        part
+        for part in ("route", "stops")
+        if part_source(state, part).startswith("repository ")
+    )
+
+
+def high_risk_stops(entry: str, risk: str) -> str:
+    """Add the required merge obligation to non-user stops at high risk."""
+    return (
+        {"no-stops": "end-only", "start-only": "start-and-end"}.get(entry, entry)
+        if risk == "high"
+        else entry
     )
 
 
@@ -749,68 +857,75 @@ def _answer_text(answer: dict[str, Any]) -> str:
     return f"yes ({answer['named']})"
 
 
-def reviews_stages(entry: str) -> tuple[str, ...]:
-    """The stages one shipped reviews entry states."""
-    return tuple(_entry(_document(), "reviews", entry)["stages"])
+def route_stages(entry: str) -> tuple[str, ...]:
+    """The stages one shipped route entry states."""
+    return tuple(_entry(_document(), "route", normalize_route(entry))["stages"])
 
 
 def calculation_lines(state: dict[str, Any]) -> list[str]:
     """Explain the saved answers, with a later answer applied, without asking
     models or changing the effective route."""
     calculation = effective_answers(state)
-    if calculation is None:
-        return [
-            "Reviews calculation: no saved route answers for the latest specification; selected reviews retained."
-        ]
-    selected = (state.get("workflow") or {}).get("reviews") or "unset"
-    original, row = calculate_reviews(
-        calculation_facts(calculation, calculation["risk"])
+    sources = "; ".join(
+        f"{part}: {part_source(state, part)}" for part in ("route", "stops")
     )
+    if not route_facts_available(calculation):
+        return [
+            f"Route calculation: judgments unavailable; selected route retained; {sources}."
+        ]
+    selected = normalize_route(route_value(state.get("workflow") or {})) or "unset"
+    original, row = calculate_route(calculation_facts(calculation, calculation["risk"]))
     line = (
-        "Reviews calculation: rule of the product "
+        "Route calculation: rule of the product "
         f"{_answer_text(calculation['product_rule'])}; design decision "
         f"{_answer_text(calculation['design_decision'])}; original risk "
         f"{calculation['risk']}; {row}; route {original}: "
-        f"{', '.join(reviews_stages(original))}"
+        f"{', '.join(route_stages(original))}"
     )
     risk = str(state.get("risk") or "unclassified")
     if risk != calculation["risk"]:
-        current, current_row = calculate_reviews(calculation_facts(calculation, risk))
+        current, current_row = calculate_route(calculation_facts(calculation, risk))
         line += (
             f"; current risk {risk}: {current_row}, route {current}: "
-            f"{', '.join(reviews_stages(current))}"
+            f"{', '.join(route_stages(current))}"
         )
-    line += f"; selected reviews {selected}"
-    if "reviews" in explicit_parts(state):
+    line += f"; selected route {selected}"
+    if "route" in explicit_parts(state):
         line += "; operator choice is effective"
-    return [line]
+    return [f"{line}; {sources}"]
 
 
-def calculate_stops(facts: Facts) -> tuple[str, str]:
+def calculate_stops(facts: Facts, *, unattended_merge: bool = False) -> tuple[str, str]:
     """The stops entry and the row that gave it: the first row that matches.
 
-    The risk class selects no entry here: the security reviews that high risk
-    needs have their own owner (`calculate_reviews`, `for_record`). It is read
-    once, by the bookkeeping row, because a high-risk delivery keeps the
-    operator's merge answer and `no-stops` has none.
+    Bookkeeping below high risk uses `no-stops`.
+    With unattended merge below high risk, exact requests use `no-stops` and
+    other requests use `start-only`.
+    Otherwise, exact requests use `end-only` and other requests use
+    `start-and-end`, retaining the high-risk merge answer.
+    Security reviews have their own owners (`calculate_route`, `for_record`).
     """
     if facts.bookkeeping and facts.risk != "high":
         return "no-stops", "row 1: the change is bookkeeping only"
     if facts.exact_request:
         return (
-            "end-only",
+            "no-stops" if unattended_merge and facts.risk != "high" else "end-only",
             "row 2: specified behavior and check, with settled operator actions",
         )
-    return "start-and-end", "row 3: every other feature"
+    return (
+        "start-only" if unattended_merge and facts.risk != "high" else "start-and-end"
+    ), "row 3: every other feature"
 
 
 def stronger_stops(first: str, second: str) -> str:
-    """The entry with more stops; an entry outside the order counts as the fullest."""
-
-    def rank(entry: str) -> int:
-        return STOPS_ORDER.index(entry) if entry in STOPS_ORDER else len(STOPS_ORDER)
-
-    return first if rank(first) >= rank(second) else second
+    """Combine automatic start and end obligations without discarding either."""
+    if first == second or second == "no-stops":
+        return first
+    if first == "no-stops":
+        return second
+    if "every-stop" in (first, second):
+        return "every-stop"
+    return "start-and-end"
 
 
 def completion_hold(state: dict[str, Any], *, completed: str, successor: str) -> str:
@@ -956,8 +1071,8 @@ def _is_str_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def reviews_problems(body: Any, lifecycle_flow: Flow) -> list[str]:
-    """Every way one reviews entry is malformed; [] when valid.
+def route_problems(body: Any, lifecycle_flow: Flow) -> list[str]:
+    """Every way one route entry is malformed; [] when valid.
 
     The shared file is the one every feature runs under and the file an
     operator tunes, so an edit that drops a key or misspells a stage would
@@ -967,11 +1082,11 @@ def reviews_problems(body: Any, lifecycle_flow: Flow) -> list[str]:
     """
     if not isinstance(body, dict):
         return ["the entry is not a map"]
-    problems = [f"{key} is missing" for key in _REVIEWS_KEYS if key not in body]
+    problems = [f"{key} is missing" for key in _ROUTE_KEYS if key not in body]
     problems += [
-        f"key {key!r} is not one of {_REVIEWS_KEYS}"
+        f"key {key!r} is not one of {_ROUTE_KEYS}"
         for key in body
-        if key not in _REVIEWS_KEYS
+        if key not in _ROUTE_KEYS
     ]
     stages = body.get("stages")
     if "stages" in body and not _is_str_list(stages):
@@ -992,15 +1107,6 @@ def reviews_problems(body: Any, lifecycle_flow: Flow) -> list[str]:
                 problems.append(
                     f"stages {stage!r} is the trial, which the stops entry adds"
                 )
-    severities = body.get("ask_severity")
-    if "ask_severity" in body and not _is_str_list(severities):
-        problems.append("ask_severity must be a list of severities")
-    elif _is_str_list(severities):
-        problems += [
-            f"ask_severity {word!r} is not one of {SEVERITIES}"
-            for word in severities
-            if word not in SEVERITIES
-        ]
     return problems
 
 
@@ -1103,7 +1209,7 @@ def label(state: dict[str, Any]) -> str:
     chosen = state.get("workflow")
     chosen = chosen if isinstance(chosen, dict) else {}
     return (
-        f"workflow {chosen.get('reviews') or '(not yet calculated)'} / "
+        f"workflow {normalize_route(route_value(chosen)) or '(not yet calculated)'} / "
         f"{chosen.get('stops') or '(not yet calculated)'}"
     )
 
@@ -1111,13 +1217,13 @@ def label(state: dict[str, Any]) -> str:
 def explicit_parts(state: dict[str, Any]) -> frozenset[str]:
     """Read operator workflow selections from their existing decision rows."""
     return frozenset(
-        part
+        "route" if part == "reviews" else part
         for decision in state.get("decisions") or []
         if isinstance(decision, dict)
         and decision.get("question") == "workflow"
         and decision.get("decided_by") == "user"
         for clause in str(decision.get("decision") or "").split(";")
-        for part in ("reviews", "stops")
+        for part in ("route", "reviews", "stops")
         if clause.strip().startswith(part + " ")
     )
 
@@ -1180,19 +1286,21 @@ def amendment_judge(state: dict[str, Any], entry: dict[str, Any]) -> str:
     return next_critic(state, str(entry.get("declared_in") or SPECIFICATION))
 
 
-def render_lines(state: dict[str, Any]) -> list[str]:
+def render_lines(state: dict[str, Any], *, root: Path | None = None) -> list[str]:
     """The one block every reader prints: the workflow, its stages and
     approvals, the read points and every override, and what it asks."""
     record = for_record(state)
-    workflow = record.workflow
+    workflow = effective(state, root=root)
     chosen = state.get("workflow")
     chosen = chosen if isinstance(chosen, dict) else {}
     pending = {
-        part: "" if chosen.get(part) else " (until the specification completes)"
-        for part in ("reviews", "stops")
+        part: ""
+        if (route_value(chosen) if part == "route" else chosen.get(part))
+        else " (until the specification completes)"
+        for part in ("route", "stops")
     }
     lines = [
-        f"Workflow: reviews {workflow.reviews}{pending['reviews']} · "
+        f"Workflow: route {workflow.route}{pending['route']} · "
         f"stops {workflow.stops}{pending['stops']} · "
         f"stages {', '.join(record.stages) or 'none'} · "
         f"approvals {', '.join(workflow.approvals) or 'none'}"

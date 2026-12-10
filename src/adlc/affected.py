@@ -18,6 +18,7 @@ import tokenize
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -97,12 +98,6 @@ PREDICTION = "prediction"
 #: How many triggering paths the report names before it summarizes the rest.
 REPORTED_PATH_LIMIT = 5
 
-#: Git records a remote repository's default branch through this symbolic ref.
-#: Do not guess `main` or `master` when it is absent: an unresolved default
-#: branch leaves required selection unresolved.
-DEFAULT_BRANCH_POINTER = "refs/remotes/origin/HEAD"
-
-
 @dataclass(frozen=True)
 class Decision:
     """What to run, and the sentence that explains it.
@@ -172,6 +167,45 @@ def is_safe(path: str, *, root: Path | None = None) -> bool:
     if normalized in tm.safe_root_files:
         return True
     return any(normalized.startswith(tree) for tree in tm.safe_trees)
+
+
+def python_independent_paths(
+    paths: Iterable[str],
+    *,
+    root: Path | None,
+) -> bool:
+    """Configured safe paths with declared and verified absence of Python readers.
+
+    An empty reverse-map entry establishes absence; an unknown reader result
+    does not. Check the source index too, because a newly added reader can
+    contradict that declaration before the map's audit runs.
+    """
+    changed = tuple(path.removeprefix("./") for path in paths if path)
+    if root is None or not changed:
+        return False
+    changed = tuple(
+        path for path in changed
+        if not (is_adlc_only(path, root=root) and not is_adlc_code(path, root=root))
+    )
+    if not changed:
+        return False
+    tm = _test_map(root)
+    for path in changed:
+        if (
+            not is_safe(path, root=root)
+            or any(
+                path == tree.rstrip("/") or path.startswith(tree.rstrip("/") + "/")
+                for tree in (*tm.source_trees, *tm.test_trees, *tm.always_full)
+            )
+            or reach.reverse_readers(path, root=root) != ()
+        ):
+            return False
+    index = reach.source_index(root)
+    return (
+        index.complete
+        and all(tree is not None for tree in index.trees.values())
+        and not any(reach.naming_modules(index, path) for path in changed)
+    )
 
 
 def is_adlc_only(path: str, *, root: Path | None = None) -> bool:
@@ -717,42 +751,24 @@ def _require_commit(root: Path, revision: str) -> None:
     )
 
 
-def default_branch(root: Path) -> str:
-    """Return the remote-tracking ref for the repository's default branch.
-
-    Git stores this fact as a symbolic ref. Guessing a conventional branch
-    name would let a missing or stale repository setup silently omit changes.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "symbolic-ref", "--quiet", DEFAULT_BRANCH_POINTER],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except subprocess.CalledProcessError as error:
-        raise ValueError(
-            f"the default-branch pointer {DEFAULT_BRANCH_POINTER} does not resolve"
-        ) from error
-    branch = result.stdout.strip()
-    if not branch:
-        raise ValueError(
-            f"the default-branch pointer {DEFAULT_BRANCH_POINTER} is empty"
-        )
-    return branch
-
-
-def selection_base(root: Path, target: str | None = None, tip: str = "HEAD") -> str:
-    """Return the merge base of `tip` (default `HEAD`) and the current default
-    branch, or of `tip` and `target` when one is given.
+def selection_base(
+    root: Path,
+    target: str | None = None,
+    tip: str = "HEAD",
+    *,
+    feature: str | dict[str, Any] | None = None,
+) -> str:
+    """Return the merge base of `tip` and the feature's selected origin branch,
+    or of `tip` and the explicit prepared `target` when one is given.
 
     `./adlc merge` gives the target commit it prepared: a local merge moves
     the local default branch and not its remote-tracking ref, so the ref would
     measure the target's own earlier commits as feature changes, and a moved
     target would not change the reuse comparison.
     """
-    branch = target or default_branch(root)
+    branch = (
+        target or f"refs/remotes/origin/{workspace.selected_branch_name(root, feature)}"
+    )
     try:
         result = subprocess.run(
             ["git", "merge-base", tip, branch],
@@ -763,12 +779,12 @@ def selection_base(root: Path, target: str | None = None, tip: str = "HEAD") -> 
         )
     except subprocess.CalledProcessError as error:
         raise ValueError(
-            f"{tip} and the default branch {branch} have no resolved merge base"
+            f"{tip} and the selected branch {branch} have no resolved merge base"
         ) from error
     base = result.stdout.strip()
     if not base:
         raise ValueError(
-            f"{tip} and the default branch {branch} have no resolved merge base"
+            f"{tip} and the selected branch {branch} have no resolved merge base"
         )
     _require_commit(root, base)
     return base
@@ -987,7 +1003,7 @@ def decide(
     root = root or repository_root()
     provenance_base = base_commit(root, slug)
     _require_commit(root, provenance_base)
-    base = selection_base(root, target)
+    base = selection_base(root, target, feature=slug)
     head = _head(root)
     baseline = Baseline(base, "the required scope against the merge target")
     resolution = deferred or ReachResolution(

@@ -1027,13 +1027,13 @@ def test_lt1081_delivered_close_keeps_path_accounting_for_side_branch_edits(
     pre_main, _merge_commit, candidate_head = _deliver_feature_to_default_branch(
         repo, advance_after_merge=False
     )
-    refs = coordination._default_branch_exclusions(
+    refs = coordination._target_branch_exclusions(
         repo, assignment.head, candidate_head
     )
     changed = coordination._changed_by_commit(
         repo, assignment.head, candidate_head, refs=refs
     )
-    coordination._drop_default_branch_conflicts(repo, changed, SLUG, refs=refs)
+    coordination._drop_target_branch_conflicts(repo, changed, SLUG, refs=refs)
     assert any("src/unauthorized.py" in paths for paths in changed.values())
     assert all("docs/unrelated-main.md" not in paths for paths in changed.values())
 

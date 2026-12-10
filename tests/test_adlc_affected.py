@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+import yaml
 
 import adlc.affected as affected
 from _repo import write_fixture_test_map
@@ -42,6 +43,37 @@ from adlc.affected import (
 
 ADLC_TEST_SUITE = "tests/"
 FULL_SUITE = "backend/tests/integration"
+
+
+@pytest.mark.parametrize("condition", ["source", "test", "always-full", "declared-reader", "discovered-reader", "unknown", "unreadable", "rename-source"])
+def test_python_exemption_requires_proven_absence_of_readers(
+    tmp_path: Path, condition: str,
+) -> None:
+    """Keep-list 6: one unknown or Python input prevents an unrelated-check exemption."""
+    declarations = {
+        "safe_trees": ["web/", "backend/"],
+        "safe_root_files": ["client.json", "requirements.txt"],
+        "reverse_map": {"web/": [], "client.json": [], "backend/": [], "requirements.txt": []},
+    }
+    write_fixture_test_map(tmp_path, overrides=declarations)
+    changed = ["web/app.js", "client.json"]
+    assert affected.python_independent_paths(changed, root=tmp_path)
+    if condition in ("source", "test", "always-full", "rename-source"):
+        changed.append({
+            "source": "backend/app.py", "test": "backend/tests/test_app.py",
+            "always-full": "requirements.txt", "rename-source": "backend/old.py",
+        }[condition])
+    elif condition == "declared-reader":
+        declarations["reverse_map"]["web/"] = ["backend/tests/test_app.py"]
+        write_fixture_test_map(tmp_path, overrides=declarations)
+    elif condition == "unknown":
+        declarations["reverse_map"].pop("web/")
+        write_fixture_test_map(tmp_path, overrides=declarations)
+    else:
+        reader = tmp_path / "backend/tests/test_app.py"
+        reader.parent.mkdir(parents=True)
+        reader.write_text("INPUT = 'web/app.js'\n" if condition == "discovered-reader" else "invalid syntax !\n")
+    assert not affected.python_independent_paths(changed, root=tmp_path)
 
 #: The unit module that reads the generated scenario catalog in fixture repos.
 CATALOG_READERS = ("tools/cli_tests/test_catalog_docs.py",)
@@ -1116,6 +1148,27 @@ def test_a_given_target_is_the_selection_base_whatever_the_remote_ref_says(
 
     assert remote != target
     assert prepared == target
+
+
+def test_selected_branch_changes_cannot_drop_required_readers(
+    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 6: a main-only change cannot hide a feature's selected-target diff."""
+    root = temporary_repository
+    base = _feature_with_a_passing_run(root, monkeypatch)
+    feature_tip = _base(root)
+    _git(root, "update-ref", "refs/remotes/origin/main", feature_tip)
+    _git(root, "update-ref", "refs/remotes/origin/batch/webui-v2", base)
+    path = workspace.state_path(root, "gate")
+    record = yaml.safe_load(path.read_text())
+    record["base_branch"] = "batch/webui-v2"
+    path.write_text(yaml.safe_dump(record))
+    selected, baseline = affected.decide("gate")
+    assert baseline == base
+    assert "backend/feature.py" in selected.changed
+    assert selected.suite_problems
+    _, prepared = affected.decide("gate", target=feature_tip)
+    assert prepared == feature_tip
 
 
 # --- The ADLC suite's selection and the audit inputs ----------------------------

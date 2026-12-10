@@ -4,6 +4,29 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.13 — 2026-12-10
+
+### New
+
+- `--route <entry>` (`--reviews` alias) on `./adlc orca start` and `./adlc workflow` selects the stage route (`direct`, `plan`, `plan-reviewed`, `spec-reviewed`, `all-reviews`, or `doc-only`, while legacy `document`, `phased`, `planned`, `reviewed`, and high-risk `secured` remain readable), and `--critic` (`--review` alias) on `./adlc orca start`, `./adlc workflow`, and `./adlc runners` selects critic harnesses; conflicting alias pairs fail closed before creating a worktree or writing the record.
+- `workflow.route`, `workflow.stops`, and `workflow.unattended_merge` in `.adlc/config.yml` configure repository-wide workflow defaults, and the `start-only` stop level keeps initial direction agreement while omitting `accept` and the final `merge` prompt ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#workflow)).
+  When `workflow.unattended_merge` is `true`, automatic exact requests below high risk use `no-stops` and requests needing direction agreement use `start-only`; transitioning into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including explicit stops chosen before risk classification.
+- `--base-branch <branch>` on `./adlc orca start` and `./adlc begin specification`, together with optional `base_branch` and `protected_branches` (default `[prod, production]`) in `.adlc/config.yml`, cuts feature worktrees from, runs diffs, test selection, critic briefs, and batch regression checks against, and delivers verified merges into a full remote branch without changing `origin/HEAD` ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#base-and-protected-branches) and [ADLC Operator Guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20guide.md#branching-parallel-waves-and-production-hotfixes)).
+  Protected destinations retain operator `merge` approval across workflow overrides and target refreshes, and `./adlc orca start` verifies that completed same-repository Linear blockers reached the dependent feature's target branch.
+
+### Changed
+
+- Below high risk, automatic routing selects `direct` without a design decision and `plan` (`specification` → `plan` → `implement` → `code-review` → `close`, without intermediate `spec-review` or `plan-review`) with one, skips unused workflow-judgment model calls when route or stops choices are fixed, and directs `code-review` to read the linked Linear issue whenever no completed `spec-review` covers the current specification.
+- `specification`, `plan`, and `code-review` apply `Screen contract`, live prototype mockup phases, visual look-approval stops, and `Screen comparison` only when the request or linked issue names a design reference or `.adlc/rules/` explicitly requires mockups, and `specification` classifies non-secret read extensions within the caller's existing authorization and tenant scope below high risk.
+- `brief.conditional_reads` populates both `implement` and `code-review` briefs, matching changed branch paths and repository-relative backtick paths in `spec.md` when a feature has no plan phases (such as on `direct`).
+- `./adlc verify` and `./adlc merge` omit unrelated `smoke.application`, `source_audits.all`, and missing-map Python additions — and skip the shared `heavy_run` test lock when no `scope: final` command check applies — for resolved changes confined to `safe_trees` or safe root files with empty declared `reverse_map` readers or a complete Python-reader search returning no readers.
+
+### Fixed
+
+- `./adlc merge` skips a redundant post-close `code-review` when reverted or target-branch-converged commits after `close` leave zero net non-inert tree difference against the reviewed baseline, and preserves the generated merge commit SHA before pushing so Linear completion reports the exact delivered commit and target branch without duplicate comments on retry.
+- `./adlc resolve-pass` and `./adlc verify` apply Python-independent audit exemptions when closing `Missing test evidence` findings and align `resolve` next-action output with permitted closure when `required_selection_complete` is `true` and every failed case matches valid base proof.
+- `adlc_pytest_plugin` resolves the active branch through `git --git-dir <dir> symbolic-ref --quiet HEAD` on Git 2.55+ `reftable` repositories (where `HEAD` holds `ref: refs/heads/.invalid`) and fails closed when a worker's `reftable` branch cannot be resolved.
+
 ## 0.1.12 — 2026-12-09
 
 ### Fixed

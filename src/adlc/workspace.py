@@ -589,46 +589,85 @@ def branch_exists(root: Path, branch: str) -> bool:
 
 
 def default_branch_head(root: Path) -> tuple[str, str] | None:
-    """`(name, sha)` of the local default branch, or `None` when git cannot say.
-
-    The remote pointer names the branch; its local counterpart is what the
-    checkout works on, so that is the head a feature is cut from when it exists,
-    and the remote-tracking ref stands in when it does not.
-    """
-    references = default_branch_references(root)
-    if references is None:
+    """The full symbolic remote-default name and its remote commit."""
+    try:
+        return selected_branch_head(root)
+    except ValueError:
         return None
-    name, refs = references
-    return name, refs.get(f"refs/heads/{name}") or next(iter(refs.values()))
 
 
-def default_branch_references(root: Path) -> tuple[str, dict[str, str]] | None:
-    """Read the default pointer and its current local/remote heads together."""
-    listed = _git(
-        root,
-        "for-each-ref",
-        "--format=%(refname) %(objectname) %(symref)",
-        "refs/heads/",
-        "refs/remotes/origin/",
+def normalize_branch(value: str) -> str:
+    """Normalize the supported input prefixes and validate a Git branch name."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("a base branch must be a nonempty string")
+    name = (
+        value.removeprefix("refs/heads/")
+        if value.startswith("refs/heads/")
+        else value.removeprefix("origin/")
     )
-    if not listed:
-        return None
-    refs: dict[str, str] = {}
-    pointer = ""
-    for line in listed.splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        refs[parts[0]] = parts[1]
-        if parts[0] == DEFAULT_BRANCH_POINTER and len(parts) == 3:
-            pointer = parts[2]
-    if not pointer:
-        return None
-    name = pointer.rsplit("/", 1)[-1]
-    selected = {
-        ref: refs[ref] for ref in (pointer, f"refs/heads/{name}") if ref in refs
-    }
-    return (name, selected) if selected else None
+    return validate_branch(name)
+
+
+def validate_branch(name: str) -> str:
+    """Validate a literal saved branch name without interpreting input prefixes."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("a branch name must be a nonempty string")
+    checked = subprocess.run(
+        ["git", "check-ref-format", "--branch", name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if checked.returncode or checked.stdout.strip() != name:
+        raise ValueError(f"invalid branch name {name!r}")
+    return name
+
+
+def selected_branch_name(
+    root: Path,
+    feature: str | dict[str, Any] | None = None,
+    *,
+    explicit: str = "",
+    new: bool = False,
+) -> str:
+    """The saved feature destination, or the configured choice for a new start.
+
+    Empty historical choices retain origin/HEAD, irrespective of later config.
+    """
+    record = feature
+    if isinstance(feature, str):
+        path = state_path(root, feature)
+        record = parse_yaml(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError(f"{path.name} is not a feature record")
+    value = (record or {}).get("base_branch") or ""
+    if new:
+        value = normalize_branch(explicit) if explicit else config.load_config(root).base_branch
+    if value:
+        name = validate_branch(value)
+    else:
+        pointer = _git(root, "symbolic-ref", "--quiet", DEFAULT_BRANCH_POINTER)
+        if not pointer or not pointer.startswith("refs/remotes/origin/"):
+            raise ValueError(
+                f"the default branch cannot be resolved from {DEFAULT_BRANCH_POINTER}"
+            )
+        name = validate_branch(pointer.removeprefix("refs/remotes/origin/"))
+    if explicit and normalize_branch(explicit) != name:
+        raise ValueError(
+            f"the saved base branch {name} conflicts with {explicit}; retain the saved destination"
+        )
+    return name
+
+
+def selected_branch_head(
+    root: Path, feature: str | dict[str, Any] | None = None
+) -> tuple[str, str]:
+    """The selected origin branch and its commit; never a local branch head."""
+    name = selected_branch_name(root, feature)
+    sha = _git(root, "rev-parse", "--verify", f"refs/remotes/origin/{name}^{{commit}}")
+    if not sha:
+        raise ValueError(f"origin/{name} does not resolve to a commit")
+    return name, sha
 
 
 def prepare_branch(
@@ -638,17 +677,18 @@ def prepare_branch(
     workspace_exists: bool,
     base_recorded: bool,
     recorded_branch: str = "",
+    base_branch: str = "",
 ) -> list[str]:
     """Put the checkout on the feature's branch for a feature's first stage.
 
     A new feature uses its current prefixed branch (`<prefix>/<slug>`) when the
     checkout already sits on one, or the plain `<slug>` (`feature_branch`).
-    Only `git switch -c` from a head equal to the default branch's, or a plain
+    Only `git switch -c` from a head equal to the selected branch's, or a plain
     `git switch` to the branch when the workspace already exists: never a stash,
     a reset, a checkout of paths, or a worktree, so uncommitted work travels
     with the switch and nothing is discarded. A first stage already on the
     branch — Orca creates `<slug>` or `<prefix>/<slug>` with the worktree —
-    starts at the default-branch head, because that head becomes `base_commit`:
+    starts at the selected remote head, because that head becomes `base_commit`:
     a branch that is only behind it is fast-forwarded to the checked commit,
     and every other situation is a real conflict the operator resolves, and the
     refusal names it. A rerun whose workspace exists but whose record has no
@@ -687,7 +727,7 @@ def prepare_branch(
                 f"branch {branch} exists but no workspace does: Orca created it with "
                 "the worktree, or a feature with that slug was started another way; "
                 "switch to it and run the same command when it starts at the "
-                "default-branch head, choose another slug, or delete the branch if "
+                "selected remote head, choose another slug, or delete the branch if "
                 "it is abandoned"
             )
         if _git(root, "switch", branch) is None:
@@ -696,14 +736,7 @@ def prepare_branch(
                 "reports, then run the same command again"
             )
         return [f"switched to {branch}"]
-    default = default_branch_head(root)
-    if default is None:
-        raise ValueError(
-            f"the default branch cannot be resolved from {DEFAULT_BRANCH_POINTER}; "
-            "run `git fetch origin` and `git remote set-head origin --auto`, then "
-            "run the same command again"
-        )
-    name, sha = default
+    name, sha = selected_branch_head(root, {"base_branch": base_branch})
     head = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
     if current == branch and head != sha:
         # Orca created the branch with the worktree, and it has moved since: a
@@ -713,7 +746,7 @@ def prepare_branch(
     if head != sha:
         raise ValueError(
             f"HEAD is not at the head of {name}; a feature branch is cut from the "
-            f"default branch head only — switch to {name} or say which base to use"
+            f"selected remote head only — run `git switch --detach {sha}` or say which base to use"
         )
     if current == branch:
         return [f"on {branch}, at the head of {name} ({sha[:7]})"]
@@ -748,8 +781,8 @@ def _fast_forward(
         )
     if not ancestry:
         raise ValueError(
-            f"{where}{at}, and a feature starts at the default-branch head; put the "
-            f"branch back with `git reset --keep {name}` when its commits are not "
+            f"{where}{at}, and a feature starts at the selected remote head; put the "
+            f"branch back with `git reset --keep {sha}` when its commits are not "
             "wanted, or remove the worktree and its branch in Orca and start again"
         )
     try:

@@ -98,6 +98,11 @@ def test_a_fast_forward_that_would_overwrite_work_is_refused(
     assert (git_repo / "README.md").read_text() == "local edit\n"
     assert (git_repo / "added.txt").read_text() == "local untracked\n"
 
+    (git_repo / "README.md").write_text("hello\n")
+    (git_repo / "added.txt").unlink()
+    workspace.prepare_branch(git_repo, "demo", workspace_exists=False, base_recorded=False)
+    assert _git(git_repo, "rev-parse", "HEAD") == _git(git_repo, "rev-parse", "refs/remotes/origin/main")
+
 
 def test_configured_autostash_does_not_move_the_branch_over_a_conflicting_edit(
     git_repo: Path,
@@ -120,3 +125,24 @@ def test_configured_autostash_does_not_move_the_branch_over_a_conflicting_edit(
     assert _git(git_repo, "stash", "list") == ""
     assert (git_repo / "README.md").read_text() == "local edit\n"
     assert _git(git_repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_selected_branch_fast_forward_preserves_dirty_work(git_repo: Path) -> None:
+    """Keep-list 5: selected-target preparation cannot overwrite local work."""
+    _git(git_repo, "branch", "demo")
+    target = _commit_on_main(git_repo, "README.md", "selected\n")
+    _git(git_repo, "update-ref", "refs/remotes/origin/batch/webui-v2", target)
+    _commit_on_main(git_repo, "main-only.txt")
+    _git(git_repo, "switch", "-q", "demo")
+    before = _git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "README.md").write_text("local\n")
+    with pytest.raises(ValueError):
+        workspace.prepare_branch(git_repo, "demo", workspace_exists=False, base_recorded=False, base_branch="batch/webui-v2")
+    assert _git(git_repo, "rev-parse", "HEAD") == before
+    assert (git_repo / "README.md").read_text() == "local\n"
+    (git_repo / "README.md").write_text("hello\n")
+    (git_repo / "scratch").write_text("keep\n")
+    workspace.prepare_branch(git_repo, "demo", workspace_exists=False, base_recorded=False, base_branch="batch/webui-v2")
+    assert _git(git_repo, "rev-parse", "HEAD") == target
+    assert not (git_repo / "main-only.txt").exists()
+    assert (git_repo / "scratch").read_text() == "keep\n"

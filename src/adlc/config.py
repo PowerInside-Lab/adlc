@@ -48,6 +48,9 @@ _CONFIG_TOP_KEYS = frozenset(
         "browser",
         "regression",
         "coordinator",
+        "workflow",
+        "base_branch",
+        "protected_branches",
     }
 )
 
@@ -179,7 +182,17 @@ class RegressionConfig:
 
 
 @dataclass(frozen=True)
+class WorkflowConfig:
+    route: str = ""
+    stops: str = ""
+    unattended_merge: bool = False
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
+    base_branch: str = ""
+    protected_branches: tuple[str, ...] = ("prod", "production")
+    workflow: WorkflowConfig = field(default_factory=WorkflowConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     linear: LinearConfig = field(default_factory=LinearConfig)
     checks: tuple[CheckConfig, ...] = ()
@@ -982,11 +995,56 @@ def _parse_coordinator(raw: Any, source: str) -> dict[str, str]:
     return data
 
 
+def _parse_workflow(raw: Any, source: str) -> WorkflowConfig:
+    from adlc import stops
+
+    data = _require_mapping(raw, source, "workflow")
+    unknown = sorted(set(data) - {"route", "stops", "unattended_merge"})
+    if unknown:
+        raise _fail(source, f"unknown `workflow` key(s): {', '.join(unknown)}")
+    selected: dict[str, Any] = {}
+    for part in ("route", "stops"):
+        if part not in data:
+            continue
+        value = _require_string(data[part], source, f"workflow.{part}")
+        canonical = stops.normalize_route(value) if part == "route" else value
+        if canonical not in stops.names(part):
+            raise _fail(source, f"workflow.{part} {value!r} is not a supported entry")
+        selected[part] = value
+    if "unattended_merge" in data:
+        selected["unattended_merge"] = _require_bool(
+            data["unattended_merge"], source, "workflow.unattended_merge"
+        )
+    return WorkflowConfig(**selected)
+
+
 @lru_cache(maxsize=16)
 def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     source = CONFIG_PATH.as_posix()
     root = Path(root_str) if root_str else None
     data = _parse_yaml_mapping(text, source, _CONFIG_TOP_KEYS)
+    from adlc.workspace import normalize_branch
+
+    try:
+        base_branch = (
+            normalize_branch(
+                _require_string(data["base_branch"], source, "base_branch")
+            )
+            if "base_branch" in data
+            else ""
+        )
+        protected_branches = (
+            tuple(
+                normalize_branch(value)
+                for value in _require_string_list(
+                    data["protected_branches"], source, "protected_branches"
+                )
+            )
+            if "protected_branches" in data
+            else ("prod", "production")
+        )
+    except ValueError as error:
+        raise _fail(source, str(error)) from None
     paths = _parse_paths(data.get("paths"), source, root)
     linear = _parse_linear(data.get("linear"), source)
     checks, pytest_suites = _parse_checks(data.get("checks"), source, root)
@@ -1014,7 +1072,15 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     browser = _parse_browser(data.get("browser"), source)
     regression = _parse_regression(data.get("regression"), source, root)
     coordinator = _parse_coordinator(data.get("coordinator"), source)
+    workflow = (
+        _parse_workflow(data["workflow"], source)
+        if "workflow" in data
+        else WorkflowConfig()
+    )
     return ProjectConfig(
+        base_branch=base_branch,
+        protected_branches=protected_branches,
+        workflow=workflow,
         paths=paths,
         linear=linear,
         checks=checks,
@@ -1030,12 +1096,8 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     )
 
 
-_CONFIG_STAT_CACHE: dict[
-    tuple[str, int, int, int, int], ProjectConfig
-] = {}
-_TEST_MAP_STAT_CACHE: dict[
-    tuple[str, int, int, int, int], TestMapConfig
-] = {}
+_CONFIG_STAT_CACHE: dict[tuple[str, int, int, int, int], ProjectConfig] = {}
+_TEST_MAP_STAT_CACHE: dict[tuple[str, int, int, int, int], TestMapConfig] = {}
 
 
 def _stat_regular_file(path: Path, source: str) -> tuple[int, int, int, int] | None:

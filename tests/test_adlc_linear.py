@@ -226,8 +226,9 @@ def test_completion_checks_only_the_text_that_can_reach_linear(
     fake: Fake, tmp_path: Path, included: bool
 ) -> None:
     steps = [_step("linear", "issue", issue=_issue(state=("Done", "completed")))]
-    if not included:
-        steps.append(_step("linear", "comment", "add"))
+    if included:
+        steps.append(_step("linear", "issue", issue=_issue(state=("Done", "completed"))))
+    steps.append(_step("linear", "comment", "add"))
     orca = fake.play(*steps)
     credential = "lin_api_" + "A" * 24
     oversized_line = "x" * linear.COMPLETION_COMMENT_LIMIT
@@ -236,15 +237,20 @@ def test_completion_checks_only_the_text_that_can_reach_linear(
         if included
         else f"Safe report.\n{oversized_line}\n{credential}\n"
     )
+    ws = _workspace(tmp_path, base_branch="main")
     if included:
         with pytest.raises(StateError):
             linear.post_completion(
-                orca, _workspace(tmp_path), commit="abc", summary="done", report=report
+                orca, ws, commit="abc", summary="done", report=report
             )
         assert fake.bodies() == []
+        linear.post_completion(
+            orca, ws, commit="abc", summary="done", report=report.replace(credential, "")
+        )
+        assert fake.bodies()
     else:
         linear.post_completion(
-            orca, _workspace(tmp_path), commit="abc", summary="done", report=report
+            orca, ws, commit="abc", summary="done", report=report
         )
         (body,) = fake.bodies()
         assert "Safe report." in body

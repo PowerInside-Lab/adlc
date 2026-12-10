@@ -2,7 +2,7 @@
 
 <One sentence: what this plan delivers.>
 
-- Feature: `<feature-slug>`, risk <class>, workflow `<reviews entry>` / `<stops entry>`<, linked task <URL>>.
+- Feature: `<feature-slug>`, risk <class>, workflow `<route entry>` / `<stops entry>`<, linked task <URL>>.
 - Target: <the approved feature spec and the decisions this plan implements, cited by section, not restated>.
 - Branch `<feature-slug>`, `base_commit` `<sha>`, planned at `HEAD` `<sha>`.
 
@@ -47,7 +47,8 @@ A phase is one commit with one static `./adlc verify` run.>
 ### Scope
 
 <Read by `implement` and the code review. The change, concretely enough to execute, and the requirement that fails if the phase is omitted or reordered.>
-<For a screen phase, cite the specification's Screen contract, including the approved prototype (or working-mockup fixture when no prototype exists) and revision, operator approval, recorded departures, states, and permitted real-data differences.
+<Only when the request or linked issue names a design reference, or repository rules require a mockup phase, cite the specification's Screen contract, including the approved prototype (or working-mockup fixture when no prototype exists) and revision, operator approval, recorded departures, states, and permitted real-data differences.
+With neither trigger, use ordinary phases and behavior checks without adding a screen contract, mockup phase, visual approval, or comparison solely for a screen change.
 Keep an approved prototype as the comparison reference until close, require every operator look-approval question to list each open prototype difference with both pictures (prototype and candidate), and require the approved reference and recorded departures before data connection; issue completion alone is not approval.>
 
 ### Files
@@ -72,7 +73,7 @@ If a label is refused, replace it with a descriptive name and repeat the same co
 ## Order and approval stops
 
 <Read by `implement`. The phase order, what each depends on, the total of the estimates, and every plan-declared approval stop: who decides, what they approve, and which work waits.>
-<For an in-feature mockup, put the proposal and critic loop first, then an operator approval stop for its candidate and decision list before data connection, even under no-stops.
+<When the conditional Screen contract applies and this feature supplies the mockup, put the proposal and critic loop first, then an operator approval stop for its candidate and decision list before data connection, even under no-stops.
 For an external mockup, name the dependent phase's issue precondition and the approval evidence it must supply.>
 
 ## Simplicity proof

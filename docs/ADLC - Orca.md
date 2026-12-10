@@ -19,11 +19,30 @@ The agent runs one command, which you can also type yourself:
 ```bash
 ./adlc orca start <slug> --title "<name>" --description "<the request>"
 ./adlc orca start <slug> --linear-issue <key>
+./adlc orca start <slug> --linear-issue <key> --base-branch batch/wave-1
+./adlc orca start <slug> --linear-issue <key> --route plan --stops no-stops
 ```
+
+`--route` selects a route catalogue entry (`--reviews` is its alias) and saves it as an explicit user workflow choice, independently of `--stops`.
+The first specification imports each unset part once; resume preserves saved choices and later corrections.
+Without `--route`, automatic routing applies: below high risk, `direct` without a design decision and `plan` with one.
+At high risk the two route answers select `direct`, `plan-reviewed`, `spec-reviewed`, or `all-reviews`, with the applicable security critics added independently.
+An unclassified start accepts literal `secured` and retains it until specification completion validates its high-risk requirement.
+Classified low or medium risk refuses `secured`; select another route or correct the risk with `./adlc risk <slug> high` when the code supports that classification.
+`--critic` (`--review` alias) selects reviewer harnesses and does not select stages.
+Optional repository `workflow.route`, `workflow.stops`, and `workflow.unattended_merge` defaults apply when the corresponding feature choices are absent.
+Explicit startup flags and later operator corrections take precedence; the brief reports each source.
+With unattended merge enabled, exact requests below high risk use `no-stops`, and requests needing direction agreement use `start-only`.
+At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification.
+This retains direction agreement and adds merge approval.
+An explicit stops choice made while risk is already high remains effective.
+Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.
+Required reviews and delivery checks still run before any delivery.
+The [configuration guide](ADLC%20-%20configuration.md#workflow) includes a complete YAML example and a per-feature override.
 
 Codex, Claude Code, and Antigravity participate in automatic build and critic rotation, which prefers the harness with the most quota left below the 98% cutoff.
 To pin one feature to Antigravity, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
-Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--review codex` to select Codex as its critic.
+Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--critic codex` to select Codex as its critic.
 For an existing feature, `./adlc runners <slug> --build antigravity` changes its build choice and preserves explicit model overrides.
 Orca launches an Antigravity author as a native agent with one suffixed model ID and no separate effort option.
 To select Claude through that subscription for a new specification, add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` to `./adlc orca start`.
@@ -38,7 +57,9 @@ Orca owns workspace trust, the agent listing, and task delivery.
 
 A first start from an issue reads the issues that block it, and refuses before it creates or saves anything while a blocker is neither done nor canceled; run it again with `--despite-blockers '<your reason>'` only when the feature does not need that work, because a phase started beside unmerged work waits for an answer nobody sees.
 It finds the feature worktree on `<slug>`, or creates it from the base ref, and waits for setup and its environment.
-It saves the request, opens or recovers one coordinator, and closes only unused startup shells.
+Before worktree creation it fetches the full selected remote branch and saves its normalized name and initial SHA in the common Git directory.
+A failed fetch refuses the start; a retry uses the saved identity and discovers an existing worktree before any create.
+It transfers the request into the feature worktree, opens or recovers one coordinator, and closes only unused startup shells.
 A live coordinator terminal whose harness, model, or effort differs from your coordinator choice is replaced on the same Run: the start opens the new coordinator, then closes the earlier terminal.
 Otherwise a live coordinator terminal is the coordinator only when the process table proves its hooks loaded.
 Start answers `found` for that proof, opens a replacement for proof that a resumed session has no hooks, and answers `held` when nothing is proved; the answer names the terminal and the two ways to proceed.
@@ -48,11 +69,19 @@ A lost creation reply is resolved from Orca's inventory before another create, b
 The coordinator launches the specification author through a supervised task; no request is typed into a starting terminal.
 Orca's own `worktree create --agent` is not used for this entry point, because the ADLC model policy selects the coordinator and each stage worker.
 A feature's first `begin` is refused outside the feature's own Orca worktree; later stages and a re-specification are not checkout-restricted, and the `branching` rule still keeps `implement` and a code-changing `resolve` off the default branch.
-The primary checkout stays on the default branch and is the merge target.
+The primary checkout stays on its current branch.
+The selected remote branch is the feature base and delivery target; batch delivery does not move `main`.
+An explicit `--base-branch` overrides repository `base_branch`, then `origin/HEAD` supplies the fallback for a new feature.
+Full names retain slashes; `origin/` and `refs/heads/` input prefixes are normalized.
+Resume preserves the saved name and initial commit, while empty legacy choices retain `origin/HEAD`.
+A conflicting flag or initial SHA refuses to preserve the saved destination; retain the existing worktree and resolve the conflict.
+Protected branches default to `prod` and `production` and require the current operator merge approval even with `no-stops`.
+A blocker completed on another branch waits until its completion commit reaches this feature target.
+Promotion remains an explicit operator Git or pull-request action.
 
 Fallback, by hand:
 
-1. Create the worktree: `orca worktree create --name <slug> --no-parent [--linear-issue <key>] --activate --json`.
+1. Create the worktree: `orca worktree create --name <slug> --no-parent --base-branch origin/<selected> [--linear-issue <key>] --activate --json`.
 2. Open the specification's agent with the launch command [model-policy.yml](../src/adlc/resources/references/model-policy.yml) gives the build harness at its `ordinary` specification candidate (the harness's `specification` map): `orca terminal create --worktree id:<worktree id> --command "<that command>" --json`.
 3. In that terminal run the first stage: `/adlc specification <slug>` with `--title` in the author's own words; its completion records the feature's complexity, which you confirm or correct with `./adlc complexity <slug> <value>` at the specification's approval.
 
@@ -305,11 +334,11 @@ To recover:
 2. Run `./adlc merge <slug>` in the feature checkout: it fetches both branches from origin and shows conflicts.
    Without a valid saved answer it records the delivery proposal before any check: it shows the source and target commits, the remote state, origin's batch regression state, the remaining writes, the proposed operation, and the command that records the answer.
    Ask the merge question then, record the operator's explicit answer with the printed `./adlc approve <slug> --object merge --prepared <proposal-id> --answer go --summary "<delivery and follow-up decisions>"` command, and run `./adlc merge <slug>` again.
-   With the saved `go`, it builds the merge candidate (origin's default branch merged into the feature branch), validates the candidate's records with the candidate's own `./adlc validate` and stops before the delivery check when one is invalid, runs the delivery check of the candidate, commits the evidence, and writes to the feature branch only until the check passes.
-   It reads and writes no checkout of the default branch, so unrelated files in the primary checkout never stop it.
+   With the saved `go`, it builds the merge candidate (origin's selected target branch — `origin/HEAD` or `--base-branch` — merged into the feature branch), validates the candidate's records with the candidate's own `./adlc validate` and stops before the delivery check when one is invalid, runs the delivery check of the candidate, commits the evidence, and writes to the feature branch only until the check passes.
+   It reads and writes no checkout of the target branch, so unrelated files in the primary checkout never stop it.
    A suite with no narrow answer is deferred to the batch run after delivery: the evidence says `short checks passed; full regression pending`, and nobody requests a whole tier (the batch regression in the [ADLC guide](ADLC%20-%20guide.md#verification-delivery-and-batch-regression)).
    Valid completed cases retain their original evidence across repairs; failed, affected, new, and unfinished cases rerun.
-   When the check passes, the same command publishes the feature branch, creates the merge commit from the tested candidate without a working tree, pushes the default branch, and for a linked feature posts the completion comment and completes the Linear issue, never force-pushing; it asks no second question, and it prints each deferred suite and its reason.
+   When the check passes, the same command publishes the feature branch, creates the merge commit from the tested candidate without a working tree, pushes the selected target branch, and for a linked feature posts the completion comment and completes the Linear issue, never force-pushing; it asks no second question, and it prints each deferred suite and its reason.
    A failed case or a failed check ends the saved answer and merges nothing: after the repair, the next `./adlc merge <slug>` proposes again, and the merge question comes again before the next check.
    When a post-close repair changes non-inert repository files outside the feature workspace (for example `src/app.py`), `./adlc merge <slug>` refuses to record a replacement proposal, refuses `approve --object merge --answer go`, and refuses unattended `no-stops` delivery until a provider-independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) covers every post-close code commit.
    Run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` (or `./adlc begin next <slug>`) to complete that post-close review without repeating `close` or losing `status: closed`; target advances, transient retries, inert or workspace-only commits, and proved `target` and `evidence` commits need no new review.
@@ -320,7 +349,7 @@ To recover:
    Retry technical failures with the same saved answer; completed Git and Linear writes are read back and never repeated.
    A changed feature, destination, authorized write, summary, material policy, or newly failing tested commit requires a replacement decision.
    `--answer stop --reason "<operator words>"` suspends the grant; `--answer explain` keeps the decision pending and restores no authority.
-   After the push it fast-forwards the local default branch only where Git does that without changing an uncommitted file; otherwise it reports that the local branch lags, and the delivery is complete.
+   After the push it fast-forwards the local target branch only where Git does that without changing an uncommitted file; otherwise it reports that the local branch lags, and the delivery is complete.
    The close worker does all of this after `close`, and asks the merge question in its terminal before the merge check.
 3. After a merge you made by hand instead, run `./adlc task merged <slug> --summary "<two to four sentences>"`: it verifies the merge and, for a linked feature, posts the completion comment and completes the Linear issue.
    Both completion paths delete only the feature's reset refs after verifying its merge, while the workspace still exists.
@@ -446,7 +475,7 @@ Declining continues with existing approvals and grants no lifecycle approval.
 
 ## Release changes in running features
 
-`./adlc orca start` fetches the configured remote default branch before creating a new feature worktree, and `./adlc merge` synchronizes `.adlc/local/` when merging the default branch brings a new `.adlc/lock`.
+`./adlc orca start` fetches the selected remote base branch (`origin/HEAD` or `--base-branch`) before creating a new feature worktree, and `./adlc merge` synchronizes `.adlc/local/` when merging the target branch brings a new `.adlc/lock`.
 Running features stay on their worktree's pinned release across ordinary stage transitions.
 An open stage can synchronize after a manual default-branch merge when positive evidence proves its worker turn ended and its commands stopped.
 The same run and uncommitted work survive activation.

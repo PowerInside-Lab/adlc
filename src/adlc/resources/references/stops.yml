@@ -32,41 +32,20 @@ objects:
 
 security_critics: [plan-security-review, code-security-review]
 
-# A workflow is one entry of `reviews` and one entry of `stops`; the record's
-# `workflow` key names the pair, and `""` reads as the fullest entry of each
-# (`reviewed`, `every-stop`), so a record between its start and its
-# specification's completion runs the most process. An entry is a named set of
-# values with no behaviour of its own; code never compares its name.
-#
-# A `reviews` entry states the stages that follow the specification, which
-# always runs first. It never names a security review: the risk class adds
-# both of them once, at high risk, for an object whose author stage runs.
-# `ask_severity` adds severities to the operator's finding decisions only
-# where the stops entry already reserves finding decisions by severity, so a
-# stops entry that gives every finding decision to the agent stays that way.
-reviews:
-  document:
+# Routes select stages; risk adds security critics, and stops own finding decisions.
+route:
+  doc-only:
     stages: [spec-review, close]
-    ask_severity: []
   direct:
-    # Bookkeeping changes, and the answers "no" and "no", use this entry under
-    # workflow.md; high risk adds its security critic independently.
     stages: [implement, code-review, close]
-    ask_severity: []
-  planned:
+  plan-reviewed:
     stages: [plan, plan-review, implement, code-review, close]
-    ask_severity: []
+  plan:
+    stages: [plan, implement, code-review, close]
   spec-reviewed:
     stages: [spec-review, implement, code-review, close]
-    ask_severity: []
-  reviewed:
+  all-reviews:
     stages: [spec-review, plan, plan-review, implement, code-review, close]
-    ask_severity: []
-  secured:
-    # The answers "yes" and "yes" at high risk select this entry; it is
-    # refused below high risk.
-    stages: [spec-review, plan, plan-review, implement, code-review, close]
-    ask_severity: [Medium]
 
 # A `stops` entry states where the run waits for the operator: the direction
 # check before the specification, the one confirmation after it, the trial as
@@ -106,6 +85,17 @@ stops:
     confirmation: false
     trial: false
     approvals: [merge]
+    finding_decisions:
+      ask_severity: []
+      ask_classes: []
+      ask_on_defer_or_reject_from: ""
+    questions:
+      ask_classes: [product, security]
+  start-only:
+    direction_check: true
+    confirmation: true
+    trial: false
+    approvals: []
     finding_decisions:
       ask_severity: []
       ask_classes: []

@@ -75,7 +75,10 @@ def _start_debug_fixture(
 
 def _fixture_events(directory: Path) -> dict[str, Any]:
     for request_path in directory.glob("adlc-cases-*/request.json"):
-        request = json.loads(request_path.read_text())
+        try:
+            request = json.loads(request_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
         if not request["collect"]:
             return verify.read_pytest_case_events(
                 Path(request["events"]), request["ids"]

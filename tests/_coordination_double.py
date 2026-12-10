@@ -591,7 +591,7 @@ class FakeOrca:
 
     # worktrees
     def worktree_create(
-        self, name: str, *, linear_issue: str = ""
+        self, name: str, *, linear_issue: str = "", base_branch: str = ""
     ) -> orca_cli.Worktree:
         """A new worktree with the two shells Orca opens with it: the Setup
         terminal, back at its prompt after the runner, and the fallback shell

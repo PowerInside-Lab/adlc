@@ -24,6 +24,10 @@ Use [Operator questions](commands.md#operator-questions) and read [question-writ
 ## Draft the repository configuration
 
 Discover static checks and their inputs from the repository's actual commands.
+When repository workflow defaults are requested, configure optional `workflow.route`, `workflow.stops`, and Boolean `workflow.unattended_merge`.
+An explicit feature choice takes precedence over these defaults; their source remains a default decision, with no operator approval.
+Unattended merge affects only automatic stops and retains merge approval at high risk unless the operator overrides that feature.
+Use the configuration guide's unattended example and verify its effective stages and stops before the trial feature.
 Use `checks.commands[].paths` for those inputs and `scope: final` for a check that must run after tests.
 Use `requires: {primary_checkout, urls, env}` for actual execution conditions; a missing condition defers that check.
 Keep prerequisites separate from conditions and let ADLC supply the applicable virtual environment to prerequisites.
@@ -156,3 +160,8 @@ Check its worktree, coordinator, branch, and issue link.
 Clean up only the disposable resources that this setup owns after their agents have settled and their required work is retained; preserve uncertain or unrelated resources and report them.
 Retain the before/after doctor results, exact commands and exits, sanitized diff, actual decisions, reach recording, worktree observations, and cleanup result as setup evidence.
 Report success only for observed results; name any pending person action or trial explicitly.
+
+Repository `base_branch` optionally selects the default origin branch for new features; feature `--base-branch` takes precedence.
+Repository `protected_branches` is an exact normalized list and defaults to `[prod, production]` when omitted.
+Saved feature choices are retained on resume, and historical empty choices still use `origin/HEAD`.
+These settings create no branches and perform no promotion.

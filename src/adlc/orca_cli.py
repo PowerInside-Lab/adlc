@@ -505,15 +505,25 @@ class Orca:
 
     # -- worktrees --
 
-    def worktree_create(self, name: str, *, linear_issue: str = "") -> Worktree:
+    def worktree_create(
+        self, name: str, *, linear_issue: str = "", base_branch: str = ""
+    ) -> Worktree:
         """A new top-level worktree of this repository, shown in the Orca window.
 
         No `--agent`: Orca's launcher has no model or effort flag, so the
         caller opens the agent it needs with `terminal_create`.
         """
         link = ("--linear-issue", linear_issue) if linear_issue else ()
+        base = ("--base-branch", base_branch) if base_branch else ()
         result = self._call(
-            "worktree", "create", "--name", name, "--no-parent", *link, "--activate"
+            "worktree",
+            "create",
+            "--name",
+            name,
+            "--no-parent",
+            *base,
+            *link,
+            "--activate",
         )
         data = (
             result.get("worktree") if isinstance(result.get("worktree"), dict) else {}

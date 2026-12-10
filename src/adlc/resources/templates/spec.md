@@ -74,8 +74,9 @@ The conversation of `Steps` is the first case.
 Write a criterion under its own case only; a criterion of one case does not apply to a case with a different situation.
 The plan, the implement worker, and the code review take the cases and criteria from here and add none; a case that the work needs later enters this section first, under `### Changes after agreement`.>
 
-<!-- For a screen feature, insert the Screen contract section below before Scope boundary.
-Omit it for features that add or change no screen. -->
+<!-- Insert Screen contract only when the request or linked issue names a design reference,
+or repository rules explicitly require a mockup phase.
+Otherwise omit it and use ordinary routing and behavior checks, without screen-specific approval work. -->
 
 ## Screen contract
 

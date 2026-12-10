@@ -95,7 +95,8 @@ def repo(
     # The implement finish check diffs the merge base with the default branch
     # and that tree, which this repository cannot; `test_adlc_case_results.py`
     # runs it in real ones.
-    monkeypatch.setattr(affected, "selection_base", lambda root, target=None: "b" * 40)
+    monkeypatch.setattr(affected, "selection_base", lambda root, target=None, **kwargs: "b" * 40)
+    monkeypatch.setattr(workspace, "selected_branch_name", lambda root, feature=None, **kwargs: "main")
     monkeypatch.setattr(
         verify,
         "derive_change_selection",
@@ -110,7 +111,7 @@ def repo(
     monkeypatch.setattr(
         workspace,
         "prepare_branch",
-        lambda root, slug, workspace_exists, base_recorded, recorded_branch="": [],
+        lambda root, slug, workspace_exists, base_recorded, recorded_branch="", base_branch="": [],
     )
     (tmp_path / "docs" / "features").mkdir(parents=True)
     # A Codex worker launch loads this file from the checkout.
@@ -929,6 +930,31 @@ def _resolve_pass(repo: Path, *reviews: str) -> int:
     )
 
 
+def test_report_agent_cannot_answer_an_operator_scope_question(repo: Path) -> None:
+    """Keep-list 2: an alias cannot close a reserved decision or change its record."""
+    _through_plan(repo)
+    review = _with_open_review(repo)
+    assert run(repo, "workflow", "demo", "--stops", "no-stops") == 0
+    approve_owed(repo)
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    path = repo / review
+    text = path.read_text() + (
+        "\n- Scope revision: addition.\n\n## Confirmed finding decisions\n\n"
+        "| F1 | fix now | agent |\n"
+    )
+    path.write_text(text)
+    record = workspace.state_path(repo, "demo")
+    before = record.read_bytes()
+    assert _resolve_pass(repo, review) == 1
+    assert record.read_bytes() == before
+    # Change only the condition that reserves an operator answer.
+    path.write_text(text.replace("Scope revision: addition", "Scope revision: none"))
+    assert _resolve_pass(repo, review) == 0
+    closed = next(entry for entry in read(repo)["history"] if entry.get("review") == review)
+    assert closed["resolution"][-1]["outcome"] == "all-closed"
+    assert documents.finding_decision_rows(path.read_text().split(documents.CONFIRMED_HEADING)[1])["F1"].decided_by == "default"
+
+
 def _finish(root: Path, verdict: str, *extra: str, **audit: str) -> int:
     arguments = {**AUDIT, **{f"--{k.replace('_', '-')}": v for k, v in audit.items()}}
     return run(
@@ -1186,12 +1212,12 @@ def test_a_risk_correction_to_high_replaces_an_automatic_no_stops_with_end_only(
     )
     open_scope(repo, stops_entry="")
     complete_scope(repo, "demo", confirmed=False, answer_check=False)
-    assert read(repo)["workflow"] == {"reviews": "direct", "stops": "no-stops"}
+    assert read(repo)["workflow"] == {"route": "direct", "stops": "no-stops"}
     assert run(repo, "risk", "demo", "high") == 0
-    assert read(repo)["workflow"] == {"reviews": "direct", "stops": "end-only"}
+    assert read(repo)["workflow"] == {"route": "direct", "stops": "end-only"}
     assert run(repo, "workflow", "demo", "--reviews", "reviewed") == 0
     assert run(repo, "risk", "demo", "low") == 0
-    assert read(repo)["workflow"] == {"reviews": "reviewed", "stops": "end-only"}
+    assert read(repo)["workflow"] == {"route": "all-reviews", "stops": "end-only"}
 
 
 def _judging(
@@ -1214,6 +1240,150 @@ def _judging(
     return asked
 
 
+@pytest.mark.parametrize("transition", ["classification", "correction", "later_finish"])
+@pytest.mark.parametrize("source", ["calculated", "repository"])
+@pytest.mark.parametrize(
+    "preset,promoted", [("no-stops", "end-only"), ("start-only", "start-and-end")]
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_high_risk_correction_preserves_merge_and_saved_answers(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    preset: str,
+    promoted: str,
+    explicit: bool,
+    transition: str,
+) -> None:
+    """Keep-list 1 and 2: only a feature's operator can waive high-risk merge approval."""
+    from adlc import stops
+
+    expected_route = "plan" if transition == "later_finish" else "direct"
+    cfg = {"version": 1, "workflow": {"route": expected_route, "unattended_merge": True}}
+    if source == "repository":
+        cfg["workflow"]["stops"] = preset
+    path = repo / ".adlc/config.yml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(yaml.safe_dump(cfg))
+    _judging(
+        monkeypatch,
+        {
+            (name, subject): "yes"
+            if name == "exact-request" and preset == "no-stops"
+            else "no"
+            for name in ("bookkeeping", "exact-request")
+            for subject in ("request", "specification")
+        },
+    )
+    open_scope(repo, stops_entry="")
+    if transition in ("correction", "later_finish"):
+        complete_scope(repo)
+    ws = state.load(repo, "demo")
+    assert ws.state["workflow"]["stops"] == preset
+    if transition in ("correction", "later_finish"):
+        ws.state["history"][0]["workflow_calculation"].pop("exact_request", None)
+    state.save(ws)
+    if explicit:
+        assert run(repo, "workflow", "demo", "--stops", preset) == 0
+    if transition == "later_finish":
+        _write(repo, "docs/features/demo/plan.md", _PLAN)
+        approve_owed(repo)
+        assert run(repo, "begin", "plan", "demo", *AUDIT_ARGUMENTS) == 0
+    assert (
+        run(
+            repo,
+            "question",
+            "add",
+            "demo",
+            "Retain the requested behavior?",
+            "--class",
+            "product",
+            "--default",
+            "retain",
+        )
+        == 0
+    )
+    before = read(repo)
+    if transition == "correction":
+        assert run(repo, "risk", "demo", "high") == 0
+    elif transition == "later_finish":
+        assert (
+            run(
+                repo,
+                "finish",
+                "demo",
+                "--verdict",
+                "drafted",
+                "--notes",
+                "One phase.",
+                "--risk",
+                "high",
+                "--document",
+                "plan=docs/features/demo/plan.md",
+                *AUDIT_ARGUMENTS,
+            )
+            == 0
+        )
+    else:
+        complete_scope(repo, "demo", "--risk", "high", confirmed=False)
+    after = read(repo)
+    assert after["workflow"]["stops"] == promoted
+    assert "merge" in stops.effective(after).approvals
+    assert "code-security-review" in stops.for_record(after).stages
+    assert after["workflow"]["route"] == expected_route
+    assert after["history"][:len(before["history"])] == before["history"]
+    assert after["open_questions"] == before["open_questions"]
+    # Control: the same explicit choice made after classification stays effective.
+    assert run(repo, "workflow", "demo", "--stops", preset) == 0
+    assert "merge" not in stops.effective(read(repo)).approvals
+    assert run(repo, "design-decision", "demo", "the repository boundary") == 0
+    assert read(repo)["workflow"]["route"] == expected_route
+    # A weaker changed repository policy and a restart keep the existing obligations.
+    cfg["workflow"]["stops"] = "no-stops"
+    path.write_text(yaml.safe_dump(cfg))
+    ws = state.load(repo, "demo")
+    control._repository_workflow(ws, state.now())
+    state.save(ws)
+    assert read(repo)["workflow"]["stops"] == preset
+
+
+@pytest.mark.parametrize("reviews", ["phased", ""])
+def test_start_workflow_import_preserves_explicit_parts_and_later_corrections(
+    repo: Path, reviews: str
+) -> None:
+    """Keep-list 2: startup imports user choices once and never replaces a correction."""
+    from adlc import coordination, stops
+
+    path = workspace.workspace_dir(repo, "demo") / coordination.STATE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = coordination.DriverState.load(path, "demo", str(repo))
+    saved.start = {"stops": "no-stops", **({"reviews": reviews} if reviews else {})}
+    saved.save(path)
+    open_scope(repo, stops_entry="")
+    record = read(repo)
+    assert record["workflow"]["stops"] == "no-stops"
+    assert ("route" in stops.explicit_parts(record)) is bool(reviews)
+    if reviews:
+        assert record["workflow"]["route"] == stops.normalize_route(reviews)
+        decision = next(
+            row
+            for row in record["decisions"]
+            if "explicit start --route" in row["decision"]
+        )
+        assert decision["decided_by"] == "user"
+    else:
+        assert not record["workflow"]["route"]
+    ws = state.load(repo, "demo")
+    before = list(ws.state["decisions"])
+    assert control._import_start_selection(ws, "specification", state.now()) == []
+    assert ws.state["decisions"] == before
+    assert run(repo, "workflow", "demo", "--reviews", "reviewed") == 0
+    ws = state.load(repo, "demo")
+    assert control._import_start_selection(ws, "specification", state.now()) == []
+    complete_scope(repo, "demo", confirmed=False, answer_check=False)
+    assert read(repo)["workflow"] == {"route": "all-reviews", "stops": "no-stops"}
+
+
 def test_the_stops_part_never_loses_a_stop_at_the_completion(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1226,6 +1396,73 @@ def test_the_stops_part_never_loses_a_stop_at_the_completion(
     assert read(repo)["workflow"]["stops"] == "start-and-end"
     complete_scope(repo, confirmed=False)
     assert read(repo)["workflow"]["stops"] == "start-and-end"
+
+
+@pytest.mark.parametrize("preset", ["every-stop", "no-stops"])
+@pytest.mark.parametrize("override", [None, ["Blocking"]])
+def test_legacy_secured_finding_policy_survives_a_workflow_write(
+    repo: Path, preset: str, override: list[str] | None
+) -> None:
+    """Keep-list 2: normal writes preserve old finding decisions and pending answers."""
+    from adlc import stops
+
+    open_scope(repo)
+    ws = state.load(repo, "demo")
+    ws.state["risk"] = "high"
+    ws.state["workflow"] = {"reviews": "secured", "stops": preset}
+    if override is not None:
+        ws.state["stops"] = {"finding_decisions": {"ask_severity": override}}
+    state.save(ws)
+    assert (
+        run(
+            repo,
+            "question",
+            "add",
+            "demo",
+            "Keep the product choice?",
+            "--class",
+            "product",
+            "--default",
+            "keep",
+        )
+        == 0
+    )
+    before = read(repo)
+    record_path = workspace.state_path(repo, "demo")
+    original_bytes = record_path.read_bytes()
+    stops.effective(state.load(repo, "demo").state)
+    assert record_path.read_bytes() == original_bytes
+    assert run(repo, "complexity", "demo", "complex") == 0
+    assert read(repo)["workflow"] == before["workflow"]
+    selected = "no-stops" if preset == "every-stop" else "every-stop"
+    assert run(repo, "workflow", "demo", "--stops", selected) == 0
+    after = read(repo)
+    assert after["workflow"] == {"route": "all-reviews", "stops": selected}
+    expected = override if override is not None else ([] if selected == "no-stops" else ["Blocking", "High", "Medium"])
+    assert stops.effective(after).finding_decisions.ask_severity == tuple(expected)
+    assert after["open_questions"] == before["open_questions"]
+    assert after["history"] == before["history"]
+    assert after["decisions"][: len(before["decisions"])] == before["decisions"]
+
+
+def test_conflicting_route_keys_refuse_a_write_without_losing_the_record(
+    repo: Path,
+) -> None:
+    """Keep-list 2: ambiguity never silently discards one saved choice."""
+    open_scope(repo)
+    ws = state.load(repo, "demo")
+    before = ws.path.read_bytes()
+    ws.state["workflow"] = {
+        "reviews": "phased",
+        "route": "direct",
+        "stops": "every-stop",
+    }
+    with pytest.raises(StateError):
+        state.save(ws)
+    assert ws.path.read_bytes() == before
+    ws.state["workflow"].pop("route")
+    state.save(ws)
+    assert state.load(repo, "demo").state["workflow"]["reviews"] == "phased"
 
 
 @pytest.mark.parametrize(
@@ -1509,8 +1746,8 @@ def test_validate_all_preserves_valid_timeline_without_local_verification_and_re
     """ADLC keep-list item 2: on a clone without local verification evidence,
     `./adlc validate --all` exits 0 and leaves committed valid `timeline.md`
     unmodified, while still refusing invalid `adlc.yml`, hand-edited
-    `timeline.md`, unowned/symlinked `timeline.md`, and conflicting `--all` +
-    slug arguments (refusal proof: valid files exit 0)."""
+    `timeline.md`, and unowned/symlinked `timeline.md`
+    (refusal proof: valid files exit 0)."""
     open_scope(repo)
     ws = state.load(repo, "demo")
     local = workspace.verification_path(repo, "demo")
@@ -1529,8 +1766,9 @@ def test_validate_all_preserves_valid_timeline_without_local_verification_and_re
     assert run(repo, "validate", "--all") == 0
     assert timeline_path.read_bytes() == committed_timeline
 
-    # Mutually exclusive `--all` and slug is refused.
-    assert run(repo, "validate", "--all", "demo") == 1
+    # An explicit feature context still validates every record without damage.
+    assert run(repo, "validate", "--all", "demo") == 0
+    assert timeline_path.read_bytes() == committed_timeline
 
     # Hand-edited timeline is still refused.
     timeline_path.write_bytes(committed_timeline + b"\nhand edit\n")

@@ -597,9 +597,10 @@ def finding_decision_rows(text: str) -> dict[str, FindingDecision]:
         if identifier in rows:
             continue
         decider = match.group(3).replace(r"\|", "|").strip() if match.group(4) else ""
+        canonical = listed_value(decider, (*DECIDERS, "agent"))
         rows[identifier] = FindingDecision(
             decision=match.group(2).replace(r"\|", "|").strip(),
-            decided_by=listed_value(decider, DECIDERS),
+            decided_by="default" if canonical == "agent" else canonical,
             decider_cell=decider,
         )
     return rows
@@ -1184,7 +1185,7 @@ def _has_bound_answer(
     return False
 
 
-#: The two words the `Decided by` cell may hold. `decide` records the same two.
+#: Canonical attribution values; the report reader normalizes `agent` to `default`.
 DECIDERS: tuple[str, ...] = ("user", "default")
 
 

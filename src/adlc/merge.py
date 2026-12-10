@@ -18,12 +18,12 @@ final short checks reach writes. Candidate code owns work after a merge. Git
 and Linear decide which writes remain after partial success, and uncertain
 responses are read back first.
 
-No checkout of the default branch is read or written before the push: the
+No checkout of the selected target branch is read or written before the push: the
 operator's primary checkout holds unrelated work, and an untracked file there
 once stopped a delivery for eighteen minutes. The merge commit needs no
 working tree, because the candidate already holds the target, so its tree is
 the merge result that the delivery check tested. After the push, the local
-default branch is fast-forwarded only where Git can do that without changing
+selected target branch is fast-forwarded only where Git can do that without changing
 an uncommitted file; otherwise the command reports that it lags.
 
 No path here force-pushes, archives, or removes a workspace: a forced push
@@ -53,6 +53,7 @@ from adlc import (
     affected,
     clock,
     commit,
+    config,
     execution,
     heavy_run,
     kpi,
@@ -150,7 +151,7 @@ def _object_name(value: Any) -> bool:
 
 def _validate_record_transition(before: dict[str, Any], after: dict[str, Any]) -> None:
     if (
-        set(after) != _RECORD_KEYS
+        set(after) - {"publication"} != _RECORD_KEYS
         or type(after["version"]) is not int
         or after["version"] != 1
         or after["slug"] != before["slug"]
@@ -165,11 +166,48 @@ def _validate_record_transition(before: dict[str, Any], after: dict[str, Any]) -
         "intent": {"intent"},
         "seal": {"intent", "proofs", "invocation"},
         "end": {"proposal", *_ANSWER_KEYS},
+        "publication": {"publication"},
     }
     if event not in allowed or any(
-        before[key] != after[key] for key in _RECORD_KEYS - allowed[event] - {"event"}
+        before.get(key) != after.get(key)
+        for key in (_RECORD_KEYS | {"publication"}) - allowed[event] - {"event"}
     ):
         raise ValueError("invalid delivery transition")
+    publication = after.get("publication")
+    if publication is not None:
+        if not isinstance(publication, dict) or set(publication) != {
+            "destination",
+            "target_ref",
+            "source_ref",
+            "source",
+            "target",
+            "commit",
+            "confirmed",
+        }:
+            raise ValueError("invalid publication identity")
+        if (
+            any(
+                not _object_name(publication[key])
+                for key in ("source", "target", "commit")
+            )
+            or type(publication["confirmed"]) is not bool
+        ):
+            raise ValueError("invalid publication commit")
+        for key in ("target_ref", "source_ref"):
+            workspace.validate_branch(publication[key])
+        if (
+            not isinstance(publication["destination"], str)
+            or not publication["destination"]
+        ):
+            raise ValueError("invalid publication destination")
+    if event == "publication":
+        old = before.get("publication")
+        if publication is None or (old and old["confirmed"] and publication != old):
+            raise ValueError("confirmed publication cannot be replaced")
+        if publication["confirmed"] and (
+            not old or {**old, "confirmed": True} != publication
+        ):
+            raise ValueError("publication confirmation changes its identity")
     if type(after["full_run"]) is not bool or (
         after["full_run"] and after["answer"] != "go"
     ):
@@ -444,26 +482,8 @@ def _read_record(ws: Workspace) -> tuple[str, dict[str, Any]]:
     ) as error:
         raise StateError(
             f"invalid local delivery record: {error}",
-            f"discard the saved grant with `git update-ref -d {_record_ref(ws)}`, "
-            "then prepare and answer again",
+            f"preserve {_record_ref(ws)} and repair its invalid transition before preparing again; it can hold publication proof",
         ) from None
-
-
-def _discard_invalid_unattended_record(ws: Workspace) -> None:
-    if stops.MERGE in stops.effective(ws.state).approvals:
-        return
-    head = _rev(ws.root, _record_ref(ws))
-    try:
-        _read_record(ws)
-    except StateError:
-        # An unattended delivery needs no grant. Drop only this invalid ref;
-        # a concurrent replacement must survive and fail this invocation.
-        removed = _git(ws.root, "update-ref", "-d", _record_ref(ws), head)
-        if removed.returncode:
-            raise StateError(
-                "the unused delivery record could not be discarded",
-                "read the current local ref and repair the Git error",
-            ) from None
 
 
 def _save_record(
@@ -548,7 +568,18 @@ def _scope(ws: Workspace, prepared: Prepared) -> dict[str, Any]:
         target_ref=prepared.target_ref,
         task=ws.state.get("task"),
         policy=_digest(
-            [asdict(stops.effective(ws.state)), asdict(regression.load(ws.root))]
+            [
+                asdict(
+                    stops.effective(
+                        ws.state,
+                        root=ws.root,
+                        destination=prepared.target_ref,
+                        source=prepared.source_ref,
+                    )
+                ),
+                asdict(regression.load(ws.root)),
+                list(config.load_config(ws.root).protected_branches),
+            ]
         ),
     )
 
@@ -1047,13 +1078,13 @@ class Prepared:
     conflicts: tuple[str, ...] = ()
     verification: str = ""
     problems: tuple[str, ...] = ()
-    #: The source is an ancestor of the target: origin's default branch holds
+    #: The source is an ancestor of the target: origin's selected target branch holds
     #: the feature.
     already_merged: bool = False
     #: `origin/<feature branch>` as fetched; empty when origin has no such
     #: branch or cannot be read.
     remote_source: str = ""
-    #: The local default branch's commits origin lacks: no write publishes
+    #: The local selected target branch's commits origin lacks: no write publishes
     #: them, and they are not part of the delivery.
     unpushed: int = 0
     #: The delivery writes still to do, in execution order, from
@@ -1239,7 +1270,6 @@ def prepare(
     ws: Workspace, *, continuation: str = "", operation: str = "prepare"
 ) -> Prepared:
     """Prepare one bounded delivery using candidate code and exact evidence."""
-    _discard_invalid_unattended_record(ws)
     rebuilt = _recover_generated_commit(ws)
     invocation = _invocation(ws, continuation, operation)
     if rebuilt:
@@ -1324,7 +1354,7 @@ def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
             "undoes it and restores the pre-candidate runtime when idle "
             "(or stages it until an active turn ends)",
         )
-    invalid = _candidate_record_problems(checkout)
+    invalid = _candidate_record_problems(checkout, ws.slug)
     if invalid:
         return _delivery(
             ws,
@@ -1535,11 +1565,75 @@ def _proved_generated_commits(ws: Workspace, commits: set[str]) -> set[str]:
     return proved
 
 
+def _workspace_prefix(ws: Workspace) -> str:
+    return workspace.relative_workspace_dir(ws.root, ws.slug).as_posix() + "/"
+
+
+def _is_non_inert_outside_workspace(ws: Workspace, path: str, ws_prefix: str) -> bool:
+    return not path.startswith(ws_prefix) and not affected.is_inert(path, root=ws.root)
+
+
+def _merged_default_bases(root: Path, refs: list[str], source: str) -> list[str]:
+    """Distinct default-branch merge bases already integrated into `source`."""
+    bases: list[str] = []
+    for ref in refs:
+        mb = _git(root, "merge-base", source, ref).stdout.strip()
+        if mb and mb not in bases:
+            bases.append(mb)
+    return bases
+
+
+def _non_inert_tree_matches(
+    ws: Workspace,
+    reviewed_commit: str,
+    merged_bases: list[str],
+    source: str,
+    ws_prefix: str,
+) -> bool:
+    """Whether `source` has zero non-inert differences outside `ws_prefix`
+    from `reviewed_commit` cleanly merged with an integrated default-branch base."""
+    if not reviewed_commit or not source:
+        return False
+    for mb in merged_bases or [reviewed_commit]:
+        try:
+            ancestor = _is_ancestor(ws.root, mb, reviewed_commit)
+        except StateError:
+            continue
+        if ancestor:
+            expected_tree = _rev(ws.root, f"{reviewed_commit}^{{tree}}")
+        else:
+            merged = _git(ws.root, "merge-tree", "--write-tree", reviewed_commit, mb)
+            if merged.returncode != 0 or not merged.stdout.strip():
+                continue
+            expected_tree = merged.stdout.splitlines()[0].strip()
+        if not expected_tree:
+            continue
+        diff = _git(
+            ws.root,
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            expected_tree,
+            source,
+        )
+        if diff.returncode != 0:
+            continue
+        changed_paths = [path for path in diff.stdout.split("\0") if path]
+        if not any(
+            _is_non_inert_outside_workspace(ws, path, ws_prefix)
+            for path in changed_paths
+        ):
+            return True
+    return False
+
+
 def _post_close_repair_commits(
     ws: Workspace, close: dict[str, Any], source: str
-) -> tuple[dict[str, set[str]], set[str], dict[str, set[str]]]:
+) -> tuple[dict[str, set[str]], set[str], dict[str, set[str]], list[str]]:
     """Non-inert post-close commits outside `docs/features/<slug>/`, plus the
-    `./adlc commit` set and raw changed-path map for `close_base..source`."""
+    `./adlc commit` set, raw changed-path map, and integrated default bases."""
     from adlc import coordination
 
     close_base = str(close.get("base_commit") or "")
@@ -1548,7 +1642,10 @@ def _post_close_repair_commits(
             "the close entry's base_commit is unreadable; post-close review coverage cannot be checked",
             "fetch or repair the feature history before delivery",
         )
-    refs = coordination._default_branch_exclusions(ws.root, close_base, source)
+    refs = coordination._target_branch_exclusions(
+        ws.root, close_base, source, feature=ws.state
+    )
+    merged_bases = _merged_default_bases(ws.root, refs, source)
     changed = coordination._changed_by_commit(ws.root, close_base, source, refs=refs)
     raw_changed = {oid: set(paths) for oid, paths in changed.items()}
     stage_commits = coordination._stage_commits(ws.root, ws.slug, raw_changed)
@@ -1568,9 +1665,9 @@ def _post_close_repair_commits(
         if type(close_seq) is int
         else ""
     )
-    coordination._drop_default_branch_conflicts(ws.root, changed, ws.slug, refs=refs)
+    coordination._drop_target_branch_conflicts(ws.root, changed, ws.slug, refs=refs)
     proved = _proved_generated_commits(ws, set(changed))
-    ws_prefix = workspace.relative_workspace_dir(ws.root, ws.slug).as_posix() + "/"
+    ws_prefix = _workspace_prefix(ws)
     repair_commits: dict[str, set[str]] = {}
     for oid, paths in changed.items():
         if oid in proved:
@@ -1580,12 +1677,20 @@ def _post_close_repair_commits(
         non_inert = {
             path
             for path in paths
-            if not path.startswith(ws_prefix)
-            and not affected.is_inert(path, root=ws.root)
+            if _is_non_inert_outside_workspace(ws, path, ws_prefix)
         }
         if non_inert:
             repair_commits[oid] = non_inert
-    return repair_commits, stage_commits, raw_changed
+    if (
+        repair_commits
+        and not workflow_rules.open_reviews(ws.state)
+        and not workflow_rules._revised_object(ws.state, stops.for_record(ws.state))
+        and _non_inert_tree_matches(
+            ws, close_commit or close_base, merged_bases, source, ws_prefix
+        )
+    ):
+        repair_commits = {}
+    return repair_commits, stage_commits, raw_changed, merged_bases
 
 
 def _critic_covers_post_close(
@@ -1596,9 +1701,14 @@ def _critic_covers_post_close(
     raw_changed: dict[str, set[str]],
     table: policy.Policy,
     extra_producers: tuple[tuple[str, str], ...],
+    *,
+    source: str,
+    merged_bases: list[str],
 ) -> bool:
     """Whether `entry` is a closed, provider-independent post-close critic whose
-    coverage commit descends from every non-inert post-close repair commit."""
+    coverage commit covers every non-inert post-close repair commit (or whose
+    clean merge with an integrated default-branch base matches `source`'s whole
+    non-inert tree)."""
     if workflow_rules.is_open(entry):
         return False
     stage = str(entry.get("stage") or "")
@@ -1658,9 +1768,13 @@ def _critic_covers_post_close(
                 coverage_commit = resolved_commit
     if not coverage_commit or not _rev(ws.root, f"{coverage_commit}^{{commit}}"):
         return False
-    return all(
+    if all(
         _is_ancestor(ws.root, repair_oid, coverage_commit)
         for repair_oid in repair_commits
+    ):
+        return True
+    return _non_inert_tree_matches(
+        ws, coverage_commit, merged_bases, source, _workspace_prefix(ws)
     )
 
 
@@ -1673,8 +1787,8 @@ def _missing_post_close_critics(
     close = execution.close_entry(ws.state)
     if close is None or ws.state.get("status") != "closed":
         return {}, []
-    repair_commits, stage_commits, raw_changed = _post_close_repair_commits(
-        ws, close, source
+    repair_commits, stage_commits, raw_changed, merged_bases = (
+        _post_close_repair_commits(ws, close, source)
     )
     if not repair_commits:
         return {}, []
@@ -1706,6 +1820,8 @@ def _missing_post_close_critics(
                 raw_changed,
                 table,
                 extra_producers,
+                source=source,
+                merged_bases=merged_bases,
             )
             for e in post_close_entries
         )
@@ -1794,10 +1910,10 @@ def _resolve(ws: Workspace) -> _Found:
     """Fetch both branches, resolve the commits and the feature checkout, and
     check them; write nothing but the two remote-tracking refs.
 
-    The target is origin's default branch as fetched here, never the local
+    The target is origin's selected target branch as fetched here, never the local
     branch: the push writes origin, and the local branch is the operator's,
     which can hold commits origin lacks or lag behind it. An unreadable
-    origin, or one without the default branch, leaves the target unknown,
+    origin, or one without the selected target branch, leaves the target unknown,
     and that problem stops the delivery.
     """
     root = ws.root
@@ -1817,13 +1933,12 @@ def _resolve(ws: Workspace) -> _Found:
             f"branch {source_ref} does not exist",
             "check out or fetch the feature branch",
         )
-    default = workspace.default_branch_head(root)
-    if default is None:
+    try:
+        target_ref = workspace.selected_branch_name(root, ws.state)
+    except ValueError as error:
         raise StateError(
-            "the default branch cannot be resolved from refs/remotes/origin/HEAD",
-            "fetch the remote, then run the same command again",
-        )
-    target_ref, _ = default
+            str(error), "fetch the selected branch before delivery"
+        ) from None
     remote, unread = _fetch(root, (target_ref, source_ref))
     target = remote.get(target_ref, "")
     problems: list[str] = []
@@ -1883,7 +1998,13 @@ def _delivery(ws: Workspace, prepared: Prepared) -> Prepared:
         prepared,
         remaining=tuple(remaining),
         completion=completion,
-        unattended=stops.MERGE not in stops.effective(ws.state).approvals,
+        unattended=stops.MERGE
+        not in stops.effective(
+            ws.state,
+            root=ws.root,
+            destination=prepared.target_ref,
+            source=prepared.source_ref if "publish-branch" in remaining else "",
+        ).approvals,
     )
     # A completed delivery asks nothing. Every remaining write still checks
     # current material conditions, including the failing tested commit.
@@ -1896,7 +2017,7 @@ def _regression(ws: Workspace, prepared: Prepared) -> Prepared:
     """`prepared` with origin's batch regression state at its target.
 
     The merge question shows an open failure, so the operator's `go` decides
-    whether the feature joins the default branch before the repair. An unread
+    whether the feature joins the selected target branch before the repair. An unread
     state is never "no failure", and a `no-stops` delivery, which asks nobody,
     acknowledges nothing, so it waits for the repair. The reminder of a due
     batch run is filled for a `no-stops` delivery too, where nobody reads it
@@ -2049,7 +2170,6 @@ def execute(
 ) -> Executed:
     """Deliver the approved feature, refreshing only proved candidates."""
     linear.refuse_secret_shaped(summary, "--summary")
-    _discard_invalid_unattended_record(ws)
     rebuilt = _recover_generated_commit(ws)
     operation = (
         (_read_record(ws)[1]["invocation"] or {}).get("operation", "execute")
@@ -2069,7 +2189,7 @@ def execute(
         if found.delivered and not found.problems:
             if not ws.state.get("task"):
                 done += complete(ws, summary=summary)
-            return Executed(found.target, [*done, "delivered: nothing remains"])
+            return Executed(verified_merge(ws), [*done, "delivered: nothing remains"])
         _require_authority(ws, found, summary, open_failure)
         if prepared is not None:
             runs = verify.delivery_inputs(ws)
@@ -2102,14 +2222,8 @@ def execute(
         head = fresh.target
         refresh = False
         for write in fresh.remaining:
-            current = replace(
-                _resolve(ws).prepared,
-                remaining=fresh.remaining,
-                unattended=fresh.unattended,
-            )
-            if current.target:
-                current = _regression(ws, current)
-            _require_authority(ws, current, summary, open_failure)
+            current = _delivery(ws, _resolve(ws).prepared)
+            _require_authority(ws, current, summary, open_failure, write=write)
             expected_target = (
                 head
                 if write == "post-completion" and "push-main" in fresh.remaining
@@ -2132,6 +2246,19 @@ def execute(
                     )
                 elif write == "merge":
                     head = _merge(ws.root, fresh)
+                    _save_record(
+                        ws,
+                        "publication",
+                        publication={
+                            "destination": fresh.destination,
+                            "target_ref": fresh.target_ref,
+                            "source_ref": fresh.source_ref,
+                            "source": fresh.source,
+                            "target": fresh.target,
+                            "commit": head,
+                            "confirmed": False,
+                        },
+                    )
                     done.append(
                         f"merged {fresh.source_ref} into {fresh.target_ref}: {head}"
                     )
@@ -2144,6 +2271,13 @@ def execute(
                             "retry delivery with the saved approval after repairing the write",
                         )
                     )
+                    publication = _read_record(ws)[1].get("publication")
+                    if publication:
+                        _save_record(
+                            ws,
+                            "publication",
+                            publication={**publication, "confirmed": True},
+                        )
                     done.append(_fast_forward_local(ws.root, fresh.target_ref, head))
                     # A `no-stops` delivery asks nobody, so it starts no run:
                     # its record can still hold an earlier attended `go`.
@@ -2157,7 +2291,7 @@ def execute(
                 seen = _delivery(ws, _resolve(ws).prepared)
                 if write == "post-completion" and seen.delivered and not seen.problems:
                     return Executed(
-                        seen.target,
+                        verified_merge(ws),
                         [*done, "completion confirmed by read-back", *checked],
                     )
                 if (
@@ -2185,11 +2319,11 @@ def execute(
             done += [
                 f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
             ]
-        return Executed(head, [*done, *checked], attempts=fresh.attempts)
+        return Executed(verified_merge(ws), [*done, *checked], attempts=fresh.attempts)
 
 
 def _require_authority(
-    ws: Workspace, prepared: Prepared, summary: str, failure: str
+    ws: Workspace, prepared: Prepared, summary: str, failure: str, *, write: str = ""
 ) -> None:
     if prepared.problems or prepared.conflicts:
         raise StateError(
@@ -2197,7 +2331,13 @@ def _require_authority(
             + "; ".join([*prepared.problems, *prepared.conflicts]),
             f"repair the technical condition, then run `./adlc merge {ws.slug}`",
         )
-    if prepared.unattended:
+    workflow = stops.effective(
+        ws.state,
+        root=ws.root,
+        destination=prepared.target_ref,
+        source=prepared.source_ref if write == "publish-branch" or (not write and "publish-branch" in prepared.remaining) else "",
+    )
+    if stops.MERGE not in workflow.approvals:
         return
     status = approval_status(ws, prepared)
     if status.approval != "valid for this refresh":
@@ -2339,7 +2479,7 @@ def _complete(ws: Workspace, *, summary: str) -> list[str]:
         posted = linear.post_completion(
             linear.client(),
             ws,
-            commit=commit[:12],
+            commit=commit,
             summary=summary,
             report=report,
         )
@@ -2674,14 +2814,14 @@ def _uncommitted_record_recovery(slug: str) -> str:
     )
 
 
-def _candidate_record_problems(checkout: Path) -> list[str]:
+def _candidate_record_problems(checkout: Path, slug: str) -> list[str]:
     """The lines the merge candidate's own `./adlc validate` reports.
 
     A subprocess of the candidate's launcher, so the candidate's own code
     judges its records whichever checkout's code runs this prepare.
     """
     result = subprocess.run(
-        [str(checkout / "adlc"), "--use-lock-pin", "validate"],
+        [str(checkout / "adlc"), "--use-lock-pin", "validate", slug, "--all"],
         cwd=checkout,
         capture_output=True,
         text=True,
@@ -2704,7 +2844,7 @@ def _failed_delivery_problems(
 
     Failed evidence never authorizes merge. A failed case that a valid base
     run proves failed the same way is cited with that run and directed to the
-    default branch, because the feature did not cause it; every other failure,
+    selected target branch, because the feature did not cause it; every other failure,
     an unproved one included, stays a finding against the feature's code.
     """
     base = report.selection_baseline
@@ -2734,7 +2874,7 @@ def _failed_delivery_problems(
         problems.append(
             "the reach verification of the merge candidate failed on case(s) that "
             "failed the same way at the base, so the failure came from the "
-            "default branch: "
+            "selected target branch: "
             + "; ".join(proved)
             + "; repair it on main, or merge main's repair into the feature "
             "branch, and prepare again"
@@ -2808,13 +2948,13 @@ def _summary(report: verify.Report) -> str:
 
 
 def verified_merge(ws: Workspace) -> str:
-    """Origin's default branch head that contains the closed feature, failing
+    """Origin's selected target branch head that contains the closed feature, failing
     closed.
 
     The task's completion is posted only for a merge that happened: the close
-    entry's `base_commit` must be an ancestor of origin's default branch as
+    entry's `base_commit` must be an ancestor of origin's selected target branch as
     fetched here, and a missing value, an unreadable origin, an unanswerable
-    check, or a failing one refuses. The local default branch is not read: it
+    check, or a failing one refuses. The local selected target branch is not read: it
     can lag origin after a delivery that could not fast-forward it.
     """
     closed = execution.close_entry(ws.state)
@@ -2829,12 +2969,12 @@ def verified_merge(ws: Workspace) -> str:
             f"the close entry's base_commit {sha!r} is not a commit",
             "correct the record before verifying the merge",
         )
-    default = workspace.default_branch_head(ws.root)
-    if default is None:
+    try:
+        branch = workspace.selected_branch_name(ws.root, ws.state)
+    except ValueError as error:
         raise StateError(
-            "the default branch cannot be resolved", "fetch the remote and run again"
-        )
-    branch = default[0]
+            str(error), "fetch the selected remote branch and retry"
+        ) from None
     remote, unread = _fetch(ws.root, (branch,))
     if unread:
         raise StateError(
@@ -2859,4 +2999,41 @@ def verified_merge(ws: Workspace) -> str:
             "merged",
             "merge the feature branch, then run the same command again",
         )
-    return head
+    publication = _read_record(ws)[1].get("publication")
+    if publication:
+        commit = publication["commit"]
+        if publication["target_ref"] != branch or publication[
+            "destination"
+        ] != _destination(ws.root):
+            raise StateError(
+                "publication destination conflicts with the feature",
+                "retain the saved destination and repair the conflicting remote configuration",
+            )
+        tree, parents = _commit_shape(ws.root, commit)
+        if parents != [publication["target"], publication["source"]] or tree != _rev(ws.root, f"{publication['source']}^{{tree}}"):
+            raise StateError("the saved publication differs from its generated merge", "preserve the publication record and repair its commit proof")
+        if (
+            not workspace.is_ancestor(ws.root, sha, publication["source"])
+            or not workspace.is_ancestor(ws.root, publication["source"], commit)
+            or not workspace.is_ancestor(ws.root, commit, head)
+        ):
+            raise StateError(
+                "the saved publication does not prove delivery of the closed feature",
+                "fetch the publication objects and resolve the missing ancestry",
+            )
+        if not publication["confirmed"]:
+            _save_record(
+                ws, "publication", publication={**publication, "confirmed": True}
+            )
+        return commit
+    from adlc import retrospective
+
+    # Historical and manual deliveries have no publication event. Find their
+    # integration on the ancestry path rather than substituting a later tip.
+    merged = retrospective.merge_instant(ws.root, sha, feature=ws.state)
+    if not merged:
+        raise StateError(
+            "the integration commit cannot be identified",
+            "fetch the target history and retry completion",
+        )
+    return merged[0]

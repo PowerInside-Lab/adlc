@@ -3091,11 +3091,13 @@ class WorkerCoordinator:
         )
         if not _is_ancestor(self.root, commit, head):
             commit = head
-        refs = _default_branch_exclusions(self.root, assignment.head, head)
+        refs = _target_branch_exclusions(
+            self.root, assignment.head, head, feature=self.slug
+        )
         changed = _changed_by_commit(self.root, assignment.head, head, refs=refs)
         # The resolved conflicts of a default-branch merge are integration
-        # (`_drop_default_branch_conflicts`); no worker accounts for them.
-        _drop_default_branch_conflicts(self.root, changed, self.slug, refs=refs)
+        # (`_drop_target_branch_conflicts`); no worker accounts for them.
+        _drop_target_branch_conflicts(self.root, changed, self.slug, refs=refs)
         stage_commits = _stage_commits(self.root, self.slug, changed)
         if assignment.stage == "implement" and entry.get("verdict") in (
             "blocked",
@@ -3481,7 +3483,14 @@ class _OpenBlockers(StateError):
         super().__init__(message, next_action, "stop-or-resume")
 
 
-def _open_blockers(orca: Any, issue: str) -> list[str]:
+def _open_blockers(
+    orca: Any,
+    issue: str,
+    *,
+    root: Path | None = None,
+    feature: str | dict[str, Any] | None = None,
+    despite_blockers: bool = False,
+) -> list[str]:
     """The issues that block `issue` and that Linear states neither done nor
     canceled, each as `<KEY> (<state type>)`.
 
@@ -3504,11 +3513,112 @@ def _open_blockers(orca: Any, issue: str) -> list[str]:
         if not re.fullmatch(documents.ISSUE_KEY, key):
             blockers.append("an issue whose key is not a Linear key")
             continue
-        found = orca.linear("issue", "--id", key).get("issue") or {}
+        read = orca.linear("issue", "--id", key, "--comments")
+        found = read.get("issue") or {}
         kind = str((found.get("state") or {}).get("type") or "unknown")
-        if kind not in ("completed", "canceled"):
+        if kind == "completed" and root is not None:
+            problem = _completion_dependency(root, key, read, feature=feature)
+            if problem:
+                raise StateError(
+                    f"{key}: {problem}",
+                    "deliver or promote the blocker commit to the dependent target, then retry",
+                )
+        elif kind != "canceled" and not despite_blockers:
             blockers.append(f"{key} ({kind})")
     return blockers
+
+
+def _completion_dependency(
+    root: Path,
+    issue: str,
+    read: dict[str, Any],
+    *,
+    feature: str | dict[str, Any] | None = None,
+) -> str:
+    """A completed same-repository blocker must reach the dependent target."""
+    completions = linear.completion_data(read)
+    if not completions:
+        return ""
+    try:
+        records = []
+        needle = f"/issue/{issue}"
+        for path in workspace.state_paths(root):
+            text = path.read_text(encoding="utf-8")
+            if needle in text:
+                records.append(yaml.safe_load(text))
+        fetched = _git(
+            root,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        )
+        if fetched.returncode:
+            return "origin history could not be fetched for the completion proof"
+        refs = _git(
+            root, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"
+        )
+        if refs.returncode:
+            return "origin histories could not be listed for repository ownership"
+        revisions = set(refs.stdout.split())
+        for row in completions:
+            if row.commit:
+                resolved = _git(
+                    root, "rev-parse", "--verify", f"{row.commit}^{{commit}}"
+                )
+                if not resolved.returncode:
+                    revisions.add(resolved.stdout.strip())
+        for revision in revisions:
+            listed = _git(
+                root,
+                "grep",
+                "-l",
+                "-z",
+                "-F",
+                needle,
+                revision,
+                "--",
+                workspace.features_dir(root).as_posix(),
+            )
+            if listed.returncode not in (0, 1):
+                return "a repository history could not be read for blocker ownership"
+            for entry in listed.stdout.split("\0"):
+                if not entry.endswith("/adlc.yml"):
+                    continue
+                content = _git(root, "show", entry)
+                if content.returncode:
+                    return "a feature record could not be read for blocker ownership"
+                records.append(yaml.safe_load(content.stdout))
+        owned = [
+            record
+            for record in records
+            if isinstance(record, dict)
+            and linear.identifier_of(str(record.get("task") or "")) == issue
+        ]
+        if not owned:
+            return ""
+        matching = [
+            row
+            for row in completions
+            if any(record.get("slug") == row.slug for record in owned)
+        ]
+        if len(matching) != 1:
+            return "the same-repository completion identity is missing or ambiguous"
+        row = matching[0]
+        if row.problem:
+            return row.problem
+        # Only origin's fetched objects can establish this proof. A comment
+        # cannot supply a remote, a command, or an operator override.
+        resolved = _git(root, "rev-parse", "--verify", f"{row.commit}^{{commit}}")
+        if resolved.returncode:
+            return "the required completion commit is missing or ambiguous"
+        target = workspace.selected_branch_head(root, feature)[1]
+        if workspace.is_ancestor(root, resolved.stdout.strip(), target) is not True:
+            return "the completion commit is not proved on the dependent target"
+        return ""
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        return f"the required completion proof could not be read: {error}"
 
 
 def choose_start_build(
@@ -3633,8 +3743,29 @@ def apply_start_selection(record: dict[str, Any], request: dict[str, Any]) -> No
         record["runners"] = runners
     chosen = record.get("workflow")
     chosen = chosen if isinstance(chosen, dict) else {}
-    if request.get("stops") and not chosen.get("stops"):
-        record["workflow"] = {**chosen, "stops": request["stops"]}
+    for part in ("route", "stops"):
+        value = stops.route_value(request) if part == "route" else request.get(part)
+        held = stops.route_value(chosen) if part == "route" else chosen.get(part)
+        if value and not held:
+            chosen = {**chosen, part: value}
+    if chosen:
+        record["workflow"] = {"stops": "", **chosen}
+        if "route" not in chosen and "reviews" not in chosen:
+            record["workflow"]["route"] = ""
+    if request.get("base_branch") and not record.get("base_branch"):
+        record["base_branch"] = str(request["base_branch"])
+
+
+def _create_from_start(
+    root: Path, slug: str, instant: str, start: Mapping[str, Any]
+) -> state.Workspace:
+    """Seed a pre-begin record with the saved start request's branch identity."""
+    ws = state.create(root, slug, instant)
+    if start.get("base_branch"):
+        ws.state["base_branch"] = str(start["base_branch"])
+    if start.get("base_commit"):
+        ws.state["base_commit"] = str(start["base_commit"])
+    return ws
 
 
 def _feature_record(root: Path, slug: str, start: dict[str, Any]) -> Workspace:
@@ -3650,10 +3781,27 @@ def _feature_record(root: Path, slug: str, start: dict[str, Any]) -> Workspace:
     if workspace.state_path(root, slug).is_file():
         ws = state.load(root, slug)
     else:
-        ws = state.create(root, slug, state.now())
+        ws = _create_from_start(root, slug, state.now(), start)
         ws.state["title"] = start.get("title", "")
     if not ws.state.get("history"):
         apply_start_selection(ws.state, start)
+        from adlc import control
+
+        for part in ("route", "stops"):
+            value = stops.route_value(start) if part == "route" else start.get(part)
+            if value and part not in stops.explicit_parts(ws.state):
+                held = ws.state.get("workflow") or {}
+                selected = (
+                    stops.route_value(held) if part == "route" else held.get(part)
+                )
+                if selected == value:
+                    control.set_workflow(
+                        ws,
+                        state.now(),
+                        **{"route" if part == "route" else "stops_entry": value},
+                        source=f"explicit start --{part}",
+                    )
+        control._repository_workflow(ws, state.now())
     return ws
 
 
@@ -3683,6 +3831,13 @@ def chosen_coordinator(
     return _policy_coordinators(table)[0], False
 
 
+def pending_start_path(root: Path, slug: str) -> Path:
+    """One pending request shared by every linked checkout of this repository."""
+    from adlc import git_common_dir
+
+    return git_common_dir(root, os.environ) / "adlc" / "start" / slug / STATE_FILE
+
+
 def start_feature(
     root: Path,
     slug: str,
@@ -3691,8 +3846,10 @@ def start_feature(
     title: str = "",
     description: str = "",
     linear_issue: str = "",
+    base_branch: str = "",
     despite_blockers: str = "",
     stops_entry: str = "",
+    route: str = "",
     build: str | None = None,
     review: tuple[str, ...] | None = None,
     spec_model: str | None = None,
@@ -3716,13 +3873,15 @@ def start_feature(
     arrives in `despite_blockers`, which the saved request keeps, so a resume
     never asks again.
     """
+    config.load_config(root)
     requested = bool(linear_issue or title or description)
     if spec_harness is not None and spec_model is None:
         raise StateError(
             "spec-harness requires spec-model", "pass --spec-model with --spec-harness"
         )
     stops_option = ("--stops", stops_entry) if stops_entry else ()
-    review_option = ("--review", ",".join(review)) if review is not None else ()
+    reviews_option = ("--route", route) if route else ()
+    review_option = ("--critic", ",".join(review)) if review is not None else ()
     if review is not None:
         problems = policy.runners_problems({"review": list(review)})
         table = policy.load(root)
@@ -3756,7 +3915,7 @@ def start_feature(
         if coordinator_option
         else None
     )
-    choice_options = (*review_option, *coordinator_option)
+    choice_options = (*reviews_option, *review_option, *coordinator_option)
     if linear_issue:
         options: tuple[str, ...] = (
             "--linear-issue",
@@ -3775,13 +3934,15 @@ def start_feature(
             *choice_options,
         )
     else:
-        options = choice_options
+        options = (*stops_option, *choice_options)
     recovery = shlex.join(("./adlc", "orca", "start", slug, *options))
     problems = workspace.slug_problems(slug)
     if problems:
         raise StateError(problems[0], f"correct the slug and run `{recovery}`")
-    if stops_entry:
-        stops.load(*stops.selected({"workflow": {"stops": stops_entry}}))
+    if stops_entry or route:
+        stops.load(
+            *stops.selected({"workflow": {"stops": stops_entry, "route": route}})
+        )
     if requested and not linear_issue and not (title.strip() and description.strip()):
         raise StateError(
             "a feature start needs the request: --title and --description, or "
@@ -3812,14 +3973,25 @@ def start_feature(
         stream.write(f"{state.now()} {text}\n")
         stream.flush()
 
-    asked = not linear_issue or bool(despite_blockers)
-    fetched_default = False
+    asked = not linear_issue
+    pending = pending_start_path(root, slug)
+    selected = ""
+    initial = ""
 
     def refuse_open_blockers() -> None:
         nonlocal asked
         if asked:
             return
-        blockers = _open_blockers(orca, linear_issue)
+        destination = workspace.selected_branch_name(
+            root, explicit=base_branch, new=True
+        )
+        blockers = _open_blockers(
+            orca,
+            linear_issue,
+            root=root,
+            feature={"base_branch": destination},
+            despite_blockers=bool(despite_blockers),
+        )
         asked = True
         if blockers:
             raise _OpenBlockers(
@@ -3844,26 +4016,213 @@ def start_feature(
             )
         say("blockers: none open")
 
-    def recover_worktree() -> orca_cli.Worktree:
-        matches = [row for row in orca.worktree_list() if row.branch == slug]
-        if len(matches) > 1 or (matches and matches[0].is_main):
+    def make_request(target: Path) -> dict[str, Any]:
+        nonlocal reading
+        table = policy.load(target)
+        if build is None and reading is None:
+            reading = quota.read()
+        chosen_build, counts, reason, text = choose_start_build(
+            target, slug, table, reading or quota.Reading()
+        )
+        if build is not None and build not in table.author_harnesses:
             raise StateError(
-                "the feature branch does not name one non-primary Orca worktree",
-                f"resolve the worktree ownership and run `{recovery}`",
+                f"build {build!r} is not a policy build harness",
+                f"choose one of {table.author_harnesses}",
             )
-        if matches:
-            say(f"worktree: found {matches[0].path}")
-            return orca_cli.Worktree(f"path:{matches[0].path}", matches[0].path)
-        if not requested:
-            raise missing_request()
-        refuse_open_blockers()
-        nonlocal fetched_default
-        if not fetched_default:
-            fetched_default = True
-            _fetch_default_branch(root, say=say)
-        created = orca.worktree_create(slug, linear_issue=linear_issue)
-        say(f"worktree: done {created.path}")
-        return created
+        specification = (
+            policy.resolve_model_selection(
+                table,
+                model=spec_model,
+                harness=spec_harness,
+                effort=spec_effort,
+                stage_class="specification",
+                complexity="complex",
+                tie_harnesses=table.build_harness,
+            )
+            if spec_model is not None or spec_effort is not None
+            else None
+        )
+        request = {
+            "title": title,
+            "description": description,
+            "linear_issue": linear_issue,
+            "build": build or chosen_build,
+            "build_source": ("explicit --build" if build else f"{reason}; {text}"),
+            "build_counts": counts,
+            **({"review": list(review)} if review is not None else {}),
+            **(
+                {"stages": {"specification": policy.selection_record(specification)}}
+                if specification and spec_harness is not None
+                else {
+                    "specification": policy.selection_record(
+                        replace(specification, source="operator")
+                    )
+                }
+                if specification
+                else {}
+            ),
+            **({"despite_blockers": despite_blockers} if despite_blockers else {}),
+            **({"stops": stops_entry} if stops_entry else {}),
+            **({"route": route} if route else {}),
+            **({"coordinator": asdict(chosen)} if chosen else {}),
+        }
+        if reading is not None:
+            say(text)
+            say(f"build: {chosen_build} — {reason}")
+        return {**request, "base_branch": selected, "base_commit": initial}
+
+    def recover_worktree() -> orca_cli.Worktree:
+        nonlocal selected, initial
+        with coordination_lock(pending):
+            matches = [row for row in orca.worktree_list() if row.branch == slug]
+            if len(matches) > 1 or (matches and matches[0].is_main):
+                raise StateError(
+                    "the feature branch does not name one non-primary Orca worktree",
+                    f"resolve the worktree ownership and run `{recovery}`",
+                )
+            config.load_config(Path(matches[0].path) if matches else root)
+            if route:
+                target_root = Path(matches[0].path) if matches else root
+                record = (
+                    state.load(target_root, slug).state
+                    if matches and workspace.state_path(target_root, slug).is_file()
+                    else {}
+                )
+                problems = stops.workflow_problems(
+                    {
+                        **record,
+                        "workflow": {
+                            "stops": "",
+                            **{
+                                k: v
+                                for k, v in (record.get("workflow") or {}).items()
+                                if k not in ("route", "reviews")
+                            },
+                            "route": route,
+                        },
+                    }
+                )
+                if problems:
+                    raise StateError(
+                        "; ".join(problems),
+                        f"correct the workflow or risk class before retrying; run "
+                        f"`./adlc risk {slug} high` first when the feature is high risk",
+                    )
+            if matches:
+                target = Path(matches[0].path)
+                driver_path = workspace.workspace_dir(target, slug) / STATE_FILE
+                pending_request = DriverState.load(pending, slug, str(root)).start
+                saved_request = DriverState.load(driver_path, slug, str(target)).start
+                recorded_path = workspace.state_path(target, slug)
+                record = (
+                    state.load(target, slug).state if recorded_path.is_file() else None
+                )
+                identities = [
+                    item
+                    for item in (record, saved_request, pending_request)
+                    if item is not None and (item is record or item)
+                ]
+                if identities:
+                    selected = workspace.selected_branch_name(
+                        target, identities[0], explicit=base_branch
+                    )
+                    for item in identities[1:]:
+                        if workspace.selected_branch_name(target, item) != selected or (
+                            record
+                            and item.get("base_commit")
+                            and record.get("base_commit") != item["base_commit"]
+                        ):
+                            raise StateError(
+                                "saved startup identities conflict",
+                                "retain the existing feature choice and resolve the conflicting request",
+                            )
+                    initial = str(identities[0].get("base_commit") or "")
+                    actual_branch = workspace._git(
+                        target, "symbolic-ref", "--quiet", "--short", "HEAD"
+                    )
+                    expected_branch = str(
+                        (record or {}).get("branch") or matches[0].branch
+                    )
+                    head_matches = True
+                    if initial and initial != "unknown":
+                        head_matches = (
+                            workspace.is_ancestor(target, initial, "HEAD") is True
+                            if record
+                            else workspace._git(target, "rev-parse", "HEAD") == initial
+                        )
+                    if actual_branch != expected_branch or not head_matches:
+                        raise StateError(
+                            "the existing worktree does not match its saved branch and initial commit",
+                            "retain the worktree and saved request and resolve the identity conflict before restarting",
+                        )
+                    linked = linear.identifier_of(
+                        str((record or {}).get("task") or "")
+                    ) or str(
+                        (saved_request or pending_request).get("linear_issue") or ""
+                    )
+                    if linked:
+                        _open_blockers(
+                            orca,
+                            linked,
+                            root=target,
+                            feature={"base_branch": selected},
+                            despite_blockers=bool(
+                                despite_blockers
+                                or (saved_request or pending_request).get(
+                                    "despite_blockers"
+                                )
+                            ),
+                        )
+                else:
+                    if not requested:
+                        raise missing_request()
+                    refuse_open_blockers()
+                    selected = workspace.selected_branch_name(
+                        target, explicit=base_branch, new=True
+                    )
+                    _fetch_selected_branch(target, selected, say=say)
+                    initial = workspace.selected_branch_head(
+                        target, {"base_branch": selected}
+                    )[1]
+                    saved = DriverState.load(pending, slug, str(root))
+                    saved.start = make_request(target)
+                    saved.save(pending)
+            if matches:
+                say(f"worktree: found {matches[0].path}")
+                return orca_cli.Worktree(f"path:{matches[0].path}", matches[0].path)
+            record_path = workspace.state_path(root, slug)
+            if record_path.is_file():
+                workspace.selected_branch_name(root, state.load(root, slug).state, explicit=base_branch)
+                raise StateError("the saved feature has no matching Orca worktree", "recover its existing feature branch and worktree before restarting; retain its saved destination")
+            if (workspace.workspace_dir(root, slug) / STATE_FILE).is_file():
+                raise StateError("an existing feature request has no matching Orca worktree", "recover the saved worktree identity before creating anything")
+            saved = DriverState.load(pending, slug, str(root))
+            if saved.start:
+                selected = workspace.selected_branch_name(
+                    root, saved.start, explicit=base_branch
+                )
+                initial = str(saved.start.get("base_commit") or "")
+                if not initial or workspace._git(root, "rev-parse", "--verify", f"{initial}^{{commit}}") != initial:
+                    raise StateError("the saved initial commit cannot be verified", "preserve the pending request and fetch its commit before retrying")
+            else:
+                if not requested:
+                    raise missing_request()
+                refuse_open_blockers()
+                selected = workspace.selected_branch_name(
+                    root, explicit=base_branch, new=True
+                )
+                _fetch_selected_branch(root, selected, say=say)
+                initial = workspace.selected_branch_head(
+                    root, {"base_branch": selected}
+                )[1]
+                saved.start = make_request(root)
+                saved.save(pending)
+                say("request: saved before worktree creation")
+            created = orca.worktree_create(
+                slug, linear_issue=linear_issue, base_branch=f"origin/{selected}"
+            )
+            say(f"worktree: done {created.path}")
+            return created
 
     try:
         created = retry_orca(
@@ -3871,6 +4230,33 @@ def start_feature(
         )
         target = Path(created.path).resolve()
         path = workspace.workspace_dir(target, slug) / STATE_FILE
+        with coordination_lock(pending):
+            with coordination_lock(path):
+                request = DriverState.load(pending, slug, str(root)).start
+                saved = DriverState.load(path, slug, str(target))
+                recorded_path = workspace.state_path(target, slug)
+                if request:
+                    if saved.start and saved.start != request:
+                        raise StateError(
+                            "saved startup requests conflict",
+                            "retain both requests and resolve their identities",
+                        )
+                    if not recorded_path.is_file() and state.head(
+                        target
+                    ) != request.get("base_commit"):
+                        raise StateError(
+                            "the created worktree differs from the saved initial SHA",
+                            "retain the worktree and resolve the startup race; do not reset or recreate it",
+                        )
+                    saved.start = request
+                    saved.worktree = str(target)
+                    saved.save(path)
+                    if DriverState.load(path, slug, str(target)).start != request:
+                        raise StateError(
+                            "the startup request copy could not be verified",
+                            "preserve the pending request and retry",
+                        )
+                    pending.unlink()
         ready = environment_ready or _environment_ready
         waited = 0.0
         while True:
@@ -3907,68 +4293,7 @@ def start_feature(
                 raise missing_request()
             else:
                 refuse_open_blockers()
-                table = policy.load(target)
-                if build is None:
-                    reading = quota.read()
-                chosen_build, counts, reason, text = choose_start_build(
-                    target, slug, table, reading or quota.Reading()
-                )
-                if build is not None and build not in table.author_harnesses:
-                    raise StateError(
-                        f"build {build!r} is not a policy build harness",
-                        f"choose one of {table.author_harnesses}",
-                    )
-                specification = (
-                    policy.resolve_model_selection(
-                        table,
-                        model=spec_model,
-                        harness=spec_harness,
-                        effort=spec_effort,
-                        stage_class="specification",
-                        complexity="complex",
-                        tie_harnesses=table.build_harness,
-                    )
-                    if spec_model is not None or spec_effort is not None
-                    else None
-                )
-                saved.start = {
-                    "title": title,
-                    "description": description,
-                    "linear_issue": linear_issue,
-                    "build": build or chosen_build,
-                    "build_source": (
-                        "explicit --build" if build else f"{reason}; {text}"
-                    ),
-                    "build_counts": counts,
-                    **({"review": list(review)} if review is not None else {}),
-                    **(
-                        {
-                            "stages": {
-                                "specification": policy.selection_record(specification)
-                            }
-                        }
-                        if specification and spec_harness is not None
-                        else {
-                            "specification": policy.selection_record(
-                                replace(specification, source="operator")
-                            )
-                        }
-                        if specification
-                        else {}
-                    ),
-                    **(
-                        {"despite_blockers": despite_blockers}
-                        if despite_blockers
-                        else {}
-                    ),
-                    **({"stops": stops_entry} if stops_entry else {}),
-                    **({"coordinator": asdict(chosen)} if chosen else {}),
-                }
-                saved.save(path)
-                say("request: done")
-                if reading is not None:
-                    say(text)
-                    say(f"build: {chosen_build} — {reason}")
+                raise missing_request()
 
             def retried() -> None:
                 record_observation(saved, "retry", state.now())
@@ -4032,7 +4357,7 @@ def start_feature(
             say("startup terminals: done" if closed else "startup terminals: found")
     except (_MissingRequest, _OpenBlockers):
         raise
-    except (orca_cli.OrcaError, StateError) as error:
+    except (orca_cli.OrcaError, StateError, ValueError) as error:
         raise StateError(
             str(error), f"resolve the error and run `{recovery}`"
         ) from error
@@ -4181,7 +4506,7 @@ def select_implementation_phases(
     phases = following.phases or tuple(_plan_phases(ws))
     if not phases:
         return following
-    workflow = stops.effective(ws.state)
+    workflow = stops.effective(ws.state, root=ws.root)
     preconditions = documents.phase_preconditions(_plan_text(ws))
     if ws.state.get("open_questions") or workflow.read_point(
         completed="implement", successor="implement"
@@ -4491,7 +4816,7 @@ def _precondition_wait(
             return {}
         unmet = str(current.get("state") or "")
     else:
-        unmet = _unmet_precondition(ctx.root, precondition, connect)
+        unmet = _unmet_precondition(ctx.root, precondition, connect, feature=ctx.slug)
         if current is not None and (not unmet or current.get("phase") != phase):
             current["ended"] = ctx.clock()
             current = None
@@ -4521,7 +4846,11 @@ def _precondition_wait(
 
 
 def _unmet_precondition(
-    root: Path, precondition: documents.Precondition, connect: Callable[[], Any]
+    root: Path,
+    precondition: documents.Precondition,
+    connect: Callable[[], Any],
+    *,
+    feature: str | dict[str, Any] | None = None,
 ) -> str:
     """Why the precondition does not hold; "" when it holds.
 
@@ -4533,39 +4862,37 @@ def _unmet_precondition(
     """
     if precondition.kind == "issue":
         try:
-            read = connect().linear("issue", "--id", precondition.name)
+            read = connect().linear("issue", "--id", precondition.name, "--comments")
             issue = read.get("issue") or {}
         except orca_cli.OrcaError as error:
             failure = error.code or f"exit {error.exit_code}"
             return f"Linear did not answer for {precondition.name}: {failure}"
         kind = str((issue.get("state") or {}).get("type") or "unknown")
-        return "" if kind == "completed" else f"{precondition.name} is {kind}"
-    default = workspace.default_branch_head(root)
-    if default is None:
-        return "git does not name the default branch"
-    target, head = default
-    ref = f"refs/remotes/origin/{precondition.name}"
-    fetched = ""
-    if _git(root, "config", "--get", "remote.origin.url").returncode == 0:
-        fetch = _git(
-            root,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "origin",
-            f"+refs/heads/{precondition.name}:{ref}",
+        return (
+            _completion_dependency(root, precondition.name, read, feature=feature)
+            if kind == "completed"
+            else f"{precondition.name} is {kind}"
         )
-        if fetch.returncode:
-            fetched = "; the fetch failed, so the last fetched ref was read"
+    try:
+        target = workspace.selected_branch_name(root, feature)
+    except ValueError as error:
+        return str(error)
+    ref = f"refs/remotes/origin/{precondition.name}"
+    remote, unread = merge._fetch(
+        root, tuple(dict.fromkeys((target, precondition.name)))
+    )
+    if unread or not remote.get(target) or not remote.get(precondition.name):
+        return unread or "the selected target or required branch is absent on origin"
+    head = remote[target]
     merged = workspace.is_ancestor(root, ref, head)
     if merged:
         return ""
     if merged is None:
         return (
             f"git cannot tell whether origin/{precondition.name} is merged into "
-            f"{target}{fetched}"
+            f"{target}"
         )
-    return f"origin/{precondition.name} is not merged into {target}{fetched}"
+    return f"origin/{precondition.name} is not merged into {target}"
 
 
 def _exit_check(
@@ -5753,14 +6080,14 @@ def _is_ancestor(root: Path, commit: str, head: str) -> bool:
     return _git(root, "merge-base", "--is-ancestor", commit, head).returncode == 0
 
 
-def _drop_default_branch_conflicts(
+def _drop_target_branch_conflicts(
     root: Path,
     changed: dict[str, set[str]],
     slug: str,
     *,
     refs: list[str] | None = None,
 ) -> None:
-    """Remove from `changed` the integration edits of default-branch merges.
+    """Remove from `changed` the integration edits of selected-target merges.
 
     ADLC's own recovery for a conflicting merge of `main` is to resolve it and
     commit the merge, and counting the resolution as a change outside the
@@ -5793,7 +6120,7 @@ def _drop_default_branch_conflicts(
     }
     if not merges:
         return
-    exclude_refs = _default_branch_refs(root) if refs is None else refs
+    exclude_refs = _target_branch_refs(root, slug) if refs is None else refs
     for oid, parents in merges.items():
         if len(parents) != 2 or not any(
             _is_ancestor(root, parents[1], ref) for ref in exclude_refs
@@ -5895,14 +6222,16 @@ def _pre_delivery_ref(root: Path, ref: str, commits: list[str]) -> str | None:
     return ref
 
 
-def _default_branch_exclusions(root: Path, base: str, head: str) -> list[str]:
+def _target_branch_exclusions(
+    root: Path, base: str, head: str, *, feature: str | dict[str, Any] | None = None
+) -> list[str]:
     """Default-branch refs to exclude when inspecting `base..head`.
 
     For each default-branch ref that has already merged commits of `base..head`
     via a non-first-parent merge, substitute the first parent before that merge
     so delivered worker commits and their completion trailers stay visible.
     """
-    refs = _default_branch_refs(root)
+    refs = _target_branch_refs(root, feature)
     commits = _first_parent_range(root, base, head)
     if not commits:
         return refs
@@ -5931,9 +6260,7 @@ def _changed_by_commit(
     name. Rename detection stays disabled because it can hide a moved file's
     source.
     """
-    exclude_refs = (
-        _default_branch_exclusions(root, base, head) if refs is None else refs
-    )
+    exclude_refs = _target_branch_exclusions(root, base, head) if refs is None else refs
     exclude_args = ["--not", *exclude_refs] if exclude_refs else []
     changed: dict[str, set[str]] = {}
     for merge_diff in (
@@ -6033,12 +6360,18 @@ def _stage_commits(root: Path, slug: str, changed: dict[str, set[str]]) -> set[s
     return found
 
 
-def _default_branch_refs(root: Path) -> list[str]:
-    """The default branch's refs that exist: its history is not the worker's."""
-    default = workspace.default_branch_references(root)
-    if default is None:
-        raise Stop("the default branch cannot be resolved for worker path accounting")
-    return list(default[1])
+def _target_branch_refs(
+    root: Path, feature: str | dict[str, Any] | None = None
+) -> list[str]:
+    """The selected target's refs that exist: its history is not the worker's."""
+    try:
+        name, _ = workspace.selected_branch_head(root, feature)
+    except ValueError as error:
+        raise Stop(str(error)) from None
+    refs = [f"refs/remotes/origin/{name}"]
+    if workspace.branch_exists(root, name):
+        refs.append(f"refs/heads/{name}")
+    return refs
 
 
 #: The prefix of each commit header in `_changed_by_commit`'s log (`%x01`);
@@ -9291,14 +9624,15 @@ def _save_repair_assignment(
     )
 
 
-def _fetch_default_branch(root: Path, *, say: Callable[[str], None]) -> None:
+def _fetch_selected_branch(
+    root: Path, branch: str, *, say: Callable[[str], None]
+) -> None:
     """Refresh `refs/remotes/origin/<default>` before creating a new feature worktree."""
+    branch = workspace.validate_branch(branch)
     if _git(root, "remote", "get-url", "origin").returncode != 0:
-        return
-    default = workspace.default_branch_references(root)
-    if default is None:
-        return
-    branch, _ = default
+        raise StateError(
+            "origin is missing", "configure origin before starting the feature"
+        )
     ref = f"refs/remotes/origin/{branch}"
     env = {
         **os.environ,
@@ -9325,20 +9659,26 @@ def _fetch_default_branch(root: Path, *, say: Callable[[str], None]) -> None:
             timeout=15,
         )
     except subprocess.TimeoutExpired:
-        say(
-            f"default branch: fetch of origin/{branch} timed out after 15s; "
-            f"continuing from local {ref}"
-        )
-        return
+        raise StateError(
+            f"fetch of origin/{branch} timed out after 15s",
+            "repair remote access and retry the start",
+        ) from None
     if fetched.returncode:
         detail = " ".join(fetched.stderr.strip().split())
-        detail = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", detail)
-        detail = linear.redact_secret_shaped(detail)
-        suffix = f": {detail}" if detail else ""
-        say(
-            f"default branch: fetch of origin/{branch} failed "
-            f"(exit {fetched.returncode}){suffix}; continuing from local {ref}"
+        detail = re.sub(
+            r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", detail
         )
+        raise StateError(
+            f"fetch of origin/{branch} failed: {linear.redact_secret_shaped(detail)}",
+            "repair remote access and retry the start",
+        )
+    try:
+        workspace.selected_branch_head(root, {"base_branch": branch})
+    except ValueError as error:
+        raise StateError(
+            str(error), "fetch the selected commit before retrying"
+        ) from None
+    say(f"base branch: fetched origin/{branch}")
 
 
 def launch(
@@ -9513,7 +9853,7 @@ def _switch_locked(ctx: WorkerCoordinator, orca: Any) -> dict[str, Any]:
     ws = (
         state.load(root, slug)
         if record_path.is_file()
-        else state.create(root, slug, ctx.clock())
+        else _create_from_start(root, slug, ctx.clock(), saved.start)
     )
 
     def held(reason: str, **details: Any) -> dict[str, Any]:
@@ -9617,7 +9957,7 @@ def _switch_locked(ctx: WorkerCoordinator, orca: Any) -> dict[str, Any]:
         ws = (
             state.load(root, slug)
             if record_path.is_file()
-            else state.create(root, slug, ctx.clock())
+            else _create_from_start(root, slug, ctx.clock(), saved.start)
         )
         if _shown_question(ctx, assignment or saved.assignment) is not None:
             return held(
@@ -10693,7 +11033,9 @@ def _record_absent_exhaustion(
         if (ctx.workspace_dir / workspace.STATE_FILE).is_file():
             ws = state.load(ctx.root, ctx.slug)
         elif assignment.stage == stops.SPECIFICATION:
-            ws = state.create(ctx.root, ctx.slug, ctx.clock())
+            ws = _create_from_start(
+                ctx.root, ctx.slug, ctx.clock(), ctx.driver.start
+            )
         else:
             raise Stop(
                 f"the feature has no record for the exhaustion of its {target} start"
@@ -11073,7 +11415,7 @@ def _reset_locked(ctx: WorkerCoordinator, reason: str) -> dict[str, Any]:
         if record_path.is_file():
             ws = state.load(root, slug)
         elif reset["stage"] == stops.SPECIFICATION:
-            ws = state.create(root, slug, ctx.clock())
+            ws = _create_from_start(root, slug, ctx.clock(), saved.start)
         else:
             return held(f"the feature has no record for its {target} reset", plan)
         from adlc import spending
@@ -11674,7 +12016,7 @@ def _completed_verdict(
             head = state.head(ctx.root)
             if not commit or not _is_ancestor(ctx.root, commit, head):
                 raise Stop("the accepted commit is no longer reachable")
-            refs = _default_branch_exclusions(ctx.root, commit, head)
+            refs = _target_branch_exclusions(ctx.root, commit, head, feature=ctx.slug)
             changed = {
                 oid: paths
                 for oid, paths in _changed_by_commit(
@@ -11682,7 +12024,7 @@ def _completed_verdict(
                 ).items()
                 if paths
             }
-            _drop_default_branch_conflicts(ctx.root, changed, ctx.slug, refs=refs)
+            _drop_target_branch_conflicts(ctx.root, changed, ctx.slug, refs=refs)
             prefix = (
                 workspace.relative_workspace_dir(ctx.root, ctx.slug).as_posix() + "/"
             )
@@ -13107,13 +13449,15 @@ def _recovery_evidence(root: Path, slug: str, saved: DriverState) -> str:
         evidence = (
             asdict(worker_observation.assessment(ctx, assignment, record))
             if assignment is not None and ctx.orca is not None
-            else {"status": "unavailable"} if assignment is not None else None
+            else {"status": "unavailable"}
+            if assignment is not None
+            else None
         )
         facts = {
             "head": state.head(root),
             "refs": [
                 _git(root, "rev-parse", "--verify", ref).stdout.strip()
-                for ref in _default_branch_refs(root)
+                for ref in _target_branch_refs(root, slug)
             ],
             "dirt": ctx.dirt(),
             "workspace_diff": _git(

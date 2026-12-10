@@ -131,6 +131,7 @@ TOP_LEVEL: tuple[str, ...] = (
     "created",
     "updated",
     "base_commit",
+    "base_branch",
     "task",
     "documents",
     "spec_amendments",
@@ -159,6 +160,7 @@ TOP_LEVEL: tuple[str, ...] = (
 OPTIONAL_TOP_LEVEL: frozenset[str] = frozenset(
     {
         "branch",
+        "base_branch",
         "phases",
         "stops",
         "runners",
@@ -580,6 +582,13 @@ def terminal_problems(state: Any) -> list[str]:
 
 def _top_level_problems(state: dict[str, Any]) -> list[str]:
     found: list[str] = []
+    if "base_branch" in state and state["base_branch"] != "":
+        from adlc.workspace import validate_branch
+
+        try:
+            validate_branch(state["base_branch"])
+        except ValueError as error:
+            found.append(str(error))
     for key in TOP_LEVEL:
         if key in OPTIONAL_TOP_LEVEL:
             continue

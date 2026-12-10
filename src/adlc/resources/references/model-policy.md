@@ -203,7 +203,7 @@ Thus Antigravity normally makes the first review of a feature, and the critics t
 When a Google model wrote the reviewed object, the provider filter skips Antigravity, and the least-used eligible critic of another provider reviews it.
 The driver also reads the quota (section "Quota"): eligible critics at the cutoff drop out, and when each remaining one has a reading, the one with the most remaining quota reviews, then the least-used, then the first in list order; a reviewer list the operator set is judged the same way, and an explicit critic model is not judged.
 When no eligible critic remains, selection holds with a `usage-limit:` reason that names the critics at the cutoff.
-`./adlc runners <slug> --review antigravity` gives every review of one feature to Antigravity: Carbon for the specification and the plan, Neon for the code.
+`./adlc runners <slug> --critic antigravity` gives every review of one feature to Antigravity: Carbon for the specification and the plan, Neon for the code.
 With that list, ADLC holds the review of an object that a Google model wrote and starts nothing.
 Existing routes retain their current review counts and security criteria.
 

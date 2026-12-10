@@ -80,6 +80,37 @@ The sections below state what each key does.
 
 ## `.adlc/config.yml`
 
+### `workflow`
+
+This optional section supplies repository defaults.
+
+```yaml
+version: 1
+workflow:
+  route: plan
+  unattended_merge: true
+```
+
+`route` selects stages; `stops` can fix an operator-stop preset; `unattended_merge` is a Boolean used only when stops remain automatic.
+The route and stops names come from the workflow catalog, including its legacy route aliases.
+Unknown keys, unsupported names, a non-map section, and wrong types are configuration errors.
+An absent section or `unattended_merge: false` keeps the built-in calculation.
+This example supplies a plan and code review, then lets exact requests below high risk use `no-stops` and requests needing direction agreement use `start-only`.
+Bookkeeping below high risk also uses `no-stops`.
+High-risk exact requests retain `end-only`; other high-risk requests retain `start-and-end`.
+
+Each part uses an explicit feature choice first, then the repository default, then built-in calculation.
+For example, `./adlc orca start <slug> --stops every-stop` overrides this repository policy for that feature.
+Use `./adlc workflow <slug> --stops every-stop` to correct an existing feature.
+The brief reports whether each part came from the operator, a repository key, or calculation.
+Repository defaults create no user answer or risk acceptance.
+At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification.
+This retains direction agreement and adds merge approval.
+An explicit stops choice made while risk is already high remains effective.
+Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.
+Required security reviews and delivery verification still run.
+Existing stronger automatic stops and pending questions remain effective on resume.
+
 ### `paths`
 
 | Key | Default | What it does |
@@ -147,7 +178,7 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 | --- | --- | --- |
 | `pytest_direct_opt_ins` | none | `env_vars`, `markers`, and `paths` that allow a direct `pytest` run in an agent session of an open stage. Without a match, the ADLC plugin sends the run to `./adlc verify --debug`. The built-in `slow` opt-in needs no repeated declaration; add only project-specific opt-ins. |
 | `operator_note.required_lines` | `[]` | Lines that the operator note of each feature must contain, for example `"Migration impact:"`. |
-| `brief.conditional_reads` | `[]` | Extra reading for the `implement` stage. Each entry has `paths` and `skill`, and optional `catalog`, `owner_table_prefix`, and `reason`. When an assigned phase names a file under `paths`, the brief names the `skill` file and, when `catalog` is set, the catalogue rows whose owner cell names that file. `owner_table_prefix` is a path prefix removed before that match. `reason` is the line the brief shows; empty uses a built-in reason. |
+| `brief.conditional_reads` | `[]` | Extra reading for `implement` and `code-review`: each entry sets `paths` and `skill`, plus optional `catalog`, `owner_table_prefix` (trimmed before owner matching), and `reason`; matching assigned plan-phase paths — or changed branch paths and `spec.md` backtick paths when no plan phases exist — emit `skill` and matching `catalog` rows. |
 | `provenance_exclusions` | `[]` | Each entry has `paths`, `start`, `end`, and `reason`. In those files, `./adlc archive` does not rewrite links between the `start` and `end` markers. |
 | `spending.stop_file` | none | A file that ADLC writes during a paid run and deletes after it, so that the stack of the repository can stop paid calls. |
 | `browser` | `false` | `true` lets the coordinator retain a browser page for a feature (`./adlc orca browser`). |
@@ -197,8 +228,16 @@ Without reach data, delivery runs the whole discovered eligible unit suite; paid
 
 | Key | What it does |
 | --- | --- |
-| `smoke.application` | Unit test modules that every delivery check runs for an application change. Each must be a unit test module of the repository. |
-| `source_audits.all` | Test cases (`module::test`) that every delivery check runs, without their whole modules. |
+| `smoke.application` | Unit test modules added to application delivery checks, except the Python-independent path class below. Each must be a unit test module of the repository. |
+| `source_audits.all` | Test cases (`module::test`) added to delivery checks, without their whole modules, except the Python-independent path class below. |
+
+A resolved change confined to configured safe trees or safe root files, outside Python source/test trees and `always_full`, can keep an empty Python selection.
+An empty reverse-map declaration and a complete source search with no Python readers establish this exception; an unknown reader result does not.
+The derived debug and delivery runs then omit unrelated smoke, global audit, and missing-map additions.
+Explicit cases, supplied or qualified readers, and required prior failures still run.
+With no prepared pytest work and no applicable final command check, the run skips the shared test lock.
+Matching static commands still run without that lock; final commands retain admission, and failed required commands still fail verification.
+Delivery evidence recomputes the exception from current selection facts and accepts no fabricated passing cases.
 
 ADLC recognizes its own repository by `src/adlc/` and derives its internal unit tests and package scans.
 Consumer configuration contains no separate ADLC suite or package-scan declaration.
@@ -267,3 +306,22 @@ Current validation refuses the retired format; historical records remain readabl
 
 Keep `paths.decisions_dir`, `linear.flaky_labels`, and `regression.log_directory` explicit when needed.
 `regression.batch_features` and `regression.evening_hour` stay in the current format; the regression rows above state their defaults.
+
+## Base and protected branches
+
+```yaml
+base_branch: batch/wave-1
+protected_branches: [prod, production]
+```
+
+`base_branch` is optional and supplies the base and delivery branch for new features.
+An explicit `--base-branch` on `orca start` or first `begin specification` takes precedence; without either setting, ADLC uses `origin/HEAD`.
+Inputs `batch/wave-1`, `origin/batch/wave-1`, and `refs/heads/batch/wave-1` select the same full remote branch.
+That remote branch must exist, and a failed startup fetch refuses instead of using a stale local branch.
+The saved feature choice overrides later configuration; an empty or absent historical choice continues to use `origin/HEAD`.
+A conflicting startup flag refuses to preserve that destination; retain the saved choice and resolve the conflicting input.
+
+`protected_branches` defaults to `[prod, production]` when omitted; an explicit list replaces the defaults, including `[]` for no protected names.
+Protection matches normalized exact destinations and requires the current operator merge answer before either protected feature-branch or target publication.
+`no-stops` and unattended delivery cannot remove this production approval.
+ADLC creates no destination branch and does not promote commits between branches; promotion remains an explicit operator Git or pull-request action.

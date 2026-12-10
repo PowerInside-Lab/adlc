@@ -267,6 +267,16 @@ def test_a_report_in_a_form_that_a_note_names_is_recorded_finding_cell(
     assert _resolution(tmp_path, _decisions_review(finding_cell="F1 — the title")) == []
 
 
+@pytest.mark.parametrize("decider", ["agent", "**Agent** (D9)"])
+def test_report_agent_attribution_has_only_default_authority(tmp_path: Path, decider: str) -> None:
+    """Keep-list 2: the input alias never becomes a third stored decider."""
+    text = _decisions_review(decider=decider)
+    assert _resolution(tmp_path, text) == []
+    row = documents.finding_decision_rows(text.split(documents.CONFIRMED_HEADING)[1])["F1"]
+    assert row.decided_by == "default"
+    assert row.decider_cell == decider
+
+
 @pytest.mark.parametrize(
     "class_line",
     [

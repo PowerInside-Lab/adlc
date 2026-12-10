@@ -31,15 +31,17 @@ Execution rules
   After each phase commit, follow the next step that `./adlc commit` prints: begin the next phase in this session, or report `worker_done` now after a hand-off or the last assigned phase.
   The worker reports once and starts no critic or successor stage.
   Each phase ends in its completion commit after `./adlc verify {{feature_slug}}` runs static and record checks.
-  The last phase of the frozen inventory without a `done` implement entry, and the last phase of the saved assignment, also run `./adlc verify {{feature_slug}} --debug`, the derived cases of the change since the merge base with the default branch, which covers every earlier phase.
+  The last phase of the frozen inventory without a `done` implement entry, and the last phase of the saved assignment, also run `./adlc verify {{feature_slug}} --debug`, the derived cases of the change since the merge base with the feature's selected origin branch, which covers every earlier phase.
   An earlier phase of a multi-phase assignment runs none; `finish` prints the phase at which the run is owed, and a one-phase assignment runs at its phase.
-  The derived run executes changed tests, smoke cases, and source audits to completion; it runs no other reader of the change and has no time limit.
+  The derived run executes changed tests and applicable smoke cases and source audits to completion; configured safe paths with established absence of Python readers add no unrelated Python work (`commands.md`, "Verification checks").
+  It runs no other reader of the change and has no time limit.
   `finish` refuses the owing phase without a derived run of the current tree whose required selection completed, or with a failed case that no valid base proof matches, because implement phases that ran no test left their broken tests to a later stage: one resolve found 4 failing cases and spent 0:33:40 on them.
   When the derived selection is empty, unresolved, or whole-tier, `finish` requires no derived run and prints that the delivery check owns those suites; named cases stay available for the phase's changed tests.
   Final selected tests remain pending until merge preparation after close, because a whole suite at each phase repeated unchanged cases after repairs; the derived run is bounded and retains valid outcomes.
   Other debugging runs named cases or modules through `./adlc verify {{feature_slug}} --debug <selection> ...`, and a stage worker's other ordinary-tier pytest start runs as that call; `references/commands.md`, section "Verification checks", owns the derived run, the finish check, the selection forms, and the pytest argument contract.
   No stage invokes a whole suite or `./adlc verify --full` automatically.
-  The delivery check of merge preparation runs the changed tests, the bounded selection, and the smoke set, and defers a suite with a path that no rule can read to the batch run of `./adlc regression` after delivery, while that suite still runs the readers of its other paths; only an unresolved baseline or target needs its missing input repaired.
+  The delivery check of merge preparation runs the changed tests, the bounded selection, and applicable smoke cases, and defers a suite with a path that no rule can read to the batch run of `./adlc regression` after delivery, while that suite still runs the readers of its other paths; only an unresolved baseline or target needs its missing input repaired.
+  Configured safe paths with established absence of Python readers add no unrelated Python smoke or global source-audit cases and skip lock admission when preparation finds no required pytest work or applicable final command check.
 - On a record with a frozen phase inventory, only an `implement` entry whose verdict is `done` satisfies an obligation.
 - When a phase cannot pass its checks and has diagnostic reports or evidence to commit on the branch, finish with `--verdict failed` (after `./adlc phase end` when a phase interval opened, or before `phase start` when failing before edits) and commit the selected files with `./adlc commit`, leaving unrelated edits untouched.
   Use `--verdict failed` instead of leaving the run open for a reset or using `--verdict blocked`: a reset discards uncommitted diagnostic evidence (`AD-405`), and `--verdict blocked` holds dispatch on an operator `stop-or-resume` question.
@@ -70,9 +72,9 @@ Execution rules
 - If the plan conflicts with an authoritative specification or an accepted amendment, STOP and ask: that is a `product` question, and choosing silently would change what the product does.
   The same applies when the work shows a changed rule of the product that the specification does not hold (`specification.md`, step 4, question 1): ask one `product` question that names the rule, and write no amendment and no code that changes the rule before the answer.
 - When the work shows a sign of a design decision that the specification answered "no" (`specification.md`, step 4, question 2), stop writing code and run `./adlc design-decision {{feature_slug}} '<the design decision>'`.
-  The command records the answer "yes" and adds the plan and its review to the route; `next` then names `plan`, and `begin implement` is refused until the plan review completes, because a design decision gets its plan and its review before more code.
+  The command records the answer "yes" and recalculates the route; follow the successor that `./adlc next {{feature_slug}}` reports, and resume implementation when that route's prerequisites complete, because a design decision gets its plan and the reviews included in its route before more code.
   Close the open phase row with `./adlc phase end`, and finish with `--verdict blocked`, `--phases` of that phase, and the design decision in `--notes`; the blocked phase stays pending.
-  When the command prints that the operator's reviews choice stays, the route gains no stage: continue the run.
+  When the command prints `selected route retained:` or `operator choice is effective`, the route gains no stage: continue the run.
 - If you must deviate from the plan, record the deviation and its reason in the operator note; do not rewrite the plan's decisions to match the code.
 - Apply `record-routing` and `continuous-documentation` to discoveries verified against current code or tests.
   When an invariant, trap, or owner responsibility warrants a documentation correction, put the fact and its verifying code or test reference in the existing owning document, including the relevant catalog entry when one exists.

@@ -44,7 +44,9 @@ Method (in order)
 3. For each phase, name in its Scope the current requirement or invariant that fails if the phase is omitted or reordered.
    If none fails, remove or combine the phase.
    Do not invent a dependency to justify a phase.
-   For a screen, carry the specification's `Screen contract` into the dependent phase's Scope and Tests by reference: approved prototype (or working-mockup fixture when no prototype exists) and revision, operator approval, recorded departures, states, and permitted real-data differences.
+   Apply the following screen work only when the request or linked issue names a design reference, or repository rules explicitly require a mockup phase.
+   With neither trigger, use ordinary phases and behavior checks, without adding a screen contract, mockup phase, visual approval, or comparison solely for a screen change.
+   In the triggered branch, carry the specification's `Screen contract` into the dependent phase's Scope and Tests by reference: approved prototype (or working-mockup fixture when no prototype exists) and revision, operator approval, recorded departures, states, and permitted real-data differences.
    When an approved prototype exists, keep it as the comparison reference through implementation, code review, and acceptance until close, and require every operator look-approval question to list each open prototype difference with both pictures (prototype and candidate), because replacing the prototype with a working mockup hid unresolved visual differences after mockup approval.
    When another issue owns the missing design reference, put `Precondition: issue <KEY> done` on the first dependent phase and require its approved reference and recorded departures before data connection; the issue's completed status alone is insufficient.
    When this feature owns a missing mockup, make its first phase the project's UI proposal and critic loop (see `.adlc/rules/plan.md` when present), followed by an operator approval stop in `Order and approval stops` before any data connection.
@@ -89,4 +91,4 @@ Definition of done
   For medium+ risk, every actual trust boundary has its credible threats, mitigations, and security tests, and names the phase that changes it.
   A feature that produces a report lists the facts a real run already shows that the report must show.
 
-Next → `./adlc next` derives the successor from the effective workflow (`references/stops.yml`): the plan's critics where the reviews entry runs them, then the plan approval where the stops entry has it, else `implement`.
+Next → `./adlc next` derives the successor from the effective workflow (`references/stops.yml`): the plan's critics where the route entry runs them, then the plan approval where the stops entry has it, else `implement`.

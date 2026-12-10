@@ -182,7 +182,7 @@ A phase-size heuristic must not create temporary adapters, duplicate paths, or a
 
 ## Code evidence
 
-Apply the same standard to implemented code: the feature's own change (`git diff <default>...HEAD`, which excludes what merges of the default branch brought in), or the phases of a scoped review.
+Apply the same standard to implemented code: the feature's own change (`git diff origin/<selected>...HEAD`, which excludes what merges of the selected branch brought in), or the phases of a scoped review.
 Check, in this order:
 
 1. One-implementation abstractions — a protocol, registry, factory, base class, or optional interface with exactly one implementation and no cited necessity.
@@ -203,16 +203,17 @@ Tests follow the same rule: a test that proves only self-built scaffolding, or a
 
 This section defines the simplicity approval criteria and the result a reviewer records.
 
-Every review report carries one `Simplicity result` section.
-It opens with its result as the first non-empty line, spelled `Result: pass` or `Result: fail`.
-`finish` records the result on the review entry from the `K<n>` findings of the report: `fail` when it names one, `pass` when it names none.
+With no new or unresolved earlier `K<n>` finding, a review report may omit the `Simplicity result` section.
+When included, it opens with its result as the first non-empty line, spelled `Result: pass` or `Result: fail`.
+`finish` derives the review entry's result from new and unresolved earlier `K<n>` findings: `fail` when one applies, `pass` when none applies.
+Omitting the section removes no finding; an explicit `Result: fail` without an applicable finding remains invalid.
 It refuses a stated result that starts with neither value or that contradicts those findings, and `approve` or `ship` on a `fail`.
 On `Result: pass` that line is the whole section.
 On `Result: fail` the section names each `K<n>` finding, and each finding names the mechanism to remove, reuse, inline, or defer, with the concrete change.
 A `K<n>` finding exists only when something can be removed or simplified: a check that finds nothing writes nothing, because lists of clear checks and kept mechanisms in every report produced pages of bookkeeping and almost no removals.
 Name necessary complexity only inside a finding whose removal could break required behavior.
 
-On `Result: fail` the review report's `## Verdict` line also states `(simplicity: fail)`.
+On `Result: fail` the review report's `## Verdict` line may also state `(simplicity: fail)`; this echo is optional.
 The `--verdict` argument stays the bare verdict word: the echo is for the reader of the review report, and a verdict string the command rewrote would no longer be the reviewer's own.
 
 The checks are those of the evidence section that applies, and the prohibition audit is one of them in every class.

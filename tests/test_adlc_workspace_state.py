@@ -34,6 +34,22 @@ def _is_live(state: dict[str, Any]) -> bool:
     return execution.is_live(state)
 
 
+@pytest.mark.parametrize("choice", [None, "", "batch/webui-v2", "origin/nested"])
+def test_base_identity_survives_record_save(tmp_path: Path, choice: str | None) -> None:
+    """Keep-list 2: optional branch identity and initial provenance survive writes."""
+    ws = state.create(tmp_path, "demo", state.now())
+    ws.state["execution"].append(dict(seq=1, kind="run", stage="specification", tool="codex", started=state.now(), ended=None))
+    if choice is None:
+        ws.state.pop("base_branch", None)
+    else:
+        ws.state["base_branch"] = choice
+    ws.state["base_commit"] = "a" * 40
+    state.save(ws)
+    loaded = state.load(tmp_path, "demo")
+    assert loaded.state.get("base_branch") == choice
+    assert loaded.state["base_commit"] == "a" * 40
+
+
 #: The workspaces this module validates. A closed schema-1 or schema-2 record is
 #: frozen history: it is skipped here exactly as the renderer skips it.
 SCHEMA3_WORKSPACES = [p for p in WORKSPACES if _is_live(_state(p))]
@@ -379,7 +395,11 @@ def test_duplicate_active_and_archived_locations_are_refused_before_lookup(
         workspace.state_path(tmp_path, "demo")
 
 
-def test_an_archived_workspace_is_read_only_to_the_state_writer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("workflow", [
+    {"reviews": "planned", "stops": "every-stop"},
+    {"route": "plan-reviewed", "stops": "every-stop"},
+])
+def test_an_archived_workspace_is_read_only_to_the_state_writer(tmp_path: Path, workflow: dict[str, str]) -> None:
     """The record is valid, so only the archive guard can refuse the write."""
     dropped = _first_scope_state(
         status="closed",
@@ -395,6 +415,7 @@ def test_an_archived_workspace_is_read_only_to_the_state_writer(tmp_path: Path) 
         execution=[],
         documents={"feature_spec": "docs/features/archive/demo/spec.md"},
     )
+    dropped["workflow"] = workflow
     directory = tmp_path / "docs" / "features" / "archive" / "demo"
     directory.mkdir(parents=True)
     (directory / "spec.md").write_text("x\n", encoding="utf-8")

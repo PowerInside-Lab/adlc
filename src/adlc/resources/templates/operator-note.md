@@ -2,7 +2,7 @@
 
 <One sentence: what this feature delivers.>
 
-- Feature: `<feature-slug>`, risk <class>, workflow `<reviews entry>` / `<stops entry>`<, linked task <URL>>.
+- Feature: `<feature-slug>`, risk <class>, workflow `<route entry>` / `<stops entry>`<, linked task <URL>>.
 - Branch `<feature-slug>`; `base_commit` `<sha>`; plan `<features_dir>/<feature-slug>/plan.md`.
 
 ## ph<n>-<name> — <title>

@@ -599,7 +599,11 @@ def close_to_merge(root: Path, record: dict[str, Any]) -> str:
     """The time from the close entry to the merge commit, which only git
     states, as the phrase the after-close measures print."""
     close = execution.close_entry(record)
-    merged = merge_instant(root, str(close.get("base_commit") or "")) if close else None
+    merged = (
+        merge_instant(root, str(close.get("base_commit") or ""), feature=record)
+        if close
+        else None
+    )
     if close is None or merged is None:
         return f"{UNAVAILABLE}: the feature is not merged"
     commit, instant = merged
@@ -610,18 +614,23 @@ def close_to_merge(root: Path, record: dict[str, Any]) -> str:
     )
 
 
-def merge_instant(root: Path, base: str) -> tuple[str, str] | None:
-    """The commit that merged `base` into the default branch, and its
-    committer instant; `None` when the default branch does not contain it.
+def merge_instant(
+    root: Path, base: str, *, feature: dict[str, Any] | None = None
+) -> tuple[str, str] | None:
+    """The commit that merged `base` into the selected target branch, and its
+    committer instant; `None` when the selected target branch does not contain it.
 
     The first commit, in topological order on the ancestry path from `base`
-    to the default branch, whose first parent does not contain `base`. The
-    first-parent history of the default branch is not enough: a later merge
-    of the remote default branch also contains the feature, and that search
+    to the selected target branch, whose first parent does not contain `base`. The
+    first-parent history of the selected target branch is not enough: a later merge
+    of the remote selected target branch also contains the feature, and that search
     selects it.
     """
-    default = workspace.default_branch_head(root)
-    if len(base) < 7 or default is None:
+    try:
+        default = workspace.selected_branch_head(root, feature)
+    except ValueError:
+        return None
+    if len(base) < 7:
         return None
     head = default[1]
     if not workspace.is_ancestor(root, base, head):

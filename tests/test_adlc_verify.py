@@ -449,6 +449,114 @@ def _write_delivery_settings(root: Path) -> None:
     write_fixture_test_map(root, batch_features=3, evening_hour=23)
 
 
+def _python_independent_request(root: Path, git_template: Path, clone_repository):
+    clone_repository(git_template, root)
+    smoke = "backend/tests/test_smoke.py"
+    audit = "backend/tests/test_audit.py::test_audit"
+    write_fixture_test_map(
+        root,
+        smoke={"application": [smoke]},
+        source_audits={"all": [audit]},
+        overrides={
+            "safe_trees": ["web/"], "safe_root_files": ["client.json"],
+            "reverse_map": {"web/": [], "client.json": []},
+        },
+    )
+    _write(root, {
+        smoke: "def test_smoke():\n    pass\n",
+        audit.split("::")[0]: "def test_audit():\n    pass\n",
+        "web/app.js": "initial\n", "client.json": "{}\n",
+        ".gitignore": ".adlc-locks/\n",
+    })
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "independent request"], cwd=root, check=True)
+    decision = affected.Decision(
+        (), "configured independent inputs", unit_narrowed=True,
+        integration_narrowed=True, baseline=state.head(root),
+        changed=("web/app.js", "client.json"),
+    )
+    return decision, smoke, audit
+
+
+@pytest.mark.parametrize("retain_from", ["debug", "final"])
+def test_independent_selection_keeps_required_reader_and_failure_obligations(
+    tmp_path: Path, git_template: Path, clone_repository,
+    monkeypatch: pytest.MonkeyPatch, retain_from: str,
+) -> None:
+    """Keep-list 6: an empty Python pass never satisfies a reader or owed failure."""
+    from dataclasses import replace
+
+    decision, smoke, audit = _python_independent_request(tmp_path, git_template, clone_repository)
+    admissions = []
+
+    @contextlib.contextmanager
+    def admitted(*args, **kwargs):
+        admissions.append(True)
+        yield heavy_run.Waited(0, "")
+
+    monkeypatch.setattr(heavy_run, "held", admitted)
+    with verify._prepared_lock(
+        tmp_path, "fixture", "independent", decision, [], "reach",
+        budget=heavy_run.AdmissionBudget(), retain_from=retain_from,
+        delivery_shape=True, target=decision.baseline,
+    ) as (waited, prepared):
+        suites, result, checks = verify.run_selected_cases(
+            tmp_path, "fixture", decision, [], "reach", retain_from=retain_from,
+            delivery_shape=True, prepared=prepared,
+        )
+    assert waited is None and not admissions
+    assert result == "passed" and not checks
+    assert all(not scope["required_ids"] for scope in suites.values())
+    assert verify.has_delivery_policy({"suites": suites, "test_group": "application"}, tmp_path, decision=decision)
+    # A currently selected reader cannot use that empty evidence.
+    reader = replace(decision, qualified_readers=(smoke,))
+    assert not verify.has_delivery_policy({"suites": suites, "test_group": "application"}, tmp_path, decision=reader)
+    runs = [{"scope": "final", "suites": {"unit": {"cases": {audit: {"outcome": "failed"}}}}}]
+    with verify._prepared_lock(
+        tmp_path, "fixture", "required failure", decision, runs, "reach",
+        budget=heavy_run.AdmissionBudget(), retain_from="final",
+        target=decision.baseline,
+    ) as (waited, prepared):
+        assert waited is not None
+        required, _ = verify._required_delivery_subjects(
+            tmp_path, decision, prepared.scopes, prepared.additions,
+            prepared.settings.source_audits, runs,
+        )
+        assert audit in required["unit"]
+    assert admissions
+
+
+@pytest.mark.parametrize("scope", ["static", "final"])
+def test_independent_paths_execute_required_commands_and_preserve_failure(
+    tmp_path: Path, git_template: Path, clone_repository,
+    monkeypatch: pytest.MonkeyPatch, scope: str,
+) -> None:
+    """Keep-list 6: skipping Python work cannot turn a failed command into a pass."""
+    decision, _, _ = _python_independent_request(tmp_path, git_template, clone_repository)
+    monkeypatch.setattr(verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass")))
+    admissions = []
+
+    @contextlib.contextmanager
+    def admitted(*args, **kwargs):
+        admissions.append(True)
+        yield heavy_run.Waited(0, "")
+
+    monkeypatch.setattr(heavy_run, "held", admitted)
+    for exit_code in (1, 0):
+        _write_checks_config(tmp_path, [{
+            "name": "web-check", "scope": scope, "paths": ["web/"],
+            "command": [sys.executable, "-c", f"raise SystemExit({exit_code})"],
+        }])
+        report = verify.run_all(
+            tmp_path, "fixture", scope="final", decision=decision,
+            selection_base=decision.baseline, target=decision.baseline,
+        )
+        command = next(check for check in report.checks if check.name == "web-check")
+        assert command.returncode == exit_code
+        assert (report.final_result == "passed") is (exit_code == 0)
+    assert bool(admissions) is (scope == "final")
+
+
 def _verify_workspace(
     tmp_path: Path,
     git_template: Path,
@@ -2249,7 +2357,7 @@ def _phase_check(
     )
     monkeypatch.setattr(verify, "derive_change_selection", lambda *a: selection)
     monkeypatch.setattr(affected, "tree_hash", lambda root, slug: CHECKED_TREE)
-    monkeypatch.setattr(affected, "selection_base", lambda root: PROVED_BASE)
+    monkeypatch.setattr(affected, "selection_base", lambda root, **kwargs: PROVED_BASE)
     monkeypatch.setattr(verify, "tested_lines", lambda root, tree: _unmoved)
     derived = {
         "seq": 5,

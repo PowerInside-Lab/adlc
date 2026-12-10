@@ -1,6 +1,6 @@
 # Working with ADLC from Linear
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-10*
 
 This one-page guide is for anyone who works only in Linear — a co-founder, stakeholder, or product teammate — without opening Orca or the repository.
 If you launch and steer features yourself in Orca as the **Product Owner**, read the [ADLC guide](ADLC%20-%20guide.md).
@@ -20,14 +20,14 @@ Create an issue in your Linear team with a clear title, and describe the outcome
 You never need to specify ADLC stages or modes: when the Product Owner launches the issue in Orca, ADLC's built-in AI classifier sizes the workflow automatically.
 
 The more clearly the issue states the expected behavior and how to check it, the fewer questions agents need to ask.
-A fully specified issue skips the direction check and pauses once, at merge.
-It runs with no human stop only when the Product Owner asks for no stops, or when the change is bookkeeping and the risk is not high.
+A fully specified issue skips the direction check and pauses once, at merge (`end-only`), or runs through merge with zero human stops (`no-stops`) when the Product Owner asks for no stops, when the repository sets `workflow.unattended_merge: true` below high risk, or when the change is low/medium-risk bookkeeping.
+An open-ended issue under `workflow.unattended_merge: true` pauses once at the start to agree on direction (`start-only`) and then delivers without a final merge prompt; high risk retains merge approval unless the Product Owner explicitly overrides stops after classification, and `protected_branches` always require merge approval.
 
 ### Set dependencies when order matters
 
 Use `Blocks` / `Blocked by`.
 Before it starts an issue, ADLC checks the issue's Linear blockers.
-It refuses to start while a blocking issue is unfinished, unless the Product Owner explicitly confirms that the two are independent.
+It refuses to start while a blocking issue is unfinished (unless the Product Owner explicitly confirms that the two are independent), or while a completed same-repository blocker's recorded ADLC merge commit is not yet an ancestor of the new feature's target branch (`--base-branch`).
 
 ### Classify when the choice is clear
 
@@ -83,9 +83,9 @@ Keep approvals and secrets out of Linear:
    The comment for the specification also includes its scope boundary sentence.
 3. **Automatic child follow-up issues** (`Bug`, `Improvement`, `Feature`, `Chore`, or `Research`) for deferred work or defects uncovered during delivery.
    ADLC checks the open issues first, so that no duplicate is filed, and labels each follow-up with `Area`, `Kind`, and priority.
-4. **One completion comment after the verified merge**, and the issue moves to the team's completed state.
-   On a default Linear workflow that state is named Done.
-   The comment contains the merge commit, a short summary of what shipped and how your feedback was handled, the filed follow-ups, the retrospective, and the **KPI table and execution timetable**.
+4. **One completion comment after the verified merge**, and the issue moves to the team's configured completed state.
+   On a default Linear workflow that state is named Done; teams that separate Staging (`main` or `batch/*`) from Production (`prod`) can set `linear.completed_state: Merged` so ADLC marks merged work `Merged`, their Production deploy script moves deployed issues from `Merged` to `Released`, and `Done` stays for manual tasks.
+   The comment contains the merge commit, the target branch, a short summary of what shipped and how your feedback was handled, the filed follow-ups, the retrospective, and the **KPI table and execution timetable**.
    Process notes that arrive after the close appear as separate `Late observations` comments.
 
 ## When something looks wrong

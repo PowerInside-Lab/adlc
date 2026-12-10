@@ -8,13 +8,14 @@ title: ""
 risk: unclassified # low | medium | high — classified at specification (the `security-classification` rule). The starting value unclassified is valid only until specification writes its first history entry; after that it is a defect.
 stage: specification # last completed stage id: specification, spec-review, plan, plan-review, plan-security-review, implement, code-review, code-security-review, close. A resolve cycle leaves it at the resolved review's id.
 status: active # active | closed — closed at close, or at a specification the user ends with "do not build" (verdict: dropped)
-workflow: {reviews: "", stops: ""} # one entry of each list in `references/stops.yml`: reviews (document | direct | planned | spec-reviewed | reviewed | secured, secured only at risk high) says what runs after the specification; stops (every-stop | start-and-end | end-only | no-stops) says where the run waits for the operator. Calculated at the specification's completion; "" reads as the fullest entry (reviewed, every-stop) until then. Changed by `./adlc workflow`, which records the change as a decision
+workflow: {route: "", stops: ""} # Route selects stages; stops selects operator decisions. Empty parts use all-reviews / every-stop until calculation. Legacy workflow.reviews remains readable.
 stops: {} # this feature's override of `.adlc/local/share/adlc/references/stops.yml`, merged key by key; {} means the shipped workflow entries decide every stop. Written by `./adlc stops`, which records the override as a decision
 runners: {} # this feature's override of `references/model-policy.yml`: {build: <tool>, review: [<tool>, ...]}, both optional; {} inherits the shared policy. Written by `./adlc runners`, which records the override as a decision
 complexity: "" # trivial | standard | complex — selects the model-policy cell of every stage class; "" reads as complex, the cells every earlier record ran at. Written by the `specification` completion and by `./adlc complexity`, each with a decision
 created: "2026-01-01T00:00:00Z" # UTC instant, `date -u +%FT%TZ`; every instant in this file is a quoted string of exactly this shape
 updated: "2026-01-01T00:00:00Z" # the last completed state update
-base_commit: "" # default-branch head at the first stage, where `<slug>` was cut (the `branching` rule)
+base_branch: "" # normalized origin branch for both base and delivery; absent or empty legacy values use origin/HEAD
+base_commit: "" # selected remote head at the first stage, where `<slug>` was cut (the `branching` rule)
 task: "" # Empty or one https://linear.app/<workspace>/issue/<KEY-n> URL: the Linear issue linked to the feature's worktree. Empty means no issue is linked, not that the operator declined one. See references/linear.md.
 documents:
   feature_spec: "" # <workspace>/spec.md — the feature specification written at specification; `spec` below names the authoritative documents it amends

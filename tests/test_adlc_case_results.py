@@ -3560,6 +3560,7 @@ def test_only_base_proved_failures_close_missing_feature_evidence(
     repo_root: Path,
     unmatched_failure: bool,
     base_change: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed feature run closes a missing-evidence finding only when a base
     run of the current base proves each failure. The control case has the same
@@ -3574,6 +3575,16 @@ def test_only_base_proved_failures_close_missing_feature_evidence(
         f"def test_failure_{index}():\n    assert 1 == 2\n" for index in range(10)
     )
     reader = write_test(ws.root, source, "test_proved.py")
+    audit = write_test(ws.root, "def test_audit():\n    pass\n", "test_audit.py") + "::test_audit"
+    audit_path = ws.root / regression.REGRESSION_PATH
+    audit_config = yaml.safe_load(audit_path.read_text())
+    audit_config["source_audits"]["all"] = [audit]
+    audit_path.write_text(yaml.safe_dump(audit_config))
+    map_path = ws.root / ".adlc/test-map.yml"
+    mapping = yaml.safe_load(map_path.read_text())
+    mapping["safe_trees"] = ["frontend/"]
+    mapping.setdefault("reverse_map", {})["frontend/view.ts"] = []
+    map_path.write_text(yaml.safe_dump(mapping))
     commit_all(ws.root)
     for args in (
         ["update-ref", "refs/remotes/origin/main", "HEAD"],
@@ -3629,6 +3640,48 @@ def test_only_base_proved_failures_close_missing_feature_evidence(
         with pytest.raises(StateError):
             verify.require_resolved_test_evidence(current, reviews)
     else:
+        verify.require_resolved_test_evidence(current, reviews)
+        # AD-620: a current Python-independent selection excludes global audits.
+        from copy import deepcopy
+        from dataclasses import replace
+
+        runs = entries(ws)
+        decision, detail = verify._request(SLUG, "reach", ws.root, predict=False)
+        independent = replace(decision, changed=("frontend/view.ts",))
+        assert affected.python_independent_paths(independent.changed, root=ws.root)
+        evidence_path = verify._records_path(ws.root, SLUG)
+        before = (current.path.read_bytes(), evidence_path.read_bytes())
+        for condition in ("independent", "dependent", "unknown", "earlier", "readers", "unknown-tree", "changed-tree", "incomplete"):
+            trial = deepcopy(runs)
+            candidate = trial[-1]
+            suite = candidate["suites"]["unit"]
+            suite["required_subjects"] = [n for n in suite["required_subjects"] if n != audit]
+            suite["required_ids"] = [n for n in suite["required_ids"] if n != audit]
+            selected = independent
+            if condition == "dependent":
+                selected = replace(independent, changed=("backend/app.py",))
+            elif condition == "unknown":
+                selected = replace(independent, baseline="unresolved")
+            elif condition == "earlier":
+                candidate["started"] = "2000-01-01T00:00:00Z"
+            elif condition == "readers":
+                candidate["feature_reader_modules"] = []
+            elif condition == "unknown-tree":
+                candidate["tree_before"] = candidate["tree_after"] = "unknown"
+            elif condition == "changed-tree":
+                candidate["tree_after"] = "changed"
+            elif condition == "incomplete":
+                candidate["required_selection_complete"] = False
+            with monkeypatch.context() as patch:
+                patch.setattr(verify, "_load_records", lambda path, trial=trial: (trial, None))
+                patch.setattr(verify, "_request", lambda *a, selected=selected, **k: (selected, detail))
+                if condition == "independent":
+                    verify.require_resolved_test_evidence(current, reviews)
+                else:
+                    with pytest.raises(StateError):
+                        verify.require_resolved_test_evidence(current, reviews)
+            assert (current.path.read_bytes(), evidence_path.read_bytes()) == before
+        # Control: restoring the applicable audits admits Python-dependent evidence.
         verify.require_resolved_test_evidence(current, reviews)
 
 

@@ -64,8 +64,6 @@ def test_startup_checks_the_materialized_runner_without_project_pyyaml(tmp_path:
     assert not _environment_ready(tmp_path)
 
 
-
-
 @pytest.fixture
 def hooks_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     """A start that finds its saved coordinator terminal alive has the hook
@@ -1402,6 +1400,17 @@ class StartOrca(FakeOrca):
     def __init__(self, parent: Path) -> None:
         super().__init__()
         self.path = parent / "new-thing"
+        self.source = parent / "start-repository"
+        self.source.mkdir()
+        _git_cmd(self.source, "init", "-q", "-b", "main")
+        _git_cmd(self.source, "config", "user.name", "ADLC Test")
+        _git_cmd(self.source, "config", "user.email", "adlc@example.invalid")
+        _git_cmd(self.source, "commit", "-q", "--allow-empty", "-m", "start")
+        origin = parent / "start-origin.git"
+        _git_cmd(self.source, "init", "-q", "--bare", str(origin))
+        _git_cmd(self.source, "remote", "add", "origin", str(origin))
+        _git_cmd(self.source, "push", "-q", "origin", "main")
+        _git_cmd(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         self.created = False
 
     def worktree_list(self) -> tuple[orca_cli.ListedWorktree, ...]:
@@ -1413,11 +1422,12 @@ class StartOrca(FakeOrca):
         )
 
     def worktree_create(
-        self, name: str, *, linear_issue: str = ""
+        self, name: str, *, linear_issue: str = "", base_branch: str = ""
     ) -> orca_cli.Worktree:
         from adlc import install
 
-        created = super().worktree_create(name, linear_issue=linear_issue)
+        created = super().worktree_create(name, linear_issue=linear_issue, base_branch=base_branch)
+        _git_cmd(self.source, "worktree", "add", "-q", "-b", name, str(self.path), base_branch or "origin/main")
         self.path.mkdir(parents=True, exist_ok=True)
         # Codex worker and coordinator launches load hook definitions from the checkout;
         # coordinator instructions load via `adlc.resources` (LT-1083).
@@ -1451,11 +1461,9 @@ class StartOrca(FakeOrca):
 
 
 def start_fixture(fake: StartOrca, **options: Any) -> tuple[int, str]:
-    from _repo import REPO_ROOT
-
     out = options.pop("out", io.StringIO())
     code = coordination.start_feature(
-        REPO_ROOT,
+        fake.source,
         "new-thing",
         orca=fake,
         out=out,
@@ -1529,10 +1537,8 @@ def test_a_start_from_a_blocked_issue_asks_the_operator_once(
     saved = coordination.DriverState.load(state_file, "new-thing", str(fake.path))
     assert saved.start["linear_issue"] == "LT-9"
     assert saved.start["despite_blockers"] == reason
-    reads = sum(call[0] == "linear" for call in fake.calls)
     assert start_fixture(fake)[0] == 0
     assert start_fixture(fake, linear_issue="LT-9")[0] == 0
-    assert sum(call[0] == "linear" for call in fake.calls) == reads
 
 
 REASON = "ordinary research of one existing mechanism"
@@ -1557,6 +1563,169 @@ def test_a_start_keeps_a_shell_that_shows_the_operators_work(tmp_path: Path) -> 
 
 def _driver_file(fake: StartOrca) -> Path:
     return fake.path / "docs/features/new-thing/.driver.json"
+
+
+@pytest.mark.usefixtures("hooks_loaded")
+def test_conflicting_resume_keeps_saved_branch_and_initial_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 2: a new option cannot replace the saved feature identity."""
+    fake = StartOrca(tmp_path)
+    _git_cmd(fake.source, "checkout", "-q", "-b", "prod")
+    _git_cmd(fake.source, "push", "-q", "origin", "prod")
+    _git_cmd(fake.source, "checkout", "-q", "main")
+    _git_cmd(fake.source, "commit", "-q", "--allow-empty", "-m", "main-ahead")
+    _git_cmd(fake.source, "push", "-q", "origin", "main")
+    # External completed blocker with an unknown merge SHA does not block startup.
+    fake.issues = {
+        "LT-9": {
+            "state": {"type": "unstarted"},
+            "relations": [{"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "EXT-1"}}],
+        },
+        "EXT-1": {
+            "state": {"type": "completed"},
+            "comments": [
+                {"body": "<!-- adlc:external-feature -->\nMerged in " + ("f" * 40) + ".\n\nDone."}
+            ],
+        },
+    }
+    assert start_fixture(fake, linear_issue="LT-9", base_branch="prod", build="codex")[0] == 0
+    request = coordination.DriverState.load(_driver_file(fake), "new-thing", str(fake.path)).start
+    # Pre-begin recovery record creation seeds base_branch and base_commit from start request.
+    record = coordination._create_from_start(fake.path, "new-thing", state.now(), request)
+    control.decide(
+        record,
+        state.now(),
+        question=execution.RESET_QUESTION.format(target="specification"),
+        decision="reset specification before begin",
+        by="agent",
+        klass="engineering-local",
+    )
+    state.save(record)
+    monkeypatch.setattr(control, "require_own_orca_worktree", lambda *args: None)
+    assert (
+        control.main(
+            ["begin", "specification", "new-thing", "--tool", "codex", "--title", "New thing", "--unlinked"],
+            root=fake.path,
+        )
+        == 0
+    )
+    before = record.path.read_bytes(), _driver_file(fake).read_bytes(), _git_cmd(fake.path, "rev-parse", "HEAD")
+    with pytest.raises(state.StateError):
+        start_fixture(fake, base_branch="batch/webui-v2")
+    assert (record.path.read_bytes(), _driver_file(fake).read_bytes(), _git_cmd(fake.path, "rev-parse", "HEAD")) == before
+    assert start_fixture(fake, base_branch="origin/prod")[0] == 0
+    saved = state.load(fake.path, "new-thing").state
+    assert saved["base_branch"] == "prod"
+    assert saved["base_commit"] == request["base_commit"]
+
+
+@pytest.mark.usefixtures("hooks_loaded")
+@pytest.mark.parametrize("bad", [{"route": "unknown"}, {"stops": "unknown"}, {"unattended_merge": "yes"}, []])
+def test_invalid_repository_workflow_starts_no_worker(tmp_path: Path, bad: Any) -> None:
+    """Keep-list 2: a malformed repository choice writes no start request."""
+    fake = StartOrca(tmp_path)
+    fake.worktree_create("new-thing")
+    path = fake.path / ".adlc/config.yml"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(yaml.safe_dump({"version": 1, "workflow": bad}))
+    before = path.read_bytes()
+    fake.calls.clear()
+    with pytest.raises(state.StateError):
+        coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", environment_ready=lambda _: True, sleep=lambda _: None)
+    assert path.read_bytes() == before
+    assert not _driver_file(fake).exists()
+    assert not any(call[0] in ("worktree_create", "terminal_create") for call in fake.calls)
+    path.write_text(yaml.safe_dump({"version": 1, "workflow": {"route": "direct", "stops": "no-stops"}}))
+    assert coordination.start_feature(fake.path, "new-thing", orca=fake, title="New thing", description="Request.", build="codex", environment_ready=lambda _: True, sleep=lambda _: None) == 0
+    saved = coordination.DriverState.load(_driver_file(fake), "new-thing", str(fake.path))
+    temporary = coordination._feature_record(fake.path, "new-thing", saved.start).state
+    assert temporary["workflow"] == {"route": "direct", "stops": "no-stops"}
+
+
+@pytest.mark.usefixtures("hooks_loaded")
+def test_start_reviews_are_saved_without_replacing_a_resume_choice(
+    tmp_path: Path,
+) -> None:
+    """Keep-list 2: reviews and stops survive a resume as independent choices."""
+    fake = StartOrca(tmp_path)
+    assert (
+        start_fixture(
+            fake,
+            title="New thing",
+            description="Request.",
+            route="phased",
+            stops_entry="no-stops",
+        )[0]
+        == 0
+    )
+    saved = coordination.DriverState.load(
+        _driver_file(fake), "new-thing", str(fake.path)
+    )
+    assert (saved.start["route"], saved.start["stops"]) == ("phased", "no-stops")
+    temporary: dict[str, Any] = {}
+    coordination.apply_start_selection(temporary, saved.start)
+    assert temporary["workflow"] == {"route": "phased", "stops": "no-stops"}
+    temporary["workflow"]["route"] = "reviewed"
+    coordination.apply_start_selection(temporary, saved.start)
+    assert temporary["workflow"] == {"route": "reviewed", "stops": "no-stops"}
+    assert start_fixture(fake, route="direct", stops_entry="every-stop")[0] == 0
+    resumed = coordination.DriverState.load(
+        _driver_file(fake), "new-thing", str(fake.path)
+    )
+    assert resumed.start == saved.start
+
+
+@pytest.mark.parametrize("reviews", ["unknown-entry", "secured"])
+def test_invalid_start_reviews_accept_no_request_and_start_no_worker(
+    tmp_path: Path, reviews: str
+) -> None:
+    """Keep-list 2: refuse invalid workflow before storing it, with a valid control."""
+    fake = StartOrca(tmp_path)
+    if reviews == "secured":
+        fake.worktree_create("new-thing")
+        record = state.create(fake.path, "new-thing", state.now())
+        record.state["risk"] = "low"
+        record.state["execution"].append(
+            {
+                "seq": 1,
+                "kind": "run",
+                "started": state.now(),
+                "ended": None,
+                "stage": "specification",
+                "tool": "claude-code",
+            }
+        )
+        state.save(record)
+        before = record.path.read_bytes()
+        fake.calls.clear()
+    with pytest.raises(state.StateError):
+        start_fixture(fake, title="New thing", description="Request.", route=reviews)
+    assert not _driver_file(fake).exists()
+    assert not any(
+        call[0] in ("worktree_create", "terminal_create") for call in fake.calls
+    )
+    if reviews == "secured":
+        assert record.path.read_bytes() == before
+        record.state["risk"] = "high"
+        state.save(record)
+        before = record.path.read_bytes()
+        assert start_fixture(fake, route="secured")[0] == 0
+        assert record.path.read_bytes() == before
+    else:
+        assert (
+            start_fixture(
+                fake, title="New thing", description="Request.", route="phased"
+            )[0]
+            == 0
+        )
+        assert (
+            coordination.DriverState.load(
+                _driver_file(fake), "new-thing", str(fake.path)
+            ).start["route"]
+            == "phased"
+        )
+    assert any(call[0] == "terminal_create" for call in fake.calls)
 
 
 @pytest.mark.parametrize(

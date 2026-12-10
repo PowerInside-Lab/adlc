@@ -45,6 +45,7 @@ def _config(text: str) -> None:
 def _plan_reviewed(root: Path) -> None:
     open_scope(root)
     complete_scope(root)
+    approve_owed(root)
     _write(root, "docs/features/demo/plan.md", _PLAN)
     assert run(root, "begin", "plan", "demo", *AUDIT_ARGUMENTS) == 0
     assert (

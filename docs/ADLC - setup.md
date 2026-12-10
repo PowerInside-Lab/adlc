@@ -115,7 +115,7 @@ The second command runs the new release, records its version, and rewrites the h
 Validate the migrated configuration before committing.
 Release tags are immutable; never invent a public URL for an unpublished candidate.
 
-After the upgraded pin reaches the default branch, `./adlc orca start` fetches the remote default branch before creating new feature worktrees, and `./adlc merge` synchronizes `.adlc/local/` when merging the default branch advances `.adlc/lock`.
+After the upgraded pin reaches the target branch, `./adlc orca start` fetches the selected remote base branch before creating new feature worktrees, and `./adlc merge` synchronizes `.adlc/local/` when merging the target branch advances `.adlc/lock`.
 Running features otherwise keep their worktree's pinned release across stage transitions.
 
 For an open stage whose worker turn has ended and whose commands have stopped, `./adlc sync` can activate a merged pin without resetting the stage or discarding uncommitted work.
