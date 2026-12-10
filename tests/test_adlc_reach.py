@@ -8,6 +8,7 @@ fallbacks get as many tests as the selections do.
 from __future__ import annotations
 
 import ast
+import gzip
 import json
 import subprocess
 from pathlib import Path
@@ -779,3 +780,212 @@ def test_a_map_survives_only_changes_outside_its_reader_inputs(tmp_path: Path) -
         tmp_path, affected.tree_hash(tmp_path, "fixture")
     )
     assert not reach.map_inputs_unchanged(tmp_path, "unknown")
+
+
+# --- Remote ref sync (refs/adlc/reach) --------------------------------------
+
+
+def _init_origin_and_clones(tmp_path: Path) -> tuple[Path, Path, Path]:
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+    seed = tmp_path / "clone_a"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True)
+    _write(seed, "README.md", "hi\n")
+    subprocess.run(["git", "add", "-A"], cwd=seed, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "init",
+        ],
+        cwd=seed,
+        check=True,
+    )
+    subprocess.run(["git", "push", "-q", "origin", "HEAD"], cwd=seed, check=True)
+    clone_b = tmp_path / "clone_b"
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone_b)], check=True)
+    return origin, seed, clone_b
+
+
+def test_remote_reach_publish_and_sync_round_trip(tmp_path: Path) -> None:
+    """Publishing on one clone syncs the exact reachability map to another clone."""
+    _, clone_a, clone_b = _init_origin_and_clones(tmp_path)
+
+    # Fail-open when origin has no refs/adlc/reach yet.
+    assert reach.sync_from_origin(clone_b) is False
+    assert not reach.map_path(clone_b).exists()
+
+    original = reach.ReachMap(
+        head="a" * 40,
+        recorded="2026-12-10T10:00:00+00:00",
+        modules={m: frozenset(f) for m, f in MODULES.items()},
+    )
+    reach.write(clone_a, original)
+
+    commit_sha = reach.publish_remote(clone_a)
+    assert len(commit_sha) == 40
+    # Repeat publish with identical map is a no-op.
+    assert reach.publish_remote(clone_a) == "unchanged"
+
+    assert reach.sync_from_origin(clone_b) is True
+    synced = reach.load(clone_b)
+    assert synced == original
+    # Repeat sync when already up to date returns False.
+    assert reach.sync_from_origin(clone_b) is False
+
+
+def test_remote_reach_preserves_newer_local_and_merges_on_publish(
+    tmp_path: Path,
+) -> None:
+    """A newer local map is never overwritten by sync, and publish merges newer remote modules."""
+    _, clone_a, clone_b = _init_origin_and_clones(tmp_path)
+
+    older = reach.ReachMap(
+        head="a" * 40,
+        recorded="2026-12-10T10:00:00+00:00",
+        modules={"tests/test_a.py": frozenset({"src/a.py"})},
+    )
+    newer = reach.ReachMap(
+        head="b" * 40,
+        recorded="2026-12-10T12:00:00+00:00",
+        modules={"tests/test_b.py": frozenset({"src/b.py"})},
+    )
+    reach.write(clone_a, newer)
+    reach.publish_remote(clone_a)
+
+    # Clone B has an even newer local map -> sync must not downgrade it.
+    newest = reach.ReachMap(
+        head="c" * 40,
+        recorded="2026-12-10T14:00:00+00:00",
+        modules={"tests/test_c.py": frozenset({"src/c.py"})},
+    )
+    reach.write(clone_b, newest)
+    assert reach.sync_from_origin(clone_b) is False
+    assert reach.load(clone_b) == newest
+
+    # Now give clone B an older local map and publish -> merges union of remote + local.
+    reach.write(clone_b, older)
+    merged_sha = reach.publish_remote(clone_b)
+    assert len(merged_sha) == 40
+    merged = reach.load(clone_b)
+    assert merged is not None
+    assert "tests/test_a.py" in merged.modules
+    assert "tests/test_b.py" in merged.modules
+
+
+def test_reach_cli_publish_and_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`./adlc reach publish` and `./adlc reach sync` operate through control.main."""
+    from adlc import control
+
+    _, clone_a, clone_b = _init_origin_and_clones(tmp_path)
+    (clone_a / ".adlc").mkdir()
+    (clone_b / ".adlc").mkdir()
+    original = reach.ReachMap(
+        head="d" * 40,
+        recorded="2026-12-10T15:00:00+00:00",
+        modules={"tests/test_cli.py": frozenset({"src/cli.py"})},
+    )
+    reach.write(clone_a, original)
+
+    monkeypatch.chdir(clone_a)
+    assert control.main(["reach", "publish"]) == 0
+    assert "published reachability map" in capsys.readouterr().out
+
+    monkeypatch.chdir(clone_b)
+    assert control.main(["reach", "sync"]) == 0
+    assert "reachability map updated from origin" in capsys.readouterr().out
+    assert reach.load(clone_b) == original
+
+
+def test_remote_reach_publish_preserves_unrun_modules_and_handles_iso_formats(
+    tmp_path: Path,
+) -> None:
+    """A newer partial map keeps remote modules it did not run, and ISO-8601 comparison parses instants."""
+    _, clone_a, clone_b = _init_origin_and_clones(tmp_path)
+
+    full_map = reach.ReachMap(
+        head="a" * 40,
+        recorded="2026-12-10T10:00:00Z",
+        modules={
+            "tests/test_a.py": frozenset({"src/app.py"}),
+            "tests/test_b.py": frozenset({"src/app.py"}),
+        },
+    )
+    reach.write(clone_a, full_map)
+    reach.publish_remote(clone_a)
+
+    # Clone B has a fractional-second newer partial map containing only test_a.
+    partial_newer = reach.ReachMap(
+        head="a" * 40,
+        recorded="2026-12-10T10:00:00.1Z",
+        modules={"tests/test_a.py": frozenset({"src/app.py", "src/extra.py"})},
+    )
+    reach.write(clone_b, partial_newer)
+    # Sync must see local (10:00:00.1Z) is newer than remote (10:00:00Z).
+    assert reach.sync_from_origin(clone_b) is False
+
+    # Publish must keep test_b from origin while updating test_a.
+    sha = reach.publish_remote(clone_b)
+    assert len(sha) == 40
+    published = reach.load(clone_b)
+    assert set(published.modules) == {"tests/test_a.py", "tests/test_b.py"}
+    assert "src/extra.py" in published.modules["tests/test_a.py"]
+
+
+def test_remote_reach_fail_open_on_corrupt_blob_and_unreachable_origin(
+    tmp_path: Path,
+) -> None:
+    """Corrupt gzip blobs fail open on sync; unreachable origin raises ReachError on publish."""
+    _, clone_a, clone_b = _init_origin_and_clones(tmp_path)
+    original = reach.ReachMap(
+        head="e" * 40,
+        recorded="2026-12-10T16:00:00+00:00",
+        modules={"tests/test_a.py": frozenset({"src/a.py"})},
+    )
+    reach.write(clone_a, original)
+    reach.publish_remote(clone_a)
+
+    # Point origin to a broken path: sync fails open, publish raises ReachError (never stale 'unchanged').
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", str(tmp_path / "missing.git")],
+        cwd=clone_a,
+        check=True,
+    )
+    assert reach.sync_from_origin(clone_a) is False
+    with pytest.raises(reach.ReachError, match="could not fetch"):
+        reach.publish_remote(clone_a)
+
+    # Push a truncated gzip blob to origin's refs/adlc/reach and verify sync fails open.
+    truncated = gzip.compress(b'{"head":"x"}')[:-4]
+    blob = subprocess.check_output(
+        ["git", "hash-object", "-w", "--stdin"], cwd=clone_b, input=truncated
+    ).decode().strip()
+    tree = subprocess.check_output(
+        ["git", "mktree"],
+        cwd=clone_b,
+        input=f"100644 blob {blob}\t{reach.REMOTE_BLOB_NAME}\n".encode(),
+    ).decode().strip()
+    commit = subprocess.check_output(
+        ["git", "commit-tree", tree, "-m", "corrupt"],
+        cwd=clone_b,
+        env={
+            **subprocess.os.environ,
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@invalid",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@invalid",
+        },
+    ).decode().strip()
+    subprocess.run(
+        ["git", "push", "--force", "-q", "origin", f"{commit}:{reach.REMOTE_REACH_REF}"],
+        cwd=clone_b,
+        check=True,
+    )
+    assert reach.sync_from_origin(clone_b) is False

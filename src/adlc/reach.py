@@ -34,11 +34,15 @@ import a changed Python file (`reading_test_modules`).
 from __future__ import annotations
 
 import ast
+import gzip
 import json
+import os
 import re
 import subprocess
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from adlc import config, resolve_repo_root, state
@@ -49,6 +53,11 @@ from adlc import config, resolve_repo_root, state
 CACHE_DIR = ".adlc-cache"
 MAP_NAME = "reach.json"
 SHARD_DIR_NAME = "reach.d"
+#: Hidden Git ref on `origin` that shares the gzipped reachability map across
+#: machines without touching feature diffs or branch history.
+REMOTE_REACH_REF = "refs/adlc/reach"
+ORIGIN_REACH_REF = "refs/adlc/origin/reach"
+REMOTE_BLOB_NAME = "reach.json.gz"
 
 
 def _test_map(root: Path | None = None) -> config.TestMapConfig:
@@ -147,23 +156,48 @@ def merge_shards(root: Path, *, head: str = "") -> ReachMap | None:
     return merged
 
 
+def _serialize_reach(reach: ReachMap) -> bytes:
+    return json.dumps(
+        {
+            "head": reach.head,
+            "recorded": reach.recorded,
+            "modules": {
+                module: sorted(files)
+                for module, files in sorted(reach.modules.items())
+            },
+        },
+        indent=1,
+    ).encode("utf-8")
+
+
+def _parse_reach_bytes(raw_bytes: bytes) -> ReachMap:
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("head"), str)
+            or not isinstance(raw.get("recorded"), str)
+            or not isinstance(raw.get("modules"), dict)
+        ):
+            raise TypeError("expected head, recorded, and modules mapping")
+        modules: dict[str, frozenset[str]] = {}
+        for module, files in raw["modules"].items():
+            if not isinstance(module, str) or not isinstance(files, list) or not all(
+                isinstance(path, str) for path in files
+            ):
+                raise TypeError("modules must map string module names to string path lists")
+            modules[module] = frozenset(files)
+        return ReachMap(head=raw["head"], recorded=raw["recorded"], modules=modules)
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as error:
+        raise ReachError(f"the reachability map is malformed ({error})") from error
+
+
 def write(root: Path, reach: ReachMap) -> None:
     target = map_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(
-            {
-                "head": reach.head,
-                "recorded": reach.recorded,
-                "modules": {
-                    module: sorted(files)
-                    for module, files in sorted(reach.modules.items())
-                },
-            },
-            indent=1,
-        ),
-        encoding="utf-8",
-    )
+    temporary = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    temporary.write_bytes(_serialize_reach(reach))
+    os.replace(temporary, target)
 
 
 def load(root: Path) -> ReachMap:
@@ -180,12 +214,191 @@ def _read(root: Path) -> ReachMap:
     target = map_path(root)
     if not target.exists():
         raise ReachError("no reachability map has been recorded yet")
+    return _parse_reach_bytes(target.read_bytes())
+
+
+def _recorded_instant(value: str) -> datetime | None:
+    if not value:
+        return None
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        modules = {module: frozenset(files) for module, files in raw["modules"].items()}
-        return ReachMap(head=raw["head"], recorded=raw["recorded"], modules=modules)
-    except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as error:
-        raise ReachError(f"the reachability map is malformed ({error})") from error
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _is_newer(candidate: ReachMap, baseline: ReachMap) -> bool:
+    cand_dt = _recorded_instant(candidate.recorded)
+    base_dt = _recorded_instant(baseline.recorded)
+    if cand_dt is not None and base_dt is not None:
+        return cand_dt > base_dt
+    return candidate.recorded > baseline.recorded
+
+
+def _git_reach(
+    root: Path,
+    *args: str,
+    input_bytes: bytes | None = None,
+    extra_env: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[bytes]:
+    cmd = ["git", "-C", str(root), *args]
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
+    try:
+        return subprocess.run(
+            cmd,
+            input=input_bytes,
+            capture_output=True,
+            env=env,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(cmd, 128, b"", str(error).encode())
+
+
+def _fetch_remote_reach(root: Path) -> tuple[bool, bool, str]:
+    """Fetch `origin`'s `refs/adlc/reach` into `ORIGIN_REACH_REF`.
+
+    Returns `(ok, exists, error_text)`:
+    - `(True, True, "")`: ref fetched from origin.
+    - `(True, False, "")`: origin is reachable and does not hold `refs/adlc/reach` yet.
+    - `(False, False, error)`: origin could not be reached or fetch failed.
+    """
+    fetched = _git_reach(
+        root,
+        "fetch",
+        "--no-tags",
+        "--quiet",
+        "origin",
+        f"+{REMOTE_REACH_REF}:{ORIGIN_REACH_REF}",
+    )
+    if fetched.returncode == 0:
+        return True, True, ""
+    stderr = fetched.stderr.decode("utf-8", errors="replace").strip()
+    if "couldn't find remote ref" in stderr.lower():
+        return True, False, ""
+    probe = _git_reach(root, "ls-remote", "--exit-code", "origin", REMOTE_REACH_REF)
+    if probe.returncode == 2:
+        return True, False, ""
+    return False, False, stderr
+
+
+def _read_remote_ref(root: Path, ref: str = ORIGIN_REACH_REF) -> ReachMap | None:
+    shown = _git_reach(root, "show", f"{ref}:{REMOTE_BLOB_NAME}")
+    if shown.returncode != 0:
+        return None
+    try:
+        return _parse_reach_bytes(gzip.decompress(shown.stdout))
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError, ReachError):
+        return None
+
+
+def sync_from_origin(root: Path) -> bool:
+    """Fetch `origin`'s shared reachability map and update local `.adlc-cache/reach.json`
+    when absent, malformed, or older. Never raises when offline or when no remote ref exists."""
+    ok, exists, _ = _fetch_remote_reach(root)
+    if not ok or not exists:
+        return False
+    remote = _read_remote_ref(root, ORIGIN_REACH_REF)
+    if remote is None:
+        return False
+    try:
+        local = load(root)
+    except ReachError:
+        local = None
+    if local is not None and not _is_newer(remote, local):
+        return False
+    write(root, remote)
+    return True
+
+
+def publish_remote(root: Path) -> str:
+    """Publish the local reachability map to `origin`'s `refs/adlc/reach` as a
+    fast-forward commit holding `reach.json.gz`. Returns the pushed commit SHA
+    or `'unchanged'` when `origin` already holds identical module mappings."""
+    local = load(root)
+    ok, exists, fetch_error = _fetch_remote_reach(root)
+    if not ok:
+        raise ReachError(
+            f"could not fetch {REMOTE_REACH_REF} from origin: {fetch_error}"
+        )
+    parent = ""
+    remote: ReachMap | None = None
+    if exists:
+        parent_proc = _git_reach(
+            root, "rev-parse", "--verify", "--quiet", ORIGIN_REACH_REF
+        )
+        if parent_proc.returncode == 0:
+            parent = parent_proc.stdout.decode("utf-8", errors="replace").strip()
+            remote = _read_remote_ref(root, ORIGIN_REACH_REF)
+    to_publish = local
+    if remote is not None:
+        if _is_newer(remote, local):
+            merged_modules: dict[str, set[str]] = {
+                m: set(files) for m, files in remote.modules.items()
+            }
+            for module, files in local.modules.items():
+                merged_modules.setdefault(module, set()).update(files)
+        else:
+            merged_modules = {m: set(files) for m, files in remote.modules.items()}
+            for module, files in local.modules.items():
+                merged_modules[module] = set(files)
+        merged_frozen = {m: frozenset(files) for m, files in merged_modules.items()}
+        target_head = local.head or remote.head
+        if remote.head == target_head and remote.modules == merged_frozen:
+            return "unchanged"
+        if merged_frozen != local.modules or _is_newer(remote, local):
+            to_publish = ReachMap(
+                head=target_head,
+                recorded=state.now(),
+                modules=merged_frozen,
+            )
+            write(root, to_publish)
+    payload = gzip.compress(_serialize_reach(to_publish), mtime=0)
+    blob_proc = _git_reach(root, "hash-object", "-w", "--stdin", input_bytes=payload)
+    if blob_proc.returncode != 0:
+        raise ReachError(
+            f"could not store reachability blob: {blob_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    blob_sha = blob_proc.stdout.decode("utf-8").strip()
+    tree_input = f"100644 blob {blob_sha}\t{REMOTE_BLOB_NAME}\n".encode()
+    tree_proc = _git_reach(root, "mktree", input_bytes=tree_input)
+    if tree_proc.returncode != 0:
+        raise ReachError(
+            f"could not build reachability tree: {tree_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    tree_sha = tree_proc.stdout.decode("utf-8").strip()
+    commit_args = ["commit-tree", tree_sha]
+    if parent:
+        commit_args += ["-p", parent]
+    commit_args += ["-m", f"adlc: update reachability map ({to_publish.head[:12]})"]
+    commit_env = {
+        "GIT_AUTHOR_NAME": "ADLC",
+        "GIT_AUTHOR_EMAIL": "adlc@invalid",
+        "GIT_COMMITTER_NAME": "ADLC",
+        "GIT_COMMITTER_EMAIL": "adlc@invalid",
+    }
+    commit_proc = _git_reach(root, *commit_args, extra_env=commit_env)
+    if commit_proc.returncode != 0:
+        raise ReachError(
+            f"could not commit reachability map: {commit_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    commit_sha = commit_proc.stdout.decode("utf-8").strip()
+    pushed = _git_reach(
+        root,
+        "push",
+        "--quiet",
+        "origin",
+        f"{commit_sha}:{REMOTE_REACH_REF}",
+        timeout=60,
+    )
+    if pushed.returncode != 0:
+        raise ReachError(
+            f"could not push {REMOTE_REACH_REF} to origin: {pushed.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    _git_reach(root, "update-ref", ORIGIN_REACH_REF, commit_sha)
+    return commit_sha
 
 
 def is_always_full(path: str, *, root: Path | None = None) -> bool:

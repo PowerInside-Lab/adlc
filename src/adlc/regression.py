@@ -36,6 +36,7 @@ from adlc import (
     config,
     execution,
     heavy_run,
+    reach,
     state,
     verify,
     workspace,
@@ -1176,6 +1177,7 @@ def run(root: Path) -> tuple[int, list[str]]:
     if current and current.concluded:
         return _exit_status(current, publication), [
             *publication.lines(),
+            *_publish_reach_lines(root),
             f"regression run: {commit} has a concluded attempt; no test started",
             *describe(current),
         ]
@@ -1255,7 +1257,20 @@ def run(root: Path) -> tuple[int, list[str]]:
     publication = publish(root)
     result = _result(root, commit) or attempt
     lines += publication.lines()
+    lines += _publish_reach_lines(root)
     return _exit_status(result, publication), lines
+
+
+def _publish_reach_lines(root: Path) -> list[str]:
+    try:
+        reach_commit = reach.publish_remote(root)
+    except reach.ReachError as error:
+        return [f"regression: reachability map not published: {error}"]
+    if reach_commit == "unchanged":
+        return []
+    return [
+        f"regression: published reachability map to origin's {reach.REMOTE_REACH_REF} ({reach_commit[:12]})"
+    ]
 
 
 def _clean_head(root: Path) -> str:

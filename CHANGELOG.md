@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.17 — 2026-12-10
+
+### New
+
+- `./adlc reach sync` and `./adlc reach publish` share the local reachability map (`.adlc-cache/reach.json`) across machines through `origin`'s hidden `refs/adlc/reach` ref (gzipped `reach.json.gz`).
+  `./adlc sync` and `./adlc worktree setup` fetch and update the local map fail-open whenever `origin` holds a newer recording.
+  `./adlc regression run` publishes the local map to `origin` without force after recording or reading a concluded attempt, preserving modules recorded by other machines.
+
 ## 0.1.16 — 2026-12-10
 
 ### New

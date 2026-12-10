@@ -5647,6 +5647,20 @@ def build_parser() -> argparse.ArgumentParser:
         "reminder of a due batch run",
     )
 
+    reach_command = commands.add_parser(
+        "reach",
+        help="sync or publish the test reachability map (.adlc-cache/reach.json) via origin",
+    )
+    reach_actions = reach_command.add_subparsers(dest="action", required=True)
+    reach_actions.add_parser(
+        "sync",
+        help="fetch origin's shared reachability map into .adlc-cache/reach.json when newer or missing",
+    )
+    reach_actions.add_parser(
+        "publish",
+        help="publish .adlc-cache/reach.json to origin's refs/adlc/reach",
+    )
+
     merge_command = commands.add_parser(
         "merge",
         help="propose a closed feature's delivery before any check; after the "
@@ -6450,6 +6464,31 @@ def _run(args: argparse.Namespace, root: Path) -> int:
 
     if args.command == "regression":
         return _regression(args, root)
+
+    if args.command == "reach":
+        from adlc import reach as reach_module
+
+        if args.action == "sync":
+            updated = reach_module.sync_from_origin(root)
+            print(
+                "adlc: reachability map updated from origin"
+                if updated
+                else "adlc: reachability map already up to date (or none on origin)"
+            )
+            return 0
+        try:
+            pushed = reach_module.publish_remote(root)
+        except reach_module.ReachError as error:
+            raise StateError(
+                str(error),
+                "record a reachability map first or check origin access, then try again",
+            ) from None
+        print(
+            f"adlc: reachability map already matches origin ({reach_module.REMOTE_REACH_REF})"
+            if pushed == "unchanged"
+            else f"adlc: published reachability map to origin ({reach_module.REMOTE_REACH_REF} @ {pushed[:12]})"
+        )
+        return 0
 
     if args.command == "approve" and args.object == "merge":
         from adlc import merge as merge_operation

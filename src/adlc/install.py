@@ -2065,6 +2065,9 @@ def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
     if updates:
         update_local_state(root, **updates)
     sync_open_run_state(root)
+    from adlc import reach as reach_module
+
+    reach_module.sync_from_origin(root)
     return {"status": "synced", "pin": env_dir.name, "env": str(env_dir)}
 
 
