@@ -666,3 +666,53 @@ def test_outside_ceilings_and_stack_share_fit_stop(
         "4",
         "10",
     )
+
+
+def test_external_paid_run_tracks_https_provider_without_stack_stop(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Direct paid calls to an external provider use `--kind external` with an
+    https non-loopback `--target`, write no stack stop file, validate cleanly,
+    and account actual spend against the feature budget."""
+    _configure_stop_file(repo)
+    _config("feature_budget_usd = 20\n")
+    _begin_implement(repo)
+
+    for bad in (
+        ["--target", "http://api.example.com/v1"],
+        ["--target", "https://localhost:8443/v1"],
+        ["--target", "https://localhost./v1"],
+        ["--target", "https://127.0.0.1/v1"],
+        ["--target", "https://127.0.0.2/v1"],
+        ["--target", "https://[::1]/v1"],
+        ["--target", "https://user:pass@api.example.com/v1"],
+        ["--target", "https://api.example.com/v1?key=1"],
+        ["--target", "https://api.example.com:99999/v1"],
+        ["--target", "https://api.example.com/v1", "--account", "acme"],
+        ["--target", "https://api.example.com/v1", "--harness", "cli", "--model", "m"],
+    ):
+        _refused(
+            capsys,
+            repo,
+            lambda b=bad: _start(repo, kind="external", identity=b),
+            "caller",
+        )
+    assert _paid(repo) == [] and not _stop_file(repo).exists()
+
+    target = "https://api.example.com/v1"
+    assert _start(repo, item="supplier-pilot", kind="external", identity=["--target", target]) == 0
+    assert not _stop_file(repo).exists()
+    row = _paid(repo)[0]
+    assert row["kind"] == "external" and row["target"] == target
+    assert "account" not in row and "harness" not in row and "model" not in row
+    assert spending.record_problems(read(repo)) == []
+    assert target in "\n".join(spending.status_lines(read(repo)))
+
+    # Ending an external run leaves an unrelated/unreadable stack stop file untouched.
+    _stop_file(repo).parent.mkdir(parents=True, exist_ok=True)
+    _stop_file(repo).write_text("not-json", encoding="utf-8")
+    assert run(repo, "spend", "end", "demo", "P1", "--units", "3", "--calls", "9", "--usd", "1.25") == 0
+    assert _stop_file(repo).is_file()
+    assert spending.record_problems(read(repo)) == []
+    totals = spending.totals(read(repo))
+    assert str(totals["accounted"]) == "1.25" and str(totals["available"]) == "18.75"

@@ -10,6 +10,7 @@ Historical stage authorizations remain evidence and grant no new authority.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from adlc.state import StateError, Workspace
 
 STAGES = ("implement", "accept", "resolve")
 METERS = ("units", "calls", "usd")
-KINDS = ("acceptance", "proposal", "persona", "instruction")
+KINDS = ("acceptance", "proposal", "persona", "instruction", "external")
 QUESTION_PREFIX = "paid-run:"
 ITEM_KEYS = ("id", "account", "target", "units", "calls", "usd")
 ITEM_ID = re.compile(r"^(?=.{1,64}$)[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
@@ -163,6 +164,38 @@ def _target_problem(target: Any) -> str:
     return ""
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.rstrip(".").lower()
+    if normalized in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _external_target_problem(target: Any) -> str:
+    if not isinstance(target, str) or not target or any(c.isspace() for c in target):
+        return f"target {target!r} must be an https URL of an external provider"
+    try:
+        parts = urllib.parse.urlsplit(target)
+        _ = parts.port
+    except ValueError:
+        return f"target {target!r} must be a valid https URL of an external provider"
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return f"target {target!r} must be an https URL of an external provider"
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        return f"target {target!r} must omit credentials, query parameters, and fragments"
+    if _is_loopback_host(parts.hostname):
+        return f"target {target!r} is a loopback host; local stack work uses acceptance, proposal, or persona"
+    return ""
+
+
 def _account_problem(account: Any) -> str:
     if (
         not isinstance(account, str)
@@ -176,7 +209,7 @@ def _account_problem(account: Any) -> str:
 
 def _identity_problems(entry: dict[str, Any]) -> list[str]:
     if entry.get("kind") not in KINDS:
-        return ["kind must be acceptance, proposal, persona, or instruction"]
+        return ["kind must be acceptance, proposal, persona, instruction, or external"]
     if entry["kind"] == "instruction":
         if (
             entry.get("account")
@@ -188,6 +221,20 @@ def _identity_problems(entry: dict[str, Any]) -> list[str]:
         ):
             return [
                 "an instruction run requires harness and model, with no Account or stack target; relabeling stack work grants no authority"
+            ]
+    elif entry["kind"] == "external":
+        if (
+            entry.get("account")
+            or entry.get("harness")
+            or entry.get("model")
+            or _external_target_problem(entry.get("target"))
+        ):
+            return [
+                "an external run requires an https non-loopback target, with no Account or harness/model identity: "
+                + (
+                    _external_target_problem(entry.get("target"))
+                    or "unexpected Account, harness, or model"
+                )
             ]
     elif (
         entry.get("harness")
@@ -389,8 +436,15 @@ def clear_stop(ws: Workspace, identifier: str) -> list[str]:
     """Delete the stop file of an ended run once its record is saved.
 
     A file of another run stays.
+    Non-stack runs (`instruction`, `external`) never touch the stack stop file.
     A file that cannot be deleted stays, and the stack keeps refusing until the
     next stack start replaces it, so the message names that state."""
+    entry = next(
+        (r for r in _paid_runs(ws.state) if r.get("id") == identifier),
+        None,
+    )
+    if entry is not None and entry.get("kind") in ("instruction", "external"):
+        return []
     path = _stop_file_path(ws)
     if path is None:
         return []
@@ -443,6 +497,8 @@ def start(
         **(
             {"harness": harness, "model": model}
             if kind == "instruction"
+            else {"target": target}
+            if kind == "external"
             else {"account": account, "target": target}
         ),
     }
@@ -461,7 +517,7 @@ def start(
         _caller(
             "--item must be a lowercase kebab name of at most 64 characters and --basis must explain the run"
         )
-    stack = kind != "instruction"
+    stack = kind not in ("instruction", "external")
     outside = _dollars(outside_usd, "--outside-usd") if stack else Decimal(0)
     reserved = {
         "units": _count(units, "--units"),
@@ -953,6 +1009,8 @@ def _paid_run_problems(
     required |= (
         {"harness", "model"}
         if entry.get("kind") == "instruction"
+        else {"target"}
+        if entry.get("kind") == "external"
         else {"account", "target"}
     )
     if set(entry) - {"evidence"} != required:
@@ -1038,6 +1096,8 @@ def _run_line(entry: dict[str, Any]) -> str:
     identity = (
         f"{entry['harness']}, {entry['model']}"
         if entry.get("kind") == "instruction"
+        else str(entry["target"])
+        if entry.get("kind") == "external"
         else f"{entry['account']}, {entry['target']}"
     )
     return (

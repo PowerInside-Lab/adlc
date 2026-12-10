@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.1.16 — 2026-12-10
+
+### New
+
+- `./adlc spend start` accepts `--kind external --target <https-url>` for direct paid requests to external HTTPS providers without a local stack or Account.
+  It requires a non-loopback `https` URL with no embedded credentials, query parameters, or fragments, writes or removes no local stack stop file, and accounts actual spend through `./adlc spend end` against the feature budget.
+
 ## 0.1.15 — 2026-12-10
 
 ### Changed
