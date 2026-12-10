@@ -361,8 +361,16 @@ def resolve_antigravity_identity(
     except (OSError, RuntimeError):
         return _UNKNOWN_IDENTITY, False
 
+    live_process_allowed = (
+        environ is None
+        or environment.get("ANTIGRAVITY_CONVERSATION_ID")
+        == os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    )
     if not _antigravity_owns_workspace(
-        app_root / "conversation_summaries.db", conversation_id, repository
+        app_root / "conversation_summaries.db",
+        conversation_id,
+        repository,
+        live_process_allowed=live_process_allowed,
     ):
         return _UNKNOWN_IDENTITY, False
 
@@ -380,8 +388,45 @@ def _antigravity_root(environment: Mapping[str, str], home: Path | None) -> Path
     return (base / ".gemini" / "antigravity-cli").resolve()
 
 
+def _process_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("n") and len(line) > 1:
+            return line[1:]
+    return ""
+
+
+def _antigravity_process_in_workspace(repo_root: Path) -> bool:
+    from adlc import worker_observation
+
+    pid, _ = worker_observation.manual_identity("antigravity")
+    if not pid:
+        return False
+    cwd = _process_cwd(pid)
+    return bool(cwd) and _same_workspace(cwd, repo_root)
+
+
 def _antigravity_owns_workspace(
-    database: Path, conversation_id: str, repo_root: Path
+    database: Path,
+    conversation_id: str,
+    repo_root: Path,
+    *,
+    live_process_allowed: bool = False,
 ) -> bool:
     if not database.is_file():
         return False
@@ -399,7 +444,15 @@ def _antigravity_owns_workspace(
     finally:
         if connection is not None:
             connection.close()
-    return any(_workspace_uris_match(raw_uris, repo_root) for (raw_uris,) in rows)
+    if any(_workspace_uris_match(raw_uris, repo_root) for (raw_uris,) in rows):
+        return True
+    if live_process_allowed and any(
+        raw_uris is None
+        or (isinstance(raw_uris, str) and raw_uris.strip() in ("", "[]"))
+        for (raw_uris,) in rows
+    ):
+        return _antigravity_process_in_workspace(repo_root)
+    return False
 
 
 def _workspace_uris_match(raw_uris: Any, repo_root: Path) -> bool:

@@ -1306,3 +1306,41 @@ def test_ad597_antigravity_transcript_records_served_model_and_blocks_provider_o
     assert runtime_identity.resolve(
         repo, "antigravity", run=saved, stage="implement"
     ).identity == runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "xhigh")
+
+    # Empty workspace_uris (as on `agy --prompt-interactive` first turn) falls back to the live agy process cwd.
+    empty_uri_id = "44444444-5555-4666-8777-888888888888"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (empty_uri_id, ""),
+        )
+    write_transcript(
+        empty_uri_id,
+        [
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-4-carbon-high",
+                }
+            )
+        ],
+    )
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", empty_uri_id)
+    from adlc import worker_observation
+
+    monkeypatch.setattr(
+        worker_observation, "manual_identity", lambda _tool: (4242, "now")
+    )
+    monkeypatch.setattr(runtime_identity, "_process_cwd", lambda _pid: str(other_repo))
+    assert runtime_identity.resolve_antigravity_identity(repo) == (
+        runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown"),
+        False,
+    )
+    monkeypatch.setattr(runtime_identity, "_process_cwd", lambda _pid: str(repo))
+    assert runtime_identity.resolve_antigravity_identity(repo) == (
+        runtime_identity.RuntimeIdentity("gemini-4-carbon", "unknown", "high"),
+        True,
+    )
