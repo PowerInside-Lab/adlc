@@ -2134,12 +2134,80 @@ def check_review_evidence(
         "ship with fixes",
         "security-approved",
     ):
+        open_code_reviews = [
+            entry
+            for entry in workflow_rules.open_reviews(ws.state)
+            if entry.get("stage") == "code-review"
+        ]
+        open_code_phases = {
+            phase
+            for entry in open_code_reviews
+            for phase in (entry.get("phases") or ())
+        }
+        has_unphased_code_review = any(
+            not entry.get("phases") for entry in open_code_reviews
+        )
+        phases_covered = (
+            has_unphased_code_review
+            if not child["phases"]
+            else has_unphased_code_review or set(child["phases"]) <= open_code_phases
+        )
+        # In all-reviews, code-security-review runs before resolve on the same
+        # product tree whose failing tests an open code-review already cited; a
+        # security review with no `act` finding cannot return a blocking
+        # security verdict, so those already-cited failures do not block
+        # `security-approved` while the sibling code-review remains open.
+        cited_failed_runs = (
+            verify.missing_evidence_requirements(
+                ws,
+                [
+                    str(entry["review"])
+                    for entry in open_code_reviews
+                    if entry.get("review")
+                ],
+                runs,
+            )
+            if (
+                child["stage"] == "code-security-review"
+                and verdict == "security-approved"
+                and phases_covered
+            )
+            else []
+        )
+        cited_trees = {
+            str(r.get("tree_after") or "")
+            for r in cited_failed_runs
+            if r.get("tree_after")
+        }
+        cited_failed_tests = {
+            test
+            for r in cited_failed_runs
+            for check in r.get("checks") or ()
+            for test in check.get("failed_tests") or ()
+        }
+
+        def _covered_by_open_code_review(run: dict[str, Any]) -> bool:
+            if not cited_failed_runs or run.get("result") != "failed":
+                return False
+            run_tree = str(run.get("tree_after") or "")
+            if not run_tree or run_tree not in cited_trees:
+                return False
+            run_failed = {
+                test
+                for check in run.get("checks") or ()
+                for test in check.get("failed_tests") or ()
+            }
+            return bool(run_failed) and run_failed <= cited_failed_tests
+
         if any(
             run.get("passed") is not True
             if run.get("scope") == "static"
             else (
-                run.get("result") != "passed"
-                or run.get("required_selection_complete") is not True
+                run.get("required_selection_complete") is not True
+                or (
+                    run.get("result") != "passed"
+                    and not _covered_by_open_code_review(run)
+                )
             )
             for run in selected
         ):

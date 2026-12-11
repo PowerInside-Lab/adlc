@@ -1147,3 +1147,170 @@ def test_closed_lead_feature_with_post_close_repair_derives_and_launches_critic(
     with pytest.raises(state.StateError):
         lead.launch_child(feature.root, feature.slug, role="critic")
     assert captured == ["code-review"]
+
+
+def test_code_security_review_accepts_security_approved_when_sibling_code_review_is_open(
+    feature: state.Workspace,
+) -> None:
+    """Keep-list items 6 and 7: when `code-security-review` runs before `resolve`
+    on the same product tree whose failing unit tests are already cited by an open
+    sibling `code-review`, a completed failing debug run allows `security-approved`
+    (while missing citation, different tree, incompatible phases, incomplete
+    selection, or static failure still refuses)."""
+    head = state.head(feature.root)
+    now = state.now()
+    static_ok = verify.Report(
+        checks=[verify.Check("records", "./adlc validate demo", returncode=0)],
+        head=head,
+        started=now,
+        finished=now,
+        dirty=[],
+    )
+    verify._record(feature, static_ok)
+    code_review_run = verify.Report(
+        checks=[
+            verify.Check(
+                "tests", "pytest", returncode=1, failed_tests=("tests/test_a.py::test_x",)
+            )
+        ],
+        head=head,
+        started=now,
+        finished=now,
+        dirty=[],
+        tree_before="tree-same",
+        tree_after="tree-same",
+        scope="debug",
+        stage="code-review",
+        stage_run=1,
+        result="failed",
+        feature_reader_modules=(),
+        required_selection_complete=True,
+    )
+    verify._record(feature, code_review_run)
+    debug_failed = verify.Report(
+        checks=[
+            verify.Check(
+                "tests", "pytest", returncode=1, failed_tests=("tests/test_a.py::test_x",)
+            )
+        ],
+        head=head,
+        finished=state.now(),
+        dirty=[],
+        tree_before="tree-same",
+        tree_after="tree-same",
+        scope="debug",
+        stage="code-security-review",
+        stage_run=2,
+        result="failed",
+        required_selection_complete=True,
+    )
+    verify._record(feature, debug_failed)
+    review_rel = f"{feature.prefix}/code-review.md"
+    (feature.root / review_rel).write_text(
+        "## Findings\n\n"
+        "### F1 — High — Missing test evidence: test_x fails\n\n"
+        f"- Verification run: {code_review_run.seq}\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Verdict\n\ndo not ship\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
+        encoding="utf-8",
+    )
+    child = {
+        "stage": "code-security-review",
+        "phases": ["ph1-a"],
+        "verification_runs": [static_ok.seq, debug_failed.seq],
+    }
+
+    # Control 1: without an open sibling code-review, failed debug run still refuses.
+    with pytest.raises(state.StateError):
+        lead.check_review_evidence(feature, child, "security-approved")
+
+    # With an open sibling code-review citing the same tree and failed tests, passes.
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "code-review",
+            "started": now,
+            "finished": now,
+            "verdict": "do not ship",
+            "phases": ["ph1-a"],
+            "findings": ["F1"],
+            "review": review_rel,
+        }
+    ]
+    lead.check_review_evidence(feature, child, "security-approved")
+
+    # Control 2: unphased security review does not match a phased code-review.
+    with pytest.raises(state.StateError):
+        lead.check_review_evidence(
+            feature, {**child, "phases": []}, "security-approved"
+        )
+
+    # Control 3: a newly failing test not cited by the open code-review still refuses.
+    debug_extra_fail = verify.Report(
+        checks=[
+            verify.Check(
+                "tests", "pytest", returncode=1, failed_tests=("tests/test_b.py::test_new",)
+            )
+        ],
+        head=head,
+        finished=state.now(),
+        dirty=[],
+        tree_before="tree-same",
+        tree_after="tree-same",
+        scope="debug",
+        stage="code-security-review",
+        stage_run=2,
+        result="failed",
+        required_selection_complete=True,
+    )
+    verify._record(feature, debug_extra_fail)
+    with pytest.raises(state.StateError):
+        lead.check_review_evidence(
+            feature,
+            {**child, "verification_runs": [static_ok.seq, debug_extra_fail.seq]},
+            "security-approved",
+        )
+
+    # Control 4: incomplete selection still refuses even with open code-review.
+    debug_incomplete = verify.Report(
+        checks=[
+            verify.Check(
+                "tests", "pytest", returncode=1, failed_tests=("tests/test_a.py::test_x",)
+            )
+        ],
+        head=head,
+        finished=state.now(),
+        dirty=[],
+        tree_before="tree-same",
+        tree_after="tree-same",
+        scope="debug",
+        stage="code-security-review",
+        stage_run=2,
+        result="failed",
+        required_selection_complete=False,
+    )
+    verify._record(feature, debug_incomplete)
+    with pytest.raises(state.StateError):
+        lead.check_review_evidence(
+            feature,
+            {**child, "verification_runs": [static_ok.seq, debug_incomplete.seq]},
+            "security-approved",
+        )
+
+    # Control 5: static failure still refuses even with open code-review.
+    static_failed = verify.Report(
+        checks=[verify.Check("records", "./adlc validate demo", returncode=1)],
+        head=head,
+        finished=state.now(),
+        dirty=[],
+    )
+    verify._record(feature, static_failed)
+    with pytest.raises(state.StateError):
+        lead.check_review_evidence(
+            feature,
+            {**child, "verification_runs": [static_failed.seq, debug_failed.seq]},
+            "security-approved",
+        )

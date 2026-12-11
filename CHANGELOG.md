@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.13 — 2026-12-11
+
+### Fixed
+
+- `lead.check_review_evidence` allows `code-security-review` to be accepted with `security-approved` when its bound debug test run completed (`required_selection_complete: true`) with `failed` and an open sibling `code-review` already covers the same phases for `resolve` (preventing a deadlock when `code-security-review` finds no `Action: act` security defect on code with pre-existing unit-test failures; static failures, incomplete selections, and missing open `code-review` still refuse).
+
 ## 0.2.12 — 2026-12-11
 
 ### Fixed
