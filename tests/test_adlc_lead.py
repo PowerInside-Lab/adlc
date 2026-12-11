@@ -873,3 +873,97 @@ def test_antigravity_lead_start_passes_prompt_interactive(
     assert tokens[idx + 1].startswith(
         f"Use the adlc skill as the Lead Author of {slug}."
     )
+
+
+def test_closed_lead_self_delivery_exempts_merged_lock_activation(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Lead owner itself can activate a merged `.adlc/lock` during
+    delivery of a closed feature once no child writer remains active."""
+    root = feature.root
+    slug = feature.slug
+    runtime = lead.local(feature)
+    owner_pid = runtime["pid"]
+    owner_started = runtime["pid_started"]
+
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {owner_pid: (1, owner_started, "codex -m gpt-6.1-sol")},
+    )
+    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
+
+    # Active (non-closed) feature still holds release activation.
+    reasons_active = install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    assert "Lead writer or child remains active or unresolved" in reasons_active
+
+    # Closed feature with no active child exempts the Lead's own delivery command.
+    import os
+
+    import yaml
+
+    self_pid = os.getpid()
+    shell_pid = os.getppid()
+    runtime["writer_children"] = [
+        {"pid": shell_pid, "started": "shell-start"},
+        {"pid": self_pid, "started": "merge-start"},
+    ]
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {
+            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
+            shell_pid: (owner_pid, "shell-start", "zsh -c ./adlc merge"),
+            self_pid: (shell_pid, "merge-start", "python -m adlc merge"),
+        },
+    )
+
+    feature.state["status"] = "closed"
+    feature.state["stage"] = "close"
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "close",
+            "verdict": "closed",
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "xhigh",
+            "started": "2026-12-10T20:00:00Z",
+            "finished": "2026-12-10T20:05:00Z",
+        }
+    ]
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
+
+    # An unrelated live writer_child (outside this merge's own ancestor chain) still holds.
+    runtime["writer_children"].append({"pid": 999999, "started": "other-start"})
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {
+            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
+            shell_pid: (owner_pid, "shell-start", "zsh -c ./adlc merge"),
+            self_pid: (shell_pid, "merge-start", "python -m adlc merge"),
+            999999: (owner_pid, "other-start", "python other-worker.py"),
+        },
+    )
+    assert "Lead writer or child remains active or unresolved" in (
+        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    )
+    runtime["writer_children"].pop()
+    lead.save_local(feature, runtime)
+
+    # Non-owner caller (require_writer refuses) still holds.
+    def _deny(_ws: Any) -> None:
+        raise state.StateError("not owner")
+
+    monkeypatch.setattr(lead, "require_writer", _deny)
+    reasons_foreign = install._candidate_merge_hold_reasons(
+        root, slug=slug, previous={}
+    )
+    assert "Lead writer or child remains active or unresolved" in reasons_foreign

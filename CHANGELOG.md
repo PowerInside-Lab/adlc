@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.4 — 2026-12-10
+
+### Fixed
+
+- `./adlc merge` in Lead mode activates a merged `.adlc/lock` pin when the Lead owner itself delivers a closed feature with no open stage run and no active or unresolved child writers (exempting only the Lead's own delivery command and ancestor shell chain).
+
 ## 0.2.3 — 2026-12-10
 
 ### New

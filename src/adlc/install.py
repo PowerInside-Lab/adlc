@@ -1864,14 +1864,29 @@ def _candidate_merge_hold_reasons(
             )
         except Exception:
             exempt_close = False
-    if not exempt_close:
+    exempt_lead = False
+    state_file = workspace.workspace_dir(root, feature_slug) / workspace.STATE_FILE
+    if not exempt_close and state_file.is_file():
+        try:
+            from adlc import lead
+            from adlc import state as adlc_state
+
+            ws = adlc_state.load(root, feature_slug)
+            exempt_lead = lead.delivery_self_hold(ws)
+        except Exception:
+            exempt_lead = False
+    if not (exempt_close or exempt_lead):
         return reasons
-    exempt = {
-        "open driven assignment",
-        "answering turn in progress",
-        "antigravity agentWait active",
-        "antigravity agentWait unknown",
-    }
+    exempt: set[str] = set()
+    if exempt_close:
+        exempt |= {
+            "open driven assignment",
+            "answering turn in progress",
+            "antigravity agentWait active",
+            "antigravity agentWait unknown",
+        }
+    if exempt_lead:
+        exempt.add("Lead writer or child remains active or unresolved")
     return [reason for reason in reasons if reason not in exempt]
 
 

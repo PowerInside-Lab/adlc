@@ -401,6 +401,46 @@ def release_state(ws: state.Workspace) -> str:
     return "exited"
 
 
+def delivery_self_hold(ws: state.Workspace) -> bool:
+    """True when the current caller is the Lead owner itself delivering a closed
+    feature with no open stage run and no active or unresolved child writers."""
+    if not enabled(ws.state) or ws.state.get("status") != "closed":
+        return False
+    if lifecycle.open_run(ws.state) is not None:
+        return False
+    try:
+        require_writer(ws)
+        runtime = local(ws)
+    except state.StateError:
+        return False
+    processes = worker_observation._processes()
+    if processes is None:
+        return False
+    self_chain: set[int] = set()
+    cur = os.getpid()
+    while cur in processes and cur not in self_chain:
+        self_chain.add(cur)
+        if cur == runtime.get("pid"):
+            break
+        cur = processes[cur][0]
+    for item in runtime.get("writer_children", []):
+        if item["pid"] in self_chain:
+            continue
+        observed = processes.get(item["pid"])
+        if observed and (
+            observed[1] != item["started"]
+            or not worker_observation._harness_service(observed[2])
+        ):
+            return False
+    if any(
+        c.get("status") != "accepted"
+        and child_state(ws, c) in ("running", "unresolved")
+        for c in ws.state["lead"]["children"]
+    ):
+        return False
+    return True
+
+
 def resume(root: Path, slug: str) -> dict[str, Any]:
     """Claim once after exact writer reconciliation, then return the next action."""
     path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
