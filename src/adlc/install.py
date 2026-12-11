@@ -1828,6 +1828,39 @@ def lock_differs_from_local(root: Path) -> bool:
     return bool(active_pin and current_pin and active_pin != current_pin)
 
 
+def _lead_owns_all_answering_turns(root: Path, slug: str, ws: Any) -> bool:
+    """Whether every answered, unended turn for `slug` belongs to `ws`'s Lead owner."""
+    from adlc import collector, lead, operator_record
+
+    owner = (ws.state.get("lead") or {}).get("owner") or {}
+    lead_tool = str(owner.get("tool") or "")
+    lead_digest = str(owner.get("session_digest") or "")
+    if not lead_tool or not lead_digest:
+        return False
+    lead_terminal = str(lead.local(ws).get("terminal") or "")
+    active = [
+        entry
+        for entry in operator_record._read_entries(root, slug)
+        if entry.get("answered")
+        and not entry.get("exited")
+        and not operator_record._turn_ended(root, entry)
+    ]
+    if not active:
+        return True
+    if not lead_terminal:
+        return False
+    for entry in active:
+        entry_session = str(entry.get("session") or "")
+        entry_terminal = str(entry.get("terminal") or "")
+        if not entry_session or not entry_terminal:
+            return False
+        if collector.session_digest(lead_tool, entry_session) != lead_digest:
+            return False
+        if entry_terminal != lead_terminal:
+            return False
+    return True
+
+
 def _candidate_merge_hold_reasons(
     root: Path, *, slug: str, previous: dict[str, Any]
 ) -> list[str]:
@@ -1835,9 +1868,11 @@ def _candidate_merge_hold_reasons(
 
     Builds on `lease_hold_reasons`, exempting only `slug`'s own unaccepted `close`
     delivery worker (including its in-progress merge-approval answering turn and
-    Antigravity wait while that worker runs `./adlc merge`). An unanswered
-    operator question, an open stage run, an unreadable record, an accepted
-    worker with an active wait/turn/child, or a foreign `active_pin` lease holds.
+    Antigravity wait while that worker runs `./adlc merge`), or `slug`'s closed
+    Lead owner running its own delivery (including answering turns proven to
+    belong solely to that Lead owner). An unanswered operator question, a foreign
+    answering turn, an open stage run, an unreadable record, an accepted worker
+    with an active wait/turn/child, or a foreign `active_pin` lease holds.
     """
     from adlc import coordination
 
@@ -1867,6 +1902,7 @@ def _candidate_merge_hold_reasons(
             exempt_close = False
     exempt_lead = False
     lead_tool = ""
+    lead_ws = None
     state_file = workspace.workspace_dir(root, feature_slug) / workspace.STATE_FILE
     if not exempt_close and state_file.is_file():
         try:
@@ -1876,6 +1912,7 @@ def _candidate_merge_hold_reasons(
             ws = adlc_state.load(root, feature_slug)
             exempt_lead = lead.delivery_self_hold(ws)
             if exempt_lead:
+                lead_ws = ws
                 lead_tool = str((ws.state.get("lead") or {}).get("owner", {}).get("tool") or "")
         except Exception:
             exempt_lead = False
@@ -1891,11 +1928,16 @@ def _candidate_merge_hold_reasons(
         }
     if exempt_lead:
         exempt.add("Lead writer or child remains active or unresolved")
-        if lead_tool == "antigravity" and assignment is None:
-            exempt |= {
-                "antigravity agentWait active",
-                "antigravity agentWait unknown",
-            }
+        if assignment is None:
+            if lead_ws is not None and _lead_owns_all_answering_turns(
+                root, feature_slug, lead_ws
+            ):
+                exempt.add("answering turn in progress")
+            if lead_tool == "antigravity":
+                exempt |= {
+                    "antigravity agentWait active",
+                    "antigravity agentWait unknown",
+                }
     return [reason for reason in reasons if reason not in exempt]
 
 

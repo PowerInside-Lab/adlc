@@ -967,6 +967,70 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
     install.write_local_state(root, {"active_pin": "pin-1", "assigned_tool": "antigravity"})
     assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
 
+    # An in-progress merge-approval answering turn is exempted only when every active
+    # answering turn belongs to the Lead owner itself; a foreign answering turn or an
+    # unanswered question still holds.
+    from adlc import collector, operator_record
+
+    lead_session = "lead-native-session"
+    lead_terminal = str(runtime.get("terminal") or "term-lead")
+    runtime["terminal"] = lead_terminal
+    lead.save_local(feature, runtime)
+    feature.state["lead"]["owner"]["session_digest"] = collector.session_digest(
+        "antigravity", lead_session
+    )
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+    own_turn = {
+        "terminal": lead_terminal,
+        "session": lead_session,
+        "harness": "antigravity",
+        "role": "worker",
+        "reason": "question",
+        "shown": "2026-12-11T15:45:00Z",
+        "answered": "2026-12-11T15:51:00Z",
+        "turn_ended": "",
+        "exited": "",
+    }
+    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
+    monkeypatch.setattr(operator_record, "_turn_ended", lambda _root, _entry: False)
+    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
+
+    # A foreign answering turn (different session or terminal) still holds even alongside own turn.
+    foreign_session = {**own_turn, "session": "other-session"}
+    monkeypatch.setattr(
+        operator_record, "_read_entries", lambda _root, _slug: [own_turn, foreign_session]
+    )
+    assert "answering turn in progress" in (
+        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    )
+    foreign_terminal = {**own_turn, "terminal": "term-other"}
+    monkeypatch.setattr(
+        operator_record, "_read_entries", lambda _root, _slug: [own_turn, foreign_terminal]
+    )
+    assert "answering turn in progress" in (
+        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    )
+    runtime["terminal"] = ""
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
+    assert "answering turn in progress" in (
+        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    )
+    runtime["terminal"] = lead_terminal
+    lead.save_local(feature, runtime)
+
+    monkeypatch.setattr(
+        operator_record,
+        "_read_entries",
+        lambda _root, _slug: [{**own_turn, "answered": ""}],
+    )
+    assert "unanswered operator question" in (
+        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+    )
+    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
+
     # An active/unresolved ADLC child (delegate or critic) still blocks release activation.
     feature.state["lead"]["children"] = [
         {"id": "child-1", "status": "running", "kind": "delegate"}
@@ -983,7 +1047,7 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
         yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
     )
 
-    # Non-owner caller (require_writer refuses) still holds.
+    # Non-owner caller (require_writer refuses) still holds, including answering turn.
     def _deny(_ws: Any) -> None:
         raise state.StateError("not owner")
 
@@ -992,6 +1056,7 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
         root, slug=slug, previous={}
     )
     assert "Lead writer or child remains active or unresolved" in reasons_foreign
+    assert "answering turn in progress" in reasons_foreign
 
 
 def test_lead_checkpoint_prunes_already_exited_writer_children(
