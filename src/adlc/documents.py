@@ -515,9 +515,11 @@ def _stated_result(text: str) -> str | None:
 
 def simplicity_named(text: str, findings: list[Finding]) -> list[str]:
     """The `K` findings that make the simplicity assessment fail: the report's
-    new ones and its failed earlier finding checks."""
+    new ones and its blocking earlier finding checks."""
     return [f.id for f in findings if f.is_simplicity] + [
-        f for f in closure_findings(text) if f.startswith("K")
+        row[0]
+        for row in closure_rows(text)
+        if listed_value(row[5], BLOCKS_ANSWERS) == "yes" and row[0].startswith("K")
     ]
 
 
@@ -680,6 +682,7 @@ def closure_findings(text: str) -> list[str]:
         row[0]
         for row in closure_rows(text)
         if listed_value(row[5], BLOCKS_ANSWERS) == "yes"
+        or listed_value(row[3], CLOSURE_RESULTS) == "remaining-defect"
     ]
 
 
@@ -758,7 +761,7 @@ def review_closure_problems(
         report = str(origin.get("review") or "")
         try:
             original_findings = {
-                f.id for f in read_findings((root / report).read_text())
+                f.id: f for f in read_findings((root / report).read_text())
             }
         except (OSError, UnicodeError):
             problems.append(f"{identifier}: original report is unreadable")
@@ -785,7 +788,13 @@ def review_closure_problems(
             problems.append(
                 f"{identifier}: needs an explicit result, evidence and yes/no blocking status"
             )
-        if (result == "remaining-defect") != (blocks == "yes"):
+        security_non_act = (
+            stage in {"plan-security-review", "code-security-review"}
+            and original_findings[identifier].action != "act"
+        )
+        if (result == "remaining-defect" and blocks != "yes" and not security_non_act) or (
+            result != "remaining-defect" and blocks == "yes"
+        ):
             problems.append(
                 f"{identifier}: remaining defects block; verified or retained closures do not"
             )

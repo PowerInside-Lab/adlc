@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.11 — 2026-12-11
+
+### Fixed
+
+- `documents.review_closure_problems` allows `plan-security-review` and `code-security-review` to mark unresolved ordinary (non-`act`) findings from an earlier review as `remaining-defect` with `Blocks: no`, matching the security-verdict rule that only `Action: act` findings block security reviews (while ordinary reviews and security `act` findings still require `Blocks: yes`).
+
 ## 0.2.10 — 2026-12-11
 
 ### Fixed

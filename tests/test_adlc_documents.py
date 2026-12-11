@@ -384,3 +384,73 @@ def test_a_report_in_a_form_that_a_note_names_is_recorded_without_a_findings_hea
         )
         == []
     )
+
+
+def test_security_review_allows_nonblocking_remaining_defect_for_ordinary_findings(
+    tmp_path: Path,
+) -> None:
+    """Keep-list item 7: a security review running right after an ordinary review
+    records unresolved non-`act` findings as `remaining-defect` with `Blocks: no`,
+    while security `act` findings and ordinary reviews still require `Blocks: yes`."""
+    (tmp_path / "prior.md").write_text(
+        "## Findings\n\n"
+        "### S1 — Auth gap\n\n"
+        "- Attacker: anyone\n"
+        "- Impact: data\n"
+        "- Action: act\n"
+        "- Risk: High\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n"
+        "### F3 — High — Missing check\n\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Verdict\n\nreject\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
+        encoding="utf-8",
+    )
+    record = {
+        "history": [
+            {
+                "seq": 1,
+                "stage": "plan-review",
+                "verdict": "reject",
+                "review": "prior.md",
+                "findings": ["S1", "F3"],
+                "closure_findings": [],
+            }
+        ]
+    }
+    report = (
+        "## Review context\n\nObject: plan\n\n"
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| S1 | prior.md | none | remaining-defect | still open | yes | plan |\n"
+        "| F3 | prior.md | none | remaining-defect | still open | no | plan |\n\n"
+        "## Verdict\n\nrework required\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+    )
+    (tmp_path / "sec.md").write_text(report, encoding="utf-8")
+    assert (
+        documents.review_closure_problems(
+            tmp_path, "sec.md", record, "plan-security-review", (), "rework required"
+        )
+        == []
+    )
+    assert documents.closure_findings(report) == ["S1", "F3"]
+    # Control 1: an `act` security finding marked nonblocking still fails.
+    (tmp_path / "sec-bad.md").write_text(
+        report.replace("| yes | plan |", "| no | plan |"), encoding="utf-8"
+    )
+    assert documents.review_closure_problems(
+        tmp_path, "sec-bad.md", record, "plan-security-review", (), "rework required"
+    )
+    # Control 2: an ordinary review still requires `Blocks: yes` for `remaining-defect`.
+    (tmp_path / "ord-bad.md").write_text(
+        report.replace("rework required", "reject"), encoding="utf-8"
+    )
+    assert documents.review_closure_problems(
+        tmp_path, "ord-bad.md", record, "plan-review", (), "reject"
+    )
