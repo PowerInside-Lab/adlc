@@ -5747,6 +5747,17 @@ def build_parser() -> argparse.ArgumentParser:
     lead_actions = lead_command.add_subparsers(dest="action", required=True)
     for action in ("status", "checkpoint", "resume"):
         lead_actions.add_parser(action).add_argument("slug")
+    replace_lead = lead_actions.add_parser(
+        "replace",
+        help="launch an eligible replacement Lead after the previous Lead exits",
+    )
+    replace_lead.add_argument("slug")
+    replace_lead.add_argument(
+        "--lead",
+        dest="lead_model",
+        default=None,
+        help="replacement Lead harness or harness:model (default: best eligible replacement)",
+    )
 
     delegate = commands.add_parser("delegate", help="launch one bounded sequential coding task")
     delegate.add_argument("slug")
@@ -6220,6 +6231,12 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             result = lead.resume(root, args.slug)
         elif args.action == "status":
             result = lead.status(root, args.slug)
+        elif args.action == "replace":
+            from adlc import orca_cli
+
+            result = lead.replace_terminal(
+                root, args.slug, orca=orca_cli.Orca(), model=args.lead_model
+            )
         else:
             path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
             with coordination.coordination_lock(path):

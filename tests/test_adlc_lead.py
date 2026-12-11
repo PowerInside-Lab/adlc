@@ -1485,3 +1485,225 @@ def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_
     lead.finalize_child(ws.root, ws.slug, child["request_id"])
     with pytest.raises(state.StateError):
         lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+
+
+def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_independence(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 7: when an exited Lead hits quota cutoff, start_terminal picks a
+    replacement outside prior critic families that still leaves an independent critic."""
+    import yaml
+
+    from adlc import quota, stage_selection
+
+    root = feature.root
+    slug = feature.slug
+    hooks = root / ".codex/adlc-worker.hooks.json"
+    hooks.parent.mkdir(parents=True, exist_ok=True)
+    hooks.write_text(
+        json.dumps(install._default_codex_worker_hooks(), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    monkeypatch.setattr(lead, "release_state", lambda _ws: "exited")
+
+    now = state.now()
+    base = state.head(root)
+    review_rel = f"{feature.prefix}/spec-review.md"
+    (root / review_rel).write_text("# spec-review\n\n## Verdict\n\n`approve`\n", encoding="utf-8")
+    feature.state["risk"] = "low"
+    feature.state["stage"] = "spec-review"
+    feature.state["workflow"] = {"route": "all-reviews", "stops": "end-only"}
+    feature.state["lead"]["selection"] = {
+        "tool": "antigravity",
+        "model": "claude-sonnet-5-5",
+        "effort": "high",
+    }
+    feature.state["lead"]["owner"].update(
+        tool="antigravity",
+        model="claude-sonnet-5-5",
+        provider="anthropic",
+        effort="high",
+    )
+    feature.state["lead"]["sessions"] = [
+        {
+            **feature.state["lead"]["owner"],
+            "run_seqs": [1],
+            "phase_ids": [],
+        }
+    ]
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "tool": "antigravity",
+            "model": "claude-sonnet-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "verdict": "ready",
+            "notes": "Specified.",
+        },
+        {
+            "seq": 2,
+            "stage": "spec-review",
+            "tool": "grok",
+            "model": "grok-4.7",
+            "provider": "xai",
+            "effort": "xhigh",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "verdict": "approve",
+            "review": review_rel,
+            "findings": [],
+            "notes": "Approved.",
+        },
+    ]
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+    lead.record_saved(feature, lead.control_files(feature))
+
+    saved = coordination.DriverState.load(
+        workspace.workspace_dir(root, slug) / coordination.STATE_FILE,
+        slug,
+        str(root),
+    )
+    saved.start["lead_assessment"] = {"need": "substantial", "source": "assessment"}
+    saved.start["lead_pairing"] = {
+        "author": {"tool": "antigravity", "model": "claude-sonnet-5-5", "effort": "high"},
+        "critic": {"tool": "grok", "model": "grok-4.7", "effort": "xhigh"},
+    }
+    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
+
+    class FakeReading(quota.Reading):
+        def __init__(self, cutoffs: set[str]) -> None:
+            super().__init__()
+            self._cutoffs = cutoffs
+
+        def at_cutoff(self, tool: str, model: str = "") -> bool:
+            return tool in self._cutoffs
+
+        def facts(self, tool: str, model: str = "") -> dict[str, Any]:
+            return {"tool": tool, "model": model}
+
+    captured: list[str] = []
+
+    class FakeOrca:
+        def terminal_list(self) -> list[Any]:
+            return []
+
+        def terminal_create(self, command: str, title: str, *, worktree: str) -> Any:
+            captured.append(command)
+            return SimpleNamespace(handle="term_codex_replacement", title=title)
+
+    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity", "claude-code"}))
+    monkeypatch.setattr(quota, "with_active", lambda _root, reading: reading)
+
+    opened = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
+    assert opened["action"] == "opened"
+    assert opened["selection"]["tool"] == "codex"
+    assert opened["quota"] == {
+        "author": {"tool": "codex", "model": opened["selection"]["model"]}
+    }
+    assert lead.local(feature)["reservation"]["tool"] == "codex"
+    assert captured
+
+    # lead.resume() refuses a mismatched model, then succeeds when the reserved model matches.
+    from adlc import orca_cli, runtime_identity
+
+    monkeypatch.setattr(orca_cli, "in_orca_terminal", lambda: "term_codex_replacement")
+    monkeypatch.setattr(lead, "caller", lambda _tool: ("0123456789abcdef", 99999, "now"))
+    monkeypatch.setattr(
+        runtime_identity,
+        "resolve",
+        lambda _root, _tool: SimpleNamespace(
+            identity=runtime_identity.RuntimeIdentity("gpt-5.6-sol", "openai", "high")
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_identity,
+        "_measured",
+        lambda *_a, **_kw: (
+            runtime_identity.RuntimeIdentity("gpt-5.6-sol", "openai", "high"),
+            "",
+            True,
+        ),
+    )
+    with pytest.raises(state.StateError):
+        lead.resume(root, slug)
+
+    reserved_model = opened["selection"]["model"]
+    reserved_effort = opened["selection"]["effort"]
+    monkeypatch.setattr(
+        runtime_identity,
+        "resolve",
+        lambda _root, _tool: SimpleNamespace(
+            identity=runtime_identity.RuntimeIdentity(reserved_model, "openai", reserved_effort)
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_identity,
+        "_measured",
+        lambda *_a, **_kw: (
+            runtime_identity.RuntimeIdentity(reserved_model, "openai", reserved_effort),
+            "",
+            True,
+        ),
+    )
+    resumed = lead.resume(root, slug)
+    assert resumed["owner"]["tool"] == "codex"
+    assert resumed["owner"]["model"] == reserved_model
+    assert len(state.load(root, slug).state["lead"]["sessions"]) == 2
+
+    # A later normal restart keeps the replacement owner and reports its quota (not stale pairing).
+    restarted = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
+    assert restarted["selection"]["tool"] == "codex"
+    assert restarted["quota"] == {
+        "author": {"tool": "codex", "model": reserved_model}
+    }
+    rt = lead.local(feature)
+    rt.pop("launch_pending", None)
+    lead.save_local(feature, rt)
+
+    # Explicit --lead is never silently overridden by automatic start_terminal,
+    # while explicit lead.replace_terminal(--lead claude-code) authorizes replacement
+    # and rejects non-author harnesses such as grok.
+    saved.start["lead_explicit"] = True
+    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
+    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity", "codex"}))
+    with pytest.raises(state.StateError):
+        lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
+    with pytest.raises(state.StateError):
+        lead.replace_terminal(root, slug, orca=FakeOrca(), model="grok:grok-4.7")
+
+    replaced = lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
+    assert replaced["action"] == "opened"
+    assert replaced["selection"]["tool"] == "claude-code"
+    assert replaced["quota"]["author"]["tool"] == "claude-code"
+
+    # Control 1: if no independent critic remains outside existing + replacement authors, refuse.
+    rt = lead.local(feature)
+    rt.pop("launch_pending", None)
+    lead.save_local(feature, rt)
+    monkeypatch.setattr(
+        quota, "read", lambda: FakeReading({"antigravity", "codex", "grok"})
+    )
+    with pytest.raises(state.StateError):
+        lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
+
+    # Control 2: if a prior critic already used anthropic, claude-code cannot replace Lead.
+    current = state.load(root, slug)
+    current.state["history"][1].update(
+        tool="claude-code", model="claude-opus-5-5", provider="anthropic"
+    )
+    current.path.write_text(
+        yaml.safe_dump(current.state, sort_keys=False), encoding="utf-8"
+    )
+    lead.record_saved(current, lead.control_files(current))
+    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity"}))
+    with pytest.raises(state.StateError):
+        lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")

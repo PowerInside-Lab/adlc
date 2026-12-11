@@ -1300,6 +1300,7 @@ Actual child launch refreshes quota and rechecks the independent provider pool w
 - `./adlc lead status <slug>` reads the saved owner, checkpoint, child references, and derived next action.
 - `./adlc lead checkpoint <slug>` saves HEAD, a content fingerprint of tracked and untracked inputs, the pending action, run reference, decision references, and child request references.
 - `./adlc lead resume <slug>` reconciles the saved writer and revision, continues its open run, or claims replacement ownership after exact writer release is proved.
+- `./adlc lead replace <slug> [--lead <harness[:model]>]` launches an eligible replacement Lead after the previous Lead and any running child have exited, excluding prior critic families and preserving at least one eligible independent critic outside the authoring union.
   It returns the next action and permitted begin command; it starts no successor and grants no answer or approval.
 - `./adlc orca start <slug>` finds a saved live Lead terminal or starts its replacement with the resume instruction after writer release.
   A lost creation reply retains its creation intent and adopts only the matching new terminal; unresolved evidence starts no second writer.

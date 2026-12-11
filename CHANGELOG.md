@@ -4,6 +4,17 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.17 — 2026-12-11
+
+### New
+
+- `./adlc lead replace <slug> [--lead <harness[:model]>]` launches an eligible replacement Lead after the previous Lead exits and any running child finishes, preserving existing feature records, usage, and completed child artifacts while excluding prior critic families and guaranteeing at least one remaining independent critic outside the authoring union.
+
+### Fixed
+
+- `./adlc orca start <slug>` in Lead mode now selects an eligible replacement Lead automatically when an exited non-explicit Lead hits its quota cutoff, is excluded, or overlaps prior critics (retaining explicit `--lead` restrictions unless the operator runs `./adlc lead replace`).
+- `./adlc lead resume` verifies that the claiming session's measured model and effort match the reserved Lead selection, and `start_terminal` reports quota for the active replacement selection instead of the original pairing.
+
 ## 0.2.16 — 2026-12-11
 
 ### Fixed

@@ -480,6 +480,11 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
             not supplied
             or observed.model == "unknown"
             or observed.model != identity.identity.model
+            or observed.model != selection["model"]
+            or (
+                selection.get("effort")
+                and identity.identity.effort != selection["effort"]
+            )
             or not digest
             or not pid
         ):
@@ -809,6 +814,189 @@ def select_pairing(
     )
 
 
+def author_families(ws: state.Workspace, table: policy.Policy) -> set[str]:
+    """Provider families that already authored this feature's spec, plan, or code."""
+    families: set[str] = set()
+
+    def add(tool: str, model: str, provider: str = "") -> None:
+        resolved = (
+            provider
+            if provider and provider != policy.UNKNOWN
+            else stage_selection.tool_provider(table, tool, model)
+        )
+        if resolved != policy.UNKNOWN:
+            families.add(resolved)
+            return
+        possible = stage_selection._possible_providers(table, tool, model)
+        if possible:
+            families.update(possible)
+        else:
+            families.add(policy.UNKNOWN)
+
+    for session in (ws.state.get("lead") or {}).get("sessions") or []:
+        add(
+            str(session.get("tool") or ""),
+            str(session.get("model") or ""),
+            str(session.get("provider") or ""),
+        )
+    for child in (ws.state.get("lead") or {}).get("children") or []:
+        accepted = child.get("accepted") or {}
+        if child.get("role") == "delegate" and accepted.get("contributed"):
+            producer = accepted.get("producer") or {}
+            add(
+                str(producer.get("tool") or ""),
+                str(producer.get("model") or ""),
+                str(producer.get("provider") or ""),
+            )
+    for entry in ws.state.get("history") or []:
+        stage = str(entry.get("stage") or "")
+        if stage and stage not in workflow_rules.CRITIC_STAGES:
+            add(
+                str(entry.get("tool") or ""),
+                str(entry.get("model") or ""),
+                str(entry.get("provider") or ""),
+            )
+    return families
+
+
+def select_replacement(
+    root: Path,
+    ws: state.Workspace,
+    saved: Any,
+    reading: quota.Reading,
+    previous_critics: set[str],
+    *,
+    unavailable_tool: str = "",
+    explicit_model: str | None = None,
+    allow_override: bool = False,
+) -> dict[str, str]:
+    """Select an eligible replacement Lead when the active Lead model is unavailable
+    or explicitly replaced by the operator.
+
+    Excludes every provider family that has already reviewed the feature and
+    requires at least one remaining eligible critic outside the union of all
+    authoring families (existing authors plus the replacement).
+    """
+    table = policy.load(root)
+    existing_authors = author_families(ws, table)
+    if policy.UNKNOWN in existing_authors:
+        raise state.StateError(
+            "an existing author's provider family is unproved; no replacement was started"
+        )
+    need = (saved.start.get("lead_assessment") or {}).get("need") or {
+        "trivial": "bounded",
+        "standard": "ordinary",
+        "complex": "substantial",
+    }.get(policy.complexity_of(ws.state), "ordinary")
+    view = selection_view(ws.state, saved.start)
+    if allow_override and unavailable_tool:
+        runners_view = dict(view.get("runners") or {})
+        if runners_view.get("build") == unavailable_tool:
+            runners_view.pop("build", None)
+        spec_sel = runners_view.get("specification")
+        if isinstance(spec_sel, dict) and spec_sel.get("tool") == unavailable_tool:
+            runners_view.pop("specification", None)
+        stages_view = dict(runners_view.get("stages") or {})
+        spec_stage = stages_view.get("specification")
+        if isinstance(spec_stage, dict) and spec_stage.get("tool") == unavailable_tool:
+            stages_view.pop("specification", None)
+            runners_view["stages"] = stages_view
+        view = {**view, "runners": runners_view}
+    view = {
+        **view,
+        "complexity": {
+            "bounded": "trivial",
+            "ordinary": "standard",
+            "substantial": "complex",
+            "exceptional": "complex",
+        }.get(need, "standard"),
+    }
+    critics = role_candidates(root, view, "critic", reading)
+    if explicit_model is not None:
+        cleaned = explicit_model.strip()
+        if not cleaned:
+            raise state.StateError(
+                "an explicit Lead replacement requires a harness or model"
+            )
+        if ":" not in cleaned and cleaned in table.harnesses:
+            profile = config.load_config(root).lead.get("author", {})
+            candidate = stage_selection.routed(
+                table,
+                cleaned,
+                stage_selection.preferred_candidate(
+                    table,
+                    cleaned,
+                    table.specification_candidate(cleaned, need),
+                    profile,
+                ),
+                reading,
+            )
+            if (
+                candidate is None
+                or not stage_selection.is_installed(table, cleaned)
+                or not table.harness(cleaned).supports(candidate.model, candidate.effort)
+            ):
+                raise state.StateError(
+                    f"no eligible policy model is available for replacement Lead harness {cleaned!r}"
+                )
+            requested = {
+                "tool": cleaned,
+                "model": candidate.model,
+                "effort": candidate.effort,
+            }
+        else:
+            requested = selection_for(root, cleaned, "codex")
+        if requested["tool"] not in table.author_harnesses:
+            raise state.StateError(
+                f"replacement Lead harness {requested['tool']!r} is not an eligible author harness"
+            )
+        runners = policy.runners_of(ws.state)
+        provider = table.provider_of(requested["tool"], requested["model"])
+        if requested["tool"] in runners.excluded:
+            raise state.StateError(
+                f"replacement Lead harness {requested['tool']!r} is excluded on this feature"
+            )
+        if reading.at_cutoff(requested["tool"], requested["model"]):
+            raise state.StateError(
+                "the requested replacement Lead model is at its quota cutoff"
+            )
+        if provider == policy.UNKNOWN or provider in previous_critics:
+            raise state.StateError(
+                "a replacement Lead must be independent of prior critics"
+            )
+        author_union = existing_authors | {provider}
+        if not any(
+            table.provider_of(c["tool"], c["model"]) not in author_union
+            for c in critics
+        ):
+            raise state.StateError(
+                "the requested replacement Lead leaves no eligible independent critic under current policy and quota"
+            )
+        return requested
+    if not allow_override and saved.start.get("lead_explicit"):
+        raise state.StateError(
+            "the explicitly selected Lead model is unavailable",
+            f"run `./adlc lead replace {ws.slug} [--lead <harness[:model]>]` to authorize a replacement Lead",
+        )
+    authors = role_candidates(root, view, "author", reading, need=need)
+    eligible = []
+    for author in authors:
+        provider = table.provider_of(author["tool"], author["model"])
+        if provider in previous_critics or provider == policy.UNKNOWN:
+            continue
+        author_union = existing_authors | {provider}
+        if any(
+            table.provider_of(c["tool"], c["model"]) not in author_union
+            for c in critics
+        ):
+            eligible.append(author)
+    if not eligible:
+        raise state.StateError(
+            "no eligible replacement Lead model is available under current policy, critic independence, and quota"
+        )
+    return ranked_candidates(root, view, "author", eligible, reading)[0]
+
+
 def prepare_start(root: Path, slug: str, saved: Any, *, orca: Any) -> None:
     """Save one request judgment before the launch lock and preserve its cause."""
     validate_preferences(root)
@@ -855,7 +1043,15 @@ def selection_view(record: dict[str, Any], start: dict[str, Any]) -> dict[str, A
     return view
 
 
-def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str, Any]:
+def start_terminal(
+    root: Path,
+    slug: str,
+    *,
+    orca: Any,
+    saved: Any,
+    replace: bool = False,
+    replace_model: str | None = None,
+) -> dict[str, Any]:
     """Reuse startup preparation; persist creation intent before launching a Lead."""
     ws = coordination._feature_record(root, slug, saved.start)
     runtime = local(ws)
@@ -867,6 +1063,11 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
     if enabled(ws.state):
         condition = release_state(ws)
         if condition != "exited":
+            if replace:
+                raise state.StateError(
+                    "the previous Lead or child has not proved writer release; no replacement was started",
+                    "wait for any running critic/delegate child to finish and exit the current Lead terminal before retrying",
+                )
             handle = runtime.get("terminal", "")
             if condition == "running" and any(t.handle == handle for t in terminals):
                 return {
@@ -880,6 +1081,11 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
             raise state.StateError(
                 "saved Lead ownership is unresolved; no replacement was started"
             )
+    elif replace:
+        raise state.StateError(
+            "lead replace applies only to an existing Lead feature",
+            f"start the feature first with `./adlc orca start {slug}`",
+        )
     if runtime.get("launch_pending"):
         matches = [
             t
@@ -894,8 +1100,16 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
         raise state.StateError(
             "the prior Lead launch is unresolved; no second terminal was started"
         )
-    selection = (ws.state.get("lead") or {}).get("selection") or saved.start.get(
-        "lead", {}
+    table = policy.load(root)
+    owner_selection = (
+        {key: ws.state["lead"]["owner"][key] for key in ("tool", "model", "effort")}
+        if enabled(ws.state) and (ws.state.get("lead") or {}).get("owner")
+        else {}
+    )
+    selection = (
+        owner_selection
+        or (ws.state.get("lead") or {}).get("selection")
+        or saved.start.get("lead", {})
     )
     reading = quota.with_active(root, quota.read())
     previous_critics = reviewed_families(ws)
@@ -903,14 +1117,19 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
         raise state.StateError(
             "a prior critic's family is unproved; no replacement was started"
         )
+    runners = policy.runners_of(ws.state)
+    harness = table.harness(selection["tool"]) if selection else None
     unavailable = bool(selection) and (
         reading.at_cutoff(selection["tool"], selection["model"])
-        or selection["tool"] in policy.runners_of(ws.state).excluded
+        or selection["tool"] in runners.excluded
+        or harness is None
+        or not harness.supports(selection["model"], selection["effort"])
         or stage_selection.tool_provider(
-            policy.load(root), selection["tool"], selection["model"]
+            table, selection["tool"], selection["model"]
         )
         in previous_critics
     )
+    replaced = False
     if not enabled(ws.state) and saved.start.get("lead_assessment"):
         assessed = saved.start["lead_assessment"]
         pairing = select_pairing(
@@ -935,11 +1154,24 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
             }
         saved.save(ws.directory / coordination.STATE_FILE)
         unavailable = False
+    elif enabled(ws.state) and (replace or unavailable):
+        selection = select_replacement(
+            root,
+            ws,
+            saved,
+            reading,
+            previous_critics,
+            unavailable_tool=selection["tool"] if selection else "",
+            explicit_model=replace_model,
+            allow_override=replace,
+        )
+        unavailable = False
+        replaced = True
     if (
         unavailable
         or reading.at_cutoff(selection["tool"], selection["model"])
         or stage_selection.tool_provider(
-            policy.load(root), selection["tool"], selection["model"]
+            table, selection["tool"], selection["model"]
         )
         in previous_critics
     ):
@@ -955,7 +1187,7 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
     chosen = stage_selection.Selection(
         stage="specification",
         stage_class="specification",
-        reason="saved Lead choice",
+        reason="replacement Lead choice" if replaced else "saved Lead choice",
         **selection,
     )
     table = policy.load(root)
@@ -982,6 +1214,12 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
     )
     runtime["terminal"] = terminal.handle
     save_local(ws, runtime)
+    saved_pairing = saved.start.get("lead_pairing") or {}
+    quota_roles = (
+        saved_pairing
+        if not replaced and saved_pairing.get("author") == selection
+        else {"author": selection}
+    )
     return {
         "action": "opened",
         "terminal": terminal.handle,
@@ -989,12 +1227,22 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
         "active_load": reading.load(selection["tool"], selection["model"]),
         "quota": {
             role: reading.facts(choice["tool"], choice["model"])
-            for role, choice in (
-                saved.start.get("lead_pairing") or {"author": selection}
-            ).items()
+            for role, choice in quota_roles.items()
             if role in ("author", "delegate", "critic") and choice
         },
     }
+
+
+def replace_terminal(
+    root: Path, slug: str, *, orca: Any, model: str | None = None
+) -> dict[str, Any]:
+    """Explicitly launch an eligible replacement Lead after writer release."""
+    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
+    with coordination.allocation_lock(root), coordination.coordination_lock(path):
+        saved = coordination.DriverState.load(path, slug, str(root))
+        return start_terminal(
+            root, slug, orca=orca, saved=saved, replace=True, replace_model=model
+        )
 
 
 def status(root: Path, slug: str) -> dict[str, Any]:

@@ -360,6 +360,7 @@ In an Orca terminal a completion whose next stage needs another harness prints t
 ## Recover a Lead after interruption
 
 Resume with `./adlc orca start <slug>` or the saved Lead's `./adlc lead resume <slug>` without changing execution mode.
+When an exited Lead hit its quota cutoff or needs an operator-chosen harness/model replacement, run `./adlc lead replace <slug> [--lead <harness[:model]>]` after any running child finishes and the previous Lead exits; it verifies critic independence and preserves existing feature records and pending child artifacts.
 A changed repository profile does not reassess an existing request or replace its saved owner.
 Legacy missing-mode coordinator records remain coordinator work; explicit conversion starts no replacement.
 
