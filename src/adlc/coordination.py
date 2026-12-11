@@ -241,12 +241,19 @@ CODEX_TEXT_QUESTION = (
 )
 COMMAND_FAILURE_INSTRUCTION = (
     "When an ./adlc command fails and names a next step, do that step. "
-    "When it names none, or the same step fails twice, stop and report BLOCKED "
-    "with the exact error. This failure procedure also applies in an ADLC "
-    "product repository: product-source inspection for the assigned work is "
-    "permitted, but does not authorize diagnosis or repair of the installed "
-    "runner, its pin, or its dependencies to pass a refusal; that recovery "
-    "belongs to the coordinator."
+    "CLI syntax or argument errors (unrecognized arguments, missing required "
+    "flags, or invalid option values) are caller mistakes: inspect "
+    "`./adlc <subcommand> --help`, fix the syntax, and retry without counting "
+    "them toward the two-failure stop or sending `worker_done --outcome failed` "
+    "(which permanently settles this dispatch and blocks later `phase end`, "
+    "`finish`, and `commit` calls). "
+    "When a syntactically valid ./adlc command names no next step, or the same "
+    "non-syntax refusal fails twice, stop and report BLOCKED with the exact "
+    "error. This failure procedure also applies in an ADLC product repository: "
+    "product-source inspection for the assigned work is permitted, but does "
+    "not authorize diagnosis or repair of the installed runner, its pin, or "
+    "its dependencies to pass a refusal; that recovery belongs to the "
+    "coordinator."
 )
 
 

@@ -987,3 +987,35 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
         root, slug=slug, previous={}
     )
     assert "Lead writer or child remains active or unresolved" in reasons_foreign
+
+
+def test_lead_checkpoint_prunes_already_exited_writer_children(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint prunes exited historical PIDs from writer_children while keeping
+    still-running children so PID recycling after hours never causes false holds."""
+    runtime = lead.local(feature)
+    owner_pid = runtime["pid"]
+    owner_started = runtime["pid_started"]
+    runtime["writer_children"] = [
+        {"pid": 50001, "started": "old-exited"},
+        {"pid": 50002, "started": "old-recycled"},
+        {"pid": 50003, "started": "still-running"},
+    ]
+    lead.save_local(feature, runtime)
+
+    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {
+            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
+            50002: (1, "different-start-time", "git fsmonitor--daemon"),
+            50003: (owner_pid, "still-running", "python helper.py"),
+        },
+    )
+
+    lead.checkpoint(feature)
+
+    kept = lead.local(feature)["writer_children"]
+    assert kept == [{"pid": 50003, "started": "still-running"}]

@@ -1772,7 +1772,8 @@ It selects no transcript by recency or a timestamp window.
 
 The first specification task includes `--title` and, for a new unlinked feature, `--description` in its `begin` command.
 When an `./adlc` command fails, the worker follows its stated next step.
-When no next step exists, or the same step fails twice, the worker stops and reports BLOCKED with the exact error.
+CLI syntax or argument errors (`unrecognized arguments`, missing required flags, or invalid option values) are caller mistakes: the worker checks `./adlc <subcommand> --help`, fixes the syntax, and retries without counting them toward the two-failure stop or sending `worker_done --outcome failed` (which permanently settles the dispatch and blocks later writes).
+When a syntactically valid `./adlc` command names no next step, or the same non-syntax refusal fails twice, the worker stops and reports BLOCKED with the exact error.
 The coordinator owns diagnosis and repair of the installed runner; the worker does not inspect or change that runner, its pin, or its dependencies to pass a refusal.
 Inspection of ADLC product source for the assigned work is permitted, including planning and review, because those stages must establish facts from the product code.
 This permission applies only to the assigned product work and does not bypass the command-failure procedure, in an ADLC repository or another product repository.

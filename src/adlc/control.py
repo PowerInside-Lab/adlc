@@ -4967,7 +4967,8 @@ class RefusingParser(argparse.ArgumentParser):
         raise StateError(
             f"{command}: {message}" if command else message,
             f"correct the arguments (`./{self.prog} --help` lists them) and run "
-            "the command again",
+            "the command again (CLI syntax error — fix the flags and retry; "
+            "do not report worker_done failed)",
         )
 
 

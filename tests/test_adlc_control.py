@@ -479,6 +479,7 @@ def test_a_credential_shaped_boundary_is_refused_before_any_write(
         ),
     )
     assert _begin_linked(repo) == 0
+    begin_calls = [call[1] for call in orca_fake.calls()]
     write_spec(repo)
     before = read(repo)
     code = run(
@@ -497,12 +498,13 @@ def test_a_credential_shaped_boundary_is_refused_before_any_write(
     )
     assert code == 1
     assert read(repo)["history"] == before["history"]
-    assert [call[1] for call in orca_fake.calls()] == [
+    assert [call[1] for call in orca_fake.calls()] == begin_calls == [
         "issue",
         "issue",
         "issue",
         "issue",
-    ], "only the begin's four reads ran; the refused finish wrote nothing"
+        "issue",
+    ], "only the begin's five reads ran; the refused finish wrote nothing"
 
 
 # --- a feature folder made before the first begin ----------------------------------

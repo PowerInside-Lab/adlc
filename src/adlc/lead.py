@@ -354,11 +354,17 @@ def checkpoint(ws: state.Workspace) -> dict[str, Any]:
     runtime = local(ws)
     processes = worker_observation._processes()
     if processes is not None:
+        live_children = [
+            item
+            for item in runtime.get("writer_children", [])
+            if (observed := processes.get(item["pid"])) is not None
+            and observed[1] == item["started"]
+        ]
         writer = coordination.Assignment(
             stage="lead",
             pid=runtime["pid"],
             pid_started=runtime["pid_started"],
-            writer_children=runtime.get("writer_children", []),
+            writer_children=live_children,
         )
         worker_observation.remember_children(writer, processes)
         runtime["writer_children"] = writer.writer_children

@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.6 — 2026-12-10
+
+### Fixed
+
+- Coordinator worker instructions and CLI argument errors clarify that syntax or missing-flag mistakes (`unrecognized arguments`, missing required flags, or invalid option values) should be resolved via `./adlc <subcommand> --help` and retried without counting toward the two-failure stop or sending `worker_done --outcome failed` (which permanently settles the dispatch and blocks later lifecycle writes).
+- `./adlc lead checkpoint` prunes already-exited descendant PIDs from `.lead.json`'s `writer_children` so macOS PID wrap after a long session does not collide with unrelated processes and falsely keep `lead.release_state()` in `unresolved`.
+
 ## 0.2.5 — 2026-12-10
 
 ### Fixed

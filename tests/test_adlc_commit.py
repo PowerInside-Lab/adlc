@@ -163,6 +163,7 @@ def test_the_commit_takes_the_workspace_and_named_paths_and_nothing_else(
     committed = set(_git(repo, "diff", "--name-only", f"{before}..{head}").splitlines())
     assert committed == {
         f"docs/features/{SLUG}/adlc.yml",
+        f"docs/features/{SLUG}/request.md",
         f"docs/features/{SLUG}/spec.md",
         f"docs/features/{SLUG}/timeline.md",
         "src/app.py",
