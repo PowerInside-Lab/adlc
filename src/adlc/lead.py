@@ -1252,6 +1252,19 @@ def status(root: Path, slug: str) -> dict[str, Any]:
     return {"execution_mode": "lead", **ws.state["lead"], "next": pending(ws)}
 
 
+def publish_notes(root: Path, slug: str, *, orca: Any = None) -> dict[str, Any]:
+    """Publish pending post-close observations for a Lead feature to Linear."""
+    from adlc import linear
+
+    ws = state.load(root, slug)
+    if not enabled(ws.state):
+        raise state.StateError(
+            "this feature is not in Lead mode",
+            f"use `./adlc orca after-wake {slug} --json` for coordinator features",
+        )
+    return linear.publish_notes(linear.client() if orca is None else orca, ws)
+
+
 def completion_trailers(ws: state.Workspace) -> tuple[str, ...]:
     require_writer(ws)
     entry = (ws.state.get("history") or [{}])[-1]

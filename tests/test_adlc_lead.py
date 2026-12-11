@@ -1707,3 +1707,75 @@ def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_indepen
     monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity"}))
     with pytest.raises(state.StateError):
         lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
+
+
+def test_lead_publish_notes_reports_and_runs_lead_retry_command(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 7: Lead post-close observation publication names `./adlc lead publish-notes`
+    instead of coordinator-only `orca after-wake`, and the command executes for Lead features
+    while refusing non-Lead features."""
+    import yaml
+
+    from adlc import linear
+
+    root = feature.root
+    slug = feature.slug
+    driver_path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
+    driver = coordination.DriverState.load(driver_path, slug, str(root.resolve()))
+    driver.observations = [
+        {
+            "at": state.now(),
+            "stage": "close",
+            "source": "agent",
+            "tool": "claude-code",
+            "kind": "delivery-repair",
+            "count": 1,
+            "note": "run 32: test repair: updated fixture",
+        }
+    ]
+    driver.save(driver_path)
+
+    # Before close, publish_notes returns pending with Lead-mode retry command.
+    pending = lead.publish_notes(root, slug, orca=SimpleNamespace())
+    assert pending["status"] == "pending"
+    assert pending["cause"] == "pending-close"
+    assert pending["retry"] == f"./adlc lead publish-notes {slug}"
+
+    # CLI `./adlc lead publish-notes <slug>` runs cleanly in Lead mode (never refused as coordinator).
+    monkeypatch.setattr(linear, "client", lambda: SimpleNamespace())
+    assert control.main(["lead", "publish-notes", slug], root=root) == 0
+
+    # Blocked publication exits non-zero from the CLI.
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "close",
+            "verdict": "closed",
+            "tool": "claude-code",
+            "model": "claude-opus-5-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "started": state.now(),
+            "finished": state.now(),
+            "base_commit": state.head(root),
+            "notes": "Closed.",
+        }
+    ]
+    feature.state["task"] = ""
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+    assert control.main(["lead", "publish-notes", slug], root=root) == 1
+
+    # Control: coordinator-mode features still report `orca after-wake` and refuse `lead publish-notes`.
+    feature.state.pop("execution_mode", None)
+    feature.state.pop("lead", None)
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+    coord_ws = state.load(root, slug)
+    coord_res = linear.publish_notes(SimpleNamespace(), coord_ws)
+    assert coord_res["retry"] == f"./adlc orca after-wake {slug} --json"
+    with pytest.raises(state.StateError):
+        lead.publish_notes(root, slug, orca=SimpleNamespace())

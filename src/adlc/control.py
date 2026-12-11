@@ -5745,7 +5745,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     lead_command = commands.add_parser("lead", help="inspect or resume the feature's Lead Author")
     lead_actions = lead_command.add_subparsers(dest="action", required=True)
-    for action in ("status", "checkpoint", "resume"):
+    for action in ("status", "checkpoint", "resume", "publish-notes"):
         lead_actions.add_parser(action).add_argument("slug")
     replace_lead = lead_actions.add_parser(
         "replace",
@@ -6235,6 +6235,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             result = lead.replace_terminal(
                 root, args.slug, orca=orca_cli.Orca(), model=args.lead_model
             )
+        elif args.action == "publish-notes":
+            result = lead.publish_notes(root, args.slug)
+            print(json.dumps(result, indent=2))
+            return 1 if result.get("status") == "blocked" else 0
         else:
             path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
             with coordination.coordination_lock(path):

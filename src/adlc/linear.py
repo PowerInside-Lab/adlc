@@ -1428,9 +1428,13 @@ def publish_notes(orca: orca_cli.Orca, ws: Workspace) -> dict[str, Any]:
     Every `blocked` or `pending` result names one cause of
     `PUBLICATION_CAUSES` and takes its text from there alone.
     """
-    from adlc import coordination
+    from adlc import coordination, lead
 
-    retry = f"./adlc orca after-wake {ws.slug} --json"
+    retry = (
+        f"./adlc lead publish-notes {ws.slug}"
+        if lead.enabled(ws.state)
+        else f"./adlc orca after-wake {ws.slug} --json"
+    )
     confirmed_markers: list[str] = []
     destination = ""
 
