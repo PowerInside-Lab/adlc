@@ -952,6 +952,8 @@ def start_terminal(root: Path, slug: str, *, orca: Any, saved: Any) -> dict[str,
     argv = table.launch_argv(chosen.tool, chosen.model, chosen.effort)
     if chosen.tool == "codex":
         argv = coordination.codex_hook_argv(root, argv, coordination.CODEX_WORKER_HOOKS)
+    elif chosen.tool == "antigravity":
+        argv = coordination.antigravity_trust_argv(root, argv)
     prompt = (
         f"Use the adlc skill as the Lead Author of {slug}. First run "
         f"`./adlc lead resume {slug}`. Follow its derived action in this session "
@@ -1561,6 +1563,8 @@ def launch_child(
             )
         harness = table.harness(chosen.tool)
         argv = harness.headless_argv(chosen.model, chosen.effort, prompt)
+        if argv and chosen.tool == "antigravity":
+            argv = coordination.antigravity_trust_argv(root, argv)
         if not argv:
             raise state.StateError("the selected child has no headless command")
         runtime = local(ws)
@@ -1900,7 +1904,9 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
                 raise state.StateError(
                     "a failed critic cannot supply a completed review"
                 )
-            check_review_evidence(ws, child, result["verdict"])
+            promotion = _planned_verdict_promotion(ws, child, result)
+            effective_verdict = promotion[0] if promotion else result["verdict"]
+            check_review_evidence(ws, child, effective_verdict)
             table = policy.load(root)
             verdict = stage_selection.verdict_of(
                 table,
@@ -1914,6 +1920,26 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
             )
             if verdict.same_provider_as_producer or "unknown" in verdict.producers:
                 raise state.StateError("the actual critic shares a producer family")
+            report_path = root / child["report"]
+            original_report = (
+                report_path.read_text(encoding="utf-8") if promotion else ""
+            )
+            original_result_text = (
+                result_path.read_text(encoding="utf-8") if promotion else ""
+            )
+            if promotion:
+                promoted_digest = hashlib.sha256(promotion[1].encode()).hexdigest()
+                promoted_files = {**current_files, child["report"]: promoted_digest}
+                promoted_result = {
+                    **result,
+                    "verdict": effective_verdict,
+                    "report_digest": promoted_digest,
+                    "output_fingerprint": file_digest(promoted_files),
+                }
+                workspace.write_text_atomically(report_path, promotion[1])
+                workspace.write_text_atomically(
+                    result_path, json.dumps(promoted_result, indent=2) + "\n"
+                )
             token = _accepting.set(request)
             try:
                 control.finish(
@@ -1923,7 +1949,7 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
                     model=identity["model"],
                     provider=identity["provider"],
                     effort=identity["effort"],
-                    verdict=result["verdict"],
+                    verdict=effective_verdict,
                     notes="Imported the bound child review.",
                     phases=tuple(child["phases"]),
                     review=child["report"],
@@ -1931,8 +1957,15 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
                     if child["stage"] == "plan-security-review"
                     else None,
                 )
+            except Exception:
+                if promotion:
+                    workspace.write_text_atomically(report_path, original_report)
+                    workspace.write_text_atomically(result_path, original_result_text)
+                raise
             finally:
                 _accepting.reset(token)
+            if promotion:
+                result = promoted_result
             entry_seq = ws.state["history"][-1]["seq"]
         usage_ref = (
             session_usage_ref(identity["tool"], result["session_digest"])
@@ -1964,6 +1997,108 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
         finally:
             _accepting.reset(token)
         return {"request_id": request, "accepted": child["accepted"]}
+
+
+_BLOCKING_VERDICT = {
+    "spec-review": "reject",
+    "plan-review": "reject",
+    "code-review": "do not ship",
+    "plan-security-review": "rework required",
+    "code-security-review": "must-fix",
+}
+_SIMPLICITY_VERDICT = {
+    "approve": "approve with changes",
+    "ship": "ship with fixes",
+}
+_BLOCKING_VERDICT_PROBLEMS = frozenset(
+    {
+        "a required security action requires a blocking verdict",
+        "a failed required-result closure requires a blocking verdict",
+    }
+)
+_SIMPLICITY_VERDICT_PROBLEM = "failed simplicity prevents approve or ship"
+
+
+def _replace_report_verdict(text: str, old: str, new: str) -> str | None:
+    """Replace the verdict token on the first non-empty line under the single
+    `## Verdict` heading outside code fences."""
+    lines = text.splitlines(keepends=True)
+    in_verdict = False
+    verdict_headings = 0
+    target_index: int | None = None
+    fence = ""
+    pattern = re.compile(
+        rf"^([\s*_`]*){re.escape(old)}(?![A-Za-z0-9-])",
+        re.IGNORECASE,
+    )
+    for index, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        match = documents._FENCE.match(stripped)
+        if match:
+            fence = "" if fence else match[1][0]
+            continue
+        if fence:
+            continue
+        if stripped.startswith("## "):
+            in_verdict = stripped[3:].strip() == "Verdict"
+            if in_verdict:
+                verdict_headings += 1
+            continue
+        if in_verdict and target_index is None and stripped.strip():
+            target_index = index
+    if verdict_headings != 1 or target_index is None:
+        return None
+    replaced, count = pattern.subn(rf"\1{new}", lines[target_index], count=1)
+    if count != 1:
+        return None
+    lines[target_index] = replaced
+    return "".join(lines)
+
+
+def _planned_verdict_promotion(
+    ws: state.Workspace,
+    child: dict[str, Any],
+    result: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Return `(promoted_verdict, updated_report)` when an understated
+    headless critic verdict is the only closure refusal, else None.
+
+    A headless Lead critic cannot run `./adlc finish` to see and correct a
+    verdict-strength refusal, and editing the report manually breaks the
+    child's saved output fingerprint. Promoting only toward a stricter
+    verdict after verifying the unedited report preserves every finding
+    while breaking that deadlock."""
+    current = str(result.get("verdict") or "")
+    prefix = f"{child['report']}: "
+    problems = [
+        item.removeprefix(prefix)
+        for item in documents.review_closure_problems(
+            ws.root,
+            child["report"],
+            ws.state,
+            child["stage"],
+            tuple(child["phases"]),
+            current,
+        )
+    ]
+    if not problems or not set(problems) <= (
+        _BLOCKING_VERDICT_PROBLEMS | {_SIMPLICITY_VERDICT_PROBLEM}
+    ):
+        return None
+    promoted = (
+        _BLOCKING_VERDICT.get(child["stage"], "")
+        if set(problems) & _BLOCKING_VERDICT_PROBLEMS
+        else _SIMPLICITY_VERDICT.get(current, "")
+    )
+    if not promoted or promoted == current:
+        return None
+    report_path = ws.root / child["report"]
+    if not report_path.is_file():
+        return None
+    updated = _replace_report_verdict(
+        report_path.read_text(encoding="utf-8"), current, promoted
+    )
+    return (promoted, updated) if updated is not None else None
 
 
 def check_review_evidence(

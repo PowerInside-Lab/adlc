@@ -4805,6 +4805,8 @@ def launch_text(
         argv = table.launch_argv(selection.tool, selection.model, selection.effort)
         if selection.tool == "codex":
             argv = codex_hook_argv(root, argv, CODEX_WORKER_HOOKS)
+        elif selection.tool == "antigravity":
+            argv = antigravity_trust_argv(root, argv)
     grok_session = _grok_session_from_argv(argv) if selection.tool == "grok" else ""
     prefix = (
         "env",
@@ -9372,6 +9374,8 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
         )
         if not argv:
             raise Stop(f"{assignment.tool} has no headless argv")
+        if assignment.tool == "antigravity":
+            argv = antigravity_trust_argv(ctx.root, argv)
         ready_read, ready_write = os.pipe()
         argv = (
             sys.executable,
@@ -14348,6 +14352,25 @@ def _hook_toml(value: Any) -> str:
     if isinstance(value, list):
         return "[" + ",".join(_hook_toml(v) for v in value) + "]"
     return json.dumps(value)
+
+
+def antigravity_trust_argv(root: Path, argv: tuple[str, ...]) -> tuple[str, ...]:
+    """Trust the active worktree for one Antigravity session without writing settings.json.
+
+    Antigravity CLI prompts for workspace trust on every new worktree path
+    (parent-directory trust does not inherit). Passing `--settings` inline
+    grants session-scoped trust for the worktree on both local and remote
+    machines without modifying the operator's permanent trust list.
+    """
+    if (
+        not argv
+        or "--settings" in argv
+        or any(token.startswith("--settings=") for token in argv)
+    ):
+        return argv
+    paths = list(dict.fromkeys((str(root), str(root.resolve()))))
+    payload = json.dumps({"trustedWorkspaces": paths}, separators=(",", ":"))
+    return (argv[0], "--settings", payload, *argv[1:])
 
 
 def codex_hook_argv(

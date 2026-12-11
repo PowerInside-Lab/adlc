@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.10 — 2026-12-11
+
+### Fixed
+
+- `./adlc child accept` in Lead mode mechanically promotes an understated headless critic verdict (for example `approve with changes` alongside an `Action: act` security finding or failed closure, or `approve`/`ship` alongside failed simplicity) to the required stricter verdict in both the report and child result artifact after verifying the unedited critic output, preventing a deadlock between `control.finish` verdict validation and the child output fingerprint check.
+- Antigravity launches (`./adlc orca start`, `./adlc lead replace`, headless child launches, and `launch_text`) pass session-scoped `--settings '{"trustedWorkspaces":[...]}'` for the active worktree path so new worktrees open without an interactive workspace-trust prompt and without modifying `~/.gemini/antigravity-cli/settings.json`.
+
 ## 0.2.9 — 2026-12-10
 
 ### Changed

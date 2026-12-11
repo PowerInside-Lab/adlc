@@ -7,6 +7,7 @@ then changes only the ownership or exact-process condition for its control.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from adlc import (
     control,
     coordination,
     critic_process,
+    documents,
     install,
     lead,
     policy,
@@ -869,6 +871,9 @@ def test_antigravity_lead_start_passes_prompt_interactive(
     assert result["action"] == "opened"
     assert len(captured) == 1
     tokens = shlex.split(captured[0])
+    settings_idx = tokens.index("--settings")
+    settings = json.loads(tokens[settings_idx + 1])
+    assert str(root.resolve()) in settings["trustedWorkspaces"]
     idx = tokens.index("--prompt-interactive")
     assert tokens[idx + 1].startswith(
         f"Use the adlc skill as the Lead Author of {slug}."
@@ -1019,3 +1024,80 @@ def test_lead_checkpoint_prunes_already_exited_writer_children(
 
     kept = lead.local(feature)["writer_children"]
     assert kept == [{"pid": 50003, "started": "still-running"}]
+
+
+@pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
+def test_lead_critic_accept_promotes_understated_verdict_on_security_action(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    """Keep-list item 7: a headless critic wrote `approve with changes` alongside
+    an `Action: act` security finding, deadlocking Lead accept because manual edits
+    invalidated the child fingerprint. Accept mechanically promotes the verdict to
+    blocking only after verifying the unedited report."""
+    ws, _ = completed_child
+    child = ws.state["lead"]["children"][0]
+    verify._record(
+        ws,
+        verify.Report(
+            checks=[verify.Check("records", "./adlc validate demo", returncode=0)],
+            head=state.head(ws.root),
+            finished=state.now(),
+            dirty=[],
+        ),
+    )
+    report = ws.root / child["report"]
+    report.write_text(
+        _current_review_fixture(
+            ws.root,
+            child["report"],
+            "# Review\n\n"
+            "## Findings\n\n"
+            "### S1 — Unauthenticated access\n\n"
+            "- Attacker: anyone\n"
+            "- Impact: data\n"
+            "- Action: act\n"
+            "- Risk: High\n"
+            "- Scope revision: none\n"
+            "- Proposed decision: fix now.\n\n"
+            "## Verdict\n\n"
+            "approve with changes\n\n"
+            "## Simplicity result\n\n"
+            "Result: pass\n\n"
+            "## Confirmed finding decisions\n\n"
+            "| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
+        ),
+        encoding="utf-8",
+    )
+    (ws.root / child["result"]).unlink(missing_ok=True)
+    lead.finalize_child(ws.root, ws.slug, child["request_id"])
+
+    # Tampering before accept is still refused.
+    tampered = report.read_text(encoding="utf-8")
+    report.write_text(tampered.replace("Unauthenticated", "Tampered"), encoding="utf-8")
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    report.write_text(tampered, encoding="utf-8")
+
+    accepted = lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    loaded = state.load(ws.root, ws.slug)
+    assert loaded.state["history"][-1]["verdict"] == "reject"
+    updated_text = report.read_text(encoding="utf-8")
+    assert "### S1 — Unauthenticated access" in updated_text
+    assert "\nreject\n" in updated_text
+    result_path = ws.root / child["result"]
+    assert json.loads(result_path.read_text(encoding="utf-8"))["verdict"] == "reject"
+    assert (
+        hashlib.sha256(result_path.read_bytes()).hexdigest()
+        == accepted["accepted"]["result_digest"]
+    )
+    assert (
+        documents.review_closure_problems(
+            ws.root,
+            child["report"],
+            loaded.state,
+            child["stage"],
+            tuple(child["phases"]),
+            "reject",
+        )
+        == []
+    )
