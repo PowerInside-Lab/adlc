@@ -569,7 +569,7 @@ def test_ad634_an_operator_cutoff_keeps_every_lead_role_off_its_pool(
     if cutoffs.get("antigravity:gemini") == 30:
         assert pairing["author"] == {
             "tool": "antigravity",
-            "model": "claude-opus-5-5",
+            "model": "claude-sonnet-5-5",
             "effort": "high",
         }
 

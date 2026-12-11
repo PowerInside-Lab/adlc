@@ -200,8 +200,8 @@ They are a fact of the operator's accounts, not of a repository, so they live in
 A harness can state `quota_routes` in `model-policy.yml`: a map from one of its model families to another of its families that has no route.
 An automatic candidate whose model is at the cutoff takes the routed family when the routed family's windows have a reading below their cutoff, at the candidate's effort, else at the nearest lower effort the routed family supports, else at its lowest.
 A route into a pool without a reading is not taken, because it would spend capacity nobody saw.
-Antigravity routes Gemini 4 Neon to Claude Sonnet 5.5 and Gemini 4 Carbon to Claude Opus 5.5, because Antigravity reaches the Anthropic models through a separate third-party pool.
-The routed model's family states the provider, so a routed Antigravity candidate is `anthropic` for every independence rule, and the model audit reads a run on the route's provider against the routed candidate, so a Lead that wrote its specification on Opus 5.5 meets the implementation cell on it.
+Antigravity routes Gemini 4 Neon and Gemini 4 Carbon to Claude Sonnet 5.5, because Antigravity reaches Anthropic models through a separate third-party pool whose 5-hour window is narrow for Opus 5.5; Claude Opus 5.5 remains available by explicit choice.
+The routed model's family states the provider, so a routed Antigravity candidate is `anthropic` for every independence rule, and the model audit reads a run on the route's provider against the routed candidate, so a Lead that started on Claude Opus 5.5 or Sonnet 5.5 meets later cells whose effort it satisfies.
 The route applies to every automatic selection that reads a reading: Lead author, delegate, and critic; coordinator-mode authors, critics, and the start build; and the move off a harness at the cutoff.
 At a feature's start each build harness is judged at its `build × complex` candidate, and each later launch at the candidate of the stage it starts (section "Build selection and model overrides").
 The usage-limit switch (`./adlc orca switch-after-usage-limit`) serves a worker of each `build_harness` entry, in a phase run and in a repair run.

@@ -317,7 +317,7 @@ ADLC treats an agent as **Model + Harness**, resolves effective model and effort
 - **Codex** (GPT-6.1 Sol, GPT-6 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
 - **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — automatic author and critic rotation across specification, planning, build, review, and lightweight stages; the first coordinator candidate.
 - **Antigravity** (Gemini 4 Carbon, Gemini 4 Neon; Claude Opus 5.5 and Sonnet 5.5 through its separate third-party pool) — participates in automatic author and critic rotation: Carbon writes and reviews specifications and plans, and Neon writes and reviews code and does light work.
-  When the Gemini pool is at its cutoff and the third-party pool has room, automatic selection routes Carbon's work to Claude Opus 5.5 and Neon's work to Claude Sonnet 5.5.
+  When the Gemini pool is at its cutoff and the third-party pool has room, automatic selection routes both Carbon and Neon work to Claude Sonnet 5.5; Claude Opus 5.5 remains available by explicit choice.
   You can also choose Claude through Antigravity explicitly for one executable stage of one feature, including implementation.
   Use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`, or add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` at feature start.
   Both Claude families support Low, Medium, and High; an unqualified Claude model still selects Claude Code.

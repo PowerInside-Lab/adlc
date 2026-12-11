@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.9 — 2026-12-10
+
+### Changed
+
+- Antigravity's automatic quota route now maps both Gemini 4 Carbon and Gemini 4 Neon to Claude Sonnet 5.5 when the Gemini pool is at its cutoff and the third-party pool has room, so one Lead session does not exhaust the narrow 5-hour third-party window; Claude Opus 5.5 remains available through Antigravity by explicit selection.
+
 ## 0.2.8 — 2026-12-10
 
 ### Fixed
