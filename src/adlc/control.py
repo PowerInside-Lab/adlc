@@ -49,6 +49,7 @@ from adlc import (
     operator_record,
     orca_cli,
     policy,
+    quota,
     runtime_identity,
     spending,
     stage_selection,
@@ -5766,6 +5767,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="publish .adlc-cache/reach.json to origin's refs/adlc/reach",
     )
 
+    quota_command = commands.add_parser(
+        "quota",
+        help="print each quota pool and its cutoff, or set the operator's cutoff of a pool",
+    )
+    quota_actions = quota_command.add_subparsers(dest="action")
+    quota_cutoff = quota_actions.add_parser(
+        "cutoff",
+        help="set or clear the used percentage at which automatic selection skips a pool "
+        "(0 blocks it)",
+    )
+    quota_cutoff.add_argument("pool", choices=quota.POOLS)
+    quota_value = quota_cutoff.add_mutually_exclusive_group(required=True)
+    quota_value.add_argument("percent", nargs="?", type=int)
+    quota_value.add_argument("--clear", action="store_true")
+
     merge_command = commands.add_parser(
         "merge",
         help="propose a closed feature's delivery before any check; after the "
@@ -6628,6 +6644,24 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             if pushed == "unchanged"
             else f"adlc: published reachability map to origin ({reach_module.REMOTE_REACH_REF} @ {pushed[:12]})"
         )
+        return 0
+
+    if args.command == "quota":
+        if args.action == "cutoff":
+            if not args.clear and not 0 <= args.percent <= 100:
+                raise StateError(
+                    f"quota cutoff {args.percent} is outside 0 to 100",
+                    "pass a whole percentage from 0 (block the pool) to 100",
+                )
+            cutoffs = quota.load_cutoffs()
+            if args.clear:
+                cutoffs.pop(args.pool, None)
+            else:
+                cutoffs[args.pool] = args.percent
+            print(f"adlc: wrote {quota.save_cutoffs(cutoffs)}")
+        print(f"adlc: operator cutoffs: {quota.cutoffs_path()}")
+        for line in quota.with_active(root, quota.read()).report():
+            print(f"  {line}")
         return 0
 
     if args.command == "approve" and args.object == "merge":

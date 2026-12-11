@@ -11,6 +11,7 @@ test here points at the fake `orca`.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ import pytest
 from _coordination_double import SLUG, _adlc
 from _orca_double import Fake
 
-from adlc import control, coordination, policy, quota, stage_selection, state
+from adlc import control, coordination, lead, policy, quota, stage_selection, state
 
 #: A reset instant in the year 2100 and one in 1970, in epoch milliseconds.
 FUTURE = 4_102_444_800_000
@@ -509,3 +510,97 @@ def test_ad608_quota_fallback_skips_uninstalled_build_harnesses(
         assert "tool" not in answer
     else:
         assert answer["tool"] == "antigravity"
+
+
+def _pools(**used: float) -> dict[str, Any]:
+    """Every pool's weekly window used to the given percentage; `gemini` and
+    `third_party` are Antigravity's two buckets."""
+    return {
+        "claude": {"status": "ok", "weekly": _window(used["claude"]), "extraUsage": DISABLED},
+        "codex": {"status": "ok", "weekly": _window(used["codex"])},
+        "grok": {"status": "ok", "weekly": _window(used["grok"])},
+        "antigravity": {
+            "status": "ok",
+            "buckets": [
+                _bucket("gemini-weekly", used["gemini"]),
+                _bucket("3p-weekly", used["third_party"]),
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("cutoffs", "limits", "gemini_selected"),
+    [
+        ({}, True, True),
+        ({"antigravity:gemini": 30}, True, False),
+        ({"antigravity:gemini": 0}, False, False),
+        ({}, False, True),
+    ],
+    ids=["control", "operator-cutoff", "block-without-reading", "control-without-reading"],
+)
+def test_ad634_an_operator_cutoff_keeps_every_lead_role_off_its_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cutoffs: dict[str, int],
+    limits: bool,
+    gemini_selected: bool,
+) -> None:
+    """ADLC keep-list items 3 and 7 (AD-634): the operator stopped automatic
+    use of the Antigravity Gemini pool with 9% left, and ADLC 0.2.6 still
+    chose it. With the operator's cutoff no Lead author, delegate, or critic
+    runs a Gemini model, and Antigravity takes its third-party Claude route
+    while that pool has a reading below its cutoff; a cutoff of 0 blocks the
+    pool also without a reading. The controls change only the cutoff."""
+    monkeypatch.setattr(stage_selection, "which", lambda command: f"/bin/{command}")
+    reading = replace(
+        quota.parse(
+            _pools(claude=90, codex=90, grok=90, gemini=60, third_party=10)
+            if limits
+            else {}
+        ),
+        cutoffs=cutoffs,
+    )
+    table = policy.load(tmp_path)
+    pairing = lead.select_pairing(tmp_path, {"slug": "demo"}, "ordinary", reading)
+    roles = [pairing[role] for role in ("author", "delegate", "critic") if pairing[role]]
+    providers = [table.provider_of(role["tool"], role["model"]) for role in roles]
+    assert ("google" in providers) is gemini_selected, pairing
+    if cutoffs.get("antigravity:gemini") == 30:
+        assert pairing["author"] == {
+            "tool": "antigravity",
+            "model": "claude-opus-5-5",
+            "effort": "high",
+        }
+
+
+def test_ad634_room_per_active_assignment_ranks_before_an_idle_spent_pool() -> None:
+    """ADLC keep-list item 7 (AD-634): an idle pool with 9% left ranked before
+    a pool with 64% left and one active session. Room before the cutoff,
+    shared by the active assignments, now ranks first; without a complete
+    reading, active work still ranks first."""
+    reading = replace(
+        quota.parse(_pools(claude=81, codex=36, grok=38, gemini=91, third_party=10)),
+        active={"codex:weekly": 1},
+    )
+    pairs = [("antigravity", "gemini-4-neon"), ("codex", "gpt-6.1-sol")]
+    assert reading.order(pairs)[0] == ("codex", "gpt-6.1-sol")
+    partial = replace(quota.Reading(), active={"codex:weekly": 1})
+    assert partial.order(pairs)[0] == ("antigravity", "gemini-4-neon")
+
+
+def test_ad634_unreadable_operator_cutoffs_refuse_the_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC keep-list item 3 (AD-634): an operator's cutoff that is silently
+    ignored would spend the pool it protects, so a malformed file refuses
+    every quota reading; the control with a valid file reads it."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = quota.cutoffs_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("cutoffs:\n  antigravity:gemni: 0\n", encoding="utf-8")
+    with pytest.raises(state.StateError):
+        quota.read()
+    path.write_text("cutoffs:\n  antigravity:gemini: 0\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-orca"))
+    assert quota.read().at_cutoff("antigravity", "gemini-4-neon")

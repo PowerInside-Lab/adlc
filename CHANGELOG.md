@@ -4,6 +4,20 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.7 — 2026-12-10
+
+### New
+
+- `./adlc quota` prints each quota pool (`codex`, `claude-code`, `claude-code:fable`, `grok`, `antigravity:gemini`, `antigravity:claude`) with its windows, reset times in Toronto, cutoff, active assignments, and whether automatic selection skips it.
+  `./adlc quota cutoff <pool> <percent>` and `./adlc quota cutoff <pool> --clear` set and remove your own cutoff of a pool (`all`, a harness, or a model group) in `~/.config/adlc/quota.yml`, outside every repository.
+  Every automatic selection applies it (Lead author, delegate, and critic; coordinator-mode authors and critics; the start build; the usage-limit switch); it applies also with paid extra usage, and `0` blocks the pool even without a quota reading ([ADLC guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20guide.md#models-harnesses-and-critics)).
+- When the Antigravity Gemini pool is at its cutoff and Antigravity's separate third-party pool has room, automatic selection routes Gemini 4 Carbon's work to Claude Opus 5.5 and Gemini 4 Neon's work to Claude Sonnet 5.5 through Antigravity (`quota_routes` in the model policy); independence rules treat the routed run as Anthropic, and the model audit reads it against the routed model.
+
+### Changed
+
+- When every candidate has a quota reading, automatic selection ranks candidates by the quota left before their cutoff divided by their active assignments plus one, instead of active assignments first: an idle pool that is almost spent no longer wins over a busy pool with plenty left.
+  Without a complete reading, active assignments still rank first.
+
 ## 0.2.6 — 2026-12-10
 
 ### Fixed

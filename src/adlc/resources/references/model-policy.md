@@ -141,7 +141,8 @@ Each harness keeps its own effort spelling; there is no cross-harness alias.
 
 ## Quota
 
-In Lead mode, active work ranks first, complete quota readings second, repository role preference third, and existing rotation/policy order last.
+In Lead mode, when every candidate has a reading, quota room per active assignment ranks first; otherwise active work ranks first.
+Repository role preference comes next, and existing rotation/policy order last.
 A missing reading stays unknown and contributes no guessed capacity.
 Startup refreshes these facts under the shared allocation lock immediately before reserving the Lead launch.
 The assessment runs outside that lock; optional future children reserve no capacity.
@@ -149,8 +150,9 @@ The assessment runs outside that lock; optional future children reserve no capac
 Lead, delegate, critic, and replacement launches refresh quota and serialize selection with the repository's other launches.
 Active Lead and child assignments and existing coordinator assignments count against their applicable subscription and model windows.
 Completed work stops counting when its local evidence proves completion; uncertain starts retain their reservation.
-Among eligible candidates, launches prefer fewer active assignments on the applicable windows, then most remaining quota when every candidate has a reading, then the role's existing least-used rotation and policy order.
-When a reading is missing, launches keep the existing missing-reading rule after comparing active work; they infer no capacity for that candidate.
+Among eligible candidates, when every candidate has a reading, launches prefer the most room before the cutoff divided by the active assignments on the applicable windows plus one, because the work that already runs shares that room: an idle pool with 9% left must not win over a pool with 64% left and one active session (AD-634).
+Then they prefer the role's existing least-used rotation and policy order.
+When a reading is missing, launches compare active work first and keep the existing missing-reading rule; they infer no capacity for that candidate.
 An eligible explicit Lead choice stays explicit, with its active load reported.
 Window percentages and reset instants remain separate facts; an unavailable reading remains unknown and supplies no guessed token balance.
 The existing paid-run admission still owns a metered call; Lead mode grants no budget increase.
@@ -167,14 +169,40 @@ The source is `result.rateLimits` of `orca account list --json`.
   for Antigravity only the buckets of the model's group: `gemini-weekly` and `gemini-5h` for a `gemini-*` model, `3p-weekly` and `3p-5h` for a `claude-*` model.
 - **Active window:** a window that is present and whose `resetsAt` is in the future or unset.
 - **Usable extra usage:** `extraUsage.enabled` is true, and `unlimited` is true, `spentPercent` is a number below 98, or `balance` is a number above 0.
-- **At the cutoff:** an active applicable window reports `usedPercent` 98 or more, and the provider has no usable extra usage.
+- **Cutoff of a window:** the operator's cutoff of the most specific pool that contains the window, else 98.
+- **At the cutoff:** an active applicable window reports `usedPercent` at or above its cutoff, and, for the default cutoff of 98, the provider has no usable extra usage; or the operator's cutoff of the window's pool is 0.
 - **Remaining quota:** 100 minus the highest `usedPercent` of the active applicable windows.
+- **Room:** the smallest cutoff minus `usedPercent` over the active applicable windows, at least 0.
 - **No reading:** the call fails, takes more than 5 seconds, or returns no `rateLimits`; or the provider's `status` is not `ok`; or no applicable window is active.
 
-A candidate with no reading is never at the cutoff, so a missing report changes no choice.
+A candidate with no reading is never at the cutoff, unless the operator's cutoff of its pool is 0, so a missing report changes no other choice.
 The 5-second limit is about 14 times the 0.35 seconds the report took on 2026-12-08.
 One command reads the report at most once, and every selection of that command judges the same reading; the command's answer carries the `quota` line it judged.
 A reading saves no exclusion: a harness is a candidate again when its window resets.
+
+### Operator cutoffs
+
+The operator's cutoffs keep automatic selection away from a pool before 98%: to reserve quota for the operator's own work, or to stop a nearly spent pool, as on 2026-12-10 when the Antigravity Gemini pool had 9% left (AD-634).
+They are a fact of the operator's accounts, not of a repository, so they live in `$XDG_CONFIG_HOME/adlc/quota.yml` (default `~/.config/adlc/quota.yml`), which no commit holds and no verification reads; one file serves every repository of the machine, and each machine needs its own.
+`./adlc quota` prints each pool's active windows, resets in Toronto time, cutoff and its source, active assignments, and whether automatic selection skips it.
+`./adlc quota cutoff <pool> <percent>` sets a cutoff, and `./adlc quota cutoff <pool> --clear` removes it.
+
+- **Pools:** `all`; a harness, `codex`, `claude-code`, `grok`, or `antigravity`; and a model group, `claude-code:fable` (the `fableWeekly` window), `antigravity:gemini` (`gemini-weekly`, `gemini-5h`), or `antigravity:claude` (`3p-weekly`, `3p-5h`).
+  The most specific named pool applies to each window: the model group, then the harness, then `all`.
+- An operator's cutoff applies also when the provider has usable extra usage, because it states the operator's own limit.
+- A cutoff of 0 blocks the pool, also without a reading.
+  A higher cutoff lifts itself when the window resets below it.
+- A file that cannot be read or states an unknown pool or a value outside 0–100 refuses every command that reads the quota, with its repair as the next step, because an ignored limit would spend the pool it protects.
+- An explicit operator choice of a harness or model is not an automatic selection and is never routed: in coordinator mode it launches also at the cutoff, and Lead role selection refuses it at the cutoff, as before.
+
+### Quota routes
+
+A harness can state `quota_routes` in `model-policy.yml`: a map from one of its model families to another of its families that has no route.
+An automatic candidate whose model is at the cutoff takes the routed family when the routed family's windows have a reading below their cutoff, at the candidate's effort, else at the nearest lower effort the routed family supports, else at its lowest.
+A route into a pool without a reading is not taken, because it would spend capacity nobody saw.
+Antigravity routes Gemini 4 Neon to Claude Sonnet 5.5 and Gemini 4 Carbon to Claude Opus 5.5, because Antigravity reaches the Anthropic models through a separate third-party pool.
+The routed model's family states the provider, so a routed Antigravity candidate is `anthropic` for every independence rule, and the model audit reads a run on the route's provider against the routed candidate, so a Lead that wrote its specification on Opus 5.5 meets the implementation cell on it.
+The route applies to every automatic selection that reads a reading: Lead author, delegate, and critic; coordinator-mode authors, critics, and the start build; and the move off a harness at the cutoff.
 At a feature's start each build harness is judged at its `build × complex` candidate, and each later launch at the candidate of the stage it starts (section "Build selection and model overrides").
 The usage-limit switch (`./adlc orca switch-after-usage-limit`) serves a worker of each `build_harness` entry, in a phase run and in a repair run.
 It acts on the quota-stop status of the worker's harness, or on a worker that no longer works while the reading puts its harness and model at the cutoff, because no Codex or Antigravity screen at its limit was ever observed; a worker that still works is never stopped because of a reading.

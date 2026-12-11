@@ -3685,15 +3685,14 @@ def choose_start_build(
     ] or list(table.build_harness)
     pairs = [
         pair
-        for pair in stage_selection.build_pairs(table, {}, "build", ())
+        for pair in stage_selection.build_pairs(table, {}, "build", (), reading=reading)
         if pair[0] in installed
     ]
     text = reading.text(pairs)
     below = [pair for pair in pairs if not reading.at_cutoff(*pair)]
-    left = {tool: reading.remaining(tool, model) for tool, model in below}
-    if below and None not in left.values():
-        chosen = min(left, key=lambda tool: (-(left[tool] or 0), counts[tool]))
-        reason = f"most remaining quota below the {quota.CUTOFF}% cutoff"
+    if below and all(reading.headroom(*pair) is not None for pair in below):
+        chosen = reading.order(below, used=counts)[0][0]
+        reason = "most remaining quota below the cutoff, per active assignment"
         return chosen, counts, reason, text
     remaining = [tool for tool, _model in below] or installed
     chosen = min(remaining, key=lambda tool: counts[tool])
@@ -4060,7 +4059,7 @@ def start_feature(
         target_config = start_config(target, commit)
         selected_mode = mode or target_config.workflow.execution_mode
         if selected_mode == "coordinator" and build is None and reading is None:
-            reading = quota.read()
+            reading = quota.with_active(target, quota.read())
         chosen_build, counts, reason, text = (
             choose_start_build(target, slug, table, reading or quota.Reading())
             if selected_mode == "coordinator"
@@ -14295,7 +14294,7 @@ def _first_below_cutoff(
     return below or candidates[0], {
         "quota": reading.text((c.tool, c.model) for c in candidates),
         "reason": (
-            "the fewest active assignments below the cutoff, then remaining quota and policy order"
+            "the most quota room per active assignment below the cutoff, then policy order"
             if below
             else "every candidate is at the cutoff"
         ),

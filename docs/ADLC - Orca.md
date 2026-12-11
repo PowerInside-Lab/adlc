@@ -43,7 +43,7 @@ Startup prints the chosen harness, model, and effort.
 Ordinary stage changes keep this choice; a stage recommendation does not replace the Lead or increase its model tier.
 Without either option, a new feature follows the repository mode, then the built-in Lead default.
 Startup assesses request need once and jointly recommends eligible Lead, optional delegate, and independent critic identities.
-Repository `lead.author`, `lead.delegate`, and `lead.critic` preferences rank after active work and complete quota readings, below explicit restrictions.
+Repository `lead.author`, `lead.delegate`, and `lead.critic` preferences rank after quota room per active assignment (active work first when a reading is missing), below explicit restrictions.
 Missing quota stays unknown; optional delegation yields before critic independence.
 The reported critic is provisional, and actual child launch checks current quota, declared complexity, and actual contributing providers again.
 The continuing Lead presents questions in its own terminal; routing, risk, spending, and merge authority retain their existing rules.
@@ -69,8 +69,9 @@ Outside that transition, startup and recalculation at high risk promote only non
 Required reviews and delivery checks still run before any delivery.
 The [configuration guide](ADLC%20-%20configuration.md#workflow) includes a complete YAML example and a per-feature override.
 
-Automatic build and critic selection applies the existing 98% quota cutoff, usable extra usage, and configured provider restrictions.
-Among eligible candidates, it prefers fewer active assignments on the applicable subscription and model windows, then most remaining quota when all readings exist, then the role's existing least-used rotation and policy order.
+Automatic build and critic selection applies each pool's quota cutoff (98% used, or the operator's cutoff from `./adlc quota cutoff`), usable extra usage for the default cutoff, and configured provider restrictions.
+Among eligible candidates, when all readings exist, it prefers the most quota left before the cutoff divided by the active assignments on the applicable subscription and model windows plus one; otherwise fewer active assignments; then the role's existing least-used rotation and policy order.
+An automatic Antigravity candidate whose Gemini pool is at its cutoff takes Claude through Antigravity's third-party pool when that pool has room.
 Unavailable quota readings remain unknown.
 To pin one feature to Antigravity, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
 Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--critic codex` to select Codex as its critic.

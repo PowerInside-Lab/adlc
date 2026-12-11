@@ -207,6 +207,14 @@ harnesses:
     # and does the light work (operator decision, 2026-12-06). Each review
     # cell uses high. Carbon follows Neon in operational rank, not measured
     # quality.
+    #
+    # Antigravity also reaches Anthropic models through a separate quota pool
+    # (`3p-weekly`, `3p-5h`). When the Gemini windows of an automatic
+    # candidate are at the cutoff and the route's windows have room, the
+    # candidate takes the routed model: Sonnet 5.5 for Neon's code and light
+    # work, Opus 5.5 for Carbon's specifications and plans, at the same effort
+    # or the nearest lower one the routed model supports (operator decision,
+    # 2026-12-10).
     command: agy
     orca_agent: antigravity
     headless: ["--print", "{prompt}", "--print-timeout", "0", "--input-format", "text", "--output-format", "stream-json", "--model", "{model}-{effort}", "--dangerously-skip-permissions"]
@@ -226,6 +234,9 @@ harnesses:
       - {family: claude-sonnet-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
       - {family: claude-opus-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
     efforts: [low, medium, high, xhigh]
+    quota_routes:
+      gemini-4-neon: claude-sonnet-5-5
+      gemini-4-carbon: claude-opus-5-5
     candidates:
       light:
         trivial: {model: gemini-4-neon, effort: medium}

@@ -147,7 +147,8 @@ A recognized uninstalled or quota-limited tool is an unavailable preference, not
 Startup assesses request need once: bounded uses `specification.bounded` for the Lead and trivial build/review cells for other roles; ordinary uses `specification.ordinary` and standard cells; substantial and exceptional use their specification cells and complex cells.
 An unavailable or invalid assessment uses the policy's specification fallback and records source `fallback` with its cause.
 It changes no route, risk, spending limit, or later specification complexity.
-Selection applies explicit restrictions first, then active assignments, complete quota readings, repository preference, and existing rotation/policy order.
+Selection applies explicit restrictions first, then quota room per active assignment when every reading exists (active assignments first otherwise), repository preference, and existing rotation/policy order.
+Quota cutoffs are not repository configuration: set them per machine with `./adlc quota cutoff` ([ADLC guide](ADLC%20-%20guide.md#models-harnesses-and-critics)).
 Missing readings remain unknown.
 A preference can substitute a supported model and effort on its harness; it cannot override an explicit feature restriction or a saved owner.
 Optional delegation is omitted before sacrificing an independent critic provider.

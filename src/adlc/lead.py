@@ -698,7 +698,12 @@ def role_candidates(
             if role == "author"
             else table.candidate(tool, kind, policy.complexity_of(record))
         )
-        candidate = stage_selection.preferred_candidate(table, tool, candidate, profile)
+        candidate = stage_selection.routed(
+            table,
+            tool,
+            stage_selection.preferred_candidate(table, tool, candidate, profile),
+            reading,
+        )
         if exact:
             if tool != exact["tool"]:
                 continue
@@ -786,7 +791,7 @@ def select_pairing(
             "author": author,
             "delegate": delegate,
             "critic": critic,
-            "reason": "active work then complete quota readings then repository preference then policy order; optional delegation preserves an independent critic",
+            "reason": "quota room per active assignment when every reading exists, else active work; then repository preference then policy order; optional delegation preserves an independent critic",
         }
     raise state.StateError(
         "no eligible Lead and independent critic pairing under the saved restrictions, installation, and quota",

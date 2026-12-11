@@ -116,6 +116,10 @@ class Harness:
     #: The context in tokens a session of this harness holds before it
     #: compacts, where its log states no window; 0 when the log states one.
     context_limit: int = 0
+    #: The model family an automatic candidate takes, by the family of its
+    #: model, when that model's quota windows are at the cutoff and the
+    #: route's have room (`stage_selection.routed`).
+    quota_routes: dict[str, str] = field(default_factory=dict)
 
     def candidate(self, stage_class: str, complexity: str) -> Candidate | None:
         """The candidate of one (class × complexity) cell, or None."""
@@ -158,6 +162,24 @@ class Harness:
         """The effort's position in the scale; -1 when it is not on it."""
         wanted = effort.strip().lower()
         return self.efforts.index(wanted) if wanted in self.efforts else -1
+
+    def route(self, candidate: Candidate) -> Candidate | None:
+        """The quota route of `candidate`: the routed family at the same
+        effort, else at the nearest lower effort it supports, else at its
+        lowest; None when the candidate's family has no route."""
+        family = self.family_of(candidate.model)
+        target = self.quota_routes.get(family.family) if family else None
+        routed = self.family_of(target) if target else None
+        if routed is None:
+            return None
+        supported = routed.efforts or self.efforts
+        lower = [
+            effort
+            for effort in supported
+            if self.effort_rank(effort) <= self.effort_rank(candidate.effort)
+        ]
+        effort = max(lower, key=self.effort_rank) if lower else supported[0]
+        return Candidate(routed.family, effort)
 
     def launch_argv(self, model: str, effort: str) -> tuple[str, ...]:
         """The complete command line, as arguments: the executable first."""
@@ -568,6 +590,19 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
             families,
             efforts,
         )
+    routes = spec.get("quota_routes", {})
+    if not isinstance(routes, dict) or any(
+        not isinstance(source, str)
+        or not isinstance(target, str)
+        or normalize_model(source) not in families
+        or normalize_model(target) not in families
+        or normalize_model(target) in map(normalize_model, routes)
+        for source, target in routes.items()
+    ):
+        problems.append(
+            f"{where}.quota_routes must map families of the harness to other "
+            "families of it that have no route"
+        )
     for name, keys in (
         ("specification", SPECIFICATION_NEEDS),
         ("plan", COMPLEXITY_ORDER),
@@ -737,6 +772,10 @@ def _parsed(body: dict[str, Any]) -> Policy:
                 if spec.get("coordinator_default")
                 else None
             ),
+            quota_routes={
+                normalize_model(str(source)): normalize_model(str(target))
+                for source, target in (spec.get("quota_routes") or {}).items()
+            },
         )
     return Policy(
         build_harness=tuple(body["build_harness"]),
