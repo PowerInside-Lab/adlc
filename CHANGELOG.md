@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.12 — 2026-12-11
+
+### Fixed
+
+- `./adlc critic launch` and `./adlc lead resume` / `lead.pending` now derive the next stage via `_effective_next_stage` (including post-close review obligations after a delivery repair on a closed feature), and `lead.pending` recommends `./adlc critic launch <slug>` for critic stages rather than `./adlc begin ...`.
+
 ## 0.2.11 — 2026-12-11
 
 ### Fixed

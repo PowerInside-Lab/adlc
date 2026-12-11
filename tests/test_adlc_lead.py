@@ -1101,3 +1101,49 @@ def test_lead_critic_accept_promotes_understated_verdict_on_security_action(
         )
         == []
     )
+
+
+def test_closed_lead_feature_with_post_close_repair_derives_and_launches_critic(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list item 7: a closed Lead feature with a post-close delivery repair
+    must surface the owed `code-review` in `pending()` and allow `critic launch`
+    instead of refusing with `no critic is due for this feature`."""
+    import yaml
+
+    from adlc import merge, workflow_rules
+
+    feature.state["status"] = "closed"
+    feature.state["stage"] = "close"
+    feature.state["history"] = [
+        {"seq": 1, "stage": "close", "verdict": "closed", "tool": "codex"}
+    ]
+    feature.path.write_text(yaml.safe_dump(feature.state, sort_keys=False))
+
+    monkeypatch.setattr(
+        merge,
+        "post_close_review_next",
+        lambda _ws: workflow_rules.NextStage(
+            stage="code-review",
+            text="code-review (phases ph1-repair)",
+            phases=("ph1-repair",),
+        ),
+    )
+
+    derived = lead.pending(feature)
+    assert derived["pending_action"] == "code-review (phases ph1-repair)"
+    assert derived["next_command"] == f"./adlc critic launch {feature.slug}"
+
+    # Verify launch_child derives the post-close critic stage (rather than raising
+    # before stage selection). Stop right at select_stage so no critic spawns.
+    captured: list[str] = []
+
+    def _capture_select(table, st, stage, **kwargs):
+        captured.append(stage)
+        return None
+
+    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
+    monkeypatch.setattr(stage_selection, "select_stage", _capture_select)
+    with pytest.raises(state.StateError):
+        lead.launch_child(feature.root, feature.slug, role="critic")
+    assert captured == ["code-review"]

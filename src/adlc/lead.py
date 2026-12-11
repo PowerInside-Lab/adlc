@@ -285,7 +285,7 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         for row in ws.state.get("execution") or []
         if row.get("kind") == "human-wait" and row.get("ended") is None
     ]
-    derived = workflow_rules.derive_next_stage(ws.state)
+    derived = control._effective_next_stage(ws)
     owed = (
         "confirmation"
         if control.confirmation_unanswered(ws.state)
@@ -309,8 +309,12 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         "input_fingerprint": fingerprint(ws),
         "pending_action": action,
         "next_command": (
-            f"./adlc begin {derived.stage} {ws.slug} --tool {ws.state['lead']['owner']['tool']}"
-            + (" --target " + ",".join(derived.phases) if derived.phases else "")
+            (
+                f"./adlc critic launch {ws.slug}"
+                if derived.stage in workflow_rules.CRITIC_STAGES
+                else f"./adlc begin {derived.stage} {ws.slug} --tool {ws.state['lead']['owner']['tool']}"
+                + (" --target " + ",".join(derived.phases) if derived.phases else "")
+            )
             if not run and not questions and not owed and derived.stage
             else ""
         ),
@@ -340,7 +344,13 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         answer["next_command"] = (
             f"./adlc child {action} {ws.slug} {active['request_id']}"
         )
-    elif not run and not questions and not owed and ws.state.get("status") == "closed":
+    elif (
+        not run
+        and not questions
+        and not owed
+        and not derived.stage
+        and ws.state.get("status") == "closed"
+    ):
         answer["pending_action"] = "complete the existing delivery procedure"
         answer["next_command"] = f"./adlc merge {ws.slug}"
     return answer
@@ -1363,7 +1373,7 @@ def launch_child(
             stage = (
                 run["stage"]
                 if run
-                else workflow_rules.derive_next_stage(ws.state).stage
+                else control._effective_next_stage(ws).stage
             )
             if stage not in workflow_rules.CRITIC_STAGES:
                 raise state.StateError("no critic is due for this feature")
