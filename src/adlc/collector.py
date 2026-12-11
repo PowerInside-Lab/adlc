@@ -122,6 +122,28 @@ def stream_facts(tool: str, log: Path) -> tuple[int, str]:
 # --- the sources -----------------------------------------------------------------
 
 
+def _is_claude_synthetic_message(
+    record: Mapping[str, Any], message: Mapping[str, Any]
+) -> bool:
+    """True for Claude Code's local synthetic or explicit zero-token API error rows."""
+    if message.get("model") == "<synthetic>":
+        return True
+    if record.get("isApiErrorMessage") is not True:
+        return False
+    usage = message.get("usage")
+    if not isinstance(usage, Mapping):
+        return False
+    return all(
+        _count(usage.get(key)) == 0
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    )
+
+
 def _claude_turns(
     path: Path, environ: Mapping[str, str], started: str, ended: str
 ) -> tuple[dict[str, int | None], str | None] | None:
@@ -136,6 +158,8 @@ def _claude_turns(
             continue
         message = record.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
+            continue
+        if _is_claude_synthetic_message(record, message):
             continue
         identifier = message.get("id")
         if isinstance(identifier, str):
@@ -678,6 +702,8 @@ def transcript_usage(
         message = entry.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("usage"), dict):
             continue
+        if _is_claude_synthetic_message(entry, message):
+            continue
         identifier = message.get("id")
         instant = _second(entry.get("timestamp"))
         if not isinstance(identifier, str) or instant is None:
@@ -994,6 +1020,8 @@ def _claude_context(path: Path, session: str, configured: int) -> ContextLog:
             continue
         message = record.get("message")
         if record.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        if _is_claude_synthetic_message(record, message):
             continue
         usage, identifier = message.get("usage"), message.get("id")
         instant = _second(record.get("timestamp"))

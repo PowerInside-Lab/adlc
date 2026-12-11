@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.20 — 2026-12-11
+
+### Fixed
+
+- `collector` now ignores Claude Code's local `<synthetic>` assistant messages and explicit zero-token `isApiErrorMessage` rows when aggregating session usage, turn counts, and context logs.
+  Previously a spend-limit or rate-limit error appended by Claude Code nulled `served_model`, `provider`, and `reasoning_tokens` for the session, blocking `./adlc lead resume` after `./adlc lead replace` with `the session counter does not extend the accepted measurement`.
+
 ## 0.2.19 — 2026-12-11
 
 ### Fixed

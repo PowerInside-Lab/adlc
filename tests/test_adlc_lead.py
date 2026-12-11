@@ -699,6 +699,160 @@ def test_ad623_owner_session_usage_survives_record_save(
     assert row["source"] == tool and row["session_digest"] == owner["session_digest"]
 
 
+def test_claude_synthetic_api_error_row_does_not_block_lead_usage_extension(
+    feature: state.Workspace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep item 7 (v0.2.20 spend-limit replacement incident): Claude Code's `<synthetic>` row nulled reasoning_tokens and blocked lead replace."""
+    control.start(
+        feature,
+        "specification",
+        "claude-code",
+        state.now(),
+        identity=runtime_identity.RuntimeIdentity(
+            "claude-fable-5-2", "anthropic", "xhigh"
+        ),
+    )
+    session = "12345678-1234-1234-1234-123456789abc"
+    owner = dict(
+        feature.state["lead"]["owner"],
+        tool="claude-code",
+        model="claude-fable-5-2",
+        provider="anthropic",
+        effort="xhigh",
+        session_digest=collector.session_digest("claude-code", session),
+    )
+    home = tmp_path / "home"
+    transcript = runtime_identity.claude_transcript(
+        feature.root, {"CLAUDE_CODE_SESSION_ID": session}, home=home
+    )
+    assert transcript is not None
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    turn1 = {
+        "type": "assistant",
+        "isSidechain": False,
+        "sessionId": session,
+        "timestamp": "2026-12-11T21:10:00.000Z",
+        "message": {
+            "id": "msg_1",
+            "model": "claude-fable-5-2",
+            "usage": {
+                "input_tokens": 100,
+                "cache_creation_input_tokens": 50,
+                "cache_read_input_tokens": 200,
+                "output_tokens": 40,
+                "output_tokens_details": {"thinking_tokens": 25},
+            },
+        },
+    }
+    transcript.write_text(json.dumps(turn1) + "\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    lead.collect_owner_usage(feature, owner=owner, session=session)
+    state.save(feature)
+    feature = state.load(feature.root, feature.slug)
+
+    turn2 = {
+        "type": "assistant",
+        "isSidechain": False,
+        "sessionId": session,
+        "timestamp": "2026-12-11T21:11:00.000Z",
+        "message": {
+            "id": "msg_2",
+            "model": "claude-fable-5-2",
+            "usage": {
+                "input_tokens": 60,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 30,
+                "output_tokens_details": {"thinking_tokens": 15},
+            },
+        },
+    }
+    synthetic_limit = {
+        "type": "assistant",
+        "isSidechain": False,
+        "isApiErrorMessage": True,
+        "sessionId": session,
+        "timestamp": "2026-12-11T21:11:12.819Z",
+        "message": {
+            "id": "msg_synth",
+            "model": "<synthetic>",
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 0,
+                "output_tokens_details": None,
+            },
+        },
+    }
+    zero_api_error = {
+        "type": "assistant",
+        "isSidechain": False,
+        "isApiErrorMessage": True,
+        "sessionId": session,
+        "timestamp": "2026-12-11T21:11:13.000Z",
+        "message": {
+            "id": "msg_err",
+            "model": "claude-fable-5-2",
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 0,
+                "output_tokens_details": None,
+            },
+        },
+    }
+    transcript.write_text(
+        "\n".join(json.dumps(row) for row in (turn1, turn2, synthetic_limit, zero_api_error))
+        + "\n",
+        encoding="utf-8",
+    )
+    lead.collect_owner_usage(feature, owner=owner, session=session)
+    state.save(feature)
+
+    row = next(
+        r
+        for r in state.load(feature.root, feature.slug).state["execution"]
+        if r.get("kind") == "agent"
+    )
+    assert row["usage"]["provider"] == "anthropic"
+    assert row["usage"]["served_model"] == "claude-fable-5-2"
+    assert row["usage"]["input_tokens"] == 710
+    assert row["usage"]["cached_input_tokens"] == 500
+    assert row["usage"]["output_tokens"] == 70
+    assert row["usage"]["reasoning_tokens"] == 40
+    turns = collector._claude_turns(
+        transcript,
+        {"CLAUDE_CODE_SESSION_ID": session},
+        "2026-12-11T21:00:00Z",
+        "2026-12-11T21:20:00Z",
+    )
+    assert turns is not None
+    assert turns[1] == "claude-fable-5-2"
+    assert turns[0]["reasoning_tokens"] == 40
+
+    unknown_api_error = {
+        **zero_api_error,
+        "message": {
+            **zero_api_error["message"],
+            "id": "msg_err_unknown",
+            "usage": {
+                **zero_api_error["message"]["usage"],
+                "input_tokens": None,
+            },
+        },
+    }
+    transcript.write_text(
+        "\n".join(json.dumps(row) for row in (turn1, turn2, unknown_api_error)) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(state.StateError, match="session counter"):
+        lead.collect_owner_usage(feature, owner=owner, session=session)
+
+
 @pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
 @pytest.mark.parametrize(
     "scope,result,complete",
