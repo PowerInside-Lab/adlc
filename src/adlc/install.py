@@ -1851,6 +1851,7 @@ def _candidate_merge_hold_reasons(
     if not reasons:
         return []
     driver_path = workspace.workspace_dir(root, feature_slug) / coordination.STATE_FILE
+    assignment = None
     exempt_close = False
     if driver_path.is_file():
         try:
@@ -1865,6 +1866,7 @@ def _candidate_merge_hold_reasons(
         except Exception:
             exempt_close = False
     exempt_lead = False
+    lead_tool = ""
     state_file = workspace.workspace_dir(root, feature_slug) / workspace.STATE_FILE
     if not exempt_close and state_file.is_file():
         try:
@@ -1873,6 +1875,8 @@ def _candidate_merge_hold_reasons(
 
             ws = adlc_state.load(root, feature_slug)
             exempt_lead = lead.delivery_self_hold(ws)
+            if exempt_lead:
+                lead_tool = str((ws.state.get("lead") or {}).get("owner", {}).get("tool") or "")
         except Exception:
             exempt_lead = False
     if not (exempt_close or exempt_lead):
@@ -1887,6 +1891,11 @@ def _candidate_merge_hold_reasons(
         }
     if exempt_lead:
         exempt.add("Lead writer or child remains active or unresolved")
+        if lead_tool == "antigravity" and assignment is None:
+            exempt |= {
+                "antigravity agentWait active",
+                "antigravity agentWait unknown",
+            }
     return [reason for reason in reasons if reason not in exempt]
 
 

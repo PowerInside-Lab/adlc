@@ -403,35 +403,20 @@ def release_state(ws: state.Workspace) -> str:
 
 def delivery_self_hold(ws: state.Workspace) -> bool:
     """True when the current caller is the Lead owner itself delivering a closed
-    feature with no open stage run and no active or unresolved child writers."""
+    feature with no open stage run and no active or unresolved ADLC children.
+
+    Concurrent ADLC commands are already serialized by `runtime.activation(root)`;
+    background application processes (such as a worktree dev server kept running
+    for browser E2E checks) do not block the Lead's own delivery activation.
+    """
     if not enabled(ws.state) or ws.state.get("status") != "closed":
         return False
     if lifecycle.open_run(ws.state) is not None:
         return False
     try:
         require_writer(ws)
-        runtime = local(ws)
     except state.StateError:
         return False
-    processes = worker_observation._processes()
-    if processes is None:
-        return False
-    self_chain: set[int] = set()
-    cur = os.getpid()
-    while cur in processes and cur not in self_chain:
-        self_chain.add(cur)
-        if cur == runtime.get("pid"):
-            break
-        cur = processes[cur][0]
-    for item in runtime.get("writer_children", []):
-        if item["pid"] in self_chain:
-            continue
-        observed = processes.get(item["pid"])
-        if observed and (
-            observed[1] != item["started"]
-            or not worker_observation._harness_service(observed[2])
-        ):
-            return False
     if any(
         c.get("status") != "accepted"
         and child_state(ws, c) in ("running", "unresolved")
