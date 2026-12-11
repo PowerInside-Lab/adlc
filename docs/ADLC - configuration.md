@@ -103,14 +103,14 @@ Unknown keys, unsupported names, a non-map section, and wrong types are configur
 An absent section or `unattended_merge: false` keeps the built-in calculation.
 This example supplies a plan and code review, then lets exact requests below high risk use `no-stops` and requests needing direction agreement use `start-only`.
 Bookkeeping below high risk also uses `no-stops`.
-High-risk exact requests retain `end-only`; other high-risk requests retain `start-and-end`.
+High-risk features targeting the repository default branch (`origin/HEAD`) or a branch in `protected_branches` retain `end-only` (exact requests) or `start-and-end` (other requests); when `workflow.unattended_merge: true` and a feature targets an unprotected non-default branch (such as `batch/<wave>`), high-risk features also merge unattended while keeping all mandatory security reviews.
 
 Each part uses an explicit feature choice first, then the repository default, then built-in calculation.
 For example, `./adlc orca start <slug> --stops every-stop` overrides this repository policy for that feature.
 Use `./adlc workflow <slug> --stops every-stop` to correct an existing feature.
 The brief reports whether each part came from the operator, a repository key, or calculation.
 Repository defaults create no user answer or risk acceptance.
-At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification.
+At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification, unless `workflow.unattended_merge: true` and the feature targets an unprotected non-default branch.
 This retains direction agreement and adds merge approval.
 An explicit stops choice made while risk is already high remains effective.
 Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.

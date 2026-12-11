@@ -642,10 +642,10 @@ An entry is a named set of values with no behaviour of its own: a route entry na
 The record's `workflow` key names one entry of each; `""` reads as `all-reviews` and `every-stop`, the fullest values, until the specification's completion calculates both parts.
 `references/workflow.md` owns the calculation: its two ordered tables, the necessary text judgments and their fail-safe defaults; `specification.md`, step 4, owns the two route answers that the route table reads.
 Optional repository `workflow.route` and `workflow.stops` supply defaults after explicit feature choices and before calculation.
-Boolean `workflow.unattended_merge` selects unattended automatic stops below high risk, with no effect on fixed stops.
+Boolean `workflow.unattended_merge` selects unattended automatic stops below high risk, and also at high risk on unprotected branches other than the repository default branch (`origin/HEAD`), with no effect on fixed stops.
 The brief explains each part's source from the existing workflow decision rows.
 Defaults create no operator answer or approval.
-At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification.
+At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification, unless `workflow.unattended_merge: true` and the feature targets an unprotected non-default branch.
 An explicit stops choice made while risk is already high remains effective.
 Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.
 Both fixed parts skip all workflow judgments; complexity and route-answer validation remain independent.

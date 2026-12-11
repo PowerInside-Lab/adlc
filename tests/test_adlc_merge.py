@@ -2113,6 +2113,148 @@ def test_inherited_high_risk_delivery_needs_the_operator_answer(
     assert _execute(feature, prepared).merge_commit == _remote(primary, "main")
 
 
+def test_high_risk_unattended_delivery_rechecks_default_branch_and_policy(
+    checkouts: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list 1: high-risk unattended delivery applies only to unprotected non-default branches and rechecks live."""
+    primary, feature = checkouts
+    _git(primary, "branch", "batch/wave-1", "main")
+    _git(primary, "push", "-q", "origin", "batch/wave-1")
+    _git(feature, "fetch", "-q", "origin", "batch/wave-1")
+
+    path = feature / ".adlc/config.yml"
+    cfg = yaml.safe_load(path.read_text())
+    cfg["workflow"] = {
+        "route": "direct",
+        "stops": "no-stops",
+        "unattended_merge": True,
+    }
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    ws = state.load(feature, SLUG)
+    ws.state["decisions"] = [
+        d for d in ws.state["decisions"] if d.get("question") != "workflow"
+    ]
+    ws.state["workflow"] = {"route": "", "stops": ""}
+    ws.state["risk"] = "high"
+    ws.state["base_branch"] = "batch/wave-1"
+    control._repository_workflow(ws, state.now())
+    assert ws.state["workflow"]["stops"] == "no-stops"
+    state.save(ws)
+    assert (
+        control.main(
+            [
+                "commit",
+                SLUG,
+                "--message",
+                "workflow(demo): batch high-risk unattended",
+                "--paths",
+                ".adlc/config.yml",
+            ],
+            root=feature,
+        )
+        == 0
+    )
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="codex",
+        model="gpt-6.1-sol",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-batch.md",
+    )
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-security-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-security-review-batch.md",
+        verdict="security-approved",
+    )
+
+    main_before = _remote(primary, "main")
+    batch_before = _remote(primary, "batch/wave-1")
+
+    # Control 1: if the target becomes origin/HEAD, live delivery requires approval.
+    _git(feature, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/batch/wave-1")
+    as_default = merge.prepare(state.load(feature, SLUG))
+    assert as_default.eligible and not as_default.unattended, as_default.lines()
+    with pytest.raises(StateError):
+        merge.execute(
+            state.load(feature, SLUG),
+            source=as_default.source,
+            target=as_default.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _remote(primary, "batch/wave-1") == batch_before
+
+    # Control 2: if origin/HEAD is missing or dangling, fail closed and require approval.
+    _git(feature, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing")
+    dangling = merge.prepare(state.load(feature, SLUG))
+    assert dangling.eligible and not dangling.unattended, dangling.lines()
+    with pytest.raises(StateError):
+        merge.execute(
+            state.load(feature, SLUG),
+            source=dangling.source,
+            target=dangling.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _remote(primary, "batch/wave-1") == batch_before
+
+    _git(feature, "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+    unresolved = merge.prepare(state.load(feature, SLUG))
+    assert unresolved.eligible and not unresolved.unattended, unresolved.lines()
+    with pytest.raises(StateError):
+        merge.execute(
+            state.load(feature, SLUG),
+            source=unresolved.source,
+            target=unresolved.target,
+            open_failure="none",
+            summary=SUMMARY,
+        )
+    assert _remote(primary, "batch/wave-1") == batch_before
+
+    # Restore origin/HEAD -> main; live delivery to unprotected non-default batch/wave-1 succeeds unattended.
+    _git(feature, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    # Control 3: disabling unattended_merge live restores merge approval before delivery.
+    from dataclasses import replace
+
+    from adlc import config as adlc_config
+
+    with monkeypatch.context() as mp:
+        orig_load = adlc_config.load_config
+        mp.setattr(
+            adlc_config,
+            "load_config",
+            lambda root: replace(
+                orig_load(root),
+                workflow=replace(orig_load(root).workflow, unattended_merge=False),
+            ),
+        )
+        disabled = merge.prepare(state.load(feature, SLUG))
+        assert disabled.eligible and not disabled.unattended, disabled.lines()
+        with pytest.raises(StateError):
+            merge.execute(
+                state.load(feature, SLUG),
+                source=disabled.source,
+                target=disabled.target,
+                open_failure="none",
+                summary=SUMMARY,
+            )
+        assert _remote(primary, "batch/wave-1") == batch_before
+
+    prepared = merge.prepare(state.load(feature, SLUG))
+    assert prepared.eligible and prepared.unattended, prepared.lines()
+    executed = _execute(feature, prepared)
+    assert executed.merge_commit == _remote(primary, "batch/wave-1")
+    assert _remote(primary, "main") == main_before
+
+
 #: The batch script of the fixture's pushed commits. No test starts it: the
 #: double of `subprocess.Popen` in `regression` receives each start.
 _BATCH_SCRIPT = "scripts/local-batch-regression.sh"

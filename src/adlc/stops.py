@@ -501,7 +501,19 @@ def effective(
             except ValueError:
                 destination = ""
         protected = config.load_config(root).protected_branches
-        if destination in protected or (state.get("branch") if source is None else source) in protected:
+        needs_merge = (
+            destination in protected
+            or (state.get("branch") if source is None else source) in protected
+            or (
+                state.get("risk") == "high"
+                and MERGE not in result.approvals
+                and part_source(state, "stops") != "operator"
+                and not high_risk_unattended_merge(
+                    root, state, destination=destination, source=source
+                )
+            )
+        )
+        if needs_merge:
             result = replace(
                 result, approvals=tuple(dict.fromkeys((*result.approvals, MERGE)))
             )
@@ -837,11 +849,48 @@ def fixed_parts(state: dict[str, Any]) -> frozenset[str]:
     )
 
 
-def high_risk_stops(entry: str, risk: str) -> str:
+def high_risk_unattended_merge(
+    root: Path,
+    state: dict[str, Any],
+    *,
+    destination: str = "",
+    source: str | None = None,
+) -> bool:
+    """Whether high-risk features may merge unattended on this feature's target.
+
+    Unattended high-risk delivery applies only when the repository enables
+    `workflow.unattended_merge` and the feature targets a non-protected branch
+    other than the repository's remote default branch (`origin/HEAD`). If
+    either branch cannot be resolved, fail closed and keep merge approval.
+    """
+    from adlc import config
+
+    loaded = config.load_config(root)
+    if not loaded.workflow.unattended_merge:
+        return False
+    default_head = workspace.default_branch_head(root)
+    if not default_head:
+        return False
+    default_branch = default_head[0]
+    if not destination:
+        try:
+            destination = workspace.selected_branch_name(root, state)
+        except ValueError:
+            return False
+    if destination == default_branch:
+        return False
+    protected = loaded.protected_branches
+    branch = str((state.get("branch") if source is None else source) or "")
+    return destination not in protected and branch not in protected
+
+
+def high_risk_stops(
+    entry: str, risk: str, *, allow_unattended: bool = False
+) -> str:
     """Add the required merge obligation to non-user stops at high risk."""
     return (
         {"no-stops": "end-only", "start-only": "start-and-end"}.get(entry, entry)
-        if risk == "high"
+        if risk == "high" and not allow_unattended
         else entry
     )
 
@@ -895,25 +944,35 @@ def calculation_lines(state: dict[str, Any]) -> list[str]:
     return [f"{line}; {sources}"]
 
 
-def calculate_stops(facts: Facts, *, unattended_merge: bool = False) -> tuple[str, str]:
+def calculate_stops(
+    facts: Facts,
+    *,
+    unattended_merge: bool = False,
+    high_risk_unattended: bool = False,
+) -> tuple[str, str]:
     """The stops entry and the row that gave it: the first row that matches.
 
     Bookkeeping below high risk uses `no-stops`.
-    With unattended merge below high risk, exact requests use `no-stops` and
-    other requests use `start-only`.
+    With unattended merge, exact requests use `no-stops` and other requests use
+    `start-only` below high risk, and also at high risk when
+    `high_risk_unattended` permits unattended delivery to a non-default,
+    non-protected branch.
     Otherwise, exact requests use `end-only` and other requests use
     `start-and-end`, retaining the high-risk merge answer.
     Security reviews have their own owners (`calculate_route`, `for_record`).
     """
     if facts.bookkeeping and facts.risk != "high":
         return "no-stops", "row 1: the change is bookkeeping only"
+    allow_unattended = unattended_merge and (
+        facts.risk != "high" or high_risk_unattended
+    )
     if facts.exact_request:
         return (
-            "no-stops" if unattended_merge and facts.risk != "high" else "end-only",
+            "no-stops" if allow_unattended else "end-only",
             "row 2: specified behavior and check, with settled operator actions",
         )
     return (
-        "start-only" if unattended_merge and facts.risk != "high" else "start-and-end"
+        "start-only" if allow_unattended else "start-and-end"
     ), "row 3: every other feature"
 
 

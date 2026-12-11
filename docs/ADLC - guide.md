@@ -370,6 +370,7 @@ Separating Production from your integration trunk lets everyday low- and medium-
   Promote a tested `main` SHA into `prod` using a fast-forward or `--no-ff` merge commit (never squash or rebase, because delivery checks, cross-branch `Blocked by` reachability, and hotfix forward-merges rely on shared Git commit ancestry).
 - **`main` (`origin/HEAD`, Staging):** integration trunk where ordinary features merge unattended (`no-stops` for exact requests, `start-only` when initial direction agreement is needed) and batch `./adlc regression` runs.
 - **`batch/<wave>` (`--base-branch batch/<wave>`):** temporary integration branch for multi-feature rewrites that should not appear half-finished on Staging.
+  With `workflow.unattended_merge: true`, features targeting an unprotected non-default branch like `batch/<wave>` merge unattended even at high risk while still running all mandatory security reviews; operator merge approval remains required for high-risk deliveries to `main` (`origin/HEAD`) and for every delivery to `protected_branches`.
   Before fanning out parallel wave features, land one Foundation commit on `batch/<wave>` containing any shared DB migrations (in a single linear migration chain, avoiding multiple migration heads), finalized API/OpenAPI contracts and generated client types, and importable per-screen route stubs so parallel features edit disjoint directories with zero `Blocked by` chains.
   Launch parallel wave features in staggered groups of 4–6 (rotating `--build` across harnesses) rather than 20 simultaneous starts.
 - **Urgent production hotfixes:** cut the fix directly from `origin/prod` (`./adlc orca start <slug> --linear-issue <key> --base-branch prod`).
@@ -446,9 +447,9 @@ Legacy route names remain readable: `document` → `doc-only`, `phased` → `pla
 Stops own finding-decision thresholds; existing `secured` finding decisions remain effective.
 
 Repository workflow defaults can supply route and stops choices.
-With `workflow.unattended_merge: true`, automatic exact requests below high risk use `no-stops`, and requests needing direction agreement use `start-only`.
+With `workflow.unattended_merge: true`, automatic exact requests use `no-stops` and requests needing direction agreement use `start-only` below high risk, and also at high risk when targeting an unprotected non-default branch (such as `batch/<wave>`).
 Explicit feature choices take precedence over repository defaults, which take precedence over calculation.
 The brief reports the source of each part.
-A default creates no operator approval; high risk retains merge approval unless the operator overrides that feature.
+A default creates no operator approval; high-risk deliveries to the default branch (`origin/HEAD`) or `protected_branches` retain merge approval unless the operator overrides that feature (protected branches always require merge approval).
 Required reviews and delivery checks remain effective.
 See the [configuration example](ADLC%20-%20configuration.md#workflow).

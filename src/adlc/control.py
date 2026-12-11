@@ -3116,7 +3116,11 @@ def _repository_workflow(ws: Workspace, instant: str) -> list[str]:
             else str(current.get(part) or "")
         )
         if part == "stops":
-            value = stops.high_risk_stops(value, str(ws.state.get("risk") or ""))
+            value = stops.high_risk_stops(
+                value,
+                str(ws.state.get("risk") or ""),
+                allow_unattended=stops.high_risk_unattended_merge(ws.root, ws.state),
+            )
             value = stops.stronger_stops(previous or value, value)
         comparison = stops.normalize_route(previous) if part == "route" else previous
         if (
@@ -3169,8 +3173,28 @@ def _promote_high_risk_stops(
     if not high_risk_transition and "stops" in stops.explicit_parts(ws.state):
         return []
     previous = str((ws.state.get("workflow") or {}).get("stops") or "")
-    promoted = stops.high_risk_stops(previous, str(ws.state.get("risk") or ""))
+    risk = str(ws.state.get("risk") or "")
+    allow_unattended = stops.high_risk_unattended_merge(ws.root, ws.state)
+    promoted = stops.high_risk_stops(
+        previous,
+        risk,
+        allow_unattended=allow_unattended,
+    )
     if promoted == previous:
+        if (
+            high_risk_transition
+            and risk == "high"
+            and allow_unattended
+            and stops.part_source(ws.state, "stops") == "operator"
+            and stops.high_risk_stops(previous, risk) != previous
+        ):
+            return _set_part(
+                ws,
+                instant,
+                "stops",
+                previous,
+                "unattended high-risk delivery retained on non-default branch; pre-classification operator choice",
+            )
         return []
     source = stops.part_source(ws.state, "stops")
     return _set_part(
@@ -3198,6 +3222,7 @@ def _start_workflow(ws: Workspace, instant: str, args: argparse.Namespace) -> li
     entry, reason = stops.calculate_stops(
         _record_facts(ws, **answers),
         unattended_merge=adlc_config.load_config(ws.root).workflow.unattended_merge,
+        high_risk_unattended=stops.high_risk_unattended_merge(ws.root, ws.state),
     )
     return applied + notes + _set_part(ws, instant, "stops", entry, reason)
 
@@ -3240,6 +3265,7 @@ def _calculate_workflow(
         value, reason = stops.calculate_stops(
             _record_facts(ws, **answers),
             unattended_merge=adlc_config.load_config(ws.root).workflow.unattended_merge,
+            high_risk_unattended=stops.high_risk_unattended_merge(ws.root, ws.state),
         )
         previous = str((ws.state.get("workflow") or {}).get("stops") or "")
         chosen = stops.stronger_stops(previous or value, value)
@@ -3712,7 +3738,7 @@ def set_workflow(
         if selected
         and wanted[part] == str(current.get(part) or "")
         and (
-            (by == "user" and part not in stops.explicit_parts(ws.state))
+            (by == "user" and stops.part_source(ws.state, part) != "operator")
             or (
                 by == "default"
                 and source

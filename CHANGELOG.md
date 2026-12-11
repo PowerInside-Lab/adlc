@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.14 — 2026-12-11
+
+### Changed
+
+- When `workflow.unattended_merge: true` is configured and a feature targets an unprotected branch other than the repository's remote default branch (`origin/HEAD`, verified to resolve to a commit), high-risk features keep `no-stops` (for exact requests) or `start-only` (for open-ended requests) instead of promoting to `end-only` or `start-and-end`, while keeping all mandatory security critics (`plan-security-review`, `code-security-review`).
+- `./adlc merge` and `stops.effective` recheck `workflow.unattended_merge`, `origin/HEAD`, and `protected_branches` live before delivery for non-explicit high-risk stops, restoring operator merge approval if the target becomes the default branch, `origin/HEAD` is missing or dangling, or unattended merge is disabled; high-risk deliveries to `origin/HEAD` and every delivery to `protected_branches` retain operator merge approval.
+
 ## 0.2.13 — 2026-12-11
 
 ### Fixed

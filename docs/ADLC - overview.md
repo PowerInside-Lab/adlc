@@ -217,10 +217,10 @@ The zero, one, and three checkpoints of Part 1 are the first three levels below.
 
 | Stop level | When it applies | Where the Product Owner steps in |
 | --- | --- | --- |
-| `no-stops` | Automatic below high risk for bookkeeping, and below high risk for exact non-bookkeeping requests when `workflow.unattended_merge` is enabled; selectable explicitly | Nowhere, except merge approval on protected branches |
-| `start-only` | Automatic below high risk for open-ended non-bookkeeping requests when `workflow.unattended_merge` is enabled; selectable explicitly | Direction agreement and confirmation at the start; no acceptance trial or final merge answer on unprotected branches |
-| `end-only` | Automatic for exact non-bookkeeping requests when `workflow.unattended_merge` is off or at high risk, and for high-risk exact bookkeeping | The final merge approval |
-| `start-and-end` | Automatic for open-ended non-bookkeeping requests when `workflow.unattended_merge` is off or at high risk, and for high-risk open-ended bookkeeping | Direction check at the start; acceptance trial and merge approval at the end |
+| `no-stops` | Automatic below high risk for bookkeeping, and for exact requests when `workflow.unattended_merge` is enabled (below high risk on the default branch, and at any risk on unprotected non-default branches); selectable explicitly | Nowhere, except merge approval on protected branches |
+| `start-only` | Automatic for open-ended requests when `workflow.unattended_merge` is enabled (below high risk on the default branch, and at any risk on unprotected non-default branches); selectable explicitly | Direction agreement and confirmation at the start; no acceptance trial or final merge answer on unprotected branches |
+| `end-only` | Automatic for exact requests when `workflow.unattended_merge` is off, or at high risk targeting the default branch or a protected branch | The final merge approval |
+| `start-and-end` | Automatic for open-ended requests when `workflow.unattended_merge` is off, or at high risk targeting the default branch or a protected branch | Direction check at the start; acceptance trial and merge approval at the end |
 | `every-stop` | Manual high-oversight mode | Adds explicit spec and plan approvals, structural engineering questions, and the finding decisions reserved for the Product Owner |
 
 Even under `end-only` or `no-stops`, decisions that belong to the Product Owner stay protected: product and security forks, scope expansions or wrong-requirement findings (`Scope revision`), explicit pause points, visual UI prototype approvals, and close-out feedback that requires human judgment.

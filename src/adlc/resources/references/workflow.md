@@ -124,10 +124,11 @@ The first row that matches gives the entry.
 
 With `workflow.unattended_merge: true`, below-high exact requests use `no-stops`, and below-high requests needing direction agreement use `start-only`.
 Bookkeeping below high retains `no-stops`.
-At high risk, exact requests use `end-only` and other requests use `start-and-end`.
+At high risk, exact requests use `end-only` and other requests use `start-and-end` when targeting the repository's default branch (`origin/HEAD`) or any branch in `protected_branches`.
+When `workflow.unattended_merge: true` and the feature targets an unprotected branch other than `origin/HEAD` (such as an isolated `batch/<wave>` branch), high-risk features keep `no-stops` (for exact requests) or `start-only` (for other requests) without adding a merge stop; mandatory security critics still run.
 The absent or false setting keeps the table above.
 An explicit feature stops choice or repository stops entry fixes that part before this calculation.
-At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification.
+At specification completion and a later risk correction, the transition into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including an explicit choice made before that classification, unless `workflow.unattended_merge: true` and the feature targets an unprotected non-default branch.
 Outside that transition, startup and recalculation promote only non-user-explicit choices.
 This preserves the start obligations and adds required merge approval, for calculated and repository-default choices alike.
 A per-feature operator stops choice made while already high risk remains effective.
@@ -191,7 +192,7 @@ Fail-safe default: no.
 
 ## Protected publication destinations
 
-Live feature approval calculation adds `merge` after workflow overrides when a publication destination is in repository `protected_branches`.
+Live feature approval calculation adds `merge` after workflow overrides when a publication destination is in repository `protected_branches`, and rechecks `workflow.unattended_merge`, `origin/HEAD`, and `protected_branches` for non-explicit high-risk stops so disabling unattended delivery or retargeting the default branch restores operator merge approval before merge.
 The default list is `prod` and `production`; exact normalized branch names apply to both feature and target publication.
 This preserves the operator's production merge decision under `no-stops` and repository unattended defaults.
 The existing proposal binds source, target, and effective protection policy; current publication authority is checked before each remaining write.

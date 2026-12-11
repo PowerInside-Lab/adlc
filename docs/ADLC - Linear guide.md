@@ -20,8 +20,8 @@ Create an issue in your Linear team with a clear title, and describe the outcome
 You never need to specify ADLC stages or modes: when the Product Owner launches the issue in Orca, ADLC's built-in AI classifier sizes the workflow automatically.
 
 The more clearly the issue states the expected behavior and how to check it, the fewer questions agents need to ask.
-A fully specified issue skips the direction check and pauses once, at merge (`end-only`), or runs through merge with zero human stops (`no-stops`) when the Product Owner asks for no stops, when the repository sets `workflow.unattended_merge: true` below high risk, or when the change is low/medium-risk bookkeeping.
-An open-ended issue under `workflow.unattended_merge: true` pauses once at the start to agree on direction (`start-only`) and then delivers without a final merge prompt; high risk retains merge approval unless the Product Owner explicitly overrides stops after classification, and `protected_branches` always require merge approval.
+A fully specified issue skips the direction check and pauses once, at merge (`end-only`), or runs through merge with zero human stops (`no-stops`) when the Product Owner asks for no stops, when the repository sets `workflow.unattended_merge: true` (below high risk on the default branch, and at any risk on unprotected non-default branches such as `batch/<wave>`), or when the change is low/medium-risk bookkeeping.
+An open-ended issue under `workflow.unattended_merge: true` pauses once at the start to agree on direction (`start-only`) and then delivers without a final merge prompt; high-risk deliveries to the default branch retain merge approval unless the Product Owner explicitly overrides stops after classification, and `protected_branches` always require merge approval.
 
 ### Set dependencies when order matters
 
