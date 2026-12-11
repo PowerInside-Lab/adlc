@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.3 — 2026-12-10
+
+### New
+
+- `./adlc begin specification` mechanically captures the verbatim feature request into `docs/features/<slug>/request.md` fenced as untrusted data with normalized `Title SHA-256` and `Description SHA-256` hashes (omitting temporary `inlineMedia` access URLs and stripping ADLC's own leading `ADLC feature: <slug>` line), and `./adlc task read <slug> --save` refreshes the snapshot explicitly on `respecify` or after operator-confirmed edits while plain `./adlc task read <slug>` stays read-only.
+- When `request.md` exists and all four completeness conditions hold (exact request with no direction check, explicit outcome/boundary/verifiable checks, and no codebase contradiction), `specification` writes a concise delta `spec.md` (~200–400 words) pointing to `request.md` instead of restating it, prohibiting invented or tightened implementation mechanisms.
+- `./adlc task feedback <slug>` now detects post-snapshot Linear `title` and `description` edits (and unlinked/mismatched snapshot sources) alongside uncited human comments; `code-review` runs `./adlc task feedback <slug>` even after a completed `spec-review`, and complexity/workflow classification reads `request.md` together with `spec.md`.
+
 ## 0.2.2 — 2026-12-10
 
 ### Fixed

@@ -766,6 +766,26 @@ def _require_feature_spec(
     return applied, route
 
 
+def _specification_and_request_text(ws: Workspace) -> str:
+    """Read the finished specification together with the mechanical `request.md`
+    snapshot when present so thin delta specs keep full request context for
+    complexity and workflow classification."""
+    parts: list[str] = []
+    req_path = linear.request_path(ws)
+    if req_path.is_file():
+        try:
+            parts.append(req_path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    spec_path = str((ws.state.get("documents") or {}).get("feature_spec") or "")
+    if spec_path:
+        try:
+            parts.append((ws.root / spec_path).read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    return "\n\n".join(part for part in parts if part)
+
+
 def _classify_specification(ws: Workspace, instant: str) -> list[str]:
     """Record the feature's complexity from its finished specification, once.
 
@@ -780,11 +800,7 @@ def _classify_specification(ws: Workspace, instant: str) -> list[str]:
     from adlc import chooser
     if ws.state.get("complexity"):
         return []
-    path = str((ws.state.get("documents") or {}).get("feature_spec") or "")
-    try:
-        text = (ws.root / path).read_text(encoding="utf-8") if path else ""
-    except OSError:
-        text = ""
+    text = _specification_and_request_text(ws)
     proposal = chooser.propose(
         ws.root, text, excluded=policy.runners_of(ws.state).excluded
     )
@@ -3039,9 +3055,41 @@ def _set_part(
     ]
 
 
+def _capture_request_snapshot(
+    ws: Workspace, args: argparse.Namespace, instant: str
+) -> list[str]:
+    """Capture `docs/features/<slug>/request.md` mechanically on the initial
+    `begin specification` (when absent) without silently resetting an existing
+    drift baseline on retries or re-specification."""
+    if linear.request_path(ws).is_file():
+        return []
+    if ws.state.get("task"):
+        try:
+            path, _ = linear.save_request_snapshot(
+                linear.client(), ws, captured_at=instant
+            )
+            return [f"captured {path.relative_to(ws.root).as_posix()}"]
+        except StateError as error:
+            return [f"warning: {linear.REQUEST_FILE} not captured ({error})"]
+    title = str(getattr(args, "title", "") or "")
+    description = str(getattr(args, "description", "") or "")
+    path = linear.write_unlinked_request_snapshot(
+        ws, title=title, description=description, captured_at=instant
+    )
+    if path is not None:
+        return [f"captured {path.relative_to(ws.root).as_posix()}"]
+    return []
+
+
 def _request_text(ws: Workspace, args: argparse.Namespace) -> str:
-    """The request the start-time judgments read: the title, the description,
-    and the linked issue's text, fenced as untrusted data."""
+    """The request the start-time judgments read: the captured `request.md`
+    snapshot when present, else the title, description, and linked issue text."""
+    req_path = linear.request_path(ws)
+    if req_path.is_file():
+        try:
+            return req_path.read_text(encoding="utf-8")
+        except OSError:
+            pass
     parts = [f"Title: {args.title}" if args.title else "", args.description]
     if ws.state.get("task"):
         try:
@@ -3162,11 +3210,7 @@ def _calculate_workflow(
     fixed = stops.fixed_parts(ws.state)
     text = ""
     if len(fixed) < 2:
-        path = str((ws.state.get("documents") or {}).get("feature_spec") or "")
-        try:
-            text = (ws.root / path).read_text(encoding="utf-8") if path else ""
-        except OSError:
-            pass
+        text = _specification_and_request_text(ws)
     answers, notes = _workflow_judgments(
         ws,
         instant,
@@ -5444,6 +5488,11 @@ def build_parser() -> argparse.ArgumentParser:
         "read", help="print the issue's request, fenced as untrusted"
     )
     task_read.add_argument("slug")
+    task_read.add_argument(
+        "--save",
+        action="store_true",
+        help="write or refresh docs/features/<slug>/request.md from Linear",
+    )
     task_feedback = task_actions.add_parser(
         "feedback", help="print the comments ADLC did not post, fenced as untrusted"
     )
@@ -7143,6 +7192,14 @@ def _task(args: argparse.Namespace, root: Path) -> int:
         for line in merge.complete(ws, summary=args.summary):
             print(f"adlc: {line}")
         return 0
+    if args.action == "read" and getattr(args, "save", False):
+        path, lines = linear.save_request_snapshot(
+            linear.client(), ws, captured_at=state.now()
+        )
+        for line in lines:
+            print(line)
+        print(f"adlc: saved {path.relative_to(ws.root).as_posix()}")
+        return 0
     reader = linear.read_request if args.action == "read" else linear.read_feedback
     for line in reader(linear.client(), ws):
         print(line)
@@ -7537,6 +7594,8 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
     # Startup runs with the run row in place, so the one intermediate save it
     # makes (the create marker) is a valid record.
     applied = _startup(ws, args, stage, created, instant) + applied
+    if stage == stops.SPECIFICATION:
+        applied += _capture_request_snapshot(ws, args, instant)
     if stage == stops.SPECIFICATION and not ws.state.get("history"):
         applied += _start_workflow(ws, instant, args)
     if frozen:

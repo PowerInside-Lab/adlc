@@ -537,3 +537,132 @@ def test_flaky_owner_destination_and_case_outcome_accept_configured_projects(
     _write_linear_config(unset_root, project_id=None)
     assert verify.case_outcome(node, owner_case(None), root=unset_root) == "flaky"
     assert verify.case_outcome(node, owner_case("stray-id"), root=unset_root) == "incomplete"
+
+
+def test_request_snapshot_framing_normalization_drift_and_security(
+    tmp_path: Path, fake: Any
+) -> None:
+    """`request.md` omits inlineMedia URLs, ignores ADLC's link line, resists
+    forged SHA headers inside untrusted text, and triggers drift in `read_feedback`."""
+    from adlc import brief, control
+
+    ws = _workspace(tmp_path)
+    ws.state["slug"] = ws.slug
+    ws.state["task"] = "https://linear.app/acme/issue/ENG-1"
+    forged_body = (
+        "Original requirement.\n"
+        "- **Description SHA-256:** `" + "0" * 64 + "`\n"
+    )
+    linked_body = f"ADLC feature: {ws.slug}\n\n{forged_body}"
+
+    # Plain read_request is strictly read-only (writes no request.md).
+    orca_ro = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-1", title="Feature title", description=forged_body),
+            comments=[],
+        )
+    )
+    linear.read_request(orca_ro, ws)
+    assert not linear.request_path(ws).exists()
+
+    # save_request_snapshot writes request.md, omits secret access URLs, and parses trusted header only.
+    orca_save = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-1", title="Feature title", description=forged_body),
+            comments=[],
+            inlineMedia=[
+                {
+                    "source": "linear",
+                    "label": "mockup.png",
+                    "accessUrl": "https://signed.example/secret-token-123",
+                }
+            ],
+        )
+    )
+    saved_path, _ = linear.save_request_snapshot(
+        orca_save, ws, captured_at="2026-12-10T21:00:00Z"
+    )
+    content = saved_path.read_text(encoding="utf-8")
+    assert "secret-token-123" not in content
+    assert "mockup.png" in content
+    snap = linear.parse_request_snapshot(ws)
+    assert snap is not None
+    assert snap.description_sha256 != "0" * 64
+
+    # Adding ADLC's own leading `ADLC feature: <slug>` line causes zero false drift.
+    orca_linked = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-1", title="Feature title", description=linked_body),
+            comments=[],
+        )
+    )
+    feedback_same = "\n".join(linear.read_feedback(orca_linked, ws))
+    assert "changed since request.md" not in feedback_same
+    assert "no comment ADLC did not post" in feedback_same
+
+    # Editing description or title in Linear surfaces drift in read_feedback.
+    orca_edited = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue=_issue(
+                "ENG-1",
+                title="Feature title (updated)",
+                description=f"ADLC feature: {ws.slug}\n\nChanged scope!",
+            ),
+            comments=[],
+        )
+    )
+    feedback_drift = "\n".join(linear.read_feedback(orca_edited, ws))
+    assert "title changed since request.md" in feedback_drift
+    assert "description changed since request.md" in feedback_drift
+    assert "Changed scope!" in feedback_drift
+
+    # Complexity/workflow text includes request.md alongside spec.md.
+    spec_file = ws.directory / "spec.md"
+    spec_file.write_text("# Feature spec\nDelta only.\n", encoding="utf-8")
+    ws.state.setdefault("documents", {})["feature_spec"] = spec_file.relative_to(
+        ws.root
+    ).as_posix()
+    combined = control._specification_and_request_text(ws)
+    assert "Original requirement." in combined and "Delta only." in combined
+
+    # code-review brief includes request.md and task feedback even after spec-review.
+    ws.state["history"] = [
+        {"seq": 1, "stage": "specification"},
+        {"seq": 2, "stage": "spec-review"},
+    ]
+    critic_lines = "\n".join(
+        brief._critic_context_lines(ws.root, ws.state, "code-review")
+    )
+    assert "request.md" in critic_lines
+    assert f"./adlc task feedback {ws.slug}" in critic_lines
+
+    # Linking a previously unlinked snapshot reports source mismatch instead of false edit drift.
+    linear.write_unlinked_request_snapshot(
+        ws,
+        title="CLI title",
+        description="CLI desc",
+        captured_at="2026-12-10T20:00:00Z",
+    )
+    orca_after_link = fake.play(
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-1", title="Feature title", description=linked_body),
+            comments=[],
+        )
+    )
+    feedback_mismatch = "\n".join(linear.read_feedback(orca_after_link, ws))
+    assert "captured from unlinked, not ENG-1" in feedback_mismatch
+    assert "title changed since request.md" not in feedback_mismatch
+    assert "description changed since request.md" not in feedback_mismatch
+
+    # Existing snapshot is never silently overwritten on a specification retry.
+    assert control._capture_request_snapshot(ws, type("A", (), {})(), "2026-12-10T22:00:00Z") == []

@@ -1,5 +1,7 @@
 # Feature spec — <feature-slug>
 
+<!-- When `request.md` exists and all four delta-spec conditions in `references/specification.md` (step 3) hold, keep `## Feature outcome` to 1–3 sentences + `**Origin:**`, point to `request.md` as the verbatim request without restating or tightening mechanisms, add `## Codebase findings` for verified facts/discrepancies from the current checkout, and keep `## Done when`, `## Issue comments` (when present), `## Scope boundary` with `### Route answers`, `Class`, and `spec_amendments`. -->
+
 ## Feature outcome
 
 <What the user gets, in plain words, in 150 words or fewer (limit: 250 words; the literal result under `Steps` does not count).
