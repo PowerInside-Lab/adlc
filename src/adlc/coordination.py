@@ -3553,13 +3553,15 @@ def _completion_dependency(
             text = path.read_text(encoding="utf-8")
             if needle in text:
                 records.append(yaml.safe_load(text))
-        fetched = _git(
-            root,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "origin",
-            "+refs/heads/*:refs/remotes/origin/*",
+        fetched = _retry_locked(
+            lambda: _git(
+                root,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            )
         )
         if fetched.returncode:
             return "origin history could not be fetched for the completion proof"
@@ -6202,6 +6204,32 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
         result.stdout.decode("utf-8", errors="surrogateescape"),
         result.stderr.decode("utf-8", errors="surrogateescape"),
     )
+
+
+#: Git's refusals when another Git process of the same repository holds a
+#: lock: a fetch writes the commit graph and the remote-tracking refs.
+_GIT_LOCK_REFUSALS = (".lock': File exists", "but expected")
+
+
+def _retry_locked(
+    run: Callable[[], subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    """`run`, repeated after 1, 2, and 4 seconds while Git refuses it only
+    for a lock that another Git process of the repository holds.
+
+    Three `./adlc orca start` runs in one repository fetched origin at the
+    same moment, and two refused their start on the commit-graph lock
+    (2026-12-10); another refusal, such as a network failure, returns
+    at once."""
+    result = run()
+    for delay in (1, 2, 4):
+        if not result.returncode or not any(
+            refusal in result.stderr for refusal in _GIT_LOCK_REFUSALS
+        ):
+            break
+        time.sleep(delay)
+        result = run()
+    return result
 
 
 def _is_ancestor(root: Path, commit: str, head: str) -> bool:
@@ -9769,23 +9797,25 @@ def _fetch_selected_branch(
         "GCM_INTERACTIVE": "never",
     }
     try:
-        fetched = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "-c",
-                "core.fsmonitor=false",
-                "fetch",
-                "--no-tags",
-                "origin",
-                f"+refs/heads/{branch}:{ref}",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
+        fetched = _retry_locked(
+            lambda: subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "core.fsmonitor=false",
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{branch}:{ref}",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
         )
     except subprocess.TimeoutExpired:
         raise StateError(

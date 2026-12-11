@@ -4,6 +4,12 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.8 — 2026-12-10
+
+### Fixed
+
+- `./adlc orca start` repeats its `git fetch` of origin after 1, 2, and 4 seconds when Git refuses it only because another Git process of the same repository holds a lock (the commit graph or a remote-tracking ref), so several features started at the same moment no longer refuse with `origin history could not be fetched for the completion proof`.
+
 ## 0.2.7 — 2026-12-10
 
 ### New
