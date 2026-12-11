@@ -105,6 +105,13 @@ def test_ad597_post_close_coverage_rejects_possible_provider_overlap(
     assert merge._critic_covers_post_close(
         ws, critic, {}, set(), {}, table, (), source="", merged_bases=[]
     )
+    if producer == "delivery-repair":
+        ws.state["observations"] = [
+            dict(kind="delivery-repair", tool="mystery-cli", at=closed["finished"])
+        ]
+        assert not merge._critic_covers_post_close(
+            ws, critic, {}, set(), {}, table, (), source="", merged_bases=[]
+        )
 
 
 #: The real merge-candidate run, kept before a fixture replaces it.

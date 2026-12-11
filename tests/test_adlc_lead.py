@@ -1314,3 +1314,109 @@ def test_code_security_review_accepts_security_approved_when_sibling_code_review
             {**child, "verification_runs": [static_failed.seq, debug_failed.seq]},
             "security-approved",
         )
+
+
+def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_blocks_overlap(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list 7: a multi-provider delivery-repair observation (in adlc.yml or only
+    in .driver.json) excludes all of that harness's providers while proving independence
+    for other providers across Lead launch and acceptance; an unlisted tool stays unproved."""
+    import yaml
+
+    from adlc import policy, stage_selection
+
+    ws, measured = completed_child
+    monkeypatch.setattr(stage_selection, "which", lambda command: command)
+    table = policy.load(ws.root)
+    closed_at = state.now()
+    closed = {
+        "seq": 1,
+        "stage": "close",
+        "tool": "antigravity",
+        "model": "claude-opus-5-5",
+        "provider": "anthropic",
+        "finished": closed_at,
+    }
+    # Driver-only delivery-repair observation (not yet copied into adlc.yml).
+    driver_path = workspace.workspace_dir(ws.root, ws.slug) / coordination.STATE_FILE
+    driver = coordination.DriverState.load(driver_path, ws.slug, str(ws.root.resolve()))
+    driver.observations = [
+        {"kind": "delivery-repair", "tool": "antigravity", "at": closed_at}
+    ]
+    driver.save(driver_path)
+
+    ws.state["status"] = "closed"
+    ws.state["stage"] = "close"
+    ws.state["history"] = [closed]
+    ws.state["observations"] = []
+    ws.state["runners"] = {"review": ["antigravity", "claude-code", "grok"]}
+    child = ws.state["lead"]["children"][0]
+    report_rel = f"{ws.prefix}/code-security-review.md"
+    child.update(role="critic", stage="code-security-review", phases=[], report=report_rel)
+    ws.path.write_text(yaml.safe_dump(ws.state, sort_keys=False), encoding="utf-8")
+    lead.record_saved(ws, lead.control_files(ws))
+
+    extra = coordination.delivery_repair_producers(ws, table, stage="code-security-review")
+    chosen = stage_selection.select_stage(
+        table, ws.state, "code-security-review", extra_producers=extra
+    )
+    assert chosen is not None and chosen.tool == "grok" and chosen.independent
+
+    # Explicit critic override on an overlapping provider is refused; independent succeeds.
+    ws.state["runners"]["stages"] = {
+        "code-security-review": {
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "effort": "high",
+        }
+    }
+    assert (
+        stage_selection.select_stage(
+            table, ws.state, "code-security-review", extra_producers=extra
+        )
+        is None
+    )
+    ws.state["runners"]["stages"]["code-security-review"] = {
+        "tool": "grok",
+        "model": "grok-4.7",
+        "effort": "xhigh",
+    }
+    explicit_ok = stage_selection.select_stage(
+        table, ws.state, "code-security-review", extra_producers=extra
+    )
+    assert explicit_ok is not None and explicit_ok.tool == "grok" and explicit_ok.independent
+
+    # Driver-only delivery-repair blocks Lead child acceptance for an overlapping google critic.
+    report_path = ws.root / report_rel
+    report_path.write_text("# code-security-review\n\n## Verdict\n\n`security-approved`\n")
+    measured["identity"].update(
+        tool="antigravity", model="gemini-4-neon", provider="google", effort="high"
+    )
+    (ws.root / child["result"]).unlink()
+    lead.finalize_child(ws.root, ws.slug, child["request_id"])
+    monkeypatch.setattr(lead, "check_review_evidence", lambda *args, **kwargs: None)
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+
+    # Control: an unlisted harness has no bounded provider set, so independence stays unproved
+    # for both selection and Lead child acceptance even when the critic is grok (xai).
+    driver.observations = [
+        {"kind": "delivery-repair", "tool": "mystery-cli", "at": closed_at}
+    ]
+    driver.save(driver_path)
+    extra_unlisted = coordination.delivery_repair_producers(
+        ws, table, stage="code-security-review"
+    )
+    unproved = stage_selection.select_stage(
+        table, ws.state, "code-security-review", extra_producers=extra_unlisted
+    )
+    assert unproved is not None and not unproved.independent
+    measured["identity"].update(
+        tool="grok", model="grok-4.7", provider="xai", effort="xhigh"
+    )
+    (ws.root / child["result"]).unlink()
+    lead.finalize_child(ws.root, ws.slug, child["request_id"])
+    with pytest.raises(state.StateError):
+        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")

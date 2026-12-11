@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.15 — 2026-12-11
+
+### Fixed
+
+- `stage_selection`, `./adlc critic launch`, `./adlc child accept`, and `./adlc merge` now distinguish a known multi-provider harness without a recorded model (such as a post-close `delivery-repair` observation from `antigravity`, whose bounded policy provider set `{anthropic, google}` is already excluded) from an unlisted or unbounded unknown producer: independent critics from outside that provider set (such as `grok` or `codex`) remain selectable and acceptable in Lead mode, while overlapping providers and unlisted tools fail closed across Lead selection, Lead child acceptance, and post-close merge coverage.
+- Lead critic selection and acceptance now pass `coordination.delivery_repair_producers` so driver-only post-close `delivery-repair` observations are enforced before they are copied into `adlc.yml`.
+
 ## 0.2.14 — 2026-12-11
 
 ### Changed

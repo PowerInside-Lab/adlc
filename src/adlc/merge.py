@@ -1728,7 +1728,7 @@ def _critic_covers_post_close(
         phases=phases,
         extra_producers=extra_producers,
     )
-    if verdict.same_provider_as_producer:
+    if verdict.same_provider_as_producer or verdict.producer_unproved:
         return False
     critic_provider = verdict.provider
     if critic_provider == policy.UNKNOWN:

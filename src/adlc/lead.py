@@ -1378,12 +1378,16 @@ def launch_child(
             if stage not in workflow_rules.CRITIC_STAGES:
                 raise state.StateError("no critic is due for this feature")
             target = brief.resolve_target(ws, stage, "")
+            extra_producers = coordination.delivery_repair_producers(
+                ws, table, stage=stage
+            )
             chosen = stage_selection.select_stage(
                 table,
                 ws.state,
                 stage,
                 phases=target.phases,
                 target=target.text,
+                extra_producers=extra_producers,
                 reading=reading,
                 review_preference=profile.get("critic"),
             )
@@ -1488,12 +1492,16 @@ def launch_child(
                 }
         else:
             target = brief.resolve_target(ws, stage, "")
+            extra_producers = coordination.delivery_repair_producers(
+                ws, table, stage=stage
+            )
             chosen = stage_selection.select_stage(
                 table,
                 ws.state,
                 stage,
                 phases=target.phases,
                 target=target.text,
+                extra_producers=extra_producers,
                 reading=reading,
                 review_preference=profile.get("critic"),
             )
@@ -1927,8 +1935,11 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
                 effort=identity["effort"],
                 provider=identity["provider"],
                 phases=tuple(child["phases"]),
+                extra_producers=coordination.delivery_repair_producers(
+                    ws, table, stage=child["stage"]
+                ),
             )
-            if verdict.same_provider_as_producer or "unknown" in verdict.producers:
+            if verdict.same_provider_as_producer or verdict.producer_unproved:
                 raise state.StateError("the actual critic shares a producer family")
             report_path = root / child["report"]
             original_report = (

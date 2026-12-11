@@ -43,6 +43,8 @@ class Verdict:
     complexity: str = policy.UNSTATED_COMPLEXITY
     #: The specification selection the run is read against, in place of a cell.
     label: str = ""
+    #: True when a critic stage has no producer or an unbounded unknown producer.
+    producer_unproved: bool = False
 
     @property
     def cell(self) -> str:
@@ -127,6 +129,9 @@ def verdict_of(
     producers = tuple(sorted({p for _tool, p in runs})) or (
         (policy.UNKNOWN,) if stage in workflow_rules.CRITIC_STAGES else ()
     )
+    unproved = stage in workflow_rules.CRITIC_STAGES and _has_unbounded_producer(
+        table, runs
+    )
     overlaps = _shares_producer(table, tool, model, effective_provider, runs)
     harness = table.harness(tool)
     cells = {
@@ -208,6 +213,7 @@ def verdict_of(
             provider=effective_provider or policy.UNKNOWN,
             complexity=complexity,
             label=label,
+            producer_unproved=unproved,
         )
     model_rank = harness.model_rank(model)
     effort_rank = harness.effort_rank(effort)
@@ -240,6 +246,7 @@ def verdict_of(
         provider=effective_provider or policy.UNKNOWN,
         complexity=complexity,
         label=label,
+        producer_unproved=unproved,
     )
 
 
@@ -294,6 +301,16 @@ def _possible_providers(table: policy.Policy, tool: str, model: str = "") -> set
     if harness is None:
         return set()
     return {family.provider for family in harness.models if family.provider}
+
+
+def _has_unbounded_producer(
+    table: policy.Policy, runs: tuple[tuple[str, str], ...]
+) -> bool:
+    """Whether `runs` lacks a producer or includes one with no policy provider set."""
+    return not runs or any(
+        provider == policy.UNKNOWN and not _possible_providers(table, tool)
+        for tool, provider in runs
+    )
 
 
 def _shares_producer(
@@ -1163,7 +1180,7 @@ def _select_reviewer(
         extra_producers=extra_producers,
         table=table,
     )
-    unproved = not runs or any(p == policy.UNKNOWN for _t, p in runs)
+    unproved = _has_unbounded_producer(table, runs)
 
     if selected := runners.stage_selection(stage):
         candidate = policy.Candidate(selected.model, selected.effort)
