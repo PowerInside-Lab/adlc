@@ -6232,8 +6232,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         elif args.action == "status":
             result = lead.status(root, args.slug)
         elif args.action == "replace":
-            from adlc import orca_cli
-
             result = lead.replace_terminal(
                 root, args.slug, orca=orca_cli.Orca(), model=args.lead_model
             )
