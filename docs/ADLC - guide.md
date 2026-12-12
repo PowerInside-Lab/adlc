@@ -314,7 +314,7 @@ The matched pilot supports this operating choice but establishes no general spee
 
 ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects cross-provider critics automatically:
 
-- **Codex** (GPT-6.1 Sol, GPT-6 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
+- **Codex** (GPT-6.1 Sol, GPT-6.3 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
 - **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — automatic author and critic rotation across specification, planning, build, review, and lightweight stages; the first coordinator candidate.
 - **Antigravity** (Gemini 4 Carbon, Gemini 4 Neon; Claude Opus 5.5 and Sonnet 5.5 through its separate third-party pool) — participates in automatic author and critic rotation: Carbon writes and reviews specifications and plans, and Neon writes and reviews code and does light work.
   When the Gemini pool is at its cutoff and the third-party pool has room, automatic selection routes both Carbon and Neon work to Claude Sonnet 5.5; Claude Opus 5.5 remains available by explicit choice.

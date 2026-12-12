@@ -324,6 +324,7 @@ def problems(ws: Workspace) -> list[str]:
                     entry["verdict"],
                     before_seq=entry["seq"],
                     recorded_closures=entry["closure_findings"],
+                    recorded_simplicity=entry.get("simplicity"),
                 )
     return found
 

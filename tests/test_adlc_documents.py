@@ -454,3 +454,255 @@ def test_security_review_allows_nonblocking_remaining_defect_for_ordinary_findin
     assert documents.review_closure_problems(
         tmp_path, "ord-bad.md", record, "plan-review", (), "reject"
     )
+
+
+def test_code_security_review_may_check_earlier_plan_security_findings(
+    tmp_path: Path,
+) -> None:
+    """Keep-list item 7 (v0.2.21 incident): a code-security-review checking earlier
+    plan-security-review closures (`S2`, `S3`) must resolve those IDs across objects
+    while still rejecting unknown IDs and deferred-as-verified claims."""
+    (tmp_path / "plan-security-review.md").write_text(
+        "## Findings\n\n"
+        "### S2 — Formula prefix\n\n"
+        "- Attacker: anyone\n"
+        "- Impact: sheet injection\n"
+        "- Action: act\n"
+        "- Risk: High\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n"
+        "### S3 — Private cache header\n\n"
+        "- Attacker: shared cache\n"
+        "- Impact: leak\n"
+        "- Action: attend\n"
+        "- Risk: Medium\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: defer.\n\n"
+        "## Verdict\n\nrework required\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| S2 | act: fix now | default |\n"
+        "| S3 | defer until follow-up | operator |\n",
+        encoding="utf-8",
+    )
+    record = {
+        "history": [
+            {
+                "seq": 4,
+                "stage": "spec-review",
+                "verdict": "reject",
+                "review": "spec-review.md",
+                "findings": ["S1"],
+                "closure_findings": [],
+            },
+            {
+                "seq": 10,
+                "stage": "plan-security-review",
+                "verdict": "rework required",
+                "review": "plan-security-review.md",
+                "findings": ["S2", "S3"],
+                "closure_findings": [],
+            },
+        ]
+    }
+    report = (
+        "## Review context\n\nObject: code\n\n"
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| S2 | plan-security-review.md | act: fix now | verified-fix | export_files.py:35 | no | ph1 |\n"
+        "| S3 | plan-security-review.md | defer until follow-up | retained-decision | unchanged | no | ph1 |\n\n"
+        "## Verdict\n\nsecurity-approved\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+    )
+    (tmp_path / "code-security-review.md").write_text(report, encoding="utf-8")
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "code-security-review.md",
+            record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+        )
+        == []
+    )
+    # Cross-object blocking closure in history is accepted by lifecycle validation.
+    from adlc import lifecycle
+
+    failing_history = [
+        *record["history"],
+        {
+            "seq": 37,
+            "stage": "code-security-review",
+            "verdict": "must-fix",
+            "review": "code-security-review.md",
+            "phases": ["ph1"],
+            "findings": [],
+            "closure_findings": ["S2"],
+        },
+    ]
+    assert lifecycle._finding_id_problems({"history": failing_history}, failing_history) == []
+    # Control 1: deferred plan-security finding still cannot be marked verified-fix.
+    (tmp_path / "code-sec-bad-defer.md").write_text(
+        report.replace("| retained-decision |", "| verified-fix |"), encoding="utf-8"
+    )
+    assert any(
+        "non-fix decision" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-sec-bad-defer.md",
+            record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+        )
+    )
+    # Control 2: fabricated finding ID is still rejected.
+    (tmp_path / "code-sec-unknown.md").write_text(
+        report.replace("| S2 |", "| S99 |"), encoding="utf-8"
+    )
+    assert any(
+        "S99: unknown original finding" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-sec-unknown.md",
+            record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+        )
+    )
+    # Control 3: intervening review without Confirmed finding decisions cannot mask a
+    # prior deferred decision, and a later resolution (seq >= before_seq) does not
+    # retroactively invalidate an earlier verified-fix.
+    (tmp_path / "code-review-no-decisions.md").write_text(
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| S3 | plan-security-review.md | fix now | remaining-defect | still open | yes | ph1 |\n",
+        encoding="utf-8",
+    )
+    intervening_record = {
+        "history": [
+            *record["history"],
+            {
+                "seq": 35,
+                "stage": "code-review",
+                "verdict": "do not ship",
+                "review": "code-review-no-decisions.md",
+                "phases": ["ph1"],
+                "findings": [],
+                "closure_findings": ["S3"],
+            },
+        ]
+    }
+    assert any(
+        "non-fix decision" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-sec-bad-defer.md",
+            intervening_record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+            before_seq=37,
+        )
+    )
+    (tmp_path / "code-review-later-defer.md").write_text(
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| S2 | defer later | operator |\n",
+        encoding="utf-8",
+    )
+    later_resolution_record = {
+        "history": [
+            *record["history"],
+            {
+                "seq": 35,
+                "stage": "code-review",
+                "verdict": "do not ship",
+                "review": "code-review-later-defer.md",
+                "phases": ["ph1"],
+                "findings": [],
+                "closure_findings": ["S2"],
+                "resolution": [{"seq": 38, "outcome": "all-closed"}],
+            },
+        ]
+    }
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "code-security-review.md",
+            later_resolution_record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+            before_seq=37,
+        )
+        == []
+    )
+    # Control 4: a security review recording a nonblocking ordinary K closure with
+    # simplicity='pass' passes lifecycle validation, while an own K finding still fails.
+    assert (
+        lifecycle._simplicity_problems(
+            {
+                "stage": "code-security-review",
+                "findings": [],
+                "closure_findings": ["K1"],
+                "simplicity": "pass",
+            },
+            "history[1]",
+        )
+        == []
+    )
+    assert lifecycle._simplicity_problems(
+        {
+            "stage": "code-security-review",
+            "findings": ["K2"],
+            "closure_findings": [],
+            "simplicity": "pass",
+        },
+        "history[1]",
+    )
+    # Control 5: a blocking K closure with recorded simplicity='pass' is rejected by
+    # review_closure_problems (matching derived_simplicity).
+    (tmp_path / "plan-k.md").write_text(
+        "## Findings\n\n### K1 — High — Overdesign\n\n- Scope revision: none\n- Proposed decision: fix now.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sec-blocking-k.md").write_text(
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| K1 | plan-k.md | fix now | remaining-defect | still overdesigned | yes | ph1 |\n\n"
+        "## Verdict\n\nsecurity-approved\n",
+        encoding="utf-8",
+    )
+    k_record = {
+        "history": [
+            {
+                "seq": 8,
+                "stage": "plan-review",
+                "verdict": "reject",
+                "review": "plan-k.md",
+                "findings": ["K1"],
+                "closure_findings": [],
+            }
+        ]
+    }
+    assert any(
+        "differs from derived 'fail'" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "sec-blocking-k.md",
+            k_record,
+            "code-security-review",
+            ("ph1",),
+            "security-approved",
+            before_seq=37,
+            recorded_closures=["K1"],
+            recorded_simplicity="pass",
+        )
+    )

@@ -283,7 +283,7 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   For `specification`, ADLC first rates how demanding the request is, from `bounded` to `exceptional`, and the table names a candidate for each level.
 
   In our production setup, ADLC runs across four harnesses:
-  - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6 Astra) participates in automatic author and critic rotation across build, specification, planning, and review, and is the second coordinator candidate.
+  - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6.3 Astra) participates in automatic author and critic rotation across build, specification, planning, and review, and is the second coordinator candidate.
   - **Claude Code** (Anthropic: Claude Sonnet 5.5, Opus 5.5, Fable 5.2) participates in automatic author and critic rotation across specification, planning, build, review, and light stages, and is the first coordinator candidate.
   - **Antigravity** (`agy`) participates in automatic author and critic rotation, supplying Google's Gemini 4 Carbon for specifications and plans (and their critics) and Gemini 4 Neon for code, code critics, and light work.
     An explicit stage-scoped choice can also run Anthropic's Claude Opus 5.5 or Sonnet 5.5 through Antigravity (Low, Medium, or High effort); unqualified Claude model choices still select Claude Code, and Claude through Antigravity counts as Anthropic for cross-provider independence.

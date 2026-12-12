@@ -4,6 +4,18 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.21 — 2026-12-11
+
+### Changed
+
+- Upgraded Codex Astra policy candidates (`specification` substantial/exceptional, `plan` complex, `spec_review` complex) from `gpt-6-astra` to `gpt-6.3-astra` with unchanged efforts, while retaining `gpt-6-astra` in `codex.models` for existing and archived feature records.
+- Added the full supported Codex effort scale (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`) with per-model effort subsets so `gpt-6.3-astra` supports `max`, `ultra`, and `persistent` while earlier Codex models keep their supported subsets.
+
+### Fixed
+
+- `documents.review_closure_problems` and `lifecycle._finding_id_problems` now resolve finding IDs in `Earlier finding checks` and `closure_findings` across all earlier review entries before `before_seq` (for example, `code-security-review` verifying `plan-security-review` findings), instead of rejecting cross-object checks as unknown findings.
+- Hardened prior-decision lookups in `documents.review_closure_problems` to read only under `## Confirmed finding decisions` and ignore resolutions recorded at or after `before_seq`, and aligned `lifecycle._simplicity_problems` and `state.validate` (`recorded_simplicity`) on nonblocking vs blocking `K` closure checks in security reviews.
+
 ## 0.2.20 — 2026-12-11
 
 ### Fixed

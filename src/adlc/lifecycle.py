@@ -1107,15 +1107,18 @@ def _finding_id_problems(
         if stage not in workflow_rules.REVIEW_STAGES and stage != "implement":
             continue
         if "closure_findings" in entry and _is_str_list(entry["closure_findings"]):
-            context = workflow_rules.review_context(
-                state,
-                stage,
-                tuple(entry.get("phases") or []),
-                before_seq=entry.get("seq"),
-            )
+            seq = entry.get("seq")
             eligible = {
                 f
-                for e in (*context.older, *context.previous)
+                for prior_index, e in enumerate(history)
+                if isinstance(e, dict)
+                and e is not entry
+                and (
+                    type(e.get("seq")) is int and e["seq"] < seq
+                    if type(seq) is int
+                    else prior_index < index
+                )
+                and e.get("stage") in workflow_rules.REVIEW_STAGES
                 for f in e.get("findings") or []
             }
             for reference in entry["closure_findings"]:
@@ -1295,14 +1298,24 @@ def _simplicity_problems(entry: dict[str, Any], where: str) -> list[str]:
         workflow_rules.unresolved_findings(entry) if isinstance(findings, list) else []
     )
     named = [f for f in listed if f.startswith("K")]
+    own_named = (
+        [f for f in findings if isinstance(f, str) and f.startswith("K")]
+        if isinstance(findings, list)
+        else []
+    )
     if result == "fail" and not named:
         return [
             f"{where} simplicity is 'fail' and its findings list names no K<n> "
             "id: a failure nobody can cite closes nothing"
         ]
-    if result == "pass" and named:
+    contradicting = (
+        own_named
+        if entry.get("stage") in {"plan-security-review", "code-security-review"}
+        else named
+    )
+    if result == "pass" and contradicting:
         return [
-            f"{where} simplicity is 'pass' and its findings list names {named}: "
+            f"{where} simplicity is 'pass' and its findings list names {contradicting}: "
             "a simplicity finding means the simplicity assessment failed"
         ]
     return []

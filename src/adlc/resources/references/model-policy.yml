@@ -139,10 +139,11 @@ harnesses:
     headless: ["exec", "--json", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false", "{prompt}"]
     resume: ["resume", "{session}", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]
     models:
-      - {family: gpt-5.6-sol, provider: openai}
-      - {family: gpt-6.1-sol, provider: openai, efforts: [low, medium, high, xhigh, ultra], default_effort: medium}
-      - {family: gpt-6-astra, provider: openai}
-    efforts: [low, medium, high, xhigh, ultra]
+      - {family: gpt-5.6-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra]}
+      - {family: gpt-6.1-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra], default_effort: medium}
+      - {family: gpt-6-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra]}
+      - {family: gpt-6.3-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra, persistent]}
+    efforts: [low, medium, high, xhigh, max, ultra, persistent]
     candidates:
       light:
         trivial: {model: gpt-6.1-sol, effort: medium}
@@ -159,7 +160,7 @@ harnesses:
     spec_review:
       trivial: {model: gpt-6.1-sol, effort: medium}
       standard: {model: gpt-6.1-sol, effort: xhigh}
-      complex: {model: gpt-6-astra, effort: xhigh}
+      complex: {model: gpt-6.3-astra, effort: xhigh}
     plan_review:
       trivial: {model: gpt-6.1-sol, effort: medium}
       standard: {model: gpt-6.1-sol, effort: high}
@@ -167,12 +168,12 @@ harnesses:
     specification:
       bounded: {model: gpt-6.1-sol, effort: medium}
       ordinary: {model: gpt-6.1-sol, effort: ultra}
-      substantial: {model: gpt-6-astra, effort: xhigh}
-      exceptional: {model: gpt-6-astra, effort: ultra}
+      substantial: {model: gpt-6.3-astra, effort: xhigh}
+      exceptional: {model: gpt-6.3-astra, effort: ultra}
     plan:
       trivial: {model: gpt-6.1-sol, effort: medium}
       standard: {model: gpt-6.1-sol, effort: high}
-      complex: {model: gpt-6-astra, effort: high}
+      complex: {model: gpt-6.3-astra, effort: high}
   grok:
     coordinator_launch: ["--agent", ".adlc/local/share/adlc/coordinator/grok.md", "--session-id", "{session}", "-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions"]
     command: grok

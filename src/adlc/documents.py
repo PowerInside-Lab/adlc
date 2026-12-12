@@ -721,6 +721,7 @@ def review_closure_problems(
     *,
     before_seq: int | None = None,
     recorded_closures: list[str] | None = None,
+    recorded_simplicity: str | None = None,
 ) -> list[str]:
     """Check stated review relationships, without judging the defect's truth.
 
@@ -738,9 +739,20 @@ def review_closure_problems(
     previous = {
         f for e in context.previous for f in workflow_rules.unresolved_findings(e)
     }
+    earlier_reviews = sorted(
+        (
+            e
+            for e in record.get("history") or []
+            if isinstance(e, dict)
+            and type(e.get("seq")) is int
+            and (before_seq is None or e["seq"] < before_seq)
+            and e.get("stage") in workflow_rules.REVIEW_STAGES
+        ),
+        key=lambda e: e["seq"],
+    )
     origins = {
         f: e
-        for e in (*context.older, *context.previous)
+        for e in earlier_reviews
         for f in e.get("findings") or []
     }
     rows = closure_rows(text)
@@ -772,18 +784,26 @@ def review_closure_problems(
             )
             continue
         prior_decision = ""
-        for earlier in sorted(
-            (*context.older, *context.previous), key=lambda e: e["seq"]
-        ):
+        for earlier in earlier_reviews:
             if identifier not in workflow_rules.unresolved_findings(earlier):
                 continue
+            if before_seq is not None:
+                resolutions = [
+                    r["seq"]
+                    for r in earlier.get("resolution") or []
+                    if isinstance(r, dict) and type(r.get("seq")) is int
+                ]
+                if resolutions and min(resolutions) >= before_seq:
+                    continue
             source = root / str(earlier.get("review") or "")
             if source.is_file():
-                decisions = finding_decision_rows(
-                    source.read_text().split(CONFIRMED_HEADING, 1)[-1]
-                )
-                if identifier in decisions:
-                    prior_decision = decisions[identifier].decision
+                source_text = source.read_text()
+                if CONFIRMED_HEADING in source_text:
+                    decisions = finding_decision_rows(
+                        source_text.split(CONFIRMED_HEADING, 1)[1]
+                    )
+                    if identifier in decisions:
+                        prior_decision = decisions[identifier].decision
         if not result or not blocks or not evidence:
             problems.append(
                 f"{identifier}: needs an explicit result, evidence and yes/no blocking status"
@@ -808,6 +828,12 @@ def review_closure_problems(
             "closure_findings differs from the report's blocking closure checks"
         )
     findings = read_findings(text)
+    if recorded_simplicity is not None:
+        expected_simplicity = derived_simplicity(text, findings)
+        if recorded_simplicity != expected_simplicity:
+            problems.append(
+                f"simplicity {recorded_simplicity!r} differs from derived {expected_simplicity!r}"
+            )
     for finding in findings:
         # These explicit fields bind repeat findings to a scope and a concrete
         # obligation. The reviewer, not a keyword classifier, judges the proof.
