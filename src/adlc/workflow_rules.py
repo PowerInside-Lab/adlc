@@ -247,7 +247,9 @@ def review_context(
     from adlc import stops
 
     name = stops.flow().object_of(stage)
-    scopes = phases if name == "code" else (name,)
+    # Unphased code reviews (for example on the direct route) review one code
+    # object, so the object name is their single scope.
+    scopes = phases if (name == "code" and phases) else (name,)
     history = [
         e
         for e in state.get("history") or []
@@ -261,6 +263,14 @@ def review_context(
     def applies(entry: dict[str, Any], scope: str) -> bool:
         if name != "code":
             return True
+        if scope == name:
+            if entry.get("stage") == ACCEPT:
+                return any(
+                    not (e.get("phases") or [])
+                    for e in state.get("history") or []
+                    if e.get("stage") == "implement" and e.get("seq", 0) < entry["seq"]
+                )
+            return not (entry.get("phases") or [])
         if entry.get("stage") == ACCEPT:
             return any(
                 scope in (e.get("phases") or [])

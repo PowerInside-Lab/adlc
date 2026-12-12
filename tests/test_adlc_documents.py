@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from adlc import documents, lifecycle
+from adlc import documents, lifecycle, workflow_rules
 
 # --- plans and phase identity ----------------------------------------------------
 
@@ -706,3 +706,160 @@ def test_code_security_review_may_check_earlier_plan_security_findings(
             recorded_simplicity="pass",
         )
     )
+
+
+def test_unphased_direct_route_code_review_uses_code_scope_across_rounds(
+    tmp_path: Path,
+) -> None:
+    """Keep-list item 7 (v0.2.24 incident): direct-route (unphased) code reviews
+    have phases=(); review_context must expose single scope 'code' across round 1
+    and repeat rounds so findings are accepted and repeat-round closure/evidence
+    rules still apply, while multi-phase reviews still enforce explicit Scope."""
+    r1_report = (
+        "# code-review review — demo\n\n"
+        "## Review context\n\nObject: code\n\n"
+        "## Earlier finding checks\n\nNone.\n\n"
+        "## Findings\n\n"
+        "### F1 — High — Wrong state\n\n"
+        "- Scope: code.\n"
+        "- Basis: required-result.\n"
+        "- Evidence: counterexample.\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Verdict\n\ndo not ship\n\n"
+        "## Simplicity result\n\nResult: pass\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| F1 | fix now | agent |\n"
+    )
+    (tmp_path / "code-review.md").write_text(r1_report, encoding="utf-8")
+    r1_record = {
+        "history": [
+            {
+                "seq": 8,
+                "stage": "implement",
+                "phases": [],
+                "verdict": "done",
+            }
+        ]
+    }
+    ctx1 = workflow_rules.review_context(r1_record, "code-review", ())
+    assert ctx1.rounds == {"code": 1}
+    assert ctx1.previous == ()
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "code-review.md",
+            r1_record,
+            "code-review",
+            (),
+            "do not ship",
+        )
+        == []
+    )
+
+    # Round 2 after a revised resolve pass must see round 2 and prior report.
+    r2_record = {
+        "history": [
+            *r1_record["history"],
+            {
+                "seq": 9,
+                "stage": "code-review",
+                "phases": [],
+                "verdict": "do not ship",
+                "review": "code-review.md",
+                "findings": ["F1"],
+                "closure_findings": [],
+                "resolution": [{"seq": 10, "outcome": "revised"}],
+            },
+        ]
+    }
+    ctx2 = workflow_rules.review_context(r2_record, "code-review", ())
+    assert ctx2.rounds == {"code": 2}
+    assert [e["seq"] for e in ctx2.previous] == [9]
+    # kpi.py passes ("code",) for unphased code records.
+    assert (
+        workflow_rules.review_context(r2_record, "code-review", ("code",)).rounds
+        == {"code": 2}
+    )
+
+    # Round 2 report missing Basis/Evidence on a repeat-scope finding fails closed.
+    r2_missing_basis = (
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F1 | code-review.md | fix now | verified-fix | fixed | no | code |\n\n"
+        "## Findings\n\n"
+        "### F2 — Medium — Still broken\n\n"
+        "- Scope: code.\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Verdict\n\ndo not ship\n"
+    )
+    (tmp_path / "code-review-2.md").write_text(r2_missing_basis, encoding="utf-8")
+    assert any(
+        "repeat scope needs Basis" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-review-2.md",
+            r2_record,
+            "code-review",
+            (),
+            "do not ship",
+        )
+    )
+
+    # Round 2 report with closure check + Basis/Evidence passes.
+    r2_ok = r2_missing_basis.replace(
+        "- Scope: code.\n",
+        "- Scope: code.\n- Basis: required-result.\n- Evidence: still broken on reload.\n",
+    )
+    (tmp_path / "code-review-2-ok.md").write_text(r2_ok, encoding="utf-8")
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "code-review-2-ok.md",
+            r2_record,
+            "code-review",
+            (),
+            "do not ship",
+        )
+        == []
+    )
+
+    # Control: multi-phase code review still requires an explicit listed Scope.
+    assert any(
+        "F1: state a reviewed Scope" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-review.md",
+            r1_record,
+            "code-review",
+            ("ph1", "ph2"),
+            "do not ship",
+        )
+    )
+
+    # Control: mixed history with earlier phased code reviews does not advance
+    # an unphased review to round 2 or pull phased findings into its previous set.
+    mixed_record = {
+        "history": [
+            {
+                "seq": 1,
+                "stage": "code-review",
+                "phases": ["ph1-a"],
+                "findings": ["F1"],
+                "resolution": [{"seq": 2, "outcome": "revised"}],
+            },
+            {
+                "seq": 3,
+                "stage": "code-review",
+                "phases": ["ph1-a"],
+                "findings": [],
+            },
+        ]
+    }
+    mixed_ctx = workflow_rules.review_context(mixed_record, "code-review", ())
+    assert mixed_ctx.rounds == {"code": 1}
+    assert mixed_ctx.previous == ()
+    assert mixed_ctx.older == ()
