@@ -213,7 +213,7 @@ class Finding:
 def read_findings(text: str) -> list[Finding]:
     """Every finding the review report defines, in the order it defines them."""
     findings: list[Finding] = []
-    lines = text.splitlines()
+    lines = _outside_fences(text)
     for index, line in enumerate(lines):
         match = _FINDING_HEADING.match(line)
         if match is None:

@@ -8,6 +8,7 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 from contextvars import ContextVar
@@ -24,6 +25,7 @@ from adlc import (
     documents,
     execution,
     git_common_dir,
+    install,
     lifecycle,
     orca_cli,
     policy,
@@ -2178,106 +2180,163 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
         if action == "collect":
             return result
         entry_seq = None
-        if child["role"] == "critic":
-            if condition != "completed" or result["completion"] != "completed":
-                raise state.StateError(
-                    "a failed critic cannot supply a completed review"
+        rollback_report: tuple[Path, bytes, int] | None = None
+        rollback_result: tuple[Path, bytes, int] | None = None
+        try:
+            if child["role"] == "critic":
+                if condition != "completed" or result["completion"] != "completed":
+                    raise state.StateError(
+                        "a failed critic cannot supply a completed review"
+                    )
+                report_path = root / child["report"]
+                original_report_bytes = (
+                    report_path.read_bytes() if report_path.is_file() else b""
                 )
-            promotion = _planned_verdict_promotion(ws, child, result)
-            effective_verdict = promotion[0] if promotion else result["verdict"]
-            check_review_evidence(ws, child, effective_verdict)
-            table = policy.load(root)
-            verdict = stage_selection.verdict_of(
-                table,
-                ws.state,
-                child["stage"],
-                tool=identity["tool"],
-                model=identity["model"],
-                effort=identity["effort"],
-                provider=identity["provider"],
-                phases=tuple(child["phases"]),
-                extra_producers=coordination.delivery_repair_producers(
-                    ws, table, stage=child["stage"]
-                ),
-            )
-            if verdict.same_provider_as_producer or verdict.producer_unproved:
-                raise state.StateError("the actual critic shares a producer family")
-            report_path = root / child["report"]
-            original_report = (
-                report_path.read_text(encoding="utf-8") if promotion else ""
-            )
-            original_result_text = (
-                result_path.read_text(encoding="utf-8") if promotion else ""
-            )
-            if promotion:
-                promoted_digest = hashlib.sha256(promotion[1].encode()).hexdigest()
-                promoted_files = {**current_files, child["report"]: promoted_digest}
-                promoted_result = {
-                    **result,
-                    "verdict": effective_verdict,
-                    "report_digest": promoted_digest,
-                    "output_fingerprint": file_digest(promoted_files),
-                }
-                workspace.write_text_atomically(report_path, promotion[1])
-                workspace.write_text_atomically(
-                    result_path, json.dumps(promoted_result, indent=2) + "\n"
+                original_report_mode = (
+                    stat.S_IMODE(report_path.lstat().st_mode)
+                    if report_path.is_file()
+                    else 0o644
                 )
-            token = _accepting.set(request)
-            try:
-                control.finish(
-                    ws,
-                    state.now(),
+                original_result_bytes = result_path.read_bytes()
+                original_result_mode = stat.S_IMODE(result_path.lstat().st_mode)
+                original_report = original_report_bytes.decode("utf-8")
+                normalized_report = _normalize_headless_critic_report(
+                    ws, original_report
+                )
+                rewrote_report = normalized_report != original_report
+                if rewrote_report:
+                    rollback_report = (
+                        report_path,
+                        original_report_bytes,
+                        original_report_mode,
+                    )
+                    install._atomic_write_bytes(
+                        report_path,
+                        normalized_report.encode("utf-8"),
+                        mode=original_report_mode,
+                    )
+                promotion = _planned_verdict_promotion(ws, child, result)
+                effective_verdict = promotion[0] if promotion else result["verdict"]
+                check_review_evidence(ws, child, effective_verdict)
+                table = policy.load(root)
+                verdict = stage_selection.verdict_of(
+                    table,
+                    ws.state,
+                    child["stage"],
                     tool=identity["tool"],
                     model=identity["model"],
-                    provider=identity["provider"],
                     effort=identity["effort"],
-                    verdict=effective_verdict,
-                    notes="Imported the bound child review.",
+                    provider=identity["provider"],
                     phases=tuple(child["phases"]),
-                    review=child["report"],
-                    declared={"threat_model": f"{ws.prefix}/threat-model.md"}
-                    if child["stage"] == "plan-security-review"
-                    else None,
+                    extra_producers=coordination.delivery_repair_producers(
+                        ws, table, stage=child["stage"]
+                    ),
                 )
-            except Exception:
-                if promotion:
-                    workspace.write_text_atomically(report_path, original_report)
-                    workspace.write_text_atomically(result_path, original_result_text)
-                raise
+                if verdict.same_provider_as_producer or verdict.producer_unproved:
+                    raise state.StateError("the actual critic shares a producer family")
+                final_report = promotion[1] if promotion else normalized_report
+                updated_report = rewrote_report or bool(promotion)
+                promoted_result = result
+                if updated_report:
+                    rollback_report = (
+                        report_path,
+                        original_report_bytes,
+                        original_report_mode,
+                    )
+                    rollback_result = (
+                        result_path,
+                        original_result_bytes,
+                        original_result_mode,
+                    )
+                    report_bytes = final_report.encode("utf-8")
+                    install._atomic_write_bytes(
+                        report_path, report_bytes, mode=original_report_mode
+                    )
+                    report_digest = hashlib.sha256(
+                        report_path.read_text(encoding="utf-8").encode()
+                    ).hexdigest()
+                    report_mode = report_path.lstat().st_mode
+                    report_entry_digest = hashlib.sha256(
+                        str(report_mode).encode() + b"\0" + report_bytes
+                    ).hexdigest()
+                    promoted_files = {
+                        **current_files,
+                        child["report"]: report_entry_digest,
+                    }
+                    promoted_result = {
+                        **result,
+                        "verdict": effective_verdict,
+                        "report_digest": report_digest,
+                        "output_fingerprint": file_digest(promoted_files),
+                    }
+                    install._atomic_write_bytes(
+                        result_path,
+                        (json.dumps(promoted_result, indent=2) + "\n").encode("utf-8"),
+                        mode=original_result_mode,
+                    )
+                token = _accepting.set(request)
+                try:
+                    control.finish(
+                        ws,
+                        state.now(),
+                        tool=identity["tool"],
+                        model=identity["model"],
+                        provider=identity["provider"],
+                        effort=identity["effort"],
+                        verdict=effective_verdict,
+                        notes="Imported the bound child review.",
+                        phases=tuple(child["phases"]),
+                        review=child["report"],
+                        declared={"threat_model": f"{ws.prefix}/threat-model.md"}
+                        if child["stage"] == "plan-security-review"
+                        else None,
+                    )
+                finally:
+                    _accepting.reset(token)
+                if updated_report:
+                    result = promoted_result
+                entry_seq = ws.state["history"][-1]["seq"]
+            usage_ref = (
+                session_usage_ref(identity["tool"], result["session_digest"])
+                if result["session_digest"]
+                else f"child-{request}"
+            )
+            store_session_usage(
+                ws,
+                ref=usage_ref,
+                tool=identity["tool"],
+                session=measured["session"],
+                usage=measured["usage"],
+                started=child["started"],
+                ended=result["ended"],
+                effort=identity["effort"],
+            )
+            child["status"] = "accepted"
+            child["accepted"] = {
+                "result_digest": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+                "producer": identity,
+                "usage_ref": usage_ref,
+                "entry_seq": entry_seq,
+                "contributed": contributed,
+                "removed_input_fingerprint": file_digest(current_files)
+                if removed
+                else "",
+            }
+            token = _accepting.set(request)
+            try:
+                checkpoint(ws)
             finally:
                 _accepting.reset(token)
-            if promotion:
-                result = promoted_result
-            entry_seq = ws.state["history"][-1]["seq"]
-        usage_ref = (
-            session_usage_ref(identity["tool"], result["session_digest"])
-            if result["session_digest"]
-            else f"child-{request}"
-        )
-        store_session_usage(
-            ws,
-            ref=usage_ref,
-            tool=identity["tool"],
-            session=measured["session"],
-            usage=measured["usage"],
-            started=child["started"],
-            ended=result["ended"],
-            effort=identity["effort"],
-        )
-        child["status"] = "accepted"
-        child["accepted"] = {
-            "result_digest": hashlib.sha256(result_path.read_bytes()).hexdigest(),
-            "producer": identity,
-            "usage_ref": usage_ref,
-            "entry_seq": entry_seq,
-            "contributed": contributed,
-            "removed_input_fingerprint": file_digest(current_files) if removed else "",
-        }
-        token = _accepting.set(request)
-        try:
-            checkpoint(ws)
-        finally:
-            _accepting.reset(token)
+        except BaseException:
+            if rollback_report is not None:
+                install._atomic_write_bytes(
+                    rollback_report[0], rollback_report[1], mode=rollback_report[2]
+                )
+            if rollback_result is not None:
+                install._atomic_write_bytes(
+                    rollback_result[0], rollback_result[1], mode=rollback_result[2]
+                )
+            raise
         return {"request_id": request, "accepted": child["accepted"]}
 
 
@@ -2301,32 +2360,153 @@ _BLOCKING_VERDICT_PROBLEMS = frozenset(
 _SIMPLICITY_VERDICT_PROBLEM = "failed simplicity prevents approve or ship"
 
 
+_FINDING_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])([FSK]\d+)(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])"
+)
+_REQUEST_SUMMARY_RE = re.compile(
+    r"^(\s*(?:-\s*)?(?:Defects|Can be removed):\s*)"
+    r"([FSK]\d+(?:\s*(?:,|–|-|to|and)\s*[FSK]\d+)*)"
+    r"(?=$|[\s.;,):—-])",
+    re.I,
+)
+
+
+def _replace_simplicity_pass_with_fail(text: str) -> str | None:
+    """Promote `Result: pass` to `Result: fail` on the first non-empty line under
+    the single `## Simplicity result` heading outside code fences."""
+    lines = text.splitlines(keepends=True)
+    unmasked = documents._outside_fences(text)
+    in_simplicity = False
+    headings = 0
+    target_index: int | None = None
+    pattern = re.compile(r"^([\s*_`]*Result:\s*[*_`]*)(pass)(?![A-Za-z0-9-])", re.I)
+    for index, visible in enumerate(unmasked):
+        stripped = visible.strip()
+        if stripped.startswith("## "):
+            in_simplicity = stripped[3:].strip() == documents.SIMPLICITY_SECTION
+            if in_simplicity:
+                headings += 1
+            continue
+        if in_simplicity and target_index is None and stripped:
+            target_index = index
+    if headings != 1 or target_index is None:
+        return None
+    replaced, count = pattern.subn(r"\1fail", lines[target_index], count=1)
+    if count != 1:
+        return None
+    lines[target_index] = replaced
+    return "".join(lines)
+
+
+def _normalize_headless_critic_report(ws: state.Workspace, text: str) -> str:
+    """Apply strictly mechanical, non-substantive fixes to a verified unedited
+    headless critic report:
+    1. Continue out-of-order contiguous finding IDs (e.g. restarted F1/K1) from
+       the feature's next unused ID when both source and destination IDs are
+       disjoint from earlier finding checks and protected sections, rewriting
+       only finding headings and structured Request check summary lines outside
+       code fences so evidence and prose stay untouched.
+    2. Promote `Simplicity result` `Result: pass` to `Result: fail` when the
+       report names a simplicity (`K`) finding (never weakens `fail` to `pass`).
+    """
+    if not text:
+        return text
+    updated = text
+    findings = documents.read_findings(updated)
+    previous = documents.previous_findings(ws.state)
+    sections = documents.review_sections(updated)
+    protected_ids = {row[0] for row in documents.closure_rows(updated)}
+    for heading in ("Review context", "Confirmed finding decisions"):
+        for line in sections.get(heading, []):
+            protected_ids.update(_FINDING_TOKEN_RE.findall(line))
+    mapping: dict[str, str] = {}
+    for letter in lifecycle.FINDING_LETTERS:
+        nums = [int(f.id[1:]) for f in findings if f.id[0] == letter]
+        expected = previous.get(letter, 0) + 1
+        old_ids = {f"{letter}{n}" for n in nums}
+        new_ids = {f"{letter}{expected + idx}" for idx in range(len(nums))}
+        if (
+            nums
+            and nums[0] < expected
+            and nums == list(range(nums[0], nums[0] + len(nums)))
+            and old_ids.isdisjoint(protected_ids)
+            and new_ids.isdisjoint(protected_ids)
+        ):
+            for idx, old_num in enumerate(nums):
+                mapping[f"{letter}{old_num}"] = f"{letter}{expected + idx}"
+    if mapping:
+        lines = updated.splitlines(keepends=True)
+        unmasked = documents._outside_fences(updated)
+        out_lines: list[str] = []
+        section = ""
+        for line, visible in zip(lines, unmasked, strict=True):
+            stripped = visible.strip()
+            if stripped.startswith("## "):
+                section = stripped[3:].strip()
+                out_lines.append(line)
+                continue
+            heading_match = documents._FINDING_HEADING.match(visible) if visible else None
+            if heading_match:
+                old_id = heading_match.group(1)
+                new_id = mapping.get(old_id, old_id)
+                out_lines.append(
+                    line[: heading_match.start(1)]
+                    + new_id
+                    + line[heading_match.end(1) :]
+                )
+            elif visible and section == documents.REQUEST_CHECK:
+                summary_match = _REQUEST_SUMMARY_RE.match(visible)
+                if summary_match:
+                    span_start, span_end = summary_match.span(2)
+                    replaced_ids = _FINDING_TOKEN_RE.sub(
+                        lambda m: mapping.get(m.group(1), m.group(1)),
+                        line[span_start:span_end],
+                    )
+                    out_lines.append(
+                        line[:span_start] + replaced_ids + line[span_end:]
+                    )
+                else:
+                    out_lines.append(line)
+            else:
+                out_lines.append(line)
+        candidate = "".join(out_lines)
+        expected_ids = [mapping.get(f.id, f.id) for f in findings]
+        if [f.id for f in documents.read_findings(candidate)] == expected_ids:
+            updated = candidate
+    post_findings = documents.read_findings(updated)
+    if (
+        documents.simplicity_named(updated, post_findings)
+        and documents.listed_value(
+            documents._stated_result(updated) or "", lifecycle.SIMPLICITY_RESULTS
+        )
+        == "pass"
+    ):
+        promoted_simplicity = _replace_simplicity_pass_with_fail(updated)
+        if promoted_simplicity is not None:
+            updated = promoted_simplicity
+    return updated
+
+
 def _replace_report_verdict(text: str, old: str, new: str) -> str | None:
     """Replace the verdict token on the first non-empty line under the single
     `## Verdict` heading outside code fences."""
     lines = text.splitlines(keepends=True)
+    unmasked = documents._outside_fences(text)
     in_verdict = False
     verdict_headings = 0
     target_index: int | None = None
-    fence = ""
     pattern = re.compile(
         rf"^([\s*_`]*){re.escape(old)}(?![A-Za-z0-9-])",
         re.IGNORECASE,
     )
-    for index, line in enumerate(lines):
-        stripped = line.rstrip("\r\n")
-        match = documents._FENCE.match(stripped)
-        if match:
-            fence = "" if fence else match[1][0]
-            continue
-        if fence:
-            continue
+    for index, visible in enumerate(unmasked):
+        stripped = visible.strip()
         if stripped.startswith("## "):
             in_verdict = stripped[3:].strip() == "Verdict"
             if in_verdict:
                 verdict_headings += 1
             continue
-        if in_verdict and target_index is None and stripped.strip():
+        if in_verdict and target_index is None and stripped:
             target_index = index
     if verdict_headings != 1 or target_index is None:
         return None
@@ -2378,7 +2558,7 @@ def _planned_verdict_promotion(
     if not report_path.is_file():
         return None
     updated = _replace_report_verdict(
-        report_path.read_text(encoding="utf-8"), current, promoted
+        report_path.read_bytes().decode("utf-8"), current, promoted
     )
     return (promoted, updated) if updated is not None else None
 

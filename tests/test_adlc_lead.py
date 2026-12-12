@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -2073,3 +2074,282 @@ def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preser
     install._atomic_write_text(tracked, "repaired\n", mode=0o755)
     assert stat.S_IMODE(tracked.stat().st_mode) == 0o755
     assert tracked.read_text(encoding="utf-8") == "repaired\n"
+
+
+def test_headless_critic_report_normalization_continues_ids_and_promotes_simplicity(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list item 7 (v0.2.23 incident): headless critics that restart finding
+    IDs (F1/K1) or write `Simplicity result: pass` alongside a K finding cannot
+    be edited manually without breaking output_fingerprint; mechanical
+    normalization continues unambiguous IDs on headings and structured Request
+    check summary lines and promotes pass->fail while leaving prose/evidence
+    and nested fences untouched, failing closed on collisions or gaps, and
+    rolling back exact bytes/modes if acceptance fails."""
+    feature.state["history"] = [
+        {
+            "seq": 6,
+            "stage": "plan-review",
+            "verdict": "reject",
+            "review": "plan-review.md",
+            "findings": ["F1", "F2", "K1"],
+            "closure_findings": [],
+        }
+    ]
+    report = (
+        "# code-review review — demo\n\n"
+        "## Review context\n\nObject: code\n\n"
+        "Prior reports: none\nAffected older closures: none\n\n"
+        "## Earlier finding checks\n\nNone.\n\n"
+        "## Request check\n\n"
+        "Meets the request: partly\n\n"
+        "Press `F1` to open docs/F1.md; prose stays untouched.\n\n"
+        "Defects: F1, F2, F3 — Press `F1` for help\n"
+        "Can be removed: K1.\n\n"
+        "## Findings\n\n"
+        "### F1 — Medium — First mentions F1 in title\n\n"
+        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: Press `F1` in docs/F1.md.\n"
+        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "### F2 — Low — Second\n\n"
+        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: b.\n"
+        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "### F3 — Low — Third\n\n"
+        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: c.\n"
+        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "### K1 — Low — Copy\n\n"
+        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: d.\n"
+        "- Scope revision: none.\n- Proposed decision: defer.\n\n"
+        "````markdown\n"
+        "```text\nkeep F1 inside nested fence untouched\n```\n"
+        "## Simplicity result\n\nResult: pass\n"
+        "````\n\n"
+        "## Verdict\n\nship with fixes\n\n"
+        "## Simplicity result\n\nResult: pass\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+    )
+    normalized = lead._normalize_headless_critic_report(feature, report)
+    assert [f.id for f in documents.read_findings(normalized)] == [
+        "F3",
+        "F4",
+        "F5",
+        "K2",
+    ]
+    assert "### F3 — Medium — First mentions F1 in title" in normalized
+    assert "Press `F1` to open docs/F1.md; prose stays untouched." in normalized
+    assert "- Evidence: Press `F1` in docs/F1.md." in normalized
+    assert "Defects: F3, F4, F5 — Press `F1` for help" in normalized
+    assert "Can be removed: K2." in normalized
+    assert "keep F1 inside nested fence untouched" in normalized
+    # Nested fenced example keeps Result: pass; real section becomes Result: fail.
+    assert normalized.count("Result: pass") == 1
+    assert normalized.count("Result: fail") == 1
+    report_path = feature.root / "docs/features/demo/code-review.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(normalized, encoding="utf-8")
+    assert (
+        documents.review_problems(
+            feature.root,
+            "docs/features/demo/code-review.md",
+            documents.previous_findings(feature.state),
+            simplicity=True,
+        )
+        == []
+    )
+
+    # Control 1: source collision with Earlier finding checks refuses renumbering.
+    ambiguous = report.replace(
+        "## Earlier finding checks\n\nNone.",
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F1 | plan-review.md | fix now | verified-fix | ok | no | ph1 |",
+    )
+    norm_amb = lead._normalize_headless_critic_report(feature, ambiguous)
+    assert [f.id for f in documents.read_findings(norm_amb)] == [
+        "F1",
+        "F2",
+        "F3",
+        "K2",
+    ]
+
+    # Control 2: destination collision in Confirmed finding decisions refuses renumbering.
+    dest_collision = report.replace(
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| F4 | fix now | user |\n",
+    )
+    norm_dest = lead._normalize_headless_critic_report(feature, dest_collision)
+    assert [f.id for f in documents.read_findings(norm_dest)] == [
+        "F1",
+        "F2",
+        "F3",
+        "K2",
+    ]
+
+    # Control 3: never weaken Result: fail to pass when no K finding is present.
+    no_k_fail = (
+        "## Findings\n\n### F3 — Low — Only\n\n"
+        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "## Verdict\n\nship with fixes\n\n"
+        "## Simplicity result\n\nResult: fail\n"
+    )
+    assert lead._normalize_headless_critic_report(feature, no_k_fail) == no_k_fail
+
+    # Control 4: gapped IDs (F1, F4, F3) are not renumbered.
+    gapped = report.replace("### F2 — Low — Second", "### F4 — Low — Gap")
+    norm_gap = lead._normalize_headless_critic_report(feature, gapped)
+    assert [f.id for f in documents.read_findings(norm_gap) if f.id.startswith("F")] == [
+        "F1",
+        "F4",
+        "F3",
+    ]
+
+    # Control 4b: trailing-period ID in Review context protects F1 from renumbering.
+    context_period = report.replace(
+        "Affected older closures: none", "Affected older closures: F1."
+    )
+    norm_ctx = lead._normalize_headless_critic_report(feature, context_period)
+    assert [f.id for f in documents.read_findings(norm_ctx)] == [
+        "F1",
+        "F2",
+        "F3",
+        "K2",
+    ]
+
+    # Control 4c: a fenced `### K1` heading never promotes real `Result: pass`.
+    fenced_k_only = (
+        "## Findings\n\n### F3 — Low — Only\n\n"
+        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
+        "````markdown\n```\n### K1 — Low — example\n```\n````\n\n"
+        "## Verdict\n\nship with fixes\n\n"
+        "## Simplicity result\n\nResult: pass\n"
+    )
+    assert (
+        lead._normalize_headless_critic_report(feature, fenced_k_only)
+        == fenced_k_only
+    )
+
+    # Control 5: child accept rolls back exact CRLF bytes and file modes when a
+    # post-write step (e.g. store_session_usage) fails.
+    crlf_bytes = report.replace("\n", "\r\n").encode("utf-8")
+    report_path.write_bytes(crlf_bytes)
+    report_path.chmod(0o644)
+    result_rel = "docs/features/demo/child-req-1.json"
+    result_path = feature.root / result_rel
+    head_sha = state.head(feature.root)
+    files_before = lead.input_files(feature, result=result_rel)
+    report_rel = "docs/features/demo/code-review.md"
+    before_without_report = {
+        k: v for k, v in files_before.items() if k != report_rel
+    }
+    raw_result = {
+        "request_id": "req-1",
+        "input_sha": head_sha,
+        "input_fingerprint": "fp-in",
+        "output_fingerprint": lead.file_digest(files_before),
+        "changed_paths": [report_rel],
+        "report_digest": hashlib.sha256(
+            report_path.read_text(encoding="utf-8").encode()
+        ).hexdigest(),
+        "completion": "completed",
+        "verdict": "ship with fixes",
+        "ended": "2026-01-01T00:01:00Z",
+        "identity": {
+            "tool": "claude-code",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "effort": "high",
+        },
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "session_digest": "sess-digest",
+    }
+    result_bytes = (json.dumps(raw_result, indent=2) + "\n").encode("utf-8")
+    result_path.write_bytes(result_bytes)
+    result_path.chmod(0o644)
+    feature.state["lead"]["children"] = [
+        {
+            "request_id": "req-1",
+            "role": "critic",
+            "stage": "code-review",
+            "phases": [],
+            "files": [report_rel],
+            "report": report_rel,
+            "result": result_rel,
+            "input_sha": head_sha,
+            "input_fingerprint": "fp-in",
+            "selection": {
+                "tool": "claude-code",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "effort": "high",
+            },
+            "started": "2026-01-01T00:00:00Z",
+            "verification_runs": [],
+            "status": "running",
+            "accepted": None,
+        }
+    ]
+    monkeypatch.setattr(state, "load", lambda _root, _slug: feature)
+    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
+    lead.save_local(
+        feature,
+        {
+            "children": {
+                "req-1": {
+                    "log": "docs/features/demo/child-req-1.log",
+                    "owner_id": "owner-1",
+                    "before": before_without_report,
+                    "index": "",
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(lead, "child_state", lambda _ws, _c: "completed")
+    monkeypatch.setattr(
+        lead,
+        "measured_child",
+        lambda _ws, _c: {
+            "identity": raw_result["identity"],
+            "usage": raw_result["usage"],
+            "session": "sess-1",
+        },
+    )
+    monkeypatch.setattr(
+        collector, "session_digest", lambda _tool, _sess: "sess-digest"
+    )
+    monkeypatch.setattr(lead, "check_review_evidence", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        stage_selection,
+        "verdict_of",
+        lambda *_a, **_k: SimpleNamespace(
+            same_provider_as_producer=False, producer_unproved=False
+        ),
+    )
+    saw_normalized: list[bool] = []
+
+    def _fake_finish(ws: state.Workspace, *_a: Any, **_k: Any) -> None:
+        raw_mid = report_path.read_bytes()
+        saw_normalized.append(
+            b"\r\n" in raw_mid
+            and b"### F3 " in raw_mid
+            and b"Result: fail\r\n" in raw_mid
+        )
+        ws.state["history"].append({"seq": 7})
+
+    monkeypatch.setattr(control, "finish", _fake_finish)
+    monkeypatch.setattr(
+        lead,
+        "store_session_usage",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            state.StateError("simulated usage failure")
+        ),
+    )
+    with pytest.raises(state.StateError, match="simulated usage failure"):
+        lead.child_command(feature.root, feature.slug, "req-1", "accept")
+    assert saw_normalized == [True]
+    assert report_path.read_bytes() == crlf_bytes
+    assert stat.S_IMODE(report_path.stat().st_mode) == 0o644
+    assert result_path.read_bytes() == result_bytes
+    assert stat.S_IMODE(result_path.stat().st_mode) == 0o644
