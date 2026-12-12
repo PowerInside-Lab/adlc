@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.27 — 2026-12-12
+
+### Fixed
+
+- `verify._delivery_proof` now records a version-1 `delivery_proof` for passing final runs that have complete suite results with zero Python cases (such as frontend-only changes verified by `browser-e2e`).
+  Previously omitting `delivery_proof` prevented `merge._prepared_from_evidence` from recovering a candidate child's just-committed verification evidence, forcing every frontend-only `./adlc merge` to run its entire browser suite twice per candidate while `_reuse_delivery` continues to require fresh execution of non-deferred final command checks across separate outer merges.
+
 ## 0.2.26 — 2026-12-12
 
 ### Fixed

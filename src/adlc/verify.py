@@ -2556,7 +2556,9 @@ def _delivery_proof(
         settings_body = regression.settings_text(root)
     except OSError:
         return None
-    if not any(value.get("cases") for value in report.suites.values()):
+    if not report.suites or not has_complete_suite_results(
+        report.suites, root=root
+    ):
         return None
     invocations: dict[str, Any] = {}
     for value in report.suites.values():
@@ -2777,6 +2779,8 @@ def _reuse_delivery(
         probe_checks: list[Check] = []
         invocations = proof.get("invocations")
         if not isinstance(invocations, list):
+            continue
+        if not invocations and not carried_checks:
             continue
         for item in invocations:
             if not isinstance(item, dict) or not valid_execution_profile(

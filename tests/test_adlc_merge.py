@@ -3625,6 +3625,81 @@ def test_candidate_recovery_reads_the_same_proof_in_both_record_forms(
     assert (recovered is not None) is (defect is None)
 
 
+def test_zero_python_case_final_run_records_delivery_proof_for_candidate_handoff(
+    checkouts, monkeypatch
+):
+    """Keep-list item 7 (v0.2.27 incident): frontend-only final runs select zero
+    Python cases while running final command checks (e.g. browser-e2e).
+    `_delivery_proof` must still record a version-1 proof so the candidate
+    prepare->execute handoff recovers it via `_prepared_from_evidence` without
+    rerunning the full browser suite, while a separate outer merge still refuses
+    to carry a non-deferred final command check across invocations."""
+    _, feature = checkouts
+    ws = state.load(feature, SLUG)
+    tree = affected.tree_hash(feature, SLUG)
+    head = _git(feature, "rev-parse", "HEAD")
+    target = _git(feature, "rev-parse", "origin/main")
+    suites = _empty_suites()
+    browser_check = verify.Check("browser-e2e", "make test-e2e", returncode=0)
+    report = verify.Report(
+        started="2026-12-12T00:00:00Z",
+        finished="2026-12-12T00:10:00Z",
+        head=head,
+        tree_before=tree,
+        tree_after=tree,
+        selection_base=target,
+        selection_baseline=target,
+        selector="committed rule",
+        selector_detail="",
+        test_group="application",
+        selection_mode="reach",
+        dirty=[],
+        scope="final",
+        checks=[browser_check],
+        final_result="passed",
+        suites=suites,
+    )
+    monkeypatch.setattr(
+        verify,
+        "_final_command_check_names",
+        lambda _root=None: frozenset({"browser-e2e"}),
+    )
+    proof = verify._delivery_proof(feature, SLUG, target, report, [])
+    assert proof is not None
+    assert proof["version"] == 1
+    assert proof["target"] == target
+    assert proof["tree"] == tree
+    assert proof["invocations"] == []
+    assert "carried_environments" not in proof
+
+    report.delivery_proof = proof
+    row = verify._record_entry(report, 1)
+    path = workspace.verification_path(ws.root, ws.slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(verify._records_text([row]), encoding="utf-8")
+
+    found = merge.Prepared("demo", head, "main", target)
+    monkeypatch.setattr(
+        merge,
+        "_read_record",
+        lambda _ws: (None, {"invocation": {"count": 1, "pair": [head, target]}}),
+    )
+    monkeypatch.setattr(merge, "approval_status", lambda _ws, prepared: prepared)
+    recovered = merge._prepared_from_evidence(ws, found)
+    assert recovered is not None
+
+    # Control: a separate outer merge must still NOT carry a non-deferred final
+    # command check (browser-e2e) through `_reuse_delivery`.
+    decision, _ = verify._request(SLUG, "reach", feature, target, predict=False)
+    monkeypatch.setattr(
+        verify,
+        "_selected_final_checks",
+        lambda *_a, **_k: (types.SimpleNamespace(name="browser-e2e"),),
+    )
+    reused, _ = verify._reuse_delivery(ws, target, tree, [row], decision)
+    assert reused is None
+
+
 def _reset_trial_refs(feature: Path) -> tuple[dict[str, str], dict[str, str]]:
     oid = _git(feature, "rev-parse", "HEAD")
     snapshots = {
