@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.28 — 2026-12-12
+
+### Fixed
+
+- `./adlc lead checkpoint`, same-owner `./adlc lead resume`, and the operator-question hook no longer rewrite tracked `adlc.yml` or `timeline.md` on a closed Lead feature that has no open run and no unaccepted child.
+  They continue to verify the Lead writer, prune exited `writer_children` in local runtime state, synchronize open-run hook state, and return the next delivery action while keeping the feature checkout clean for `./adlc merge`.
+  Mutating post-close operations (replacement Lead claims, post-close child launches, and child acceptance) continue to persist their record changes.
+
 ## 0.2.27 — 2026-12-12
 
 ### Fixed

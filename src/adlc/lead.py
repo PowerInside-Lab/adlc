@@ -358,11 +358,28 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
     return answer
 
 
-def checkpoint(ws: state.Workspace) -> dict[str, Any]:
+def _closed_idle(ws: state.Workspace) -> bool:
+    """True when a closed Lead feature has no open run or unaccepted child."""
+    return (
+        ws.state.get("status") == "closed"
+        and lifecycle.open_run(ws.state) is None
+        and not any(
+            c.get("status") != "accepted"
+            for c in (ws.state.get("lead") or {}).get("children") or []
+        )
+    )
+
+
+def checkpoint(
+    ws: state.Workspace, *, write_closed: bool = False
+) -> dict[str, Any]:
     require_writer(ws)
-    if ws.state.get("history") or lifecycle.open_run(ws.state):
+    persist = write_closed or not _closed_idle(ws)
+    if persist and (ws.state.get("history") or lifecycle.open_run(ws.state)):
         collect_owner_usage(ws)
-    ws.state["lead"]["checkpoint"] = pending(ws)
+    snapshot = pending(ws)
+    if persist:
+        ws.state["lead"]["checkpoint"] = snapshot
     runtime = local(ws)
     processes = worker_observation._processes()
     if processes is not None:
@@ -381,8 +398,11 @@ def checkpoint(ws: state.Workspace) -> dict[str, Any]:
         worker_observation.remember_children(writer, processes)
         runtime["writer_children"] = writer.writer_children
         save_local(ws, runtime)
-    state.save(ws)
-    return ws.state["lead"]["checkpoint"]
+    if persist:
+        state.save(ws)
+    elif (ws.root / ".adlc").is_dir():
+        install.sync_open_run_state(ws.root, ws)
+    return snapshot
 
 
 def release_state(ws: state.Workspace) -> str:
@@ -564,7 +584,7 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
         )
         token = _claim.set((str(ws.path), old_id))
         try:
-            checkpoint(ws)
+            checkpoint(ws, write_closed=True)
         except BaseException:
             save_local(ws, previous)
             raise
@@ -1860,7 +1880,7 @@ def launch_child(
         }
         save_local(ws, runtime)
         ws.state["lead"]["children"].append(child)
-        checkpoint(ws)
+        checkpoint(ws, write_closed=True)
         ready_read, ready_write = os.pipe()
         command = [
             sys.executable,
@@ -2324,7 +2344,7 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
             }
             token = _accepting.set(request)
             try:
-                checkpoint(ws)
+                checkpoint(ws, write_closed=True)
             finally:
                 _accepting.reset(token)
         except BaseException:

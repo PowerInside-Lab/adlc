@@ -2353,3 +2353,74 @@ def test_headless_critic_report_normalization_continues_ids_and_promotes_simplic
     assert stat.S_IMODE(report_path.stat().st_mode) == 0o644
     assert result_path.read_bytes() == result_bytes
     assert stat.S_IMODE(result_path.stat().st_mode) == 0o644
+
+
+def test_closed_idle_lead_checkpoint_and_resume_do_not_dirty_tracked_records(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list item 7: calling `lead checkpoint` or same-owner `lead resume`
+    on a closed Lead feature with no open run or unaccepted child must leave
+    tracked `adlc.yml` and `timeline.md` byte-identical so `./adlc merge` is not
+    blocked by post-close record writes, while still pruning dead local PIDs."""
+    closed_at = state.now()
+    feature.state["status"] = "closed"
+    feature.state["stage"] = "close"
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "close",
+            "verdict": "closed",
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "high",
+            "started": closed_at,
+            "finished": closed_at,
+            "base_commit": state.head(feature.root),
+            "notes": "closed cleanly",
+        }
+    ]
+    state.save(feature)
+    before_state = feature.path.read_bytes()
+    timeline_path = feature.directory / "timeline.md"
+    before_timeline = timeline_path.read_bytes()
+
+    runtime = lead.local(feature)
+    owner_pid = runtime["pid"]
+    owner_started = runtime["pid_started"]
+    runtime["writer_children"] = [{"pid": 50099, "started": "exited-child"}]
+    lead.save_local(feature, runtime)
+
+    usage_calls: list[str] = []
+    monkeypatch.setattr(
+        lead,
+        "collect_owner_usage",
+        lambda *_a, **_k: usage_calls.append("called"),
+    )
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {owner_pid: (1, owner_started, "codex -m gpt-6-astra")},
+    )
+
+    checked = lead.checkpoint(state.load(feature.root, feature.slug))
+    assert checked["next_command"] == f"./adlc merge {feature.slug}"
+    assert usage_calls == []
+    assert feature.path.read_bytes() == before_state
+    assert timeline_path.read_bytes() == before_timeline
+    assert lead.local(feature)["writer_children"] == []
+
+    resumed = lead.resume(feature.root, feature.slug)
+    assert resumed["next_command"] == f"./adlc merge {feature.slug}"
+    assert usage_calls == []
+    assert feature.path.read_bytes() == before_state
+    assert timeline_path.read_bytes() == before_timeline
+
+    # Mutating callers on a closed feature (e.g. post-close child launch/accept
+    # or replacement claim) pass write_closed=True and still persist state.
+    persisted = lead.checkpoint(
+        state.load(feature.root, feature.slug), write_closed=True
+    )
+    assert persisted["next_command"] == f"./adlc merge {feature.slug}"
+    assert usage_calls == ["called"]
+    assert state.load(feature.root, feature.slug).state["lead"]["checkpoint"] == persisted
