@@ -7,6 +7,8 @@ security_gate: false
 
 # plan — Prepare an implementation plan
 
+For ADLC changes, use the [design principles](requirements.yml) to compare the loss a check prevents with the work it interrupts.
+
 Purpose: produce a plan another agent can execute without re-deriving decisions.
 Every required section names the later stage that reads it (`templates/plan.md`), and a section no later stage reads is not written. Cite the specification and recorded decisions by section instead of restating them.
 

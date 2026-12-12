@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from adlc import (
+    affected,
     chooser,
     collector,
     config,
     coordination,
     critic_process,
     documents,
+    events,
     execution,
     git_common_dir,
     install,
@@ -30,6 +32,7 @@ from adlc import (
     orca_cli,
     policy,
     quota,
+    review_import,
     runtime_identity,
     stage_selection,
     state,
@@ -87,7 +90,7 @@ def local(ws: state.Workspace) -> dict[str, Any]:
         return {}
     saved = control_state(ws)
     try:
-        if path.read_bytes() != json.dumps(saved["runtime"]).encode():
+        if json.loads(path.read_text(encoding="utf-8")) != saved["runtime"]:
             raise ValueError("the runtime copy changed")
         if saved.get("files") is not None and saved["files"] != control_files(ws):
             raise ValueError("a lifecycle control file changed during child work")
@@ -120,7 +123,7 @@ def record_saved(ws: state.Workspace, files: dict[str, str | None]) -> None:
     saved["files"] = (
         files
         if any(
-            child.get("status") != "accepted"
+            child.get("status") == "pending"
             for child in ws.state["lead"]["children"]
         )
         else None
@@ -158,6 +161,7 @@ def require_writer(ws: state.Workspace) -> None:
             "only the current Lead can write this feature's lifecycle record",
             f"resume the saved owner with `./adlc lead resume {ws.slug}`; "
             "children return their results to that owner",
+            requirement="one-writer",
         )
 
 
@@ -209,7 +213,7 @@ def check_save(ws: state.Workspace) -> None:
             )
     sessions = proposed.get("sessions") or []
     if (
-        any(c.get("status") != "accepted" for c in old.get("children", []))
+        any(c.get("status") == "pending" for c in old.get("children", []))
         and not _accepting.get()
     ):
 
@@ -258,12 +262,9 @@ def check_save(ws: state.Workspace) -> None:
                 ):
                     contributor["run_seqs"].append(completed)
             for child in proposed.get("children") or []:
-                if (
-                    child["run_seq"] == prior_run["seq"]
-                    and child.get("accepted")
-                    and child["accepted"]["entry_seq"] is None
-                ):
-                    child["accepted"]["entry_seq"] = completed
+                outcome = child.get("accepted") or child.get("failure") or {}
+                if child["run_seq"] == prior_run["seq"] and outcome and not outcome.get("entry_seq"):
+                    outcome["entry_seq"] = completed
         for row in ([run] if run else []) + entries:
             if row["seq"] not in session["run_seqs"]:
                 session["run_seqs"].append(row["seq"])
@@ -326,14 +327,14 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         "child_requests": [
             child["request_id"]
             for child in ws.state["lead"]["children"]
-            if child.get("status") != "accepted"
+            if child.get("status") == "pending"
         ],
     }
     active = next(
         (
             child
             for child in ws.state["lead"]["children"]
-            if child["status"] != "accepted"
+            if child["status"] == "pending"
         ),
         None,
     )
@@ -346,6 +347,9 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         answer["next_command"] = (
             f"./adlc child {action} {ws.slug} {active['request_id']}"
         )
+    elif run and run["stage"] in workflow_rules.CRITIC_STAGES and not questions and not owed:
+        answer["pending_action"] = "launch the outstanding review"
+        answer["next_command"] = f"./adlc critic launch {ws.slug}"
     elif (
         not run
         and not questions
@@ -364,7 +368,7 @@ def _closed_idle(ws: state.Workspace) -> bool:
         ws.state.get("status") == "closed"
         and lifecycle.open_run(ws.state) is None
         and not any(
-            c.get("status") != "accepted"
+            c.get("status") == "pending"
             for c in (ws.state.get("lead") or {}).get("children") or []
         )
     )
@@ -431,7 +435,7 @@ def release_state(ws: state.Workspace) -> str:
             if not worker_observation._harness_service(observed[2]):
                 return "running"
     if any(
-        c.get("status") != "accepted"
+        c.get("status") == "pending"
         and child_state(ws, c) in ("running", "unresolved")
         for c in ws.state["lead"]["children"]
     ):
@@ -456,7 +460,7 @@ def delivery_self_hold(ws: state.Workspace) -> bool:
     except state.StateError:
         return False
     if any(
-        c.get("status") != "accepted"
+        c.get("status") == "pending"
         and child_state(ws, c) in ("running", "unresolved")
         for c in ws.state["lead"]["children"]
     ):
@@ -486,6 +490,9 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
                         "retain the existing writer and reconcile its exact process evidence",
                     ) from None
             else:
+                from adlc import control
+
+                control.reconcile_test_waits(ws, state.now())
                 return {"owner": ws.state["lead"]["owner"], **checkpoint(ws)}
         selection = (
             local(ws).get("reservation")
@@ -514,17 +521,8 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
                 "Lead resume requires a measured session and exact native writer"
             )
         table = policy.load(root)
-        excluded = reviewed_families(ws)
-        if (
-            identity.identity.provider in excluded
-            or "unknown" in excluded
-            or None in excluded
-            or identity.identity.provider == "unknown"
-            or tool in policy.runners_of(ws.state).excluded
-        ):
-            raise state.StateError(
-                "a replacement Lead must be independent of prior critics"
-            )
+        if tool in policy.runners_of(ws.state).excluded:
+            raise state.StateError(f"The Lead harness {tool} is excluded.")
         old_id = str(((ws.state.get("lead") or {}).get("owner") or {}).get("id") or "")
         owner = {
             "id": orca_cli.new_request_id(),
@@ -584,6 +582,9 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
         )
         token = _claim.set((str(ws.path), old_id))
         try:
+            from adlc import control
+
+            control.reconcile_test_waits(ws, state.now())
             checkpoint(ws, write_closed=True)
         except BaseException:
             save_local(ws, previous)
@@ -751,7 +752,7 @@ def role_candidates(
             and stage_selection.is_installed(table, tool)
             and table.harness(tool).supports(candidate.model, candidate.effort)
             and not reading.at_cutoff(tool, candidate.model)
-            and table.provider_of(tool, candidate.model) != policy.UNKNOWN
+            and (role == "author" or table.harness(tool).headless)
         ):
             candidates.append(
                 {"tool": tool, "model": candidate.model, "effort": candidate.effort}
@@ -798,17 +799,18 @@ def select_pairing(
     authors = role_candidates(root, view, "author", reading, need=need, exact=exact)
     critics = role_candidates(root, view, "critic", reading)
     delegates = role_candidates(root, view, "delegate", reading)
-    authors = [a for a in authors if any(
-        table.provider_of(c["tool"], c["model"]) != table.provider_of(a["tool"], a["model"])
-        for c in critics
-    )]
-    for author in ranked_candidates(root, view, "author", authors, reading):
+    def independent_critics(author: dict[str, str]) -> list[dict[str, str]]:
         provider = table.provider_of(author["tool"], author["model"])
-        independent = [
-            c for c in critics if table.provider_of(c["tool"], c["model"]) != provider
-        ]
-        if not independent:
-            continue
+        return [c for c in critics if provider != policy.UNKNOWN and
+                table.provider_of(c["tool"], c["model"]) not in (provider, policy.UNKNOWN)]
+
+    if not critics:
+        raise state.StateError(stage_selection.selection_hold_reason(
+            table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+        ))
+    preferred = [a for a in authors if independent_critics(a)]
+    for author in ranked_candidates(root, view, "author", preferred or authors, reading):
+        independent = independent_critics(author)
         delegate = None
         permitted_delegates = []
         for candidate in delegates:
@@ -823,7 +825,7 @@ def select_pairing(
         if permitted_delegates:
             delegate = ranked_candidates(root, view, "delegate", permitted_delegates, reading)[0]
             independent = [c for c in independent if table.provider_of(c["tool"], c["model"]) != table.provider_of(delegate["tool"], delegate["model"])]
-        critic = ranked_candidates(root, view, "critic", independent, reading)[0]
+        critic = ranked_candidates(root, view, "critic", independent or critics, reading)[0]
         return {
             "author": author,
             "delegate": delegate,
@@ -831,7 +833,7 @@ def select_pairing(
             "reason": "quota room per active assignment when every reading exists, else active work; then repository preference then policy order; optional delegation preserves an independent critic",
         }
     raise state.StateError(
-        "no eligible Lead and independent critic pairing under the saved restrictions, installation, and quota",
+        "no eligible Lead under the selected harness, exclusion, installation and quota cutoff restrictions",
         "retain the saved request; retry when eligible capacity is available or correct the explicit restrictions",
     )
 
@@ -862,7 +864,7 @@ def author_families(ws: state.Workspace, table: policy.Policy) -> set[str]:
             str(session.get("provider") or ""),
         )
     for child in (ws.state.get("lead") or {}).get("children") or []:
-        accepted = child.get("accepted") or {}
+        accepted = child.get("accepted") or child.get("failure") or {}
         if child.get("role") == "delegate" and accepted.get("contributed"):
             producer = accepted.get("producer") or {}
             add(
@@ -895,16 +897,10 @@ def select_replacement(
     """Select an eligible replacement Lead when the active Lead model is unavailable
     or explicitly replaced by the operator.
 
-    Excludes every provider family that has already reviewed the feature and
-    requires at least one remaining eligible critic outside the union of all
-    authoring families (existing authors plus the replacement).
+    Prefer a new provider that leaves an independent reviewer available.
     """
     table = policy.load(root)
     existing_authors = author_families(ws, table)
-    if policy.UNKNOWN in existing_authors:
-        raise state.StateError(
-            "an existing author's provider family is unproved; no replacement was started"
-        )
     need = (saved.start.get("lead_assessment") or {}).get("need") or {
         "trivial": "bounded",
         "standard": "ordinary",
@@ -934,6 +930,10 @@ def select_replacement(
         }.get(need, "standard"),
     }
     critics = role_candidates(root, view, "critic", reading)
+    if not critics:
+        raise state.StateError(stage_selection.selection_hold_reason(
+            table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+        ))
     if explicit_model is not None:
         cleaned = explicit_model.strip()
         if not cleaned:
@@ -973,7 +973,6 @@ def select_replacement(
                 f"replacement Lead harness {requested['tool']!r} is not an eligible author harness"
             )
         runners = policy.runners_of(ws.state)
-        provider = table.provider_of(requested["tool"], requested["model"])
         if requested["tool"] in runners.excluded:
             raise state.StateError(
                 f"replacement Lead harness {requested['tool']!r} is excluded on this feature"
@@ -982,18 +981,8 @@ def select_replacement(
             raise state.StateError(
                 "the requested replacement Lead model is at its quota cutoff"
             )
-        if provider == policy.UNKNOWN or provider in previous_critics:
-            raise state.StateError(
-                "a replacement Lead must be independent of prior critics"
-            )
-        author_union = existing_authors | {provider}
-        if not any(
-            table.provider_of(c["tool"], c["model"]) not in author_union
-            for c in critics
-        ):
-            raise state.StateError(
-                "the requested replacement Lead leaves no eligible independent critic under current policy and quota"
-            )
+        if not stage_selection.is_installed(table, requested["tool"]):
+            raise state.StateError("The requested replacement Lead is unavailable on PATH.")
         return requested
     if not allow_override and saved.start.get("lead_explicit"):
         raise state.StateError(
@@ -1001,22 +990,16 @@ def select_replacement(
             f"run `./adlc lead replace {ws.slug} [--lead <harness[:model]>]` to authorize a replacement Lead",
         )
     authors = role_candidates(root, view, "author", reading, need=need)
-    eligible = []
-    for author in authors:
+    if not authors:
+        raise state.StateError("No installed replacement Lead meets the model, exclusion and quota cutoff restrictions.")
+    def preference(author: dict[str, str]) -> tuple[bool, bool]:
         provider = table.provider_of(author["tool"], author["model"])
-        if provider in previous_critics or provider == policy.UNKNOWN:
-            continue
-        author_union = existing_authors | {provider}
-        if any(
-            table.provider_of(c["tool"], c["model"]) not in author_union
-            for c in critics
-        ):
-            eligible.append(author)
-    if not eligible:
-        raise state.StateError(
-            "no eligible replacement Lead model is available under current policy, critic independence, and quota"
+        families = existing_authors | {provider, policy.UNKNOWN}
+        return (
+            provider in previous_critics or provider == policy.UNKNOWN,
+            not any(table.provider_of(c["tool"], c["model"]) not in families for c in critics),
         )
-    return ranked_candidates(root, view, "author", eligible, reading)[0]
+    return min(ranked_candidates(root, view, "author", authors, reading), key=preference)
 
 
 def prepare_start(root: Path, slug: str, saved: Any, *, orca: Any) -> None:
@@ -1135,10 +1118,6 @@ def start_terminal(
     )
     reading = quota.with_active(root, quota.read())
     previous_critics = reviewed_families(ws)
-    if "unknown" in previous_critics:
-        raise state.StateError(
-            "a prior critic's family is unproved; no replacement was started"
-        )
     runners = policy.runners_of(ws.state)
     harness = table.harness(selection["tool"]) if selection else None
     unavailable = bool(selection) and (
@@ -1146,10 +1125,6 @@ def start_terminal(
         or selection["tool"] in runners.excluded
         or harness is None
         or not harness.supports(selection["model"], selection["effort"])
-        or stage_selection.tool_provider(
-            table, selection["tool"], selection["model"]
-        )
-        in previous_critics
     )
     replaced = False
     if not enabled(ws.state) and saved.start.get("lead_assessment"):
@@ -1192,10 +1167,6 @@ def start_terminal(
     if (
         unavailable
         or reading.at_cutoff(selection["tool"], selection["model"])
-        or stage_selection.tool_provider(
-            table, selection["tool"], selection["model"]
-        )
-        in previous_critics
     ):
         raise state.StateError("the saved Lead model is at its quota cutoff")
     title = f"Lead | {slug} | {orca_cli.new_request_id()}"
@@ -1431,7 +1402,7 @@ def child_problems(child: Any) -> list[str]:
         "accepted",
         "verification_runs",
     }
-    if not isinstance(child, dict) or set(child) != keys:
+    if not isinstance(child, dict) or set(child) - {"failure"} != keys:
         return ["Lead child request has invalid fields"]
     found = []
     for key in ("request_id", "input_sha", "input_fingerprint"):
@@ -1442,8 +1413,19 @@ def child_problems(child: Any) -> list[str]:
     if child["role"] not in ("delegate", "critic") or child["status"] not in (
         "pending",
         "accepted",
+        "failed",
     ):
         found.append("Lead child role or status is invalid")
+    failed = child["status"] == "failed"
+    if failed != isinstance(child.get("failure"), dict) or (child["status"] == "accepted") != (child["accepted"] is not None):
+        found.append("Lead child outcome disagrees with its status")
+    if failed and isinstance(child.get("failure"), dict):
+        drafts = child["failure"].get("drafts", [])
+        if not isinstance(drafts, list) or any(
+            not isinstance(row, dict) or row.get("origin_request_id") != child["request_id"]
+            or not row.get("source_id") or not row.get("excerpt") for row in drafts
+        ):
+            found.append("Lead child draft objections need their source request")
     for key in ("files", "result", "report"):
         paths = child[key] if key == "files" else [child[key]]
         if not isinstance(paths, list) or any(
@@ -1452,7 +1434,7 @@ def child_problems(child: Any) -> list[str]:
             for p in paths
         ):
             found.append(f"Lead child {key} must name repository-relative paths")
-    if not isinstance(child["selection"], dict) or set(child["selection"]) != {
+    if not isinstance(child["selection"], dict) or set(child["selection"]) - {"requested_model"} != {
         "tool",
         "model",
         "effort",
@@ -1547,7 +1529,8 @@ def input_files(ws: state.Workspace, *, result: str = "") -> dict[str, str]:
             else b"<deleted>"
         )
         mode = path.lstat().st_mode if path.exists() or path.is_symlink() else 0
-        found[name] = hashlib.sha256(str(mode).encode() + b"\0" + value).hexdigest()
+        kind = (stat.S_IFMT(mode), bool(mode & 0o111))
+        found[name] = hashlib.sha256(str(kind).encode() + b"\0" + value).hexdigest()
     return found
 
 
@@ -1619,7 +1602,7 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
                 owner = ws.state["lead"]["owner"]
                 found.append((owner["tool"], owner["model"]))
             for child in ws.state["lead"]["children"]:
-                if child["status"] != "accepted" and child_state(ws, child) in (
+                if child["status"] == "pending" and child_state(ws, child) in (
                     "running",
                     "unresolved",
                 ):
@@ -1630,9 +1613,9 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
 
 
 def ensure_children_reconciled(ws: state.Workspace) -> None:
-    if any(c["status"] != "accepted" for c in ws.state["lead"]["children"]):
+    if any(c["status"] == "pending" for c in ws.state["lead"]["children"]):
         raise state.StateError(
-            "the prior child must be collected and accepted before new work"
+            "the prior child must be collected and accepted before new work", requirement="one-writer"
         )
 
 
@@ -1676,11 +1659,10 @@ def launch_child(
             )
             if (
                 chosen is None
-                or not chosen.independent
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
                 raise state.StateError(
-                    "no independent critic is eligible under the current policy and quota"
+                    stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading)
                 )
             if not run:
                 control.start(
@@ -1737,6 +1719,7 @@ def launch_child(
                 )
             ]
             eligible_choices = []
+            preferred_choices = []
             for candidate in choices:
                 view = json.loads(json.dumps(ws.state))
                 owner = {
@@ -1759,10 +1742,12 @@ def launch_child(
                 )
                 if (
                     future
-                    and future.independent
                     and not reading.at_cutoff(future.tool, future.model)
                 ):
                     eligible_choices.append(candidate)
+                    if future.independent:
+                        preferred_choices.append(candidate)
+            eligible_choices = preferred_choices or eligible_choices
             ordered = reading.order(
                 ((c.tool, c.model) for c in eligible_choices),
                 preferred=profile.get("delegate", {}).get("tool", ""),
@@ -1771,7 +1756,7 @@ def launch_child(
             if chosen is None:
                 return {
                     "action": "author-directly",
-                    "reason": "optional delegation leaves no eligible independent critic",
+                    "reason": "optional delegation leaves no eligible critic",
                 }
         else:
             target = brief.resolve_target(ws, stage, "")
@@ -1790,10 +1775,9 @@ def launch_child(
             )
             if (
                 chosen is None
-                or not chosen.independent
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
-                raise state.StateError("no independent critic is eligible")
+                raise state.StateError(stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading))
         request = orca_cli.new_request_id()
         result = f"{ws.prefix}/child-{request}.json"
         report = (
@@ -1809,6 +1793,7 @@ def launch_child(
                     "delegate file scope must use repository-relative paths"
                 )
         selection = {key: getattr(chosen, key) for key in ("tool", "model", "effort")}
+        selection["requested_model"] = chosen.model
         child = {
             "request_id": request,
             "role": role,
@@ -1826,12 +1811,14 @@ def launch_child(
             "accepted": None,
             "verification_runs": verification_runs,
         }
+        if op := events.operation.get():
+            op.request, op.stage, op.revision = request, stage, child["input_fingerprint"]
         if role == "critic":
             child["files"] = [report]
             if stage == "plan-security-review":
                 child["files"].append(f"{ws.prefix}/threat-model.md")
         if role == "critic":
-            rendered = brief.render(
+            prompt = brief.render(
                 root,
                 ws,
                 stage,
@@ -1842,18 +1829,8 @@ def launch_child(
                 ),
                 effort=chosen.effort,
                 target=target,
-                completion="Return the report to the Lead; run no lifecycle transition.",
-            )
-            prompt = (
-                rendered
-                + "\nRead the named review guide and template. Write only the assigned report "
-                f"at {report}. The Lead owns lifecycle transactions. Return observations in the report; "
-                "run no ADLC command, edit no product file, and make no commit. Use the Lead's recorded verification evidence."
-                + (
-                    f" Also write the assigned threat model at {ws.prefix}/threat-model.md."
-                    if stage == "plan-security-review"
-                    else ""
-                )
+                completion="",
+                lead_critic=child,
             )
         else:
             prompt = (
@@ -1875,9 +1852,12 @@ def launch_child(
             "prompt": prompt,
             "owner_id": ws.state["lead"]["owner"]["id"],
             "before": input_files(ws, result=result),
-            "index": coordination._git(root, "diff", "--cached", "--binary").stdout,
+            "reviewed_tree": affected.tree_hash(root, slug) if role == "critic" else "",
+            "reviewed_tracked_tree": affected.tree_hash(root, slug, tracked_only=True) if role == "critic" else "",
             "writer_children": [],
         }
+        if op and role == "critic":
+            op.revision = runtime["children"][request]["reviewed_tree"]
         save_local(ws, runtime)
         ws.state["lead"]["children"].append(child)
         checkpoint(ws, write_closed=True)
@@ -1937,6 +1917,8 @@ def launch_child(
                     start_new_session=True,
                     pass_fds=(ready_write,),
                 )
+        except OSError:
+            return _fail_child(ws, child, "spawn")
         finally:
             os.close(ready_write)
             try:
@@ -2003,6 +1985,14 @@ def measured_child(ws: state.Workspace, child: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _result_digest(result: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def artifact_dir(ws: state.Workspace, request: str) -> Path:
+    return control_path(ws).parent / "artifacts" / request
+
+
 def finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
     """The exited supervisor writes a request-bound result outside the record."""
     path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
@@ -2015,7 +2005,7 @@ def finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
         return _finalize_child(root, slug, request)
 
 
-def _finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
+def _finalize_child(root: Path, slug: str, request: str, *, lazy: bool = False) -> dict[str, Any]:
     ws = state.load(root, slug)
     child = child_for(ws, request)
     condition = child_state(ws, child)
@@ -2029,28 +2019,20 @@ def _finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
         for name in before.keys() | after.keys()
         if before.get(name) != after.get(name)
     )
+    report_bytes = b""
+    directory = artifact_dir(ws, request)
+    directory.mkdir(parents=True, exist_ok=True)
+    if child["role"] == "critic":
+        for name in child["files"] or [child["report"]]:
+            output = root / name
+            if output.is_file() and not output.is_symlink():
+                raw = output.read_bytes()
+                install._atomic_write_bytes(directory / output.name, raw, mode=0o600)
+                if name == child["report"]:
+                    report_bytes = raw
     measured = measured_child(ws, child)
-    report = root / child["report"] if child["report"] else None
-    text = report.read_text(encoding="utf-8") if report and report.is_file() else ""
-    verdict = (
-        documents.listed_value(
-            " ".join(documents.review_sections(text).get("Verdict", [])),
-            (
-                "approve",
-                "approve with changes",
-                "reject",
-                "ship",
-                "ship with fixes",
-                "do not ship",
-                "security-approved",
-                "must-fix",
-                "do-not-ship",
-                "rework required",
-            ),
-        )
-        if text
-        else ""
-    )
+    text = report_bytes.decode("utf-8", errors="replace")
+    verdict = review_import.verdict_of(text, child["stage"]) if text else ""
     value = {
         "request_id": request,
         "input_sha": child["input_sha"],
@@ -2063,17 +2045,61 @@ def _finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
             child["selection"]["tool"], measured["session"]
         ),
         "usage": measured["usage"],
-        "report_digest": hashlib.sha256(text.encode()).hexdigest() if text else "",
+        "report_digest": hashlib.sha256(report_bytes).hexdigest() if report_bytes else "",
+        "reviewed_tree": runtime.get("reviewed_tree") or affected.tree_hash(root, slug),
+        "exit_sha": state.head(root),
+        "lazy": lazy,
         "verdict": verdict,
         "ended": state.now(),
     }
-    workspace.write_text_atomically(
-        root / child["result"], json.dumps(value, indent=2) + "\n"
-    )
+    tracked = runtime.get("reviewed_tracked_tree")
+    if tracked and tracked != "unknown" and tracked != value["reviewed_tree"]:
+        value["reviewed_tracked_tree"] = tracked
+    payload = json.dumps(value, indent=2) + "\n"
+    workspace.write_text_atomically(directory / "result.json", payload)
+    workspace.write_text_atomically(root / child["result"], payload)
     return value
 
 
-def child_command(root: Path, slug: str, request: str, action: str) -> dict[str, Any]:
+def _failed_result(ws: state.Workspace, child: dict[str, Any]) -> dict[str, Any]:
+    return {"request_id": child["request_id"], "state": "failed",
+            "failure": child["failure"], "next_command": pending(ws)["next_command"]}
+
+
+def _fail_child(ws: state.Workspace, child: dict[str, Any], reason: str, *,
+                text: str = "", **facts: Any) -> dict[str, Any]:
+    """Only a proved exit or a failed spawn may release this reservation."""
+    request = child["request_id"]
+    failure = {"reason": reason, **facts}
+    if child["role"] == "critic" and reason != "spawn":
+        failure["drafts"] = review_import.concrete_drafts(text, request)
+        report = ws.root / child["report"]
+        archive = report.with_name(f"{child['stage']}-attempt-{request}.md")
+        if report.exists() or report.is_symlink():
+            if archive.exists() or archive.is_symlink():
+                raise state.StateError("Preserve both attempt reports before retrying.", requirement="saved-work-kept")
+            report.rename(archive)
+        if archive.exists():
+            failure["archive"] = str(archive.relative_to(ws.root))
+    child.update(status="failed", failure=failure)
+    checkpoint(ws, write_closed=True)
+    return _failed_result(ws, child)
+
+
+def _child_usage(ws: state.Workspace, child: dict[str, Any], result: dict[str, Any],
+                 measured: dict[str, Any]) -> str:
+    identity = measured["identity"]
+    digest = collector.session_digest(identity["tool"], measured["session"]) or result["session_digest"]
+    ref = session_usage_ref(identity["tool"], digest) if digest else "child-" + child["request_id"]
+    store_session_usage(
+        ws, ref=ref, tool=identity["tool"], session=measured["session"],
+        usage=_cumulative(result["usage"], measured["usage"]),
+        started=child["started"], ended=result["ended"], effort=identity["effort"],
+    )
+    return ref
+
+
+def child_command(root: Path, slug: str, request: str, action: str, *, supplement: dict[str, Any] | None = None) -> dict[str, Any]:
     from adlc import control
 
     path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
@@ -2081,8 +2107,14 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
         ws = state.load(root, slug)
         require_writer(ws)
         child = child_for(ws, request)
+        if op := events.operation.get():
+            op.stage, op.revision = child["stage"], child["input_fingerprint"]
+        if child["status"] == "failed":
+            return _failed_result(ws, child)
         runtime = local(ws)
         native = runtime.get("children", {}).get(request)
+        if op and native and native.get("reviewed_tree"):
+            op.revision = native["reviewed_tree"]
         if native:
             process = critic_process.identity(
                 (root / native["log"]).with_suffix(".process.json"),
@@ -2101,20 +2133,33 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
                 native["writer_children"] = writer.writer_children
                 save_local(ws, runtime)
         if child["accepted"] is not None:
-            if (
-                hashlib.sha256((root / child["result"]).read_bytes()).hexdigest()
-                != child["accepted"]["result_digest"]
-            ):
-                raise state.StateError("the accepted child artifact changed")
+            path = root / child["result"]
+            if path.is_file():
+                raw = path.read_bytes()
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    raise state.StateError("The accepted child artifact is unreadable.") from None
+                # Old acceptances used the exact JSON bytes before formatting hooks.
+                pretty = json.dumps(obj, indent=2).encode()
+                encodings = (raw, pretty, pretty + b"\n", json.dumps(obj).encode())
+                valid = {_result_digest(obj), *(hashlib.sha256(b).hexdigest() for b in encodings)}
+                if child["accepted"]["result_digest"] not in valid:
+                    raise state.StateError("The accepted child artifact changed.", requirement="saved-work-kept")
             return {"request_id": request, "accepted": child["accepted"]}
         condition = child_state(ws, child)
         if action == "wait" or condition not in ("completed", "failed"):
             return {"request_id": request, "state": condition}
         result_path = root / child["result"]
+        directory = artifact_dir(ws, request)
+        mirror = directory / "result.json"
+        lazy = not result_path.is_file() and not mirror.is_file()
+        if not result_path.is_file() and mirror.is_file():
+            workspace.write_text_atomically(result_path, mirror.read_text())
         result = (
             json.loads(result_path.read_text(encoding="utf-8"))
             if result_path.is_file()
-            else finalize_child(root, slug, request)
+            else _finalize_child(root, slug, request, lazy=True)
         )
         if any(
             result.get(key) != child[key]
@@ -2130,624 +2175,188 @@ def child_command(root: Path, slug: str, request: str, action: str) -> dict[str,
             and bool(result["changed_paths"])
             and current_files == runtime["before"]
         )
-        if state.head(root) != child["input_sha"] or (
-            file_digest(current_files) != result.get("output_fingerprint")
-            and not removed
+        captured = child["role"] == "critic" and mirror.is_file()
+        if mirror.is_file() and result != json.loads(mirror.read_text()):
+            raise state.StateError("The child result differs from the saved exit evidence.", requirement="saved-work-kept")
+        if not captured and not removed and (
+            state.head(root) != child["input_sha"]
+            or file_digest(current_files) != result.get("output_fingerprint")
         ):
             raise state.StateError(
-                "the child output changed before collection or acceptance"
+                "the child output changed before collection or acceptance", requirement="saved-work-kept"
             )
-        runtime = local(ws)["children"][request]
-        if (
-            coordination._git(root, "diff", "--cached", "--binary").stdout
-            != runtime["index"]
-        ):
-            raise state.StateError("the child changed the Git index")
-        for name in result["changed_paths"]:
-            allowed = child["files"] or (
-                [child["report"]] if child["role"] == "critic" else []
-            )
-            if (
-                not removed
-                and allowed
-                and not any(
-                    name == p or name.startswith(p.rstrip("/") + "/") for p in allowed
-                )
-            ):
-                raise state.StateError(
-                    "the child changed a path outside its assigned scope"
-                )
+        allowed = child["files"] or ([child["report"]] if child["role"] == "critic" else [])
+        outside = [name for name in result["changed_paths"] if allowed and not any(
+            name == p or (not captured and name.startswith(p.rstrip("/") + "/")) for p in allowed
+        )]
+        ambiguous = captured and (lazy or result.get("lazy")) and (
+            bool(outside) or result["exit_sha"] != child["input_sha"]
+        )
+        if not removed and not ambiguous and (outside or (captured and result["exit_sha"] != child["input_sha"])):
+            raise state.StateError("The child changed the revision or files outside its assigned scope.",
+                                   requirement="saved-work-kept")
         measured = measured_child(ws, child)
-        if (
-            result["identity"] != measured["identity"]
-            or result["usage"] != measured["usage"]
-            or result["session_digest"]
-            != collector.session_digest(child["selection"]["tool"], measured["session"])
-        ):
-            raise state.StateError(
-                "the saved child result disagrees with its measured session"
-            )
-        changed = sorted(
-            name
-            for name in runtime["before"].keys() | current_files.keys()
-            if runtime["before"].get(name) != current_files.get(name)
-        )
+        tool = child["selection"]["tool"]
+        digest = collector.session_digest(tool, measured["session"])
+        if (measured["identity"]["tool"] != tool or result["identity"]["tool"] != tool
+                or (digest and result["session_digest"] and digest != result["session_digest"])):
+            raise state.StateError("The child measurement belongs to a different session or tool.")
+        if result["usage"] != measured["usage"] or digest != result["session_digest"]:
+            events.record_reason("usage-measured")
+        if measured["identity"]["model"] == policy.UNKNOWN and result["identity"]["model"] != policy.UNKNOWN:
+            measured["identity"] = result["identity"]
         report = root / child["report"] if child["report"] else None
-        report_text = (
-            report.read_text(encoding="utf-8") if report and report.is_file() else ""
-        )
-        report_digest = (
-            hashlib.sha256(report_text.encode()).hexdigest() if report_text else ""
-        )
-        if (
-            (not removed and result["changed_paths"] != changed)
-            or result["report_digest"] != report_digest
-            or result["completion"] != condition
-        ):
-            raise state.StateError(
-                "the result does not match its observed output and exit"
-            )
+        report_text = ""
+        if report is not None:
+            original = directory / report.name if captured else report
+            raw = original.read_bytes() if original.is_file() else b""
+            report_text = raw.decode("utf-8", errors="replace")
+            if not captured:
+                raw = report_text.replace("\r\n", "\n").encode()
+                result["reviewed_tree"] = affected.tree_hash(root, slug)
+            if result["report_digest"] != (hashlib.sha256(raw).hexdigest() if raw else ""):
+                raise state.StateError("The captured report does not match its digest.", requirement="saved-work-kept")
+            if not report.is_file() or report.is_symlink() or report.read_bytes() != raw:
+                events.record_reason("report-unchanged")
+            if captured and (state.head(root) != child["input_sha"]
+                             or result["reviewed_tree"] != affected.tree_hash(root, slug)):
+                events.warn("review-covers-delivery", "The checkout changed after review.",
+                            "Review changed product inputs before delivery.")
+        if not captured and not removed:
+            changed = sorted(name for name in runtime["before"].keys() | current_files.keys()
+                             if runtime["before"].get(name) != current_files.get(name))
+            if result["changed_paths"] != changed or (not report and result["report_digest"]):
+                raise state.StateError("The recorded output differs from the child edits.")
+        if result["completion"] != condition:
+            raise state.StateError("The recorded outcome differs from the child exit.")
         identity = measured["identity"]
         contributed = (
             child["role"] == "delegate"
             and bool(result["changed_paths"])
             and not removed
         )
-        if (identity["provider"] == "unknown" or identity["model"] == "unknown") and (
-            contributed or child["role"] == "critic"
-        ):
-            raise state.StateError("the actual child producer identity is unknown")
+        if identity["model"] == policy.UNKNOWN:
+            identity["provider"] = policy.UNKNOWN
+        if policy.UNKNOWN in (identity["model"], identity["provider"]):
+            events.record_reason("reviewer-identity")
+        unusable = report is not None and not review_import.readable(report_text)
+        if condition == "failed" or ambiguous or unusable:
+            if contributed and action != "accept":
+                return {**result, "state": "pending", "next_command": f"./adlc child accept {slug} {request}"}
+            reason = "unproved-scope" if ambiguous else "exit" if condition == "failed" else "unusable"
+            return _fail_child(
+                ws, child, reason, text=report_text, producer=identity,
+                usage_ref=_child_usage(ws, child, result, measured), contributed=contributed,
+                removed_input_fingerprint=file_digest(current_files) if removed else "",
+            )
+        imported = None
+        if child["role"] == "critic" and condition == "completed" and report_text.strip():
+            imported = review_import.review_entry(ws, child, result, report_text, supplement)
+            if report is not None and (not report.is_file() or report.is_symlink() or report.read_bytes() != raw):
+                imported["report_changed"] = True
         if action == "collect":
-            return result
+            return {**result, **({"review": imported} if imported else {})}
         entry_seq = None
-        rollback_report: tuple[Path, bytes, int] | None = None
-        rollback_result: tuple[Path, bytes, int] | None = None
-        try:
-            if child["role"] == "critic":
-                if condition != "completed" or result["completion"] != "completed":
-                    raise state.StateError(
-                        "a failed critic cannot supply a completed review"
-                    )
-                report_path = root / child["report"]
-                original_report_bytes = (
-                    report_path.read_bytes() if report_path.is_file() else b""
-                )
-                original_report_mode = (
-                    stat.S_IMODE(report_path.lstat().st_mode)
-                    if report_path.is_file()
-                    else 0o644
-                )
-                original_result_bytes = result_path.read_bytes()
-                original_result_mode = stat.S_IMODE(result_path.lstat().st_mode)
-                original_report = original_report_bytes.decode("utf-8")
-                normalized_report = _normalize_headless_critic_report(
-                    ws, original_report
-                )
-                rewrote_report = normalized_report != original_report
-                if rewrote_report:
-                    rollback_report = (
-                        report_path,
-                        original_report_bytes,
-                        original_report_mode,
-                    )
-                    install._atomic_write_bytes(
-                        report_path,
-                        normalized_report.encode("utf-8"),
-                        mode=original_report_mode,
-                    )
-                promotion = _planned_verdict_promotion(ws, child, result)
-                effective_verdict = promotion[0] if promotion else result["verdict"]
-                check_review_evidence(ws, child, effective_verdict)
-                table = policy.load(root)
-                verdict = stage_selection.verdict_of(
-                    table,
-                    ws.state,
-                    child["stage"],
-                    tool=identity["tool"],
-                    model=identity["model"],
-                    effort=identity["effort"],
-                    provider=identity["provider"],
-                    phases=tuple(child["phases"]),
-                    extra_producers=coordination.delivery_repair_producers(
-                        ws, table, stage=child["stage"]
-                    ),
-                )
-                if verdict.same_provider_as_producer or verdict.producer_unproved:
-                    raise state.StateError("the actual critic shares a producer family")
-                final_report = promotion[1] if promotion else normalized_report
-                updated_report = rewrote_report or bool(promotion)
-                promoted_result = result
-                if updated_report:
-                    rollback_report = (
-                        report_path,
-                        original_report_bytes,
-                        original_report_mode,
-                    )
-                    rollback_result = (
-                        result_path,
-                        original_result_bytes,
-                        original_result_mode,
-                    )
-                    report_bytes = final_report.encode("utf-8")
-                    install._atomic_write_bytes(
-                        report_path, report_bytes, mode=original_report_mode
-                    )
-                    report_digest = hashlib.sha256(
-                        report_path.read_text(encoding="utf-8").encode()
-                    ).hexdigest()
-                    report_mode = report_path.lstat().st_mode
-                    report_entry_digest = hashlib.sha256(
-                        str(report_mode).encode() + b"\0" + report_bytes
-                    ).hexdigest()
-                    promoted_files = {
-                        **current_files,
-                        child["report"]: report_entry_digest,
-                    }
-                    promoted_result = {
-                        **result,
-                        "verdict": effective_verdict,
-                        "report_digest": report_digest,
-                        "output_fingerprint": file_digest(promoted_files),
-                    }
-                    install._atomic_write_bytes(
-                        result_path,
-                        (json.dumps(promoted_result, indent=2) + "\n").encode("utf-8"),
-                        mode=original_result_mode,
-                    )
-                token = _accepting.set(request)
-                try:
-                    control.finish(
-                        ws,
-                        state.now(),
-                        tool=identity["tool"],
-                        model=identity["model"],
-                        provider=identity["provider"],
-                        effort=identity["effort"],
-                        verdict=effective_verdict,
-                        notes="Imported the bound child review.",
-                        phases=tuple(child["phases"]),
-                        review=child["report"],
-                        declared={"threat_model": f"{ws.prefix}/threat-model.md"}
-                        if child["stage"] == "plan-security-review"
-                        else None,
-                    )
-                finally:
-                    _accepting.reset(token)
-                if updated_report:
-                    result = promoted_result
-                entry_seq = ws.state["history"][-1]["seq"]
-            usage_ref = (
-                session_usage_ref(identity["tool"], result["session_digest"])
-                if result["session_digest"]
-                else f"child-{request}"
+        if child["role"] == "critic":
+            if not imported:
+                raise state.StateError("A failed critic cannot supply a completed review.")
+            effective_verdict = imported["verdict"]
+            imported["verification_runs"] = check_review_evidence(ws, child, effective_verdict)
+            from adlc import verify
+
+            verify.missing_evidence_citation_problems(
+                ws, child["report"], child["stage"], child["started"], result["ended"],
+                imported=imported,
             )
-            store_session_usage(
-                ws,
-                ref=usage_ref,
+            table = policy.load(root)
+            verdict = stage_selection.verdict_of(
+                table,
+                ws.state,
+                child["stage"],
                 tool=identity["tool"],
-                session=measured["session"],
-                usage=measured["usage"],
-                started=child["started"],
-                ended=result["ended"],
+                model=identity["model"],
                 effort=identity["effort"],
+                provider=identity["provider"],
+                phases=tuple(child["phases"]),
+                extra_producers=coordination.delivery_repair_producers(
+                    ws, table, stage=child["stage"]
+                ),
             )
-            child["status"] = "accepted"
-            child["accepted"] = {
-                "result_digest": hashlib.sha256(result_path.read_bytes()).hexdigest(),
-                "producer": identity,
-                "usage_ref": usage_ref,
-                "entry_seq": entry_seq,
-                "contributed": contributed,
-                "removed_input_fingerprint": file_digest(current_files)
-                if removed
-                else "",
-            }
+            if verdict.same_provider_as_producer or verdict.producer_unproved or identity["provider"] == policy.UNKNOWN:
+                events.record_reason("critic-independent")
+                imported["independent"] = False
             token = _accepting.set(request)
             try:
-                checkpoint(ws, write_closed=True)
+                control.finish(
+                    ws,
+                    state.now(),
+                    tool=identity["tool"],
+                    model=identity["model"],
+                    provider=identity["provider"],
+                    effort=identity["effort"],
+                    verdict=effective_verdict,
+                    imported_review=imported,
+                    notes="Imported the bound child review.",
+                    phases=tuple(child["phases"]),
+                    review=child["report"],
+                    declared={"threat_model": f"{ws.prefix}/threat-model.md"}
+                    if child["stage"] == "plan-security-review"
+                    else None,
+                )
             finally:
                 _accepting.reset(token)
-        except BaseException:
-            if rollback_report is not None:
-                install._atomic_write_bytes(
-                    rollback_report[0], rollback_report[1], mode=rollback_report[2]
-                )
-            if rollback_result is not None:
-                install._atomic_write_bytes(
-                    rollback_result[0], rollback_result[1], mode=rollback_result[2]
-                )
-            raise
+            entry_seq = ws.state["history"][-1]["seq"]
+        usage_ref = _child_usage(ws, child, result, measured)
+        child["status"] = "accepted"
+        child["accepted"] = {
+            "result_digest": _result_digest(result),
+            "producer": identity,
+            "usage_ref": usage_ref,
+            "entry_seq": entry_seq,
+            "contributed": contributed,
+            "removed_input_fingerprint": file_digest(current_files)
+            if removed
+            else "",
+        }
+        token = _accepting.set(request)
+        try:
+            checkpoint(ws, write_closed=True)
+        finally:
+            _accepting.reset(token)
         return {"request_id": request, "accepted": child["accepted"]}
-
-
-_BLOCKING_VERDICT = {
-    "spec-review": "reject",
-    "plan-review": "reject",
-    "code-review": "do not ship",
-    "plan-security-review": "rework required",
-    "code-security-review": "must-fix",
-}
-_SIMPLICITY_VERDICT = {
-    "approve": "approve with changes",
-    "ship": "ship with fixes",
-}
-_BLOCKING_VERDICT_PROBLEMS = frozenset(
-    {
-        "a required security action requires a blocking verdict",
-        "a failed required-result closure requires a blocking verdict",
-    }
-)
-_SIMPLICITY_VERDICT_PROBLEM = "failed simplicity prevents approve or ship"
-
-
-_FINDING_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_/.])([FSK]\d+)(?![A-Za-z0-9_/]|\.[A-Za-z0-9_])"
-)
-_REQUEST_SUMMARY_RE = re.compile(
-    r"^(\s*(?:-\s*)?(?:Defects|Can be removed):\s*)"
-    r"([FSK]\d+(?:\s*(?:,|–|-|to|and)\s*[FSK]\d+)*)"
-    r"(?=$|[\s.;,):—-])",
-    re.I,
-)
-
-
-def _replace_simplicity_pass_with_fail(text: str) -> str | None:
-    """Promote `Result: pass` to `Result: fail` on the first non-empty line under
-    the single `## Simplicity result` heading outside code fences."""
-    lines = text.splitlines(keepends=True)
-    unmasked = documents._outside_fences(text)
-    in_simplicity = False
-    headings = 0
-    target_index: int | None = None
-    pattern = re.compile(r"^([\s*_`]*Result:\s*[*_`]*)(pass)(?![A-Za-z0-9-])", re.I)
-    for index, visible in enumerate(unmasked):
-        stripped = visible.strip()
-        if stripped.startswith("## "):
-            in_simplicity = stripped[3:].strip() == documents.SIMPLICITY_SECTION
-            if in_simplicity:
-                headings += 1
-            continue
-        if in_simplicity and target_index is None and stripped:
-            target_index = index
-    if headings != 1 or target_index is None:
-        return None
-    replaced, count = pattern.subn(r"\1fail", lines[target_index], count=1)
-    if count != 1:
-        return None
-    lines[target_index] = replaced
-    return "".join(lines)
-
-
-def _normalize_headless_critic_report(ws: state.Workspace, text: str) -> str:
-    """Apply strictly mechanical, non-substantive fixes to a verified unedited
-    headless critic report:
-    1. Continue out-of-order contiguous finding IDs (e.g. restarted F1/K1) from
-       the feature's next unused ID when both source and destination IDs are
-       disjoint from earlier finding checks and protected sections, rewriting
-       only finding headings and structured Request check summary lines outside
-       code fences so evidence and prose stay untouched.
-    2. Promote `Simplicity result` `Result: pass` to `Result: fail` when the
-       report names a simplicity (`K`) finding (never weakens `fail` to `pass`).
-    """
-    if not text:
-        return text
-    updated = text
-    findings = documents.read_findings(updated)
-    previous = documents.previous_findings(ws.state)
-    sections = documents.review_sections(updated)
-    protected_ids = {row[0] for row in documents.closure_rows(updated)}
-    for heading in ("Review context", "Confirmed finding decisions"):
-        for line in sections.get(heading, []):
-            protected_ids.update(_FINDING_TOKEN_RE.findall(line))
-    mapping: dict[str, str] = {}
-    for letter in lifecycle.FINDING_LETTERS:
-        nums = [int(f.id[1:]) for f in findings if f.id[0] == letter]
-        expected = previous.get(letter, 0) + 1
-        old_ids = {f"{letter}{n}" for n in nums}
-        new_ids = {f"{letter}{expected + idx}" for idx in range(len(nums))}
-        if (
-            nums
-            and nums[0] < expected
-            and nums == list(range(nums[0], nums[0] + len(nums)))
-            and old_ids.isdisjoint(protected_ids)
-            and new_ids.isdisjoint(protected_ids)
-        ):
-            for idx, old_num in enumerate(nums):
-                mapping[f"{letter}{old_num}"] = f"{letter}{expected + idx}"
-    if mapping:
-        lines = updated.splitlines(keepends=True)
-        unmasked = documents._outside_fences(updated)
-        out_lines: list[str] = []
-        section = ""
-        for line, visible in zip(lines, unmasked, strict=True):
-            stripped = visible.strip()
-            if stripped.startswith("## "):
-                section = stripped[3:].strip()
-                out_lines.append(line)
-                continue
-            heading_match = documents._FINDING_HEADING.match(visible) if visible else None
-            if heading_match:
-                old_id = heading_match.group(1)
-                new_id = mapping.get(old_id, old_id)
-                out_lines.append(
-                    line[: heading_match.start(1)]
-                    + new_id
-                    + line[heading_match.end(1) :]
-                )
-            elif visible and section == documents.REQUEST_CHECK:
-                summary_match = _REQUEST_SUMMARY_RE.match(visible)
-                if summary_match:
-                    span_start, span_end = summary_match.span(2)
-                    replaced_ids = _FINDING_TOKEN_RE.sub(
-                        lambda m: mapping.get(m.group(1), m.group(1)),
-                        line[span_start:span_end],
-                    )
-                    out_lines.append(
-                        line[:span_start] + replaced_ids + line[span_end:]
-                    )
-                else:
-                    out_lines.append(line)
-            else:
-                out_lines.append(line)
-        candidate = "".join(out_lines)
-        expected_ids = [mapping.get(f.id, f.id) for f in findings]
-        if [f.id for f in documents.read_findings(candidate)] == expected_ids:
-            updated = candidate
-    post_findings = documents.read_findings(updated)
-    if (
-        documents.simplicity_named(updated, post_findings)
-        and documents.listed_value(
-            documents._stated_result(updated) or "", lifecycle.SIMPLICITY_RESULTS
-        )
-        == "pass"
-    ):
-        promoted_simplicity = _replace_simplicity_pass_with_fail(updated)
-        if promoted_simplicity is not None:
-            updated = promoted_simplicity
-    return updated
-
-
-def _replace_report_verdict(text: str, old: str, new: str) -> str | None:
-    """Replace the verdict token on the first non-empty line under the single
-    `## Verdict` heading outside code fences."""
-    lines = text.splitlines(keepends=True)
-    unmasked = documents._outside_fences(text)
-    in_verdict = False
-    verdict_headings = 0
-    target_index: int | None = None
-    pattern = re.compile(
-        rf"^([\s*_`]*){re.escape(old)}(?![A-Za-z0-9-])",
-        re.IGNORECASE,
-    )
-    for index, visible in enumerate(unmasked):
-        stripped = visible.strip()
-        if stripped.startswith("## "):
-            in_verdict = stripped[3:].strip() == "Verdict"
-            if in_verdict:
-                verdict_headings += 1
-            continue
-        if in_verdict and target_index is None and stripped:
-            target_index = index
-    if verdict_headings != 1 or target_index is None:
-        return None
-    replaced, count = pattern.subn(rf"\1{new}", lines[target_index], count=1)
-    if count != 1:
-        return None
-    lines[target_index] = replaced
-    return "".join(lines)
-
-
-def _planned_verdict_promotion(
-    ws: state.Workspace,
-    child: dict[str, Any],
-    result: dict[str, Any],
-) -> tuple[str, str] | None:
-    """Return `(promoted_verdict, updated_report)` when an understated
-    headless critic verdict is the only closure refusal, else None.
-
-    A headless Lead critic cannot run `./adlc finish` to see and correct a
-    verdict-strength refusal, and editing the report manually breaks the
-    child's saved output fingerprint. Promoting only toward a stricter
-    verdict after verifying the unedited report preserves every finding
-    while breaking that deadlock."""
-    current = str(result.get("verdict") or "")
-    prefix = f"{child['report']}: "
-    problems = [
-        item.removeprefix(prefix)
-        for item in documents.review_closure_problems(
-            ws.root,
-            child["report"],
-            ws.state,
-            child["stage"],
-            tuple(child["phases"]),
-            current,
-        )
-    ]
-    if not problems or not set(problems) <= (
-        _BLOCKING_VERDICT_PROBLEMS | {_SIMPLICITY_VERDICT_PROBLEM}
-    ):
-        return None
-    promoted = (
-        _BLOCKING_VERDICT.get(child["stage"], "")
-        if set(problems) & _BLOCKING_VERDICT_PROBLEMS
-        else _SIMPLICITY_VERDICT.get(current, "")
-    )
-    if not promoted or promoted == current:
-        return None
-    report_path = ws.root / child["report"]
-    if not report_path.is_file():
-        return None
-    updated = _replace_report_verdict(
-        report_path.read_bytes().decode("utf-8"), current, promoted
-    )
-    return (promoted, updated) if updated is not None else None
 
 
 def check_review_evidence(
     ws: state.Workspace, child: dict[str, Any], verdict: str
-) -> None:
+) -> list[dict[str, Any]]:
+    """Keep the bound outcomes separate from the critic's verdict."""
     from adlc import verify
 
     runs, _ = verify._load_records(verify._records_path(ws.root, ws.slug))
-    selected = [
-        next((run for run in runs if run.get("seq") == seq), None)
-        for seq in child["verification_runs"]
-    ]
-    if not selected or any(
-        run is None
-        or (run.get("scope") != "static" and run.get("stage") != child["stage"])
-        for run in selected
-    ):
-        raise state.StateError("the critic has no bound Lead verification evidence")
-    if verdict in (
-        "approve",
-        "approve with changes",
-        "ship",
-        "ship with fixes",
-        "security-approved",
-    ):
-        open_code_reviews = [
-            entry
-            for entry in workflow_rules.open_reviews(ws.state)
-            if entry.get("stage") == "code-review"
-        ]
-        open_code_phases = {
-            phase
-            for entry in open_code_reviews
-            for phase in (entry.get("phases") or ())
-        }
-        has_unphased_code_review = any(
-            not entry.get("phases") for entry in open_code_reviews
-        )
-        phases_covered = (
-            has_unphased_code_review
-            if not child["phases"]
-            else has_unphased_code_review or set(child["phases"]) <= open_code_phases
-        )
-        # In all-reviews, code-security-review runs before resolve on the same
-        # product tree whose failing tests an open code-review already cited; a
-        # security review with no `act` finding cannot return a blocking
-        # security verdict, so those already-cited failures do not block
-        # `security-approved` while the sibling code-review remains open.
-        cited_failed_runs = (
-            verify.missing_evidence_requirements(
-                ws,
-                [
-                    str(entry["review"])
-                    for entry in open_code_reviews
-                    if entry.get("review")
-                ],
-                runs,
+    by_number = {r["seq"]: r for r in runs}
+    evidence = []
+    for seq in child["verification_runs"]:
+        run = by_number.get(seq)
+        if not run or (run.get("scope") != "static" and (
+            run.get("stage") != child["stage"] or (
+                child.get("run_seq") and run.get("stage_run") not in (None, child["run_seq"])
             )
-            if (
-                child["stage"] == "code-security-review"
-                and verdict == "security-approved"
-                and phases_covered
-            )
-            else []
-        )
-        cited_trees = {
-            str(r.get("tree_after") or "")
-            for r in cited_failed_runs
-            if r.get("tree_after")
-        }
-        cited_failed_tests = {
-            test
-            for r in cited_failed_runs
-            for check in r.get("checks") or ()
-            for test in check.get("failed_tests") or ()
-        }
-
-        def _covered_by_open_code_review(run: dict[str, Any]) -> bool:
-            if (
-                not cited_failed_runs
-                or run.get("scope") == "static"
-                or run.get("required_selection_complete") is not True
-                or run.get("result") != "failed"
-            ):
-                return False
-            run_tree = str(run.get("tree_after") or "")
-            if not run_tree or run_tree not in cited_trees:
-                return False
-            run_failed = {
-                test
-                for check in run.get("checks") or ()
-                for test in check.get("failed_tests") or ()
-            }
-            return bool(run_failed) and run_failed <= cited_failed_tests
-
-        def _run_passes(candidate: dict[str, Any]) -> bool:
-            if candidate.get("scope") == "static":
-                return candidate.get("passed") is True
-            return (
-                candidate.get("required_selection_complete") is True
-                and candidate.get("result") == "passed"
-            )
-
-        def _superseded_by_passing_run(run: dict[str, Any]) -> bool:
-            run_seq = run.get("seq")
-            run_head = str(run.get("head") or "")
-            run_tree = str(run.get("tree_after") or "")
-            if (
-                type(run_seq) is not int
-                or not run_head
-                or not run_tree
-                or run_tree == "unknown"
-                or run_head != child.get("input_sha")
-                or str(run.get("tree_before") or "") != run_tree
-            ):
-                return False
-            is_static = run.get("scope") == "static"
-            if not is_static and (
-                run.get("required_selection_complete") is not True
-                or run.get("result") != "failed"
-            ):
-                return False
-            run_base = str(run.get("selection_base") or "")
-            if not is_static and (not run_base or run_base == "unresolved"):
-                return False
-            later_same_tree = [
-                later
-                for later in runs
-                if type(later.get("seq")) is int
-                and later["seq"] > run_seq
-                and later.get("scope") == run.get("scope")
-                and later.get("stage") == run.get("stage")
-                and str(later.get("head") or "") == run_head
-                and str(later.get("tree_before") or "") == run_tree
-                and str(later.get("tree_after") or "") == run_tree
-                and (
-                    is_static
-                    or (
-                        str(later.get("selection_base") or "") == run_base
-                        and later.get("selector") == run.get("selector")
-                        and later.get("feature_reader_modules")
-                        == run.get("feature_reader_modules")
-                        and (later.get("keyword") or None)
-                        == (run.get("keyword") or None)
-                        and (later.get("marker") or None)
-                        == (run.get("marker") or None)
-                    )
-                )
-            ]
-            if not later_same_tree:
-                return False
-            latest = max(later_same_tree, key=lambda item: item["seq"])
-            if not _run_passes(latest):
-                return False
-            return is_static or verify.has_complete_suite_results(
-                latest.get("suites") or {}, root=ws.root
-            )
-
-        if any(
-            not _run_passes(run)
-            and not _covered_by_open_code_review(run)
-            and not _superseded_by_passing_run(run)
-            for run in selected
-        ):
-            raise state.StateError(
-                "failed or incomplete required evidence cannot become a successful review"
-            )
+        )):
+            raise state.StateError("The review needs its own bound verification runs.")
+        if run["scope"] == "static":
+            status = "passed" if run.get("passed") else "failed"
+        elif run.get("required_selection_complete") is not True:
+            status = "incomplete"
+        else:
+            status = run.get("result") or "incomplete"
+        evidence.append({"seq": seq, "scope": run["scope"], "result": status})
+    if not evidence:
+        raise state.StateError("The review has no bound verification evidence.")
+    gaps = [r["seq"] for r in evidence if r["result"] != "passed"]
+    if gaps and verdict not in review_import.NEGATIVE:
+        events.warn("tests-before-review", f"Failed or incomplete verification runs {gaps}.",
+                    "Check the failed cases and run the missing checks before delivery.")
+    return evidence
 
 
 def reviewed_families(ws: state.Workspace) -> set[str]:
@@ -2756,12 +2365,6 @@ def reviewed_families(ws: state.Workspace) -> set[str]:
         for entry in ws.state.get("history") or []
         if str(entry.get("stage") or "").endswith("review")
     }
-    for child in (ws.state.get("lead") or {}).get("children", []):
-        if child["role"] == "critic" and child_state(ws, child) in (
-            "completed",
-            "failed",
-        ):
-            families.add(measured_child(ws, child)["identity"]["provider"])
     return families
 
 
@@ -2804,6 +2407,21 @@ def session_usage_ref(tool: str, digest: str) -> str:
     return ref if execution.REF_TOKEN.fullmatch(ref) else f"{tool}-{digest}"
 
 
+def _cumulative(old: Any, new: Any) -> Any:
+    if not old:
+        return new
+    merged = dict(new or old)
+    for key, previous in old.items():
+        latest = merged.get(key)
+        if previous is not None and (
+            latest is None or (key in execution.USAGE_MEASURES and latest < previous)
+        ):
+            merged[key] = previous
+    if merged != new:
+        events.record_reason("usage-measured")
+    return merged
+
+
 def store_session_usage(
     ws: state.Workspace,
     *,
@@ -2823,15 +2441,11 @@ def store_session_usage(
         ),
         None,
     )
+    if previous:
+        usage = _cumulative(previous.get("usage"), usage)
+        started = min(started, previous["started"])
+        ended = max(ended, previous["ended"])
     if usage:
-        if previous and previous.get("usage"):
-            for key in execution.USAGE_MEASURES:
-                old, new = previous["usage"].get(key), usage.get(key)
-                if old is not None and (new is None or new < old):
-                    raise state.StateError(
-                        "the session counter does not extend the accepted measurement"
-                    )
-            started = min(started, previous["started"])
         collector.append_coordinator_row(
             ws.state,
             started=started,

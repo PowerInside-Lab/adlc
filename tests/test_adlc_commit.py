@@ -153,6 +153,10 @@ def test_the_commit_takes_the_workspace_and_named_paths_and_nothing_else(
     _write(repo, "README.md", "staged only\n")
     _git(repo, "add", "README.md")
     _write(repo, "notes.txt", "untracked\n")
+    private = f"docs/features/{SLUG}/child-local.json"
+    _write(repo, private, "{}\n")
+    _git(repo, "add", "-f", private)
+    _write(repo, f"docs/features/{SLUG}/.lead.json.tmp", "{}\n")
     _write(repo, "src/app.py", "print('two')\n")
     _write(repo, "src/new.py", "new = True\n")
     before = _git(repo, "rev-parse", "HEAD")
@@ -178,6 +182,10 @@ def test_the_commit_takes_the_workspace_and_named_paths_and_nothing_else(
         "ADLC-Paths: "
         + json.dumps([f"docs/features/{SLUG}", "src/app.py", "src/new.py"]),
     ]
+    assert _git(repo, "diff", "--cached", "--name-only", "--", private) == private
+    _git(repo, "restore", "--staged", private)
+    (repo / private).unlink()
+    (repo / f"docs/features/{SLUG}/.lead.json.tmp").unlink()
     status = _status(repo)
     assert status["src/other.py"] == "MM"
     assert status["README.md"] == "M "

@@ -21,6 +21,10 @@ It owns discovery, the configuration draft, separate informed optional-rule cons
    **Open the owed author run:** `./adlc begin <stage|next> <slug> --tool <tool>`; the command resolves the model and effort itself (`references/model-policy.md`, "Effective runtime identity"), and `--model`/`--effort` are only the fallback for a harness it cannot measure.
    The command records the start and prints the brief.
    In Lead mode, the Lead opens author runs; it launches required critics with `./adlc critic launch <slug>`.
+   Prefer another eligible provider for review.
+   Keep the requested model separate from the measured answer, including an unknown answer.
+   After a failed attempt inspect its archived objections and launch the owed critic in the open run.
+   A rejection goes to resolution.
    A child follows its bounded request instead of opening a stage, because the Lead owns the lifecycle transaction.
    A first stage also prepares the workspace, branch, and Linear issue (`references/linear.md`, "The link"): reuse the worktree's issue, or create one with `--title <name> --description <text>`.
    Use `--unlinked` only when the user explicitly says to use no issue, never to avoid setup or an approval prompt.
@@ -33,7 +37,7 @@ It owns discovery, the configuration draft, separate informed optional-rule cons
    Coordinator wakes use `./adlc orca after-wake <saved feature>` after saved Run/identity validation, never a wake-suggested direct check: intake must save the request before consuming mail.
    `./adlc orca start <slug>` resumes setup in the feature's own worktree and opens its saved Lead or coordinator.
    A new feature defaults to one continuing Lead; repository `workflow.execution_mode` and explicit startup options can select coordinator mode.
-   Startup assesses the request once and reports a provisional Lead, optional delegate, and independent critic under current quota and repository `lead` preferences (`references/model-policy.md`).
+   Startup assesses the request once and reports a provisional Lead, optional delegate, and separately launched critic under current quota and repository `lead` preferences (`references/model-policy.md`).
    A first `begin` links that worktree to Linear and refuses elsewhere; later stages run in any checkout.
 4. **Verify** with `./adlc verify <slug>`: the stage's checks, the record check alone in a document stage; cite its run number in the owning document.
    The last phase of an implement assignment then runs `./adlc verify <slug> --debug`, which `finish` requires unless the selection is empty, unresolved, or whole-tier; an earlier phase of a multi-phase assignment runs none, because that run covers the change since the merge base.
@@ -114,6 +118,9 @@ It reconciles ownership and returns the pending action without starting a succes
 Only the bound Lead invokes record-writing commands, because a stale author or child could overwrite accepted lifecycle evidence.
 A child returns its result to that Lead; a foreign or unresolved writer leaves the record unchanged and resumes through the ownership check.
 `./adlc lead status <slug>` reads this evidence without opening a run or closing a wait.
+When the harness omits the answering model, save the unknown identity alongside the requested model.
+Only pending requests hold the writer.
+Preserve measured costs and concrete objections from a failed attempt when retrying.
 The Lead checkpoints before child dispatch and uses `child wait`, `child collect`, and `child accept` to reconcile the saved request before further work (`references/commands.md`, "Default Lead ownership").
 Coding acceptance supplies edits; the Lead still verifies and completes the author stage.
 The supervisor writes the bound child result artifact after exit; the child writes only its assigned product files or review report and returns observations there.

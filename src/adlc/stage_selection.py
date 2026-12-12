@@ -431,7 +431,7 @@ def producer_runs(
         if relevant & set(session.get("run_seqs") or []):
             found.add((session["tool"], tool_provider(policy_table, session["tool"], session.get("model", ""))))
     for child in lead.get("children") or []:
-        accepted = child.get("accepted") or {}
+        accepted = child.get("accepted") or child.get("failure") or {}
         if child.get("role") == "delegate" and (child.get("stage") == author_stage or accepted.get("entry_seq") in relevant) and accepted.get("contributed"):
             if not phases or set(phases) & set(child.get("phases") or []):
                 producer = accepted["producer"]
@@ -1077,11 +1077,11 @@ def resolve_class(
     proposals: list[str] = []
     for entry in entries:
         text = review_text.get(str(entry.get("review") or ""))
-        if text is None:
+        if text is None and "finding_records" not in entry:
             return author
         if entry.get("closure_findings"):
             return author
-        proposals += [finding.proposed for finding in documents.read_findings(text)]
+        proposals += [finding.proposed for finding in documents.entry_findings(entry, text)]
     if proposals and all(stops.is_deferred_or_rejected(p) for p in proposals):
         return "light"
     return author
@@ -1128,6 +1128,7 @@ def _reviewer_refusal(
     tool: str,
     candidate: policy.Candidate | None,
     runs: tuple[tuple[str, str], ...],
+    *, lead: bool = False,
 ) -> str:
     """The ordered eligibility checks shared by selection and its hold reason."""
     harness = table.harness(tool)
@@ -1141,6 +1142,8 @@ def _reviewer_refusal(
         return f"reviewer executable {harness.command} is unavailable on PATH"
     if candidate is None or not harness.supports(candidate.model, candidate.effort):
         return f"reviewer {tool} has no supported model/effort pair"
+    if lead:
+        return ""
     provider = table.provider_of(tool, candidate.model)
     if provider == policy.UNKNOWN:
         return f"reviewer {tool} model provider is unknown"
@@ -1180,12 +1183,19 @@ def _select_reviewer(
         extra_producers=extra_producers,
         table=table,
     )
+    lead = state.get("execution_mode") == "lead"
     unproved = _has_unbounded_producer(table, runs)
+
+    def independent(tool: str, model: str) -> bool:
+        provider = table.provider_of(tool, model)
+        return not unproved and provider != policy.UNKNOWN and not _shares_producer(
+            table, tool, model, provider, runs
+        )
 
     if selected := runners.stage_selection(stage):
         candidate = policy.Candidate(selected.model, selected.effort)
-        reason = _reviewer_refusal(table, runners, selected.tool, candidate, runs)
-        if reason:
+        reason = _reviewer_refusal(table, runners, selected.tool, candidate, runs, lead=lead)
+        if reason or (lead and reading and reading.at_cutoff(selected.tool, selected.model)):
             return None
         return _at(
             table,
@@ -1194,13 +1204,13 @@ def _select_reviewer(
             stage_class,
             selected.tool,
             override=selected,
-            independent=not unproved,
-            reason=(
-                "a producer is unknown, so independence is unproved" if unproved else ""
+            independent=independent(selected.tool, selected.model),
+            reason="" if independent(selected.tool, selected.model) else (
+                "producer overlap or unknown provider" if lead else "a producer is unknown, so independence is unproved"
             ),
         )
     eligible = _independent_reviewers(
-        table, runners, stage_class, complexity, runs, preference=preference, reading=reading
+        table, runners, stage_class, complexity, runs, preference=preference, reading=reading, lead=lead
     )
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
     used = {
@@ -1219,6 +1229,8 @@ def _select_reviewer(
         eligible = [pair for pair in eligible if not reading.at_cutoff(*pair)]
     if not eligible:
         return None
+    if lead:
+        eligible = [pair for pair in eligible if independent(*pair)] or eligible
     chosen = (
         reading.order(eligible, used=used, preferred=(preference or {}).get("tool", ""))
         if reading is not None
@@ -1230,8 +1242,10 @@ def _select_reviewer(
         stage,
         stage_class,
         chosen,
-        independent=not unproved,
-        reason="a producer is unknown, so independence is unproved" if unproved else "",
+        independent=independent(chosen, dict(eligible)[chosen]),
+        reason="" if independent(chosen, dict(eligible)[chosen]) else (
+            "producer overlap or unknown provider" if lead else "a producer is unknown, so independence is unproved"
+        ),
         override=(
             policy.ModelSelection(
                 chosen,
@@ -1263,6 +1277,7 @@ def _independent_reviewers(
     *,
     preference: dict[str, str] | None = None,
     reading: quota.Reading | None = None,
+    lead: bool = False,
 ) -> list[tuple[str, str]]:
     """The configured reviewers that pass `_reviewer_refusal`, with their
     model of the cell after its quota route, in list order: independence is
@@ -1283,7 +1298,7 @@ def _independent_reviewers(
                 reading,
             )
         )
-        and not _reviewer_refusal(table, runners, tool, candidate, runs)
+        and not _reviewer_refusal(table, runners, tool, candidate, runs, lead=lead)
     ]
 
 
@@ -1354,6 +1369,18 @@ def selection_hold_reason(
         state, stage, phases, target, extra_producers=extra_producers, table=table
     )
     selected = runners.stage_selection(stage)
+    if state.get("execution_mode") == "lead":
+        reasons = []
+        for tool in ([selected.tool] if selected else runners.review or table.reviewers):
+            candidate = policy.Candidate(selected.model, selected.effort) if selected else routed(
+                table, tool, table.candidate(tool, STAGE_CLASSES[stage], policy.complexity_of(state)), reading
+            )
+            refusal = _reviewer_refusal(table, runners, tool, candidate, runs, lead=True)
+            if not refusal and candidate and reading and reading.at_cutoff(tool, candidate.model):
+                refusal = f"{tool} {candidate.model} is at the quota cutoff"
+            if refusal:
+                reasons.append(refusal)
+        return "usage-limit: " + (", ".join(reasons) or "no eligible critic under the selected model restrictions")
     if selected:
         reason = _reviewer_refusal(
             table,

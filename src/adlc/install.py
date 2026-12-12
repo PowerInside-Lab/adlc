@@ -66,6 +66,7 @@ MANAGED_GITIGNORE_ENTRIES: tuple[str, ...] = (
     ".driver.json",
     ".driver.lock",
     ".lead.json",
+    "/{features_dir}/*/child-*.json",
     ".lead.json.*.tmp",
     ".adlc.lock",
     ".adlc-locks/",
@@ -711,7 +712,10 @@ def _write_skill_stubs(root: Path) -> None:
 def update_gitignore(root: Path) -> None:
     """Idempotently manage the `# BEGIN ADLC` ... `# END ADLC` block in `.gitignore`."""
     path = root / ".gitignore"
-    block = "\n".join((GITIGNORE_BEGIN, *MANAGED_GITIGNORE_ENTRIES, GITIGNORE_END))
+    features = workspace.features_dir(root).as_posix()
+    literal = re.sub(r"([*?\[\]\\])", r"\\\1", features)
+    entries = (line.replace("{features_dir}", literal) for line in MANAGED_GITIGNORE_ENTRIES)
+    block = "\n".join((GITIGNORE_BEGIN, *entries, GITIGNORE_END))
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
     lines = existing.splitlines()
     if GITIGNORE_BEGIN in lines and GITIGNORE_END in lines:
@@ -1828,14 +1832,14 @@ def lock_differs_from_local(root: Path) -> bool:
 
 def _lead_owns_all_answering_turns(root: Path, slug: str, ws: Any) -> bool:
     """Whether every answered, unended turn for `slug` belongs to `ws`'s Lead owner."""
-    from adlc import collector, lead, operator_record
+    from adlc import collector, lead, operator_record, orca_cli
 
     owner = (ws.state.get("lead") or {}).get("owner") or {}
     lead_tool = str(owner.get("tool") or "")
     lead_digest = str(owner.get("session_digest") or "")
     if not lead_tool or not lead_digest:
         return False
-    lead_terminal = str(lead.local(ws).get("terminal") or "")
+    lead_terminal = str(lead.local(ws).get("terminal") or orca_cli.in_orca_terminal() or "")
     active = [
         entry
         for entry in operator_record._read_entries(root, slug)
@@ -1926,6 +1930,16 @@ def _candidate_merge_hold_reasons(
         }
     if exempt_lead:
         exempt.add("Lead writer or child remains active or unresolved")
+        if assignment is not None and not assignment.accepted:
+            from types import SimpleNamespace
+
+            from adlc import worker_observation
+
+            # Only exact process or dispatch exit exempts an obsolete assignment.
+            ctx = SimpleNamespace(root=root, orca=_optional_orca_client())
+            if worker_observation._exit_evidence(ctx, assignment).status == "completed":
+                exempt.add("open driven assignment")
+                assignment = None
         if assignment is None:
             if lead_ws is not None and _lead_owns_all_answering_turns(
                 root, feature_slug, lead_ws

@@ -882,8 +882,8 @@ def _queue_problems(row: dict[str, Any], where: str) -> list[str]:
     value = row["queue"]
     required = {"run_seq", "pid", "process_start"}
     assignment = {"task_id", "dispatch_id", "terminal", "request_id"}
-    if row.get("kind") != "system-wait" or row.get("reason") != "queue":
-        return [f"{where}.queue belongs only to a queue wait"]
+    if row.get("kind") != "system-wait" or row.get("reason") not in ("queue", "tests"):
+        return [f"{where}.queue belongs only to a verification wait"]
     if not isinstance(value, dict) or set(value) not in (
         required,
         required | assignment,

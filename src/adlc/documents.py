@@ -686,12 +686,33 @@ def closure_findings(text: str) -> list[str]:
     ]
 
 
+def entry_findings(entry: dict[str, Any], text: str) -> list[Finding]:
+    if "finding_records" not in entry:
+        return read_findings(text)
+    return [
+        Finding(
+            id=row["id"],
+            title=(f"{row['severity']} — " if row.get("severity") else "") + row["title"],
+            attacker=row.get("attacker", ""), impact=row.get("impact", ""),
+            action=row.get("action", ""), proposed=row.get("proposed", ""),
+            klass=row.get("class", ""), scope_revision=row.get("scope_revision", ""),
+            prefilter=row.get("prefilter", ""),
+        )
+        for row in entry["finding_records"]
+    ]
+
+
 def review_findings(
     root: Path, record: dict[str, Any], entry: dict[str, Any]
 ) -> list[Finding]:
     """Read original classifications for failed checks without inventing new IDs."""
 
     def read(path: str) -> list[Finding]:
+        source = entry if entry.get("review") == path and "finding_records" in entry else next(
+            (e for e in record.get("history", []) if e.get("review") == path), {}
+        )
+        if "finding_records" in source:
+            return entry_findings(source, "")
         try:
             return read_findings((root / path).read_text()) if path else []
         except (OSError, UnicodeError):
@@ -770,10 +791,9 @@ def review_closure_problems(
         if not origin:
             problems.append(f"{identifier}: unknown original finding")
             continue
-        report = str(origin.get("review") or "")
         try:
             original_findings = {
-                f.id: f for f in read_findings((root / report).read_text())
+                f.id: f for f in review_findings(root, record, origin)
             }
         except (OSError, UnicodeError):
             problems.append(f"{identifier}: original report is unreadable")
@@ -1196,6 +1216,52 @@ def bound_question_class(
     return "product" if amended else ""
 
 
+def _same_decision_scope(record: dict[str, Any], review: str, source: str, finding: str) -> bool:
+    if review == source:
+        return True
+    if record.get("execution_mode") != "lead":
+        return False
+    entries = {e["review"]: e for e in record.get("history", []) if e.get("review")}
+    if source not in entries or review not in entries:
+        return False
+    from adlc import stops
+
+    def scope(entry: dict[str, Any], stated: str) -> str:
+        if stated:
+            return stated
+        phases = entry.get("phases") or []
+        if phases:
+            return phases[0] if len(phases) == 1 else ""
+        return stops.flow().object_of(entry["stage"])
+
+    original = next(((e, r) for e in entries.values() for r in e.get("finding_records", [])
+                     if r["id"] == finding), None)
+    if not original:
+        return False
+    origin_entry, origin = original
+    expected = scope(origin_entry, origin.get("scope", ""))
+    for path in (source, review):
+        entry = entries[path]
+        if finding not in workflow_rules.unresolved_findings(entry):
+            return False
+        stated = next((r for r in entry.get("finding_records", []) if r["id"] == finding), None)
+        if stated and (scope(entry, stated.get("scope", "")) != expected or any(
+            stated.get(k) != origin.get(k) for k in ("scope_revision", "class")
+        )):
+            return False
+        closure = entry.get("closure_scopes", {}).get(finding)
+        if closure and closure != expected:
+            return False
+    return set(entries[review].get("phases", ())) <= set(entries[source].get("phases", ()))
+
+
+def reusable_answer(record: dict[str, Any], review: str, finding: str, klass: str) -> str:
+    for d in reversed(record.get("decisions") or []):
+        if d.get("review") and _has_bound_answer({**record, "decisions": [d]}, review, finding, d["id"], klass):
+            return d["id"]
+    return ""
+
+
 def _has_bound_answer(
     record: dict[str, Any], review: str, finding: str, cells: str, klass: str
 ) -> bool:
@@ -1214,10 +1280,10 @@ def _has_bound_answer(
             decision.get("id") in cited
             and decision.get("class") == klass
             and decision.get("decided_by") == "user"
-            and decision.get("review") == review
+            and _same_decision_scope(record, review, decision.get("review", ""), finding)
             and question
             and question[1] not in open_ids
-            and question[2] == f"Decision for {finding} in {review}"
+            and question[2] == f"Decision for {finding} in {decision.get('review')}"
             and str(decision.get("decision") or "").strip().lower()
             not in ("", "explain")
         ):
@@ -1566,22 +1632,20 @@ def closure_decision(
     A finding deferral needs the bound answer's proof and its report citation:
     report text and user attribution alone do not prove an operator answer.
     """
-    subject = closure_question(finding.id, review)
-    bound_subject = f"Decision for {finding.id} in {review}"
     answer = next(
         (
             decision
             for decision in reversed(record.get("decisions") or [])
-            if str(decision.get("question") or "").split("] ", 1)[-1]
-            in (subject, bound_subject)
-            and decision.get("review") == review
+            if _same_decision_scope(record, review, decision.get("review", ""), finding.id)
+            and str(decision.get("question") or "").split("] ", 1)[-1]
+            in (closure_question(finding.id, decision["review"]), f"Decision for {finding.id} in {decision['review']}")
         ),
         {},
     )
     words = str(answer.get("decision") or "").strip().lower()
     if answer.get("decided_by") != "user" or words in ("", "explain"):
         return ""
-    if str(answer.get("question") or "").split("] ", 1)[-1] == subject:
+    if str(answer.get("question") or "").split("] ", 1)[-1] == closure_question(finding.id, answer["review"]):
         return (
             str(answer.get("id") or "")
             if answer.get("default_accepted") is True

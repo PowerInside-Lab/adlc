@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import shutil
 import subprocess
@@ -4535,3 +4536,135 @@ def test_post_close_whole_tree_convergence_skips_review_while_partial_revert_ref
     _git(feature, "commit", "-qm", "revert(demo): full revert back to close")
     assert merge.post_close_review_next(state.load(feature, SLUG)).stage == ""
     assert merge.prepare(state.load(feature, SLUG)).eligible is True
+
+
+def test_ad645_pre_close_edit_requires_review_at_delivery(checkouts: tuple[Path, Path]) -> None:
+    """Keep delivery coverage when the edit precedes the close commit."""
+    from adlc import affected, workflow_rules
+
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    ws.state["execution_mode"] = "lead"
+    head = _git(feature, "rev-parse", "HEAD")
+    target = _git(primary, "rev-parse", "origin/main")
+    closed = ws.state["history"][-1]
+    review = {"stage": "code-review", "seq": closed["seq"] - 1, "findings": [],
+              "reviewed_tree": affected.tree_hash(feature, SLUG)}
+    ws.state["history"].insert(-1, review)
+    assert not merge._post_close_review_problems(ws, source=head)
+    product = feature / "changed.py"
+    product.write_text("changed = True\n")
+    assert workflow_rules.uncovered_reviews(ws.state, affected.tree_hash(feature, SLUG)) == ["code-review"]
+    review["reviewed_tree"] = affected.tree_hash(feature, SLUG)
+    assert merge._post_close_review_problems(ws, source=head)
+    assert _git(primary, "rev-parse", "origin/main") == target
+    review["reviewed_tree"] = affected.tree_hash(feature, SLUG, revision=head)
+    assert not merge._post_close_review_problems(ws, source=head)
+
+
+def test_reviewed_target_advance_keeps_only_clean_merge_coverage(checkouts: tuple[Path, Path]) -> None:
+    """A proved target advance once asked for another critic despite identical feature work."""
+    from adlc import affected
+
+    primary, feature = checkouts
+    ws = state.load(feature, SLUG)
+    ws.state["execution_mode"] = "lead"
+    scratch = feature / "scratch.py"
+    scratch.write_text("temporary = 1\n")
+    head = _git(feature, "rev-parse", "HEAD")
+    tracked = affected.tree_hash(feature, SLUG, tracked_only=True)
+    review = dict(stage="code-review", seq=ws.state["history"][-1]["seq"] - 1,
+                  findings=[], reviewed_sha=head, reviewed_tree=affected.tree_hash(feature, SLUG),
+                  reviewed_tracked_tree=tracked)
+    ws.state["history"].insert(-1, review)
+    assert tracked != review["reviewed_tree"]
+    assert not merge._post_close_review_problems(ws, source=head)
+    scratch.unlink()
+    _move_target(primary, {"target.py": "v = 1\n"})
+    _git(feature, "merge", "--no-edit", "origin/main")
+    merged = _git(feature, "rev-parse", "HEAD")
+    assert not merge.uncovered_reviews(ws)
+    assert not merge._post_close_review_problems(ws, source=merged)
+    _write(feature, "target.py", "v = 2\n")
+    assert merge.uncovered_reviews(ws) == ["code-review"]
+    _git(feature, "commit", "-qam", "unreviewed edit")
+    assert merge._post_close_review_problems(ws, source=_git(feature, "rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_lead_repair_review_covers_only_its_product_tree(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, known: bool,
+) -> None:
+    """AD-645: a completed same-provider review must unblock only the reviewed repair."""
+    from adlc import affected, lead, runtime_identity, worker_observation
+
+    primary, root = checkouts
+    ws = state.load(root, SLUG)
+    model = "gpt-6.1-sol"
+    owner = dict(id="trial", session_digest="a" * 16, tool="codex", model=model,
+                 provider="openai", effort="xhigh")
+    choice = {k: owner[k] for k in ("tool", "model", "effort")}
+    ws.state.update(execution_mode="lead", runners={"review": ["codex"]}, lead={
+        "owner": owner, "selection": choice, "children": [], "checkpoint": None,
+        "sessions": [{**owner, "phase_ids": [], "run_seqs": [1]}],
+    })
+    monkeypatch.setattr(stage_selection, "which", lambda c: c)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "first"))
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {100: (1, "first", "codex")})
+    _git(root, "config", "core.excludesfile", str(primary.parent / "excludes"))
+    (primary.parent / "excludes").write_text(".lead.json\nchild-*.json\n")
+    lead.save_local(ws, dict(owner_id="trial", pid=100, pid_started="first", terminal=""))
+    ws.state["history"][-1].update(choice, provider="openai")
+    ws.path.write_text(yaml.safe_dump(ws.state, sort_keys=False))
+    lead.checkpoint(ws, write_closed=True)
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "record Lead fixture")
+    target = _git(primary, "rev-parse", "origin/main")
+
+    def repair(value: int) -> str:
+        _write(root, "src/app.py", f"print({value})\n")
+        _git(root, "add", "src/app.py")
+        _git(root, "commit", "-qm", "repair")
+        return _git(root, "rev-parse", "HEAD")
+
+    def review(head: str) -> None:
+        view = state.load(root, SLUG)
+        owed = control._effective_next_stage(view)
+        assert owed.stage == "code-review"
+        selected = stage_selection.select_stage(policy.load(root), view.state, owed.stage, phases=owed.phases)
+        assert selected and selected.tool == "codex"
+        seq = state.next_seq(view.state)
+        path = f"{view.prefix}/code-review-{seq}.md"
+        _write(root, path, "## Verdict\nship\n")
+        view.state["history"].append({
+            **view.state["history"][-1], "stage": owed.stage, "seq": seq,
+            "model": model if known else "unknown", "provider": "openai" if known else "unknown",
+            "phases": list(owed.phases), "review": path, "verdict": "ship",
+            "findings": [], "finding_records": [], "closure_findings": [], "simplicity": "pass",
+            "reviewed_tree": affected.tree_hash(root, SLUG), "reviewed_sha": head,
+            "request_id": f"trial-{seq}", "base_commit": head,
+            "original_report_digest": hashlib.sha256((root / path).read_bytes()).hexdigest(),
+        })
+        state.save(view)
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "review repair")
+
+    review(repair(3))
+    identity = runtime_identity.RuntimeIdentity(model, "openai", "xhigh")
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 101, "second"))
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {101: (1, "second", "codex")})
+    monkeypatch.setattr(runtime_identity, "resolve", lambda *a, **kw: runtime_identity.Resolved(identity, "measured"))
+    monkeypatch.setattr(runtime_identity, "_measured", lambda *a, **kw: (identity, "openai", True))
+    restarted = lead.resume(root, SLUG)
+    assert restarted["owner"]["id"] != owner["id"]
+    if _status(root):
+        _git(root, "add", "-A")
+        _git(root, "commit", "-qm", "record restarted Lead")
+    assert not merge.post_close_review_next(state.load(root, SLUG)).stage
+    later = repair(4)
+    assert not merge.prepare(state.load(root, SLUG)).eligible
+    assert _git(primary, "rev-parse", "origin/main") == target
+    review(later)
+    prepared = _prepare_after_go(root)
+    assert prepared.eligible
+    assert _execute(root, prepared).merge_commit == _git(primary, "rev-parse", "origin/main")

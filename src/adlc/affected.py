@@ -869,7 +869,7 @@ def change_set(root: Path, base: str) -> list[str]:
 # --- The tested tree's identity --------------------------------------------
 
 
-def tree_hash(root: Path, slug: str) -> str:
+def tree_hash(root: Path, slug: str, *, revision: str = "", tracked_only: bool = False) -> str:
     """The tested tree's identity: every tracked and untracked path except the
     feature's own selected workspace and the inert paths, committed and
     uncommitted alike.
@@ -905,7 +905,15 @@ def tree_hash(root: Path, slug: str) -> str:
                     text=True,
                 ).stdout
 
-            git("read-tree", "HEAD")
+            git("read-tree", revision or "HEAD")
+            if revision:
+                # A delivery command may run outside the feature checkout.
+                inert = inert_checker(root)
+                remove = [path for path in git("ls-files", "-z").split("\0")
+                          if path and (inert(path) or (excluded and (path == excluded or path.startswith(excluded + "/"))))]
+                if remove:
+                    git("update-index", "--force-remove", "-z", "--stdin", stdin="\0".join(remove) + "\0")
+                return git("write-tree").strip() or "unknown"
 
             def present(path: str) -> bool:
                 try:
@@ -919,6 +927,9 @@ def tree_hash(root: Path, slug: str) -> str:
             # The fresh index still hashes every relevant byte, including an
             # edit that preserves size and timestamps; no stat cache certifies it.
             inert = inert_checker(root)
+            # A reviewer can see scratch files that the delivered commit omits.
+            # Keep staged additions and tracked edits in the reproducible snapshot.
+            loose = set(_git(root, "ls-files", "--others", "--exclude-standard", "-z")) if tracked_only else set()
             paths = list(
                 dict.fromkeys(
                     path
@@ -926,6 +937,7 @@ def tree_hash(root: Path, slug: str) -> str:
                         "ls-files", "--cached", "--others", "--exclude-standard", "-z"
                     ).split("\0")
                     if path
+                    and path not in loose
                     and not inert(path)
                     and (
                         excluded is None

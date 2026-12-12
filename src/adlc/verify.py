@@ -42,6 +42,7 @@ from adlc import (
     affected,
     config,
     documents,
+    events,
     heavy_run,
     kpi,
     lifecycle,
@@ -1169,6 +1170,23 @@ def _prepare_unchanged(
     return prepared, unchanged
 
 
+class _NotReady(Exception):
+    def __init__(self, check: Check):
+        self.check = check
+
+
+def _readiness_check(root: Path, suite: str) -> Check | None:
+    problem = _suite_readiness_problem(root, suite)
+    if problem is None:
+        return None
+    command, _, hint = problem
+    return Check(
+        f"{suite}-readiness", command, returncode=1,
+        tail=[f"The {suite} suite readiness check failed. " +
+              (hint or "Restore the test prerequisite and repeat verification.")],
+    )
+
+
 @contextlib.contextmanager
 def _prepared_lock(
     root: Path,
@@ -1189,6 +1207,7 @@ def _prepared_lock(
     expected_tree: str | None = None,
     target: str | None = None,
     records_snapshot: dict[str, str | None] | None = None,
+    prerequisite_results: dict | None = None,
 ) -> Iterator[tuple[heavy_run.Waited | None, PreparedCases]]:
     prepared, unchanged = _prepare_unchanged(
         root,
@@ -1213,10 +1232,11 @@ def _prepared_lock(
             root, decision, prepared.scopes, prepared.additions,
             prepared.settings.source_audits, runs, retain_from,
         )
-    final_checks = (
-        _selected_final_checks(root, decision, mode, deferred=False)
-        + _selected_final_checks(root, decision, mode, deferred=True)
-    )
+    final_checks = []
+    if not cases and not keyword and not marker:
+        final_checks = _selected_final_checks(root, decision, mode, deferred=False)
+        if retain_from == "final":
+            final_checks += _selected_final_checks(root, decision, mode, deferred=True)
     if (
         decision.baseline != "unresolved"
         and affected.python_independent_paths(decision.changed, root=root)
@@ -1229,6 +1249,48 @@ def _prepared_lock(
             raise StalePreparation
         yield None, prepared
         return
+    if prerequisite_results is not None:
+        prepared.prerequisite_results = prerequisite_results
+    if prepared.retention_profiles and (retain_from == "final" or final_checks):
+        # Reuse pytest proof only while unchanged() covers its exact inputs.
+        # A command check may still need admission even if no cases must run.
+        try:
+            with _recorded_run(slug), heavy_run.owned_processes():
+                proof = run_selected_cases(
+                    root, slug, decision, runs, mode, prepared=copy.deepcopy(prepared),
+                    retain_from=retain_from, delivery_shape=delivery_shape,
+                    readers=readers, execute=False,
+                )
+        except ExecutionRequired:
+            pass
+        else:
+            if proof[1] == "passed" and unchanged():
+                prepared.retained_result = proof
+                if not final_checks:
+                    yield None, prepared
+                    return
+    cfg = config.load_config(root)
+    specs = []
+    if prepared.retained_result is None:
+        for suite, modules in required.items():
+            if not modules:
+                continue
+            settings = cfg.pytest_suites.get(suite)
+            if settings and settings.prerequisite:
+                specs.append((settings.prerequisite, _prerequisite_env(root, settings)))
+    for check in final_checks:
+        if check.prerequisite and _missing_deferred_prerequisite(root, check) is None:
+            specs.append((check.prerequisite, _prerequisite_env(root)))
+    pending = [(cmd, env) for cmd, env in specs if _prereq_key(cmd, env) not in prepared.prerequisite_results]
+    prepared.prerequisite_results.update(_run_prerequisites(root, pending))
+    for cmd, env in specs:
+        check = prepared.prerequisite_results[_prereq_key(cmd, env)]
+        if not check.passed:
+            raise _NotReady(check)
+    if slug and prepared.retained_result is None:
+        for suite, modules in required.items():
+            if modules and (check := _readiness_check(root, suite)):
+                raise _NotReady(check)
     with heavy_run.held(command, slug, on_wait=on_wait, budget=budget) as waited:
         if not unchanged():
             raise StalePreparation
@@ -1332,13 +1394,6 @@ def run_all(
         static_plan.append((cfg_check.name, cfg_check.command, None, cfg_check))
     # Built-in `records` check is always included and exempt from `records_only`.
     static_plan.append((RECORDS_CHECK[0], (*RECORDS_CHECK[1], slug, "--all"), None, None))
-    if scope == "final" and not records_only:
-        for check in (*selected_final_non_deferred, *selected_final_deferred):
-            if check.prerequisite and _missing_deferred_prerequisite(root, check) is None:
-                prereq_specs.append((check.prerequisite, _prerequisite_env(root)))
-        for suite_cfg in cfg.pytest_suites.values():
-            if suite_cfg.prerequisite:
-                prereq_specs.append((suite_cfg.prerequisite, _prerequisite_env(root, suite_cfg)))
 
     prereq_results = _run_prerequisites(root, prereq_specs)
     checks: list[Check] = [
@@ -1471,6 +1526,7 @@ def run_all(
                         budget=acquisition_budget,
                         expected_tree=tree_before,
                         target=target,
+                        prerequisite_results=prereq_results,
                         on_wait=(
                             owned_waits.queue if owned_waits and starts_tests else None
                         ),
@@ -1501,6 +1557,9 @@ def run_all(
                         test_checks.extend(deferred_checks)
                         if any(not check.passed for check in deferred_checks):
                             final_result = "failed"
+            except _NotReady as error:
+                waited = None
+                suites, final_result, test_checks = scopes, "incomplete", [error.check]
             except StalePreparation:
                 return run_all(
                     root,
@@ -3269,7 +3328,8 @@ def run_debug_cases(
         and not keyword
         and not marker
     )
-    delivery_shape = feature or required_only
+    partial = decision.selector == PARTIAL_SELECTOR
+    delivery_shape = feature or (required_only and not partial)
     # A derived or `--feature` run starts the frontend selection of its own
     # change set; a run of named cases or a narrowed run starts none, because
     # `-k` and `-m` are pytest expressions. A delivery-shaped run starts it
@@ -3311,6 +3371,7 @@ def run_debug_cases(
             waited_seconds=waited.seconds if waited else None,
             admission=waited.evidence() if waited else None,
             scope="debug",
+            selector_detail=decision.reason if partial else "",
             suites=suites,
             result=result,
             stage=str(run.get("stage")),
@@ -3326,7 +3387,7 @@ def run_debug_cases(
                 else None
             ),
             required_selection_complete=(
-                required_selection_complete(suites, root=root)
+                False if partial else required_selection_complete(suites, root=root)
                 if delivery_shape
                 else None
             ),
@@ -3405,7 +3466,10 @@ def run_debug_cases(
                     environment=environment,
                 )
                 if frontend_tests and not delivery_shape:
-                    command_checks = _run_command_checks(root, selected_final_checks)
+                    command_checks = _run_command_checks(
+                        root, selected_final_checks,
+                        prerequisite_results=prepared.prerequisite_results if prepared else None,
+                    )
                     checks.extend(command_checks)
                     if any(not check.passed for check in command_checks):
                         result = "failed"
@@ -3428,6 +3492,8 @@ def run_debug_cases(
                     stopped="a termination signal stopped the run before execution",
                 )
             ]
+        except _NotReady as error:
+            result, checks = "incomplete", [error.check]
         except StalePreparation:
             return run_debug_cases(
                 ws,
@@ -3586,6 +3652,10 @@ def _prove_retained(
         delivery_shape=feature,
         records_snapshot=dict(records_snapshot),
     )
+    if not prepared.retention_profiles and any(
+        scope["modules"] for scope in prepared.scopes.values()
+    ):
+        return None
     progress.update(prepared.scopes)
     owned_waits = _OwnedWaits(ws)
     try:
@@ -4427,8 +4497,29 @@ def _is_feature_run_of_review(
     )
 
 
+def _link_review_runs(entry: dict[str, Any]) -> list[tuple[str, int]]:
+    """A malformed report reference cannot erase the bound test obligation."""
+    runs = entry.get("verification_runs", [])
+    bound = {r["seq"] for r in runs}
+    debug = [r for r in runs if r["scope"] == "debug"]
+    required = [r["seq"] for r in debug if r["result"] != "passed"] or [r["seq"] for r in debug]
+    cited = []
+    for record in entry["finding_records"]:
+        missing = "missing test evidence" in record["title"].lower()
+        ids = record["evidence_runs"]
+        valid = [n for n in ids if n in bound]
+        if valid != ids or (missing and not set(required).intersection(valid)):
+            events.warn("tests-before-review", f"Check {record['id']}'s verification citation.",
+                        f"Check the assigned runs {sorted(bound)} before resolving this finding.")
+            record["evidence_runs"] = list(dict.fromkeys([*valid, *required]))
+        if missing:
+            cited.extend((record["id"], n) for n in required or [0])
+    return cited
+
+
 def missing_evidence_citation_problems(
-    ws: Workspace, path: str, stage: str, started: str, finished: str
+    ws: Workspace, path: str, stage: str, started: str, finished: str,
+    *, imported: dict[str, Any] | None = None,
 ) -> list[str]:
     """Problems of a review report's `Missing test evidence` citations.
 
@@ -4437,6 +4528,9 @@ def missing_evidence_citation_problems(
     its required selection, so a finding on it would cost the covered resolve
     a rerun that only confirms the pass.
     """
+    if imported is not None:
+        _link_review_runs(imported)
+        return []
     if stage not in FEATURE_TEST_STAGES or not (ws.root / path).is_file():
         return []
     runs, _ = _load_records(_records_path(ws.root, ws.slug))
@@ -4513,7 +4607,11 @@ def missing_evidence_requirements(
             if documents.CONFIRMED_HEADING in text
             else ""
         )
-        for finding, seq in _missing_evidence_citations(text):
+        cited = (
+            _link_review_runs(entry) if "finding_records" in entry
+            else _missing_evidence_citations(text)
+        )
+        for finding, seq in cited:
             decision = documents.closure_decision(
                 ws.state, path, findings[finding], rows.get(finding), entry["stage"]
             )
@@ -4524,7 +4622,7 @@ def missing_evidence_requirements(
                     )
                 continue
             original = next((r for r in runs if r.get("seq") == seq), None)
-            if original is None and seq > 0 and (not run_seqs or min(run_seqs) > seq):
+            if original is None and ("finding_records" in entry or (seq > 0 and (not run_seqs or min(run_seqs) > seq))):
                 required.append(
                     {
                         "seq": seq,
@@ -5010,6 +5108,7 @@ def _select_cases_of_feature(
 #: The selector of a debug run derived from the change since `HEAD`, the one
 #: run the implement finish check accepts (`phase_test_problems`).
 CHANGE_SELECTOR = "tree diff and bounded readers"
+PARTIAL_SELECTOR = "partial change with uncovered paths"
 FEATURE_SELECTOR = "feature change and bounded readers"
 
 
@@ -5098,10 +5197,22 @@ def derive_change_selection(root: Path, base: str, tree: str) -> ChangeSelection
         if scope["status"] != "bounded"
     ]
     if unbounded:
+        # Never expand an unknown bound to the suite directory. Keep concrete
+        # modules that the same selection proved for the mapped inputs.
+        modules = {
+            suite: sorted(set(scope["modules"]) & set(affected.suite_test_modules(root, suite)))
+            for suite, scope in scopes.items()
+        }
+        uncovered = sorted({p for values in decision.deferring_paths.values() for p in values})
+        why = "Uncovered paths: " + ", ".join(uncovered or paths) + ". " + "; ".join(unbounded)
+        if not any(modules.values()):
+            return ChangeSelection("unbounded", reason=why)
         return ChangeSelection(
-            "unbounded",
-            reason=f"the change since {base} has no bounded selection — "
-            + "; ".join(unbounded),
+            "partial", replace(
+                decision, selector=PARTIAL_SELECTOR, reason=why, suite_problems=None,
+                adlc_selection=tuple(modules["adlc"]), unit_selection=tuple(modules["unit"]),
+                selection=tuple(modules["integration"]), unit_narrowed=True, integration_narrowed=True,
+            ), modules, why,
         )
     if not any(scope["modules"] for scope in scopes.values()) and not (
         _selected_final_checks(root, decision, "reach", deferred=False)
@@ -5154,9 +5265,7 @@ def _select_cases_of_change(
 ) -> affected.Decision | None:
     """The derived debug run's selection (`derive_change_selection`).
 
-    `None`, with the reason printed, when no case can observe the change. A
-    change with no bound is refused before any pytest process starts: a suite
-    that started anyway would repeat cases the change cannot affect.
+    Run any bounded modules and report the uncovered inputs separately.
     """
     base = "" if tree == "unknown" else _merge_base(root, slug)
     selection = derive_change_selection(root, base, tree)
@@ -5165,14 +5274,9 @@ def _select_cases_of_change(
             selection.reason,
             f"name the cases with `./adlc verify {slug} --debug <node-id>`",
         )
-    if selection.kind == "unbounded":
-        raise StateError(
-            f"{selection.reason}; no pytest process started and nothing is recorded",
-            f"name the cases with `./adlc verify {slug} --debug <node-id>`, or "
-            f"request the whole tier with `./adlc verify {slug} --full`",
-        )
-    if selection.kind == "empty":
-        print(f"adlc: {selection.reason}; no case runs and nothing is recorded")
+    if selection.kind in {"unbounded", "empty", "partial"}:
+        events.warn("tests-before-review", selection.reason,
+                    f"Name additional checks with ./adlc verify {slug} --debug <node-id>.")
     return selection.decision
 
 
@@ -5281,7 +5385,7 @@ def phase_test_problems(
             "run the stage in a checkout with a commit, or repair the git "
             f"command that failed, then run `{derive}`",
         )
-    if selection.decision is None:
+    if selection.decision is None or selection.kind == "partial":
         return PhaseTestCheck(
             accepted=[
                 f"no derived test run is required: {selection.reason}; the "
@@ -5622,11 +5726,7 @@ def _open_wait(
             return
         from adlc import coordination
 
-        identity = (
-            coordination.queue_wait_identity(current, run)
-            if reason == "queue"
-            else None
-        )
+        identity = coordination.queue_wait_identity(current, run) if reason in ("queue", "tests") else None
         seq = state.next_seq(current.state)
         rows.append(
             {
@@ -7150,6 +7250,7 @@ class PreparedCases:
     tree: str
     facts: GitChangeFacts
     prerequisite_results: dict = field(default_factory=dict)
+    retained_result: tuple[dict[str, Any], str, list[Check]] | None = None
     retention_profiles: dict[tuple[str, str], dict[str, Any]] = field(
         default_factory=dict
     )
@@ -7664,6 +7765,18 @@ def run_selected_cases(
         prepared.settings,
         prepared.tree,
     )
+    if prepared.retained_result is not None:
+        suites, result, checks = prepared.retained_result
+        if frontend_tests:
+            checks.extend(_run_command_checks(
+                root, _selected_final_checks(root, decision, mode, deferred=False),
+                owned=True, prerequisite_results=prepared.prerequisite_results,
+            ))
+        if browser_tests and all(check.passed for check in checks):
+            checks.extend(run_browser_suites(
+                root, decision, mode, owned=True, prerequisite_results=prepared.prerequisite_results,
+            ))
+        return suites, result if all(check.passed for check in checks) else "failed", checks
     facts = prepared.facts
     refinements = facts.refinements
     checks: list[Check] = []
@@ -7685,31 +7798,11 @@ def run_selected_cases(
                 )
             ],
         )
-    # Feature verification runs configured suite readiness commands before
-    # collection, including delivery-shaped debug runs.
-    if slug:
-        for suite_name, scope_data in scopes.items():
-            if not scope_data["modules"]:
-                continue
-            readiness = _suite_readiness_problem(root, suite_name)
-            if readiness is not None:
-                cmd_text, _detail, hint = readiness
-                message = (
-                    f"The {suite_name} suite readiness check failed; no {suite_name} selection was started. "
-                    + (hint if hint else "Restore the test prerequisite and repeat verification.")
-                )
-                return (
-                    scopes,
-                    "incomplete",
-                    [
-                        Check(
-                            f"{suite_name}-readiness",
-                            cmd_text,
-                            returncode=1,
-                            tail=[message],
-                        )
-                    ],
-                )
+    # The stack may have stopped while the request waited for the lock.
+    if slug and execute:
+        for suite, scope in scopes.items():
+            if scope["modules"] and (check := _readiness_check(root, suite)):
+                return scopes, "incomplete", [check]
     with tempfile.TemporaryDirectory(prefix="adlc-cases-") as temporary:
         directory = Path(temporary)
         invocation_number = 0

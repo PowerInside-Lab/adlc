@@ -1,13 +1,26 @@
 # Agent-Driven Development Lifecycle (ADLC)
 
-*Last updated: 2026-12-08*
+## What a review protects
+
+Suppose a critic finds a defect and the author edits the code before the Lead collects the report.
+The objection still matters.
+The Lead keeps the report, resolves the defect and obtains review of the changed code before delivery.
+That lets work continue without treating the earlier review as evidence for later edits.
+
+ADLC starts with the requested result and names the harm a check prevents.
+It limits the action that could cause that harm, respects the decisions you reserve and keeps useful work after failure.
+It reuses evidence and measures the effect on delivery, cost and your time.
+The release lists these principles and the corresponding actions in `references/requirements.yml`.
+The Python dependency lockfile serves a separate purpose.
+
+## How ADLC works
 
 **When AI agents can write code quickly, human attention becomes the bottleneck in software delivery.**
 ADLC is an operating model built around a single human **Product Owner** — a product manager, founder, or technical lead — that turns one person's product judgment into the output of an entire engineering team.
 
 ADLC sits above modern coding harnesses (Claude Code, Codex, Grok, Antigravity) and multi-machine orchestration (Orca ADE).
 It lets one Product Owner steer **dozens — and in some cases hundreds — of features in parallel** and matches human involvement to each task: three checkpoints on an open-ended feature, one checkpoint on an exact ticket, and no checkpoints on bookkeeping.
-AI agents handle architecture, coding, independent cross-provider review, browser-measured UI critique, and recovery.
+AI agents handle architecture, coding, review in a separate session, browser-measured UI critique, and recovery.
 They interrupt the human only where product taste or a real trade-off requires a person.
 
 All shared memory lives in Git, and every feature records hard **KPIs**: human interruptions, wait time, review rounds, duration, and exact token and API spend.
@@ -84,7 +97,9 @@ Only the Product Owner is a human; every other role below is an AI agent.
   The author of the current deliverable talks to you, answers review findings, and edits the work.
   The coordinator asks only when it is holding for you, and the close worker asks the merge question.
 - **Independent critics (AI agents) — check and report.**
-  Every review runs in a fresh session on a **different AI provider** from the author's.
+  Every review runs in a fresh session.
+  Lead mode prefers a different provider and keeps the review when only an overlapping provider qualifies or the harness omits the answering model.
+  Coordinator mode requires another provider.
   A critic assumes nothing, verifies claims against the real code, checks security and simplicity, writes a structured verdict, and exits without touching the code.
   Errors are caught before they ever reach you.
 
@@ -242,7 +257,7 @@ Spec (AI author ↔ AI critic)  →  Plan (AI author ↔ AI critic)  →  Code (
 Four rules keep interactions clean across all three objects:
 
 - **Authors converse; critics report.**
-  A critic runs on a different AI provider, writes structured findings, and exits without editing anything.
+  A critic inspects the change in a separate session and writes a report without editing product files.
   Only the object's author talks to the Product Owner, and it applies fixes in a single `resolve` pass after all critics finish.
 - **The Product Owner approves objects, not individual stages.**
   Whenever a feature's stop level includes an approval, it happens once at the end of an object — never after every internal step.
@@ -264,9 +279,11 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   ADLC therefore scales horizontally past one laptop's compute limits.
 - **One continuing Lead per new feature.**
   On compatible 0.2 runners, startup defaults to Lead mode after the matched delivery and recovery pilot.
-  It assesses request need once, then jointly recommends a Lead, optional delegate, and independent critic using active work, complete quota readings, repository preferences, and existing policy order.
+  It assesses request need once, then jointly recommends a Lead, optional delegate, and separately launched critic using active work, complete quota readings, repository preferences, and existing policy order.
   Unknown quota stays unknown; the startup recommendation reserves no future child capacity and changes no spending limit.
   The saved Lead remains the author through stage changes, while actual children recheck launch eligibility and contributing providers.
+  A failed attempt preserves its concrete objections for a replacement critic.
+  A later product edit needs a review of the new tree, even if the original report approved the earlier version.
   Repository `workflow.execution_mode` or explicit `--execution-mode coordinator` can select the separate coordinator workflow; existing saved modes are never converted by a default change.
   In coordinator mode, the coordinator dispatches stage workers under its existing configured policy.
   It reuses author sessions to preserve context across `resolve` and approval presentations when that session can be resumed, runs consecutive implementation phases in one session until the **context window** fills, and monitors workers through fast **hooks** that report activity, turn endings, and checked questions without carrying worker prose.
@@ -447,7 +464,7 @@ How to read the diagram:
 | `plan-review` | Start by asking "What will fail" to challenge unverified premises, then verify coverage, sequencing, and simplicity | Verdict and findings |
 | `plan-security-review` | High risk only: analyze trust boundaries, threats, and authorization before code is written | Threat model, authZ matrix, verdict |
 | `implement` | Build phases in order (one worker continues across pending phases until an external precondition or a full context window requires a new session), verify changes, and write the delivery note | Code, tests, delivery note, commits |
-| `code-review` | Review code against the spec and plan on a different provider, running static checks and one focused regression check | Verdict and findings |
+| `code-review` | Review code against the spec and plan in a separate session, running static checks and one focused regression check | Verdict and findings |
 | `code-security-review` | High risk only: trace every approved mitigation into real code and run negative security checks | Mitigation trace, verdict |
 | `accept` | Run the spec's objective done-when checks itself, then present named result parts and gap parts for the Product Owner's verdict | Part-by-part verdicts, defect findings if any |
 | `resolve` | Author's return after an object's critics: apply delegated decisions, ask each reserved or bound decision separately, execute fixes, or re-specify on a confirmed wrong requirement | Updated object, recorded finding decisions |
@@ -472,7 +489,7 @@ Cite a rule by its name, not its number, so that a renumbered list never sends a
 12. `security-classification` — risk class is set at `specification` from the security controls and boundaries the feature actually changes (such as authentication, permissions, billing, or secrets), not just which files or folders it touches; security findings follow one deterministic severity standard where only `act` blocks approval.
 13. `plain-language` — every question to the Product Owner opens with one clear question in ordinary words, states only facts that change the answer (including anything unchecked or failed), and omits internal codes, run numbers, and commit hashes.
 14. `process-budget` — any change that adds a rule, stop, stage, or record obligation must remove one or prove the time it saves on measured runs.
-15. `model-and-provider-policy` — match harness, model, and effort to each stage's role and feature complexity, review on a different provider from the producer, never ask the Product Owner to identify a harness or model, and record effective identity and deviations.
+15. `model-and-provider-policy` — match harness, model, and effort to each stage's role and feature complexity, prefer a different provider for Lead reviews, never ask the Product Owner to identify a harness or model, and record effective identity and deviations.
 
 Route inputs accept `--route` (`--reviews` alias); critic inputs accept `--critic` (`--review` alias).
 Legacy route names remain readable: `document` → `doc-only`, `phased` → `plan`, `planned` → `plan-reviewed`, and `reviewed` or high-risk `secured` → `all-reviews`.

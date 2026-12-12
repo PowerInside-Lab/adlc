@@ -102,11 +102,12 @@ class StateError(Exception):
     """
 
     def __init__(
-        self, message: str, next_action: str = "", operator_item: str = ""
+        self, message: str, next_action: str = "", operator_item: str = "", *, requirement: str = ""
     ) -> None:
         super().__init__(message)
         self.next_action = next_action
         self.operator_item = operator_item
+        self.requirement = requirement
 
 
 #: What to do when the raise site names nothing better. It fits every refusal
@@ -136,7 +137,8 @@ def refusal(error: StateError) -> str:
     item = error.operator_item
     actor = f"operator, {item}" if item else "caller"
     action = error.next_action or DEFAULT_NEXT_ACTION
-    return f"adlc: {error}\nadlc: next ({actor}): {action}"
+    tag = f"[{error.requirement}] " if error.requirement else ""
+    return f"adlc: {tag}{error}\nadlc: next ({actor}): {action}"
 
 
 @dataclass
@@ -225,6 +227,14 @@ def load(root: Path, slug: str) -> Workspace:
             "are frozen history and are not written",
             "leave this record as it is; it is closed history",
         )
+    from adlc import events
+
+    op = events.operation.get()
+    if op and op.slug == slug and not op.stage:
+        run = lifecycle.open_run(state) or {}
+        op.stage = run.get("stage") or state.get("stage", "")
+        checkpoint = (state.get("lead") or {}).get("checkpoint") or {}
+        op.revision = checkpoint.get("input_fingerprint") or state.get("base_commit", "")
     return Workspace(root=root, slug=slug, path=path, state=state)
 
 
@@ -309,6 +319,7 @@ def problems(ws: Workspace) -> list[str]:
         if (
             isinstance(entry, dict)
             and entry.get("stage") in workflow_rules.REVIEW_STAGES
+            and "finding_records" not in entry
         ):
             found += documents.section_problems(ws.root, str(entry.get("review") or ""))
             if (

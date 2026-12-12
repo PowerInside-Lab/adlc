@@ -129,6 +129,8 @@ def read_reference(name: str, *, root: Path | None = None) -> str:
     """Read a UTF-8 file under `adlc/resources/references/`, appending
     `.adlc/rules/<name>` under `root` when present."""
     base_text = read_text(f"references/{name}")
+    if name.endswith(".yml"):
+        return base_text
     extra = _project_override(root, "rules", name)
     if extra is None:
         return base_text
@@ -246,6 +248,7 @@ def materialize_share(destination: Path, checkout_root: Path | None = None) -> N
                 for child in sorted(rules_dir.iterdir()):
                     if (
                         child.name == "SKILL.md"
+                        or child.suffix == ".yml"
                         or child.is_symlink()
                         or not child.is_file()
                     ):

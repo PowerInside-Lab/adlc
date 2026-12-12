@@ -297,13 +297,11 @@ def commit_paths(
     new_head = _git(root, "rev-parse", "HEAD").stdout.strip()
     if new_head == parent:
         return Result(commit=parent, parent=parent, paths=(), unchanged=True)
-    drift = _git(
-        root, "--literal-pathspecs", "status", "--porcelain", "-z", "--", *selection
-    ).stdout
-    if drift.strip("\0"):
+    drift = _changed(root, selection)
+    if drift:
         raise StateError(
             f"committed {new_head}, but a selected file still differs from it: "
-            + ", ".join(sorted({e.path for e in _entries(drift)})),
+            + ", ".join(sorted({e.path for e in drift})),
             "review the remaining change (a hook may have edited it), verify, and "
             "run the same command again",
         )
@@ -395,7 +393,17 @@ def _changed(root: Path, selection: list[str]) -> list[_Entry]:
         "--",
         *selection,
     ).stdout
-    return _entries(output)
+    features = workspace.features_dir(root)
+
+    def private(name: str) -> bool:
+        path = Path(name)
+        return path.parent.parent == features and (
+            path.name.startswith((".lead.json", ".driver.json", ".operator-question.json"))
+            or path.match("child-*.json")
+        )
+
+    return [entry for entry in _entries(output)
+            if not any(private(name) for name in (entry.path, *entry.extra))]
 
 
 def _drops_staged_lines(root: Path, path: str) -> bool:

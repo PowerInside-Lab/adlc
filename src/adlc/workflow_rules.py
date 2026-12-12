@@ -6,6 +6,7 @@ Rendering and report ownership remain in ``timeline``.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -891,6 +892,34 @@ def _plan_owed(state: dict[str, Any], record: Any, phase_coverage: Coverage) -> 
         )
         and bool(phase_coverage.pending or phase_coverage.remediation_pending)
     )
+
+
+def uncovered_reviews(
+    state: dict[str, Any], tree: str, *,
+    target_advance: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[str]:
+    """Historical reviews without a tree retain their original coverage rules."""
+    if state.get("execution_mode") != "lead":
+        return []
+    from adlc import lifecycle
+
+    floor = lifecycle.respecify_floor(state) or 0
+    latest = {
+        e["stage"]: e for e in state.get("history", [])
+        if e.get("stage") in ("code-review", "code-security-review")
+        and e.get("seq", 0) > floor and "reviewed_tree" in e
+    }
+    missing = []
+    for stage in ("code-review", "code-security-review"):
+        if stage not in latest or stage in accepted_skips(state):
+            continue
+        entry = latest[stage]
+        if tree == "unknown" or entry["reviewed_tree"] == "unknown" or is_open(entry):
+            missing.append(stage)
+        elif tree not in (entry["reviewed_tree"], entry.get("reviewed_tracked_tree")):
+            if target_advance is None or not target_advance(entry):
+                missing.append(stage)
+    return missing
 
 
 def derive_next_stage(state: dict[str, Any]) -> NextStage:

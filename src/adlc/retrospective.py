@@ -272,7 +272,7 @@ def _operator_events(
                 add(entry.get("finished"), "accept", "trial-defect", str(finding))
         if not text or documents.CONFIRMED_HEADING not in text:
             continue
-        proposed = {f.id: f.proposed for f in documents.read_findings(text)}
+        proposed = {f.id: f.proposed for f in documents.entry_findings(entry, text)}
         rows = documents.finding_decision_rows(
             text.split(documents.CONFIRMED_HEADING, 1)[1]
         )

@@ -1,0 +1,152 @@
+principles:
+  result-first:
+    aim: Remove work that serves only the procedure.
+    ask: What changes for the operator if we remove this step?
+  named-harm:
+    aim: Compare the harmful case with a harmless one that looks similar.
+    ask: Who or what can cause which loss, and how can ADLC tell it happened?
+  narrow-action:
+    aim: Stop that action at the point of risk and let other work continue.
+    ask: Which action can actually cause the loss?
+  operator-authority:
+    aim: Respect explicit limits and let the Lead repair technical failures.
+    ask: What decision requires the operator’s judgment or permission?
+  recoverable-work:
+    aim: Keep results, objections, edits, and known costs without granting approval.
+    ask: What remains useful after a failure?
+  least-process:
+    aim: Prefer that solution before adding a validator, question, retry, or record.
+    ask: Can we remove the cause, derive the fact, or reuse a decision?
+  measured-value:
+    aim: Follow the result through delivery and compare defects, recovery time, cost, and operator attention.
+    ask: Did this change reduce harm or just move the interruption?
+requirements:
+  delivered-revision-checked:
+    principle: narrow-action
+    source: A failed, incomplete or stale check
+    harm: An unchecked revision can reach the target.
+    action: deliver
+    condition: required_checks_missing
+    response: stop
+    actor: lead
+    recovery: Run the required checks on the candidate.
+    continue:
+    - collect_report
+    - accept_report
+    - resolve_findings
+    - edit_code
+    - close_feature
+  review-covers-delivery:
+    principle: narrow-action
+    source: A missed objection or later edit
+    harm: The delivered code can lack review.
+    action: deliver
+    condition: required_review_missing_for_tree
+    response: stop
+    actor: lead
+    recovery: Resolve open findings and review the changed tree.
+    continue:
+    - collect_report
+    - accept_report
+    - resolve_findings
+    - edit_code
+    - close_feature
+  delivery-authorized:
+    principle: operator-authority
+    source: A wrong branch or missing consent
+    harm: A write can change shared work without authority.
+    action: publish
+    condition: target_or_consent_missing
+    response: stop
+    actor: lead
+    recovery: Check the target and obtain the required approval.
+  spending-authorized:
+    principle: operator-authority
+    source: An ineligible paid run
+    harm: The run can exceed the approved budget.
+    action: spend
+    condition: outside_grant
+    response: stop
+    actor: lead
+    recovery: Select an eligible model or obtain the required grant.
+  one-writer:
+    principle: named-harm
+    source: Two writers in one checkout
+    harm: One writer can overwrite the other.
+    action: write
+    condition: writer_unresolved
+    response: stop
+    actor: lead
+    recovery: Reconcile the current writer before another write.
+  operator-decides:
+    principle: operator-authority
+    source: An agent answers a reserved question
+    harm: The operator loses control of the decision.
+    action: decide
+    condition: reserved_decision
+    response: stop
+    actor: operator
+    recovery: Wait for the operator to answer the pending question.
+  saved-work-kept:
+    principle: recoverable-work
+    source: A destructive retry, commit or cleanup
+    harm: Saved edits or evidence can disappear.
+    action: replace
+    condition: saved_work_at_risk
+    response: stop
+    actor: lead
+    recovery: Preserve the work before replacing it.
+  critic-independent:
+    principle: measured-value
+    source: The author and critic can share a provider
+    harm: A shared blind spot can hide a defect.
+    action: select
+    condition: overlapping_or_unknown_provider
+    response: record
+    actor: lead
+    recovery: Prefer a different eligible provider and retain the selection evidence.
+  report-readable:
+    principle: result-first
+    source: The report has missing or ambiguous fields
+    harm: An objection can disappear.
+    action: accept
+    condition: report_ambiguous
+    response: warn
+    actor: lead
+    recovery: Keep the finding open and establish the missing facts.
+  tests-before-review:
+    principle: narrow-action
+    source: A critic approves with test gaps
+    harm: A defect can survive review.
+    action: accept
+    condition: tests_incomplete_or_failed
+    response: warn
+    actor: lead
+    recovery: Complete checks and review any subsequent code change before delivery.
+  reviewer-identity:
+    principle: least-process
+    source: A harness omits the answering model
+    harm: The record can attribute work to the wrong model.
+    action: accept
+    condition: answering_model_unavailable
+    response: record
+    actor: lead
+    recovery: Record unknown separately from the requested model.
+  usage-measured:
+    principle: measured-value
+    source: A log changes after collection
+    harm: Known costs can disappear.
+    action: measure
+    condition: counter_inconsistent
+    response: record
+    actor: lead
+    recovery: Retain supported cumulative measurements and record the discrepancy.
+  report-unchanged:
+    principle: recoverable-work
+    source: An edit after finalization
+    harm: The working copy can misrepresent the critic.
+    action: accept
+    condition: report_changed_after_exit
+    response: record
+    actor: lead
+    recovery: Use the captured report and record the difference.

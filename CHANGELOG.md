@@ -4,6 +4,24 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.31 — 2026-12-12
+
+### Action needed
+
+- Upgrade active worktrees and target branches together with `./adlc upgrade --version 0.2.31` before merging features whose records adopt the new structured review findings, failed-child records, or wait process identity, because earlier releases reject those new fields during validation.
+
+### New
+
+- Bundled release-owned design principles and requirements in `references/requirements.yml`, with `events.py` recording structured command outcomes and diagnostic codes outside the worktree.
+- Added tolerant Lead review import (`review_import.py`) that captures the original critic report outside the checkout, stores its digest, canonical `finding_records`, and reviewed tree in history, and preserves findings across en/em dashes, restarted IDs, and unnumbered objections.
+
+### Changed
+
+- `./adlc critic launch` now passes assigned output paths and bound verification runs in the critic brief, allows a separate critic session on the sole eligible provider (or unknown answering model) while still honoring explicit restrictions and zero quota cutoffs, and passes prior concrete objections to retry critics so accepted reviews retain missed concerns.
+- `./adlc verify` now runs stack readiness preflight before waiting in the shared `heavy_run` queue, supports partial bounded `--debug` selections when unresolved paths are present, and records elapsed waits for exited verifiers while live verifiers retain their hold.
+- Clean target advances and omitted scratch files now preserve Lead review credit when the source matches recorded inputs, and operator answers can be reused across reports.
+- Lead runtime files now tolerate JSON formatting changes (such as trailing newlines from hooks), private `child-*.json` files are excluded within configured feature directories during `./adlc commit`, browser cleanup warns at `close`, and two false activation self-holds were narrowed.
+
 ## 0.2.30 — 2026-12-12
 
 ### Fixed

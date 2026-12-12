@@ -225,6 +225,7 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
             tool for tool, status in statuses.items() if status["signed_in"] is True
         }
         covered = False
+        fallback = False
         for author in table.build_harness:
             if author not in signed:
                 continue
@@ -233,6 +234,11 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
                 for complexity in policy.COMPLEXITY_ORDER
                 if (build := table.candidate(author, "build", complexity))
             ]
+            if builds and project and project.workflow.execution_mode == "lead" and all(
+                any(critic in signed and table.harness(critic).headless and table.candidate(critic, "review", complexity)
+                    for critic in table.reviewers) for complexity, _ in builds
+            ):
+                fallback = True
             if builds and all(
                 any(
                     critic in signed
@@ -244,11 +250,14 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
                 for complexity, build in builds
             ):
                 covered = True
+        if fallback and not covered:
+            report["warnings"].append("Lead critics can run in separate sessions. Sign in to a second provider for independent review.")
         check(
             "harness-coverage",
-            covered,
+            covered or fallback,
             "A signed-in build harness has independent provider review coverage."
             if covered
+            else "Lead can launch a separate critic session." if fallback
             else "Sign in to a build harness and an eligible critic on another provider.",
         )
         coordinator_tool = (project.coordinator.get("tool") if project else None) or (

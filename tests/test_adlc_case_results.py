@@ -1220,6 +1220,7 @@ def test_unavailable_database_records_no_integration_collection(
     mode: str,
 ) -> None:
     ws = debug_workspace
+    _watch_processes(monkeypatch)
     integration = ws.root / "backend/tests/integration/test_database_fixture.py"
     integration.parent.mkdir(parents=True)
     integration.write_text("raise AssertionError('integration collection started')\n")
@@ -2606,7 +2607,7 @@ def test_three_real_queued_review_commands_keep_their_assignments(
                 if row["kind"] == "system-wait"
             ]
             reasons = [row["reason"] for row in waits]
-            assert reasons[0] == "tests"
+            # A fresh checkout has no retained outcomes to prove before admission.
             assert "queue" in reasons
             assert "tests" in reasons[reasons.index("queue") + 1 :]
             assert all(row["ended"] is not None for row in waits)
@@ -4418,3 +4419,38 @@ def test_missing_evidence_requirements_falls_back_on_clone_without_cited_run(
     )
     with pytest.raises(StateError):
         verify.missing_evidence_requirements(ws, [review], [])
+
+
+def test_ad645_partial_run_keeps_mapped_outcomes_without_full_credit(
+    debug_workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A passing mapped case cannot cover an unrelated change without readers."""
+    ws = debug_workspace
+    module = write_test(ws.root, "def test_price():\n    pass\n")
+    unknown = "backend/unmapped.py"
+    (ws.root / unknown).write_text("flag = True\n")
+    _watch_processes(monkeypatch, contended=True)
+    assert debug(ws) == 0
+    [entry] = entries(ws)
+    assert executed(entry) == [module + "::test_price"]
+    assert entry["required_selection_complete"] is False
+    (ws.root / module).unlink()
+    assert debug(ws) == 0
+    assert entries(ws) == [entry]
+
+
+def test_ad645_stack_lost_in_queue_cannot_produce_pass(
+    debug_workspace: Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stack available at admission can disappear before execution."""
+    ws = debug_workspace
+    module = write_test(ws.root, "def test_price():\n    pass\n")
+    log = _watch_processes(monkeypatch, contended=True)
+    monkeypatch.setattr(verify, "_suite_readiness_problem", lambda root, suite:
+                        ("probe", "offline", "") if "held" in log else None)
+    assert debug(ws, module) == 1
+    [entry] = entries(ws)
+    assert not executed(entry) and entry["result"] == "incomplete"
+    monkeypatch.setattr(verify, "_suite_readiness_problem", lambda *args: None)
+    assert debug(ws, module) == 0
+    assert _executed(ws) == [module + "::test_price"]

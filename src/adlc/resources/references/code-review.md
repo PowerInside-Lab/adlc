@@ -7,6 +7,8 @@ security_gate: false
 
 # code-review — Review the implementation against the plan
 
+For ADLC changes, use the [design principles](requirements.yml) to compare the loss a check prevents with the work it interrupts.
+
 Apply `SKILL.md`, "Repeat reviews", and the shared review template before examining new concerns.
 Use the brief's per-scope rounds, verify earlier decisions first, and preserve the first full review of new scope.
 Required-result failures and security actions remain blocking at every round; optional returning-scope concerns use `Author fixes` notes, because another full critique would repeat already reviewed work.

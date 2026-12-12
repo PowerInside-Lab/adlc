@@ -1241,6 +1241,35 @@ def _entry_problems(entry: dict[str, Any], where: str, *, phase_free: bool = Fal
             problems.append(
                 f"{where} review entry needs findings: [ids] (possibly empty)"
             )
+        if "finding_records" in entry:
+            from adlc import acceptance
+
+            records = entry["finding_records"]
+            if (stage not in workflow_rules.CRITIC_STAGES or not isinstance(records, list)
+                    or any(not isinstance(r, dict) or not isinstance(r.get("id"), str)
+                           or r.get("kind") != r["id"][:1] or not r.get("title")
+                           or any(not isinstance(r.get(key), str) for key in (
+                               "title", "source_id", "excerpt", "scope", "scope_revision",
+                               "severity", "proposed", "attacker", "impact", "action", "risk"
+                           ))
+                           or len(r["excerpt"]) > 1024
+                           or not _is_str_list(r.get("incomplete_fields"))
+                           or not isinstance(r.get("evidence_runs"), list)
+                           or not all(type(n) is int and n > 0 for n in r["evidence_runs"])
+                           for r in records)
+                    or [r["id"] for r in records] != entry.get("findings")):
+                problems.append(f"{where} has invalid canonical review findings")
+            if (not entry.get("request_id")
+                    or not acceptance.HASH.fullmatch(str(entry.get("reviewed_sha")))
+                    or not re.fullmatch("[0-9a-f]{64}", str(entry.get("original_report_digest")))
+                    or ("reviewed_tracked_tree" in entry
+                        and not acceptance.HASH.fullmatch(str(entry["reviewed_tracked_tree"])))
+                    or (entry.get("reviewed_tree") != "unknown"
+                        and not acceptance.HASH.fullmatch(str(entry.get("reviewed_tree"))))):
+                problems.append(f"{where} has invalid review input or output identity")
+            if entry.get("verdict") in ("reject", "do not ship", "must-fix", "rework required", "do-not-ship") and not (
+                    entry.get("findings") or entry.get("closure_findings")):
+                problems.append(f"{where} has a blocking verdict without an objection")
         if "closure_findings" in entry:
             closures = entry["closure_findings"]
             if not _is_str_list(closures) or len(set(closures)) != len(closures):

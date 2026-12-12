@@ -2016,3 +2016,32 @@ def test_ad205_risk_correction_records_review_during_open_resolve(
     assert reloaded["decisions"][-1]["stage"] == "resolve"
     assert reloaded["decisions"][-1]["review"] == review
     assert lifecycle.validate(reloaded) == []
+
+
+@pytest.mark.parametrize("verdict", ["failed", "blocked"])
+def test_ad645_interrupted_verifier_preserves_both_wait_and_remaining_phases(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    """An active verifier still owns its wait when a phase stops early."""
+    from adlc import worker_observation
+
+    _reviewed_plan_two(repo)
+    approve_owed(repo)
+    assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 0
+    phases = ("ph1-first-thing", "ph2-second-thing")
+    ws = state.load(repo, "demo")
+    active = rows(repo, "run")[-1]
+    wait = {"kind": "system-wait", "seq": state.next_seq(ws.state), "started": state.now(),
+            "ended": None, "reason": "queue",
+            "queue": {"run_seq": active["seq"], "pid": 123, "process_start": "start"}}
+    ws.state["execution"].append(wait)
+    state.save(ws)
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {123: (1, "start", "verify")})
+    before = ws.path.read_bytes()
+    assert _finish_implement(repo, *phases, verdict=verdict) == 1
+    assert ws.path.read_bytes() == before
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {})
+    assert _finish_implement(repo, *phases, verdict=verdict) == 0
+    saved = next(r for r in rows(repo, "system-wait") if r["seq"] == wait["seq"])
+    assert saved["ended"] and saved["started"] == wait["started"]
+    assert not workflow_rules.coverage(read(repo)).implemented

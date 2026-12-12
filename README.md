@@ -2,6 +2,8 @@
 
 # Agent-Driven Development Lifecycle (ADLC)
 
+See [what a review protects](docs/ADLC%20-%20overview.md#what-a-review-protects) for an example of recovery after an edit.
+
 When coding agents can build in parallel across machines, the scarce resource is no longer writing code — it is **human attention**.
 **ADLC** is an orchestration and verification methodology built around a single human role: the **Product Owner** (whether a product manager, founder, or tech lead).
 One Product Owner can direct dozens — and across multiple machines, hundreds — of changes in parallel in plain language, stepping in only for the product and scope decisions that call for human judgment.
@@ -9,16 +11,17 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
 - **Each change gets its own coordinator and isolated Git worktree.**
   Orchestrated through **Orca** above modern coding harnesses (Claude Code, Codex, Antigravity, Grok), each feature runs on its own branch and isolated runtime stack while a dedicated coordinator dispatches fresh workers per stage, detects stalls, and recovers interrupted agent sessions automatically.
 - **The change determines the process (from 0 to 3 human checkpoints).**
-  A built-in AI classifier sets the stage route and the human stops: below high risk, `direct` or `plan` runs implementation and cross-provider code review without intermediate document reviews, bookkeeping runs with `no-stops`, an exact ticket pauses once at merge (`end-only`), and an open-ended feature pauses at direction, acceptance, and merge (`start-and-end`).
+  A built-in AI classifier sets the stage route and the human stops: below high risk, `direct` or `plan` runs implementation and code review without intermediate document reviews, bookkeeping runs with `no-stops`, an exact ticket pauses once at merge (`end-only`), and an open-ended feature pauses at direction, acceptance, and merge (`start-and-end`).
   Setting `workflow.unattended_merge: true` in `.adlc/config.yml` lets low- and medium-risk work merge unattended (`no-stops` or `start-only`), while high risk and `protected_branches` retain merge approval automatically.
-- **Authors and critics come from different AI providers.**
-  Independent critics from a separate model family review code — plus specifications, plans, and security boundaries when risk or the selected route includes them — against real evidence, and UI changes run live browser prototypes when the request names a design reference or repository rules require mockups.
+- **Critics work in separate sessions.**
+  Lead mode prefers a different provider and can use the same provider when it is the only eligible option.
+  Critics review code — plus specifications, plans, and security boundaries when risk or the selected route includes them — against real evidence, and UI changes run live browser prototypes when the request names a design reference or repository rules require mockups.
 - **Git holds shared memory, standing rules, and deterministic checks.**
   Every stage reads from and writes to a structured feature folder in Git rather than relying on fragile chat context, while standing rules and CLI checks verify test evidence, approvals, and scope boundaries before anything merges.
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.2.30`)
+## Prerequisites (`v0.2.31`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12–3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so the coordinator can launch workers in Orca terminals and route operator waits through Orca.
@@ -27,11 +30,11 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
 - **Direct push permission on the target branch:** `v0.1` delivers verified merge commits by direct push to the default branch or the feature's `--base-branch` (`protected_branches` always require operator merge approval).
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.2.30`)
+## Quick Start (`v0.2.31`)
 
 Give an agent this request in your repository:
 
-> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.30/adlc-0.2.30-py3-none-any.whl and follow the bundled setup procedure.
+> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.31/adlc-0.2.31-py3-none-any.whl and follow the bundled setup procedure.
 > Show the configuration diff and wait for my approval before committing it or starting the first feature.
 
 The agent discovers repository settings and eligible tests, records reach data, and proves setup in an Orca worktree.
@@ -43,14 +46,14 @@ Both heavy-run forms retain prompts, which do not contain other ADLC-executed co
 To upgrade an existing ADLC repository to a later release, read the entries of [CHANGELOG.md](CHANGELOG.md) since the pinned release, then run:
 
 ```sh
-./adlc upgrade --version 0.2.30
+./adlc upgrade --version 0.2.31
 ```
 
 `./adlc upgrade` without `--version` pins the latest release.
-From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.30/adlc-0.2.30-requirements.txt --requirements-sha256 5334bcd776ffd0a802c463381692a4a0016188ba43ab844af9def9c16fdade75` without `--update-hooks`, then run the versioned command above.
+From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.31/adlc-0.2.31-requirements.txt --requirements-sha256 34e8fcac29c87966d734cbcb4d98d46a44f6c767a6421413a5665a3497dab321` without `--update-hooks`, then run the versioned command above.
 Commit the pin, rewritten hooks, project settings, and required YAML migrations together.
 New features fetch the selected remote base branch (`origin/HEAD` or `--base-branch`) at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and an idle open stage can synchronize after a manual base-branch merge without a reset.
-The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.30/adlc-0.2.30-requirements.txt, with SHA-256 `5334bcd776ffd0a802c463381692a4a0016188ba43ab844af9def9c16fdade75`.
+The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.31/adlc-0.2.31-requirements.txt, with SHA-256 `34e8fcac29c87966d734cbcb4d98d46a44f6c767a6421413a5665a3497dab321`.
 
 [ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps (person-only settings, sign-in, the Linear connection, and approval of the configuration) and the upgrade procedure, also for features that already run.
 [ADLC configuration](docs/ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`.

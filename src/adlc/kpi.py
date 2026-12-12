@@ -379,7 +379,7 @@ def compute(state: dict[str, Any], inputs: Inputs | None = None) -> Kpi:
     # counting it as unknown would say the record cannot tell, which it can.
     for entry in history:
         review = inputs.review_text.get(str(entry.get("review") or ""), "")
-        stated = {finding.id: finding for finding in documents.read_findings(review)}
+        stated = {finding.id: finding for finding in documents.entry_findings(entry, review)}
         # Only the confirmed section. A proposed decision the reviewer wrote is
         # not one the cycle took, and timeline generation can render a report
         # the resolve pass has not validated yet, so a row that states no
@@ -1013,12 +1013,12 @@ def convergence_member(
             if stage == "code-security-review"
             else tuple(key for key in counts if key != "security act")
         )
-        if text is None:
+        if text is None and "finding_records" not in entry:
             problems.append(f"missing report: {path or 'unknown path'}")
             for key in affected:
                 counts[key] = None
             continue
-        findings = {finding.id: finding for finding in documents.read_findings(text)}
+        findings = {finding.id: finding for finding in documents.entry_findings(entry, text)}
         for identifier in entry.get("findings") or []:
             if identifier in seen:
                 continue

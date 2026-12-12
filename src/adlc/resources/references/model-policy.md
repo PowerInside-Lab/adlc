@@ -210,21 +210,24 @@ It restarts the stopped stage on the operator's build while that is not excluded
 
 ## The provider-pairing rule
 
-New Lead startup chooses the Lead, optional delegate, and initial independent code critic together.
-Apply saved explicit Lead/model, build, specification, critic, and exclusion restrictions before ranking repository preferences.
-Use the actual served model's provider, including models served through another harness; unknown attribution cannot prove independence.
-Omit optional delegation when its projected author-provider union consumes the last eligible independent critic.
-An impossible required pairing preserves the saved request and launches nothing; retry when eligible capacity returns or correct the explicit restriction.
-The startup critic is a recommendation, not a reservation or a requirement to add a review stage to the selected route.
-Actual children use completed-specification complexity and the owed critic stage, refreshed quota, current preferences, and all retained contributing providers.
+New Lead startup recommends the author, optional delegate and separate critic together.
+First apply explicit selections, supported models and efforts, installed executables, headless child capability, exclusions and quota cutoffs.
+A zero cutoff excludes a pool even without a reading.
+Prefer a critic outside every contributing provider family, including retained delegate work and delivery repairs.
+Within that group use quota, active assignments and repository preferences.
+If only overlapping or uncertain providers qualify, keep the review in a separate session on an eligible provider.
+When no critic is eligible, preserve the request and retry after correcting the reported restriction.
+A startup recommendation reserves no future capacity.
+Refresh eligibility at launch using the completed specification and the owed stage.
 
-In Lead mode, producer exclusion includes each contributing Lead session, accepted delegate, retained partial contribution, and replacement for the reviewed object.
-Families follow the actual served model, including Claude served through Antigravity.
-Replacement Leads exclude every family that already reviewed the feature, including a completed child review that has not yet been imported.
-An unknown actual identity cannot prove independence.
-Optional delegation is omitted when its producer union would leave no eligible independent critic under current quota and exclusions; the Lead continues direct author work instead.
-Measured usage is retained by harness and exact session, so continued collection replaces its cumulative total while distinct overlapping sessions both count.
-Raw logs and native session locators stay local, and unavailable usage stays visibly unavailable.
+A replacement Lead also prefers a provider outside the prior critic families.
+An overlap or unknown answering model leaves the accepted review valid for the tree it covered.
+Record the requested model with the selection and the actual answering identity separately.
+Use `unknown` when the harness omits it.
+Keep cumulative counters for each session, retaining known measurements across missing or decreasing readings.
+Count distinct sessions separately.
+Raw logs and native session locators stay local.
+
 The saved explicit Lead model remains the author choice across stages; a recommendation for another stage does not trigger automatic escalation.
 When replacement is needed, reconcile the previous writer and child first, then apply the same exclusions and quota admission before a new owner writes.
 
@@ -244,11 +247,11 @@ Resolve uses the same producer sources for its reviewed targets.
 
 Choose the eligible configured reviewer with the fewest completed review entries in the feature, breaking ties by reviewer-list order.
 Do not count failed attempts, build stages, or resolve passes.
-For an unattributed producer, exclude its own harness and every candidate whose possible providers overlap the producer harness's declared model families.
+In coordinator mode, for an unattributed producer, exclude its own harness and every candidate whose possible providers overlap the producer harness's declared model families.
 A known model supplies its mapped provider; a model without attribution uses its harness's possible providers for overlap checks.
 This prevents the missing author identity from admitting a critic that can share its provider.
 The remaining pool follows the same rotation and records that the author identity is unproved.
-Before rotation, filter exclusions, unavailable executables (`PATH`), missing headless support, and provider overlap.
+In coordinator mode, filter exclusions, unavailable executables (`PATH`), missing headless support and provider overlap before rotation.
 Selection, explicit-critic admission, policy verdicts, and post-close coverage read the same producer sets.
 The scalar lookup for an unattributed multi-provider critic remains `unknown`, so post-close coverage cannot treat possible providers as proved critic identity.
 An exhausted pool holds and starts nothing, because a substitute must still meet these restrictions.

@@ -1705,38 +1705,39 @@ def _critic_covers_post_close(
     source: str,
     merged_bases: list[str],
 ) -> bool:
-    """Whether `entry` is a closed, provider-independent post-close critic whose
+    """Whether `entry` is a closed post-close critic whose
     coverage commit covers every non-inert post-close repair commit (or whose
     clean merge with an integrated default-branch base matches `source`'s whole
     non-inert tree)."""
     if workflow_rules.is_open(entry):
         return False
-    stage = str(entry.get("stage") or "")
-    tool = str(entry.get("tool") or "")
-    model = str(entry.get("model") or "")
-    effort = str(entry.get("effort") or "")
-    provider = str(entry.get("provider") or "")
-    phases = tuple(str(p) for p in entry.get("phases") or [])
-    verdict = stage_selection.verdict_of(
-        table,
-        ws.state,
-        stage,
-        tool=tool,
-        model=model,
-        effort=effort,
-        provider=provider,
-        phases=phases,
-        extra_producers=extra_producers,
-    )
-    if verdict.same_provider_as_producer or verdict.producer_unproved:
-        return False
-    critic_provider = verdict.provider
-    if critic_provider == policy.UNKNOWN:
-        critic_provider = stage_selection.tool_provider(table, tool, model)
-    if critic_provider == policy.UNKNOWN or critic_provider in verdict.producers:
-        return False
+    if ws.state.get("execution_mode") != "lead":
+        stage = str(entry.get("stage") or "")
+        tool = str(entry.get("tool") or "")
+        model = str(entry.get("model") or "")
+        effort = str(entry.get("effort") or "")
+        provider = str(entry.get("provider") or "")
+        phases = tuple(str(p) for p in entry.get("phases") or [])
+        verdict = stage_selection.verdict_of(
+            table,
+            ws.state,
+            stage,
+            tool=tool,
+            model=model,
+            effort=effort,
+            provider=provider,
+            phases=phases,
+            extra_producers=extra_producers,
+        )
+        if verdict.same_provider_as_producer or verdict.producer_unproved:
+            return False
+        critic_provider = verdict.provider
+        if critic_provider == policy.UNKNOWN:
+            critic_provider = stage_selection.tool_provider(table, tool, model)
+        if critic_provider == policy.UNKNOWN or critic_provider in verdict.producers:
+            return False
 
-    coverage_commit = str(entry.get("base_commit") or "")
+    coverage_commit = str(entry.get("reviewed_sha") or entry.get("base_commit") or "")
     if workflow_rules.unresolved_findings(entry):
         decisive = [
             p
@@ -1778,6 +1779,36 @@ def _critic_covers_post_close(
     )
 
 
+def uncovered_reviews(ws: Workspace, *, source: str = "", merged_bases: list[str] | None = None) -> list[str]:
+    """Apply the same target-advance proof before close and at delivery."""
+    from adlc import coordination
+
+    tree = affected.tree_hash(ws.root, ws.slug, revision=source) if source else affected.tree_hash(ws.root, ws.slug)
+
+    def target_advance(entry: dict[str, Any]) -> bool:
+        reviewed = entry.get("reviewed_sha")
+        head = source or state.head(ws.root)
+        if not reviewed or not head or reviewed == head:
+            return False
+        if not source and tree != affected.tree_hash(ws.root, ws.slug, revision=head):
+            return False
+        # A clean target merge proves nothing about a dirty reviewed checkout.
+        if affected.tree_hash(ws.root, ws.slug, revision=reviewed) not in (
+            entry["reviewed_tree"], entry.get("reviewed_tracked_tree")
+        ):
+            return False
+        bases = merged_bases
+        if bases is None:
+            try:
+                refs = coordination._target_branch_exclusions(ws.root, reviewed, head, feature=ws.state)
+            except coordination.Stop:
+                return False
+            bases = _merged_default_bases(ws.root, refs, head)
+        return bool(bases) and _non_inert_tree_matches(ws, reviewed, bases, head, _workspace_prefix(ws))
+
+    return workflow_rules.uncovered_reviews(ws.state, tree, target_advance=target_advance)
+
+
 def _missing_post_close_critics(
     ws: Workspace, *, source: str
 ) -> tuple[dict[str, set[str]], list[str]]:
@@ -1790,6 +1821,11 @@ def _missing_post_close_critics(
     repair_commits, stage_commits, raw_changed, merged_bases = (
         _post_close_repair_commits(ws, close, source)
     )
+    if any("reviewed_tree" in e and e.get("stage") in ("code-review", "code-security-review")
+           for e in ws.state.get("history", [])):
+        uncovered = uncovered_reviews(ws, source=source, merged_bases=merged_bases)
+        if uncovered:
+            return repair_commits, uncovered
     if not repair_commits:
         return {}, []
     close_seq = close.get("seq") if type(close.get("seq")) is int else 0
@@ -1852,7 +1888,7 @@ def post_close_review_next(ws: Workspace) -> workflow_rules.NextStage:
         repair_commits, missing = _missing_post_close_critics(ws, source=source)
     except (StateError, ValueError, coordination.Stop):
         return workflow_rules.NextStage(stage="", text="none (closed)")
-    if not repair_commits or not missing:
+    if not missing:
         return workflow_rules.NextStage(stage="", text="none (closed)")
     phases = workflow_rules.coverage(ws.state).implemented or ("ph1-post-close-repair",)
     critic = missing[0]
@@ -1878,7 +1914,7 @@ def _post_close_review_problems(ws: Workspace, *, source: str) -> list[str]:
             f"post-close review coverage could not be verified: {error}; "
             f"repair the branch or record and run `./adlc orca plan {ws.slug}`"
         ]
-    if not repair_commits:
+    if not repair_commits and not missing:
         return []
     problems: list[str] = []
     opened = workflow_rules.open_reviews(ws.state)
@@ -1898,6 +1934,12 @@ def _post_close_review_problems(ws: Workspace, *, source: str) -> list[str]:
         )
     if not opened and not revised:
         for critic in missing:
+            if ws.state.get("execution_mode") == "lead":
+                problems.append(
+                    f"[review-covers-delivery] {critic} does not cover the product tree. "
+                    f"Run ./adlc critic launch {ws.slug} before delivery."
+                )
+                continue
             problems.append(
                 f"post-close non-inert code repairs lack a completed independent "
                 f"`{critic}`: run `./adlc orca plan {ws.slug}` or "

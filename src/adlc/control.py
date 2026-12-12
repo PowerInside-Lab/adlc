@@ -40,6 +40,7 @@ from adlc import (
     SESSION_VARIABLES,
     acceptance,
     documents,
+    events,
     execution,
     hook_pre_tool_use,
     kpi,
@@ -164,6 +165,28 @@ def freeze_inventory(ws: Workspace) -> int:
     return len(phases)
 
 
+def reconcile_test_waits(ws: Workspace, instant: str) -> None:
+    """A recorded wait belongs to one verifier, even across a Lead restart."""
+    from adlc import worker_observation
+
+    waits = [r for r in ws.state.get("execution", [])
+             if r.get("kind") == "system-wait" and not r.get("ended") and r.get("queue")]
+    if not waits:
+        return
+    processes = worker_observation._processes()
+    for wait in waits:
+        owner = wait["queue"]
+        observed = processes.get(owner["pid"]) if processes is not None else None
+        if processes is None or (observed and observed[1] == owner["process_start"]):
+            raise StateError(
+                "The verifier still owns its wait or its exit cannot be proved.",
+                f"Wait for verification process {owner['pid']} to exit, then repeat this command.",
+                requirement="one-writer",
+            )
+    for wait in waits:
+        wait["ended"] = instant
+
+
 def abandon_interrupted_run(ws: Workspace) -> list[str]:
     """Abandon unfinished work without ending a human wait or claiming an end.
 
@@ -175,6 +198,7 @@ def abandon_interrupted_run(ws: Workspace) -> list[str]:
     run = lifecycle.open_run(ws.state)
     if run is None:
         return []
+    reconcile_test_waits(ws, state.now())
     run["kind"] = "abandoned"
     rows = ws.state.setdefault("execution", [])
     completions = [
@@ -312,6 +336,7 @@ def finish(
     acknowledge_untried: bool = False,
     acknowledge_defects: bool = False,
     writer: coordination.Assignment | None = None,
+    imported_review: dict[str, Any] | None = None,
 ) -> list[str]:
     """Apply `p3-finish`: write the entry, delete the run row, open the approval
     wait when the workflow holds.
@@ -331,6 +356,7 @@ def finish(
             "a completion without one cannot state when the stage started",
             f"open the run with `./adlc begin next {ws.slug} --tool <tool>`",
         )
+    reconcile_test_waits(ws, instant)
     unended = spending.unended(ws.state)
     if unended:
         raise StateError(
@@ -481,11 +507,25 @@ def finish(
         raise StateError(
             "the completion claims phases this run did not cover:\n  "
             + "\n  ".join(claims),
-            "pass --phases with the ids this run targeted and executed",
+            (
+                "Record the missing intervals before finishing. " + " ".join(
+                    f"Run ./adlc phase start {ws.slug} {p} then ./adlc phase end {ws.slug} {p}."
+                    for p in phases if p in run.get("phases", []) and not any(
+                        r.get("kind") == "phase" and r.get("phase") == p and r.get("ended")
+                        and r["seq"] > run["seq"] for r in rows
+                    )
+                )
+                if any("no closed phase row" in problem for problem in claims)
+                else "pass --phases with the ids this run targeted and executed"
+            ),
         )
-    extra, extra_applied = _entry_extras(
-        ws, stage, phases, review, verdict=verdict, repair=is_repair
-    )
+    if imported_review is not None and lead.enabled(ws.state) and lead._accepting.get():
+        extra = imported_review
+        extra_applied = [f"Simplicity: {extra['simplicity']}"]
+    else:
+        extra, extra_applied = _entry_extras(
+            ws, stage, phases, review, verdict=verdict, repair=is_repair
+        )
     extra_applied = spec_applied + plan_reports + extra_applied
     if stage == workflow_rules.ACCEPT:
         trial = run.get("trial")
@@ -585,9 +625,13 @@ def finish(
     from adlc import coordination
 
     if stage == "close":
-        cleanup = coordination.browser_command(
-            ws.root, ws.slug, "release", cleanup=True
-        )
+        try:
+            cleanup = coordination.browser_command(ws.root, ws.slug, "release", cleanup=True)
+        except orca_cli.BrowserError:
+            cleanup = {"status": "unconfirmed"}
+            events.warn("saved-work-kept", "Retained browser cleanup could not be confirmed.",
+                        "Check the retained page when the workspace is available.")
+            extra_applied.append("retained browser cleanup remains unconfirmed")
         if cleanup["status"] == "released":
             extra_applied.append(
                 "released retained browser reference; page " + cleanup["page"]
@@ -1150,24 +1194,14 @@ def _claim_problems(
         unexecuted = [
             phase for phase in phases if phase in targeted and phase not in executed
         ]
-        if verdict in ("blocked", "failed") and len(phases) == 1 and record is not None:
-            phase = phases[0]
-            phase_rows = [
-                r
-                for r in rows
-                if isinstance(r, dict)
-                and r.get("kind") == "phase"
-                and int(r.get("seq") or 0) > int(run_seq or 0)
-            ]
-            if (
-                phase in targeted
-                and not phase_rows
-                and (
-                    verdict == "failed"
-                    or documents.phase_answer(record, phase)[1] == "block"
-                )
-            ):
-                unexecuted = []
+        if verdict in ("blocked", "failed") and (len(phases) > 1 or (
+            record is not None and phases and (
+                verdict == "failed" or documents.phase_answer(record, phases[0])[1] == "block"
+            )
+        )):
+            started = {row.get("phase") for row in rows if row.get("kind") == "phase"
+                       and int(row.get("seq") or 0) > int(run_seq or 0)}
+            unexecuted = [phase for phase in unexecuted if phase in started]
         if unexecuted:
             problems.append(
                 f"phases {unexecuted} have no closed phase row inside this run: "
@@ -1340,6 +1374,7 @@ def resolve_pass(
             "no resolve run is open: `begin resolve` opens the cycle this pass closes",
             f"open it with `./adlc begin resolve {ws.slug} --tool <tool>`",
         )
+    reconcile_test_waits(ws, instant)
     unended = spending.unended(ws.state)
     if unended:
         raise StateError(
@@ -5772,6 +5807,8 @@ def build_parser() -> argparse.ArgumentParser:
         operation = child_actions.add_parser(action)
         operation.add_argument("slug")
         operation.add_argument("request")
+        if action == "accept":
+            operation.add_argument("--supplement", type=json.loads, help="Missing review facts as JSON, keyed by verdict or canonical finding ID")
 
     regression_command = commands.add_parser(
         "regression",
@@ -6118,6 +6155,22 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
             if args.command in {"init", "doctor"}
             else state.repo_root()
         )
+    if args.command not in ("critic", "delegate", "child", "lead", "finish", "resolve-pass", "merge", "verify"):
+        return _dispatch(args, root)
+    name = args.command
+    if name in ("critic", "child", "lead"):
+        name += " " + args.action
+    operation = events.Operation(name, args.slug, getattr(args, "request", ""))
+    token = events.operation.set(operation)
+    try:
+        status = _dispatch(args, root)
+        operation.append(root, status)
+        return status
+    finally:
+        events.operation.reset(token)
+
+
+def _dispatch(args: argparse.Namespace, root: Path) -> int:
     try:
         if args.command in LOCKED_COMMANDS:
             from adlc import coordination
@@ -6145,6 +6198,7 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
                 return _run(args, root)
         return _run(args, root)
     except StateError as error:
+        events.record_reason(error.requirement or ("operator-decides" if error.operator_item else "invalid-input"))
         print(state.refusal(error), file=sys.stderr)
         return 1
     except orca_cli.BrowserError as error:
@@ -6175,9 +6229,13 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
                 else "caller"
             ),
         }
+        unavailable = result["status"] == "tool-unavailable"
+        result["requirement"] = "tool-unavailable" if unavailable else "saved-work-kept"
+        events.record_reason(result["requirement"], outcome="tool_unavailable" if unavailable else "refused")
         print(json.dumps(result))
         return 1
     except orca_cli.OrcaError as error:
+        events.record_reason("orca", outcome="tool_unavailable")
         # Orca's error names what failed and the recovery it offers; a
         # traceback would bury both.
         print(
@@ -6220,10 +6278,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     from adlc import coordination, lead
 
     if args.command in ("delegate", "critic", "child"):
-        result = lead.child_command(root, args.slug, args.request, args.action) if args.command == "child" else lead.launch_child(
+        result = lead.child_command(root, args.slug, args.request, args.action, supplement=getattr(args, "supplement", None)) if args.command == "child" else lead.launch_child(
             root, args.slug, role="delegate" if args.command == "delegate" else "critic",
             prompt=getattr(args, "prompt", ""), files=tuple(getattr(args, "files", ())))
-        print(json.dumps(result, indent=2))
+        print(events.json_result(result))
         return 0
 
     if args.command == "lead":
@@ -6237,13 +6295,13 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             )
         elif args.action == "publish-notes":
             result = lead.publish_notes(root, args.slug)
-            print(json.dumps(result, indent=2))
+            print(events.json_result(result))
             return 1 if result.get("status") == "blocked" else 0
         else:
             path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
             with coordination.coordination_lock(path):
                 result = lead.checkpoint(state.load(root, args.slug))
-        print(json.dumps(result, indent=2))
+        print(events.json_result(result))
         return 0
 
     # These commands change local verification or Git files before state.save.
@@ -6775,6 +6833,19 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             done = merge_operation.continue_prepared(ws, prepared)
             print(json.dumps(asdict(done)) if args.json else "\n".join(done.lines))
             return 1 if done.retryable else 0
+        if not prepared.eligible and not prepared.delivered:
+            reason = (
+                "review-covers-delivery" if any("review" in text for text in prepared.problems)
+                else "delivered-revision-checked" if prepared.verification or prepared.evidence
+                else "delivery-authorized"
+            )
+            events.record_reason(reason)
+            if args.json:
+                print(json.dumps({**json.loads(prepared.as_json()), "requirement": reason}))
+            else:
+                print(f"adlc: [{reason}]", file=sys.stderr)
+                print("\n".join(prepared.lines()))
+            return 1
         print(prepared.as_json() if args.json else "\n".join(prepared.lines()))
         return 0 if prepared.eligible or prepared.delivered else 1
 
@@ -7178,23 +7249,27 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         return _post_linear(
             lambda orca: linear.post_stage(
                 orca, ws, stage=stage, entry=completed, next_step=next_step
-            )
+            ), ws=ws
         )
     return 0
 
 
-def _post_linear(write: Any) -> int:
-    """One Linear write after the record is saved: the record stands whatever
-    the write answers, and a failed write says so and exits non-zero."""
+def _post_linear(write: Any, *, ws: Workspace | None = None) -> int:
+    """Only a completion post follows a saved stage and retries its progress."""
     try:
         lines = write(linear.client())
     except StateError as error:
-        print(
-            state.refusal(
-                StateError(f"Linear: {error}", error.next_action, error.operator_item)
-            ),
-            file=sys.stderr,
-        )
+        if ws is None:
+            events.record_reason("linear-sync")
+            print(state.refusal(error), file=sys.stderr)
+        else:
+            events.record_reason("linear-sync", outcome="saved_external_error")
+            recovery = error.next_action or "The next completion retries missing progress comments."
+            if ws.state.get("execution_mode") == "lead":
+                recovery += f" For pending observations run ./adlc lead publish-notes {ws.slug}."
+            actor = f"operator, {error.operator_item}" if error.operator_item else "caller"
+            print(f"adlc: saved the local record. Linear sync failed. {error}\n"
+                  f"adlc: next ({actor}): {recovery}", file=sys.stderr)
         return 1
     for line in lines:
         print(f"adlc: Linear: {line}")
@@ -8036,6 +8111,17 @@ def _brief(
 def _effective_next_stage(ws: Workspace) -> workflow_rules.NextStage:
     """The derived next stage, including post-close review obligations on a closed feature."""
     derived = workflow_rules.derive_next_stage(ws.state)
+    if derived.stage in {"accept", "close", "code-security-review"} and not workflow_rules.open_reviews(ws.state) and any(
+        "reviewed_tree" in e for e in ws.state.get("history", [])
+    ):
+        from adlc import merge
+
+        missing = merge.uncovered_reviews(ws)
+        if missing and (derived.stage != "code-security-review" or missing[0] == "code-review"):
+            return workflow_rules.NextStage(
+                stage=missing[0], text=f"{missing[0]} (changed product tree)",
+                phases=workflow_rules.coverage(ws.state).implemented,
+            )
     if not derived.stage and ws.state.get("status") == "closed":
         from adlc import merge
 

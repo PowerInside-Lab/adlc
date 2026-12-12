@@ -207,7 +207,10 @@ def read_parts(root: Path, report: str) -> list[dict[str, Any]]:
                     _refuse(
                         f"trial dependency {name!r} must name an existing file; use * for uncertain coverage"
                     )
-                dependencies[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                data = path.read_bytes()
+                if path.suffix == ".json":
+                    data = data.rstrip(b"\r\n")
+                dependencies[name] = hashlib.sha256(data).hexdigest()
         parts.append(
             {"id": identifier, "evidence": _digest(cells), "dependencies": dependencies}
         )

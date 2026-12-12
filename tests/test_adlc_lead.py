@@ -29,6 +29,7 @@ from adlc import (
     lead,
     lifecycle,
     policy,
+    review_import,
     runtime_identity,
     stage_selection,
     state,
@@ -473,7 +474,7 @@ def test_child_control_file_edit_cannot_be_imported_or_release_writer(
     assert lead.release_state(ws) == "unresolved"
     # Only the child's control-file edit is restored for the passing control.
     restored = (
-        json.dumps(saved["runtime"]).encode()
+        (json.dumps(saved["runtime"]) + "\n").encode()
         if name == ".lead.json"
         else saved["files"][path.name].encode()
     )
@@ -851,8 +852,10 @@ def test_claude_synthetic_api_error_row_does_not_block_lead_usage_extension(
         "\n".join(json.dumps(row) for row in (turn1, turn2, unknown_api_error)) + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(state.StateError, match="session counter"):
-        lead.collect_owner_usage(feature, owner=owner, session=session)
+    lead.collect_owner_usage(feature, owner=owner, session=session)
+    retained = next(r for r in feature.state["execution"] if r.get("ref") == row["ref"])
+    assert retained["usage"]["input_tokens"] == 710
+    assert retained["usage"]["reasoning_tokens"] == 40
 
 
 @pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
@@ -894,22 +897,13 @@ def test_critic_cannot_import_false_pass(
         ws = state.load(ws.root, ws.slug)
         ws.state["lead"]["children"][0]["verification_runs"].append(evidence.seq)
         lead.checkpoint(ws)
-    before = pair(ws)
-    with pytest.raises(state.StateError):
-        lead.child_command(ws.root, ws.slug, "child-trial", "accept")
-    assert pair(ws) == before
-    evidence.checks[0].returncode = 0
-    if scope == "debug":
-        evidence.result = "passed"
-        evidence.required_selection_complete = True
-    path = verify._records_path(ws.root, ws.slug)
-    runs, _ = verify._load_records(path)
-    runs[-1] = verify._record_entry(evidence, evidence.seq)
-    verify._save_records(path, runs)
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
     accepted = state.load(ws.root, ws.slug).state
     assert accepted["history"][-1]["stage"] == "spec-review"
     assert accepted["history"][-1]["verdict"] == "approve"
+    assert accepted["history"][-1]["verification_runs"][-1]["result"] == (
+        "incomplete" if complete is False else "failed"
+    )
     usage_ref = accepted["lead"]["children"][0]["accepted"]["usage_ref"]
     row = next(row for row in accepted["execution"] if row.get("ref") == usage_ref)
     assert row["source"] == measured["identity"]["tool"]
@@ -963,26 +957,26 @@ def test_failed_child_keeps_partial_edits_and_producer(
     (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
     lead.finalize_child(ws.root, ws.slug, "child-trial")
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
-    accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
+    accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["failure"]
     assert accepted["contributed"] and accepted["producer"]["provider"] == "openai"
     assert (ws.root / "product.py").read_text() == "after\n"
 
 
-def test_unknown_producer_requires_removal_proof(
-    completed_child: tuple[state.Workspace, dict[str, Any]],
+@pytest.mark.parametrize("removed", [False, True])
+def test_unknown_producer_keeps_contribution_unless_removed(
+    completed_child: tuple[state.Workspace, dict[str, Any]], removed: bool
 ) -> None:
     ws, measured = completed_child
     measured["identity"].update(model="unknown", provider="unknown")
     (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
     lead.finalize_child(ws.root, ws.slug, "child-trial")
-    before = pair(ws)
-    with pytest.raises(state.StateError):
-        lead.child_command(ws.root, ws.slug, "child-trial", "accept")
-    assert pair(ws) == before
-    (ws.root / "product.py").write_text("before\n")
+    if removed:
+        (ws.root / "product.py").write_text("before\n")
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
     accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
-    assert not accepted["contributed"] and accepted["removed_input_fingerprint"]
+    assert accepted["producer"]["model"] == "unknown"
+    assert accepted["contributed"] is not removed
+    assert bool(accepted["removed_input_fingerprint"]) == removed
 
 
 def test_antigravity_lead_start_passes_prompt_interactive(
@@ -1174,6 +1168,13 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
     assert "answering turn in progress" in (
         install._candidate_merge_hold_reasons(root, slug=slug, previous={})
     )
+    with monkeypatch.context() as current:
+        current.setattr(lead.orca_cli, "in_orca_terminal", lambda: lead_terminal)
+        assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
+        current.setattr(operator_record, "_read_entries", lambda *_: [foreign_session])
+        assert "answering turn in progress" in (
+            install._candidate_merge_hold_reasons(root, slug=slug, previous={})
+        )
     runtime["terminal"] = lead_terminal
     lead.save_local(feature, runtime)
 
@@ -1189,7 +1190,7 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
 
     # An active/unresolved ADLC child (delegate or critic) still blocks release activation.
     feature.state["lead"]["children"] = [
-        {"id": "child-1", "status": "running", "kind": "delegate"}
+        {"request_id": "child-1", "status": "pending", "role": "delegate"}
     ]
     feature.path.write_text(
         yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
@@ -1292,36 +1293,36 @@ def test_lead_critic_accept_promotes_understated_verdict_on_security_action(
     (ws.root / child["result"]).unlink(missing_ok=True)
     lead.finalize_child(ws.root, ws.slug, child["request_id"])
 
-    # Tampering before accept is still refused.
-    tampered = report.read_text(encoding="utf-8")
-    report.write_text(tampered.replace("Unauthenticated", "Tampered"), encoding="utf-8")
-    with pytest.raises(state.StateError):
-        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
-    report.write_text(tampered, encoding="utf-8")
-
-    accepted = lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    raw = report.read_bytes()
+    report.write_text("## Verdict\napprove\n")
+    edited = report.read_bytes()
+    subprocess.run(["git", "add", child["report"]], cwd=ws.root, check=True)
+    report.chmod(0o600)
+    before = subprocess.check_output(["git", "write-tree"], cwd=ws.root)
+    lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
     loaded = state.load(ws.root, ws.slug)
-    assert loaded.state["history"][-1]["verdict"] == "reject"
-    updated_text = report.read_text(encoding="utf-8")
-    assert "### S1 — Unauthenticated access" in updated_text
-    assert "\nreject\n" in updated_text
-    result_path = ws.root / child["result"]
-    assert json.loads(result_path.read_text(encoding="utf-8"))["verdict"] == "reject"
-    assert (
-        hashlib.sha256(result_path.read_bytes()).hexdigest()
-        == accepted["accepted"]["result_digest"]
-    )
-    assert (
-        documents.review_closure_problems(
-            ws.root,
-            child["report"],
-            loaded.state,
-            child["stage"],
-            tuple(child["phases"]),
-            "reject",
-        )
-        == []
-    )
+    entry = loaded.state["history"][-1]
+    assert entry["verdict"] == "reject"
+    assert entry["original_report_digest"] == hashlib.sha256(raw).hexdigest()
+    assert entry["report_changed"]
+    assert report.read_bytes() == edited
+    assert subprocess.check_output(["git", "write-tree"], cwd=ws.root) == before
+    assert [f.action for f in documents.review_findings(ws.root, loaded.state, entry)] == ["act"]
+    assert control._effective_next_stage(loaded).stage == "resolve"
+
+
+def test_ad645_rejection_survives_import_and_resolution(feature: state.Workspace) -> None:
+    """A report without IDs must not turn a rejection into a closed review."""
+    child = {"request_id":"demo", "stage":"code-review", "phases":[],
+             "input_sha":state.head(feature.root), "report":f"{feature.prefix}/code-review.md"}
+    text = "## Findings\n- A retry loses the first finding.\n## Verdict\ndo not ship\n"
+    entry = review_import.review_entry(feature, child, {"reviewed_tree":"unknown", "report_digest":"a"*64}, text)
+    assert entry["findings"] == ["F1"]
+    assert entry["verdict"] == "do not ship"
+    path = feature.root / child["report"]
+    feature.state["history"] = [{**entry, "stage":"code-review", "seq":1}]
+    path.write_text(text + "\n## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n| --- | --- | --- |\n| F1 | fix now | default |\n")
+    assert not documents.resolution_problems(feature.root, child["report"], ["F1"],record=feature.state)
 
 
 def test_closed_lead_feature_with_post_close_repair_derives_and_launches_critic(
@@ -1376,8 +1377,7 @@ def test_code_security_review_accepts_security_approved_when_sibling_code_review
     """Keep-list items 6 and 7: when `code-security-review` runs before `resolve`
     on the same product tree whose failing unit tests are already cited by an open
     sibling `code-review`, a completed failing debug run allows `security-approved`
-    (while missing citation, different tree, incompatible phases, incomplete
-    selection, or static failure still refuses)."""
+    without satisfying a passing test obligation."""
     head = state.head(feature.root)
     now = state.now()
     static_ok = verify.Report(
@@ -1444,9 +1444,7 @@ def test_code_security_review_accepts_security_approved_when_sibling_code_review
         "verification_runs": [static_ok.seq, debug_failed.seq],
     }
 
-    # Control 1: without an open sibling code-review, failed debug run still refuses.
-    with pytest.raises(state.StateError):
-        lead.check_review_evidence(feature, child, "security-approved")
+    assert lead.check_review_evidence(feature, child, "security-approved")[-1]["result"] == "failed"
 
     # With an open sibling code-review citing the same tree and failed tests, passes.
     feature.state["history"] = [
@@ -1461,94 +1459,23 @@ def test_code_security_review_accepts_security_approved_when_sibling_code_review
             "review": review_rel,
         }
     ]
-    lead.check_review_evidence(feature, child, "security-approved")
-
-    # Control 2: unphased security review does not match a phased code-review.
+    assert lead.check_review_evidence(feature, child, "security-approved")[-1]["result"] == "failed"
     with pytest.raises(state.StateError):
-        lead.check_review_evidence(
-            feature, {**child, "phases": []}, "security-approved"
-        )
-
-    # Control 3: a newly failing test not cited by the open code-review still refuses.
-    debug_extra_fail = verify.Report(
-        checks=[
-            verify.Check(
-                "tests", "pytest", returncode=1, failed_tests=("tests/test_b.py::test_new",)
-            )
-        ],
-        head=head,
-        finished=state.now(),
-        dirty=[],
-        tree_before="tree-same",
-        tree_after="tree-same",
-        scope="debug",
-        stage="code-security-review",
-        stage_run=2,
-        result="failed",
-        required_selection_complete=True,
-    )
-    verify._record(feature, debug_extra_fail)
-    with pytest.raises(state.StateError):
-        lead.check_review_evidence(
-            feature,
-            {**child, "verification_runs": [static_ok.seq, debug_extra_fail.seq]},
-            "security-approved",
-        )
-
-    # Control 4: incomplete selection still refuses even with open code-review.
-    debug_incomplete = verify.Report(
-        checks=[
-            verify.Check(
-                "tests", "pytest", returncode=1, failed_tests=("tests/test_a.py::test_x",)
-            )
-        ],
-        head=head,
-        finished=state.now(),
-        dirty=[],
-        tree_before="tree-same",
-        tree_after="tree-same",
-        scope="debug",
-        stage="code-security-review",
-        stage_run=2,
-        result="failed",
-        required_selection_complete=False,
-    )
-    verify._record(feature, debug_incomplete)
-    with pytest.raises(state.StateError):
-        lead.check_review_evidence(
-            feature,
-            {**child, "verification_runs": [static_ok.seq, debug_incomplete.seq]},
-            "security-approved",
-        )
-
-    # Control 5: static failure still refuses even with open code-review.
-    static_failed = verify.Report(
-        checks=[verify.Check("records", "./adlc validate demo", returncode=1)],
-        head=head,
-        finished=state.now(),
-        dirty=[],
-    )
-    verify._record(feature, static_failed)
-    with pytest.raises(state.StateError):
-        lead.check_review_evidence(
-            feature,
-            {**child, "verification_runs": [static_failed.seq, debug_failed.seq]},
-            "security-approved",
-        )
+        lead.check_review_evidence(feature, {**child, "verification_runs": [code_review_run.seq]}, "security-approved")
 
 
-def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_blocks_overlap(
+def test_post_close_multiprovider_delivery_repair_prefers_independent_critic_before_overlap(
     completed_child: tuple[state.Workspace, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep-list 7: a multi-provider delivery-repair observation (in adlc.yml or only
-    in .driver.json) excludes all of that harness's providers while proving independence
+    in .driver.json) identifies all of that harness’s providers while proving independence
     for other providers across Lead launch and acceptance; an unlisted tool stays unproved."""
     import yaml
 
     from adlc import policy, stage_selection
 
-    ws, measured = completed_child
+    ws, _ = completed_child
     monkeypatch.setattr(stage_selection, "which", lambda command: command)
     table = policy.load(ws.root)
     closed_at = state.now()
@@ -1585,7 +1512,7 @@ def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_
     )
     assert chosen is not None and chosen.tool == "grok" and chosen.independent
 
-    # Explicit critic override on an overlapping provider is refused; independent succeeds.
+    # An explicit overlapping critic remains eligible in a separate session.
     ws.state["runners"]["stages"] = {
         "code-security-review": {
             "tool": "antigravity",
@@ -1593,12 +1520,10 @@ def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_
             "effort": "high",
         }
     }
-    assert (
-        stage_selection.select_stage(
-            table, ws.state, "code-security-review", extra_producers=extra
-        )
-        is None
+    overlap = stage_selection.select_stage(
+        table, ws.state, "code-security-review", extra_producers=extra
     )
+    assert overlap and not overlap.independent
     ws.state["runners"]["stages"]["code-security-review"] = {
         "tool": "grok",
         "model": "grok-4.7",
@@ -1609,20 +1534,7 @@ def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_
     )
     assert explicit_ok is not None and explicit_ok.tool == "grok" and explicit_ok.independent
 
-    # Driver-only delivery-repair blocks Lead child acceptance for an overlapping google critic.
-    report_path = ws.root / report_rel
-    report_path.write_text("# code-security-review\n\n## Verdict\n\n`security-approved`\n")
-    measured["identity"].update(
-        tool="antigravity", model="gemini-4-neon", provider="google", effort="high"
-    )
-    (ws.root / child["result"]).unlink()
-    lead.finalize_child(ws.root, ws.slug, child["request_id"])
-    monkeypatch.setattr(lead, "check_review_evidence", lambda *args, **kwargs: None)
-    with pytest.raises(state.StateError):
-        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
-
-    # Control: an unlisted harness has no bounded provider set, so independence stays unproved
-    # for both selection and Lead child acceptance even when the critic is grok (xai).
+    # An unlisted producer cannot prove independence.
     driver.observations = [
         {"kind": "delivery-repair", "tool": "mystery-cli", "at": closed_at}
     ]
@@ -1634,13 +1546,6 @@ def test_post_close_multiprovider_delivery_repair_allows_independent_critic_and_
         table, ws.state, "code-security-review", extra_producers=extra_unlisted
     )
     assert unproved is not None and not unproved.independent
-    measured["identity"].update(
-        tool="grok", model="grok-4.7", provider="xai", effort="xhigh"
-    )
-    (ws.root / child["result"]).unlink()
-    lead.finalize_child(ws.root, ws.slug, child["request_id"])
-    with pytest.raises(state.StateError):
-        lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
 
 
 def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_independence(
@@ -1841,17 +1746,19 @@ def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_indepen
     assert replaced["selection"]["tool"] == "claude-code"
     assert replaced["quota"]["author"]["tool"] == "claude-code"
 
-    # Control 1: if no independent critic remains outside existing + replacement authors, refuse.
+    # A single eligible provider can still review in a separate session.
     rt = lead.local(feature)
     rt.pop("launch_pending", None)
     lead.save_local(feature, rt)
     monkeypatch.setattr(
         quota, "read", lambda: FakeReading({"antigravity", "codex", "grok"})
     )
-    with pytest.raises(state.StateError):
-        lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
+    assert lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")["action"] == "opened"
+    rt = lead.local(feature)
+    rt.pop("launch_pending", None)
+    lead.save_local(feature, rt)
 
-    # Control 2: if a prior critic already used anthropic, claude-code cannot replace Lead.
+    # Prior review by the same provider keeps its credit.
     current = state.load(root, slug)
     current.state["history"][1].update(
         tool="claude-code", model="claude-opus-5-5", provider="anthropic"
@@ -1861,8 +1768,7 @@ def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_indepen
     )
     lead.record_saved(current, lead.control_files(current))
     monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity"}))
-    with pytest.raises(state.StateError):
-        lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
+    assert lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")["action"] == "opened"
 
 
 def test_lead_publish_notes_reports_and_runs_lead_retry_command(
@@ -1941,12 +1847,7 @@ def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preser
     feature: state.Workspace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep-list item 7 (v0.2.22 incident): a failed review verification run
-    superseded by a passing run on the exact same head and stable tree allows
-    accepting a successful verdict, while different-tree or re-failed runs still
-    fail closed; atomic writes preserve tracked file modes so child fingerprints
-    do not break across sync/upgrade."""
-    import stat
+    """A passing retry cannot overwrite the bound failure (0.2.22)."""
 
     from adlc import install
 
@@ -1978,88 +1879,13 @@ def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preser
         "result": "failed",
         "required_selection_complete": True,
     }
-    complete_suites = {
-        suite: {
-            "status": "bounded",
-            "collection": "complete",
-            "execution": "complete",
-            "ids": [],
-            "cases": {},
-            "pending": [],
-            "unfinished": [],
-            "missing_required": [],
-            "uncollected": [],
-        }
-        for suite in ("adlc", "unit", "integration")
-    }
-    debug_pass = {
-        "seq": 17,
-        "scope": "debug",
-        "stage": "code-review",
-        "head": head,
-        "tree_before": tree,
-        "tree_after": tree,
-        "selection_base": base,
-        "selector": "feature change and bounded readers",
-        "feature_reader_modules": [],
-        "keyword": None,
-        "marker": None,
-        "suites": complete_suites,
-        "passed": True,
-        "result": "passed",
-        "required_selection_complete": True,
-    }
-    child = {
-        "stage": "code-review",
-        "phases": ["ph1"],
-        "input_sha": head,
-        "verification_runs": [15, 16],
-    }
-
-    # Same-tree passing retry supersedes the earlier failed run.
-    monkeypatch.setattr(
-        verify, "_load_records", lambda _p: ([static_ok, debug_fail, debug_pass], [])
-    )
-    lead.check_review_evidence(feature, child, "ship with fixes")
-
-    # Control 1: different tree on the later passing run still refuses.
-    other_tree_pass = {**debug_pass, "tree_before": "0" * 40, "tree_after": "0" * 40}
-    monkeypatch.setattr(
-        verify,
-        "_load_records",
-        lambda _p: ([static_ok, debug_fail, other_tree_pass], []),
-    )
-    with pytest.raises(state.StateError, match="failed or incomplete"):
-        lead.check_review_evidence(feature, child, "ship with fixes")
-
-    # Control 2: an even later failure on the same tree invalidates the passing retry.
-    debug_refail = {**debug_fail, "seq": 18}
-    monkeypatch.setattr(
-        verify,
-        "_load_records",
-        lambda _p: ([static_ok, debug_fail, debug_pass, debug_refail], []),
-    )
-    with pytest.raises(state.StateError, match="failed or incomplete"):
-        lead.check_review_evidence(feature, child, "ship with fixes")
-
-    # Control 3: narrower keyword filter or incomplete original run still refuses.
-    narrow_pass = {**debug_pass, "keyword": "only_one_case"}
-    monkeypatch.setattr(
-        verify,
-        "_load_records",
-        lambda _p: ([static_ok, debug_fail, narrow_pass], []),
-    )
-    with pytest.raises(state.StateError, match="failed or incomplete"):
-        lead.check_review_evidence(feature, child, "ship with fixes")
-
-    incomplete_orig = {**debug_fail, "required_selection_complete": False}
-    monkeypatch.setattr(
-        verify,
-        "_load_records",
-        lambda _p: ([static_ok, incomplete_orig, debug_pass], []),
-    )
-    with pytest.raises(state.StateError, match="failed or incomplete"):
-        lead.check_review_evidence(feature, child, "ship with fixes")
+    child = {"stage": "code-review", "input_sha": head, "verification_runs": [15, 16]}
+    debug_pass = {**debug_fail, "seq": 17, "passed": True, "result": "passed"}
+    monkeypatch.setattr(verify, "_load_records", lambda _p: ([static_ok, debug_fail, debug_pass], []))
+    evidence = lead.check_review_evidence(feature, child, "ship with fixes")
+    assert [r["result"] for r in evidence] == ["passed", "failed"]
+    retried = lead.check_review_evidence(feature, {**child, "verification_runs": [15, 17]}, "ship")
+    assert retried[-1]["result"] == "passed"
 
     # Atomic write preserves existing 0644 mode, skips identical rewrites, and
     # still replaces unreadable files when explicit mode is given.
@@ -2077,283 +1903,27 @@ def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preser
     assert tracked.read_text(encoding="utf-8") == "repaired\n"
 
 
-def test_headless_critic_report_normalization_continues_ids_and_promotes_simplicity(
+def test_ad645_restarted_ids_and_security_heading_preserve_findings(
     feature: state.Workspace,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep-list item 7 (v0.2.23 incident): headless critics that restart finding
-    IDs (F1/K1) or write `Simplicity result: pass` alongside a K finding cannot
-    be edited manually without breaking output_fingerprint; mechanical
-    normalization continues unambiguous IDs on headings and structured Request
-    check summary lines and promotes pass->fail while leaving prose/evidence
-    and nested fences untouched, failing closed on collisions or gaps, and
-    rolling back exact bytes/modes if acceptance fails."""
-    feature.state["history"] = [
-        {
-            "seq": 6,
-            "stage": "plan-review",
-            "verdict": "reject",
-            "review": "plan-review.md",
-            "findings": ["F1", "F2", "K1"],
-            "closure_findings": [],
-        }
-    ]
-    report = (
-        "# code-review review — demo\n\n"
-        "## Review context\n\nObject: code\n\n"
-        "Prior reports: none\nAffected older closures: none\n\n"
-        "## Earlier finding checks\n\nNone.\n\n"
-        "## Request check\n\n"
-        "Meets the request: partly\n\n"
-        "Press `F1` to open docs/F1.md; prose stays untouched.\n\n"
-        "Defects: F1, F2, F3 — Press `F1` for help\n"
-        "Can be removed: K1.\n\n"
-        "## Findings\n\n"
-        "### F1 — Medium — First mentions F1 in title\n\n"
-        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: Press `F1` in docs/F1.md.\n"
-        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
-        "### F2 — Low — Second\n\n"
-        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: b.\n"
-        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
-        "### F3 — Low — Third\n\n"
-        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: c.\n"
-        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
-        "### K1 — Low — Copy\n\n"
-        "- Scope: ph1.\n- Basis: required-result.\n- Evidence: d.\n"
-        "- Scope revision: none.\n- Proposed decision: defer.\n\n"
-        "````markdown\n"
-        "```text\nkeep F1 inside nested fence untouched\n```\n"
-        "## Simplicity result\n\nResult: pass\n"
-        "````\n\n"
-        "## Verdict\n\nship with fixes\n\n"
-        "## Simplicity result\n\nResult: pass\n\n"
-        "## Confirmed finding decisions\n\n"
-        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+    """AD-636 case 6 and the 0.2.23 restarted-ID incident lost review facts."""
+    feature.state["history"] = [{"seq": 1, "stage": "plan-review", "findings": ["F1", "F2", "K1"]}]
+    child = {"stage": "code-review", "phases": [], "report": "code-review.md",
+             "request_id": "example", "input_sha": state.head(feature.root)}
+    text = (
+        "## Findings\n#### F1 - High - First\n- Proposed decision: fix now.\n"
+        "### **K1**: Low — Copy\n- Proposed decision: remove.\n"
+        "### S1 – Unauthenticated access\n- Attacker: anyone\n- Impact: data\n"
+        "- Action: act\n- Risk: High\n- Proposed decision: fix now.\n"
+        "~~~~\n### F9 — High — An example\n~~~~\n"
+        "## Verdict\nship.\n"
     )
-    normalized = lead._normalize_headless_critic_report(feature, report)
-    assert [f.id for f in documents.read_findings(normalized)] == [
-        "F3",
-        "F4",
-        "F5",
-        "K2",
-    ]
-    assert "### F3 — Medium — First mentions F1 in title" in normalized
-    assert "Press `F1` to open docs/F1.md; prose stays untouched." in normalized
-    assert "- Evidence: Press `F1` in docs/F1.md." in normalized
-    assert "Defects: F3, F4, F5 — Press `F1` for help" in normalized
-    assert "Can be removed: K2." in normalized
-    assert "keep F1 inside nested fence untouched" in normalized
-    # Nested fenced example keeps Result: pass; real section becomes Result: fail.
-    assert normalized.count("Result: pass") == 1
-    assert normalized.count("Result: fail") == 1
-    report_path = feature.root / "docs/features/demo/code-review.md"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(normalized, encoding="utf-8")
-    assert (
-        documents.review_problems(
-            feature.root,
-            "docs/features/demo/code-review.md",
-            documents.previous_findings(feature.state),
-            simplicity=True,
-        )
-        == []
-    )
-
-    # Control 1: source collision with Earlier finding checks refuses renumbering.
-    ambiguous = report.replace(
-        "## Earlier finding checks\n\nNone.",
-        "## Earlier finding checks\n\n"
-        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
-        "| --- | --- | --- | --- | --- | --- | --- |\n"
-        "| F1 | plan-review.md | fix now | verified-fix | ok | no | ph1 |",
-    )
-    norm_amb = lead._normalize_headless_critic_report(feature, ambiguous)
-    assert [f.id for f in documents.read_findings(norm_amb)] == [
-        "F1",
-        "F2",
-        "F3",
-        "K2",
-    ]
-
-    # Control 2: destination collision in Confirmed finding decisions refuses renumbering.
-    dest_collision = report.replace(
-        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n",
-        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
-        "| F4 | fix now | user |\n",
-    )
-    norm_dest = lead._normalize_headless_critic_report(feature, dest_collision)
-    assert [f.id for f in documents.read_findings(norm_dest)] == [
-        "F1",
-        "F2",
-        "F3",
-        "K2",
-    ]
-
-    # Control 3: never weaken Result: fail to pass when no K finding is present.
-    no_k_fail = (
-        "## Findings\n\n### F3 — Low — Only\n\n"
-        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
-        "## Verdict\n\nship with fixes\n\n"
-        "## Simplicity result\n\nResult: fail\n"
-    )
-    assert lead._normalize_headless_critic_report(feature, no_k_fail) == no_k_fail
-
-    # Control 4: gapped IDs (F1, F4, F3) are not renumbered.
-    gapped = report.replace("### F2 — Low — Second", "### F4 — Low — Gap")
-    norm_gap = lead._normalize_headless_critic_report(feature, gapped)
-    assert [f.id for f in documents.read_findings(norm_gap) if f.id.startswith("F")] == [
-        "F1",
-        "F4",
-        "F3",
-    ]
-
-    # Control 4b: trailing-period ID in Review context protects F1 from renumbering.
-    context_period = report.replace(
-        "Affected older closures: none", "Affected older closures: F1."
-    )
-    norm_ctx = lead._normalize_headless_critic_report(feature, context_period)
-    assert [f.id for f in documents.read_findings(norm_ctx)] == [
-        "F1",
-        "F2",
-        "F3",
-        "K2",
-    ]
-
-    # Control 4c: a fenced `### K1` heading never promotes real `Result: pass`.
-    fenced_k_only = (
-        "## Findings\n\n### F3 — Low — Only\n\n"
-        "- Scope revision: none.\n- Proposed decision: fix now.\n\n"
-        "````markdown\n```\n### K1 — Low — example\n```\n````\n\n"
-        "## Verdict\n\nship with fixes\n\n"
-        "## Simplicity result\n\nResult: pass\n"
-    )
-    assert (
-        lead._normalize_headless_critic_report(feature, fenced_k_only)
-        == fenced_k_only
-    )
-
-    # Control 5: child accept rolls back exact CRLF bytes and file modes when a
-    # post-write step (e.g. store_session_usage) fails.
-    crlf_bytes = report.replace("\n", "\r\n").encode("utf-8")
-    report_path.write_bytes(crlf_bytes)
-    report_path.chmod(0o644)
-    result_rel = "docs/features/demo/child-req-1.json"
-    result_path = feature.root / result_rel
-    head_sha = state.head(feature.root)
-    files_before = lead.input_files(feature, result=result_rel)
-    report_rel = "docs/features/demo/code-review.md"
-    before_without_report = {
-        k: v for k, v in files_before.items() if k != report_rel
-    }
-    raw_result = {
-        "request_id": "req-1",
-        "input_sha": head_sha,
-        "input_fingerprint": "fp-in",
-        "output_fingerprint": lead.file_digest(files_before),
-        "changed_paths": [report_rel],
-        "report_digest": hashlib.sha256(
-            report_path.read_text(encoding="utf-8").encode()
-        ).hexdigest(),
-        "completion": "completed",
-        "verdict": "ship with fixes",
-        "ended": "2026-01-01T00:01:00Z",
-        "identity": {
-            "tool": "claude-code",
-            "provider": "anthropic",
-            "model": "claude-sonnet-4-6",
-            "effort": "high",
-        },
-        "usage": {"input_tokens": 10, "output_tokens": 5},
-        "session_digest": "sess-digest",
-    }
-    result_bytes = (json.dumps(raw_result, indent=2) + "\n").encode("utf-8")
-    result_path.write_bytes(result_bytes)
-    result_path.chmod(0o644)
-    feature.state["lead"]["children"] = [
-        {
-            "request_id": "req-1",
-            "role": "critic",
-            "stage": "code-review",
-            "phases": [],
-            "files": [report_rel],
-            "report": report_rel,
-            "result": result_rel,
-            "input_sha": head_sha,
-            "input_fingerprint": "fp-in",
-            "selection": {
-                "tool": "claude-code",
-                "provider": "anthropic",
-                "model": "claude-sonnet-4-6",
-                "effort": "high",
-            },
-            "started": "2026-01-01T00:00:00Z",
-            "verification_runs": [],
-            "status": "running",
-            "accepted": None,
-        }
-    ]
-    monkeypatch.setattr(state, "load", lambda _root, _slug: feature)
-    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
-    lead.save_local(
-        feature,
-        {
-            "children": {
-                "req-1": {
-                    "log": "docs/features/demo/child-req-1.log",
-                    "owner_id": "owner-1",
-                    "before": before_without_report,
-                    "index": "",
-                }
-            }
-        },
-    )
-    monkeypatch.setattr(lead, "child_state", lambda _ws, _c: "completed")
-    monkeypatch.setattr(
-        lead,
-        "measured_child",
-        lambda _ws, _c: {
-            "identity": raw_result["identity"],
-            "usage": raw_result["usage"],
-            "session": "sess-1",
-        },
-    )
-    monkeypatch.setattr(
-        collector, "session_digest", lambda _tool, _sess: "sess-digest"
-    )
-    monkeypatch.setattr(lead, "check_review_evidence", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        stage_selection,
-        "verdict_of",
-        lambda *_a, **_k: SimpleNamespace(
-            same_provider_as_producer=False, producer_unproved=False
-        ),
-    )
-    saw_normalized: list[bool] = []
-
-    def _fake_finish(ws: state.Workspace, *_a: Any, **_k: Any) -> None:
-        raw_mid = report_path.read_bytes()
-        saw_normalized.append(
-            b"\r\n" in raw_mid
-            and b"### F3 " in raw_mid
-            and b"Result: fail\r\n" in raw_mid
-        )
-        ws.state["history"].append({"seq": 7})
-
-    monkeypatch.setattr(control, "finish", _fake_finish)
-    monkeypatch.setattr(
-        lead,
-        "store_session_usage",
-        lambda *_a, **_k: (_ for _ in ()).throw(
-            state.StateError("simulated usage failure")
-        ),
-    )
-    with pytest.raises(state.StateError, match="simulated usage failure"):
-        lead.child_command(feature.root, feature.slug, "req-1", "accept")
-    assert saw_normalized == [True]
-    assert report_path.read_bytes() == crlf_bytes
-    assert stat.S_IMODE(report_path.stat().st_mode) == 0o644
-    assert result_path.read_bytes() == result_bytes
-    assert stat.S_IMODE(result_path.stat().st_mode) == 0o644
+    entry = review_import.review_entry(feature, child, {"reviewed_tree":"unknown", "report_digest":"b"*64}, text)
+    assert entry["findings"] == ["F3", "K2", "S1"]
+    assert entry["simplicity"] == "fail"
+    assert entry["verdict"] == "do not ship"
+    assert [r["source_id"] for r in entry["finding_records"]] == ["F1","K1","S1"]
+    assert [f.id for f in documents.entry_findings(entry,"")] == entry["findings"]
 
 
 def test_closed_idle_lead_checkpoint_and_resume_do_not_dirty_tracked_records(
@@ -2425,6 +1995,110 @@ def test_closed_idle_lead_checkpoint_and_resume_do_not_dirty_tracked_records(
     assert persisted["next_command"] == f"./adlc merge {feature.slug}"
     assert usage_calls == ["called"]
     assert state.load(feature.root, feature.slug).state["lead"]["checkpoint"] == persisted
+
+
+@pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
+def test_interrupted_critic_cannot_lose_security_objection(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    """A failed review has no credit, but its concrete objection still needs a check."""
+    ws, measured = completed_child
+    child = ws.state["lead"]["children"][0]
+    request = child["request_id"]
+    report = ws.root / child["report"]
+    approval = report.read_text()
+    report.write_text(
+        "### S1 – Exposed records\n- Attacker: anyone\n- Impact: data\n"
+        "- Action: act\n- Scope revision: none\n- Proposed decision: fix now.\n"
+        "### F9\n"
+    )
+    log = ws.root / lead.local(ws)["children"][request]["log"]
+    log.with_suffix(".exit").write_text("1")
+    (ws.root / child["result"]).unlink()
+    lead.finalize_child(ws.root, ws.slug, request)
+    assert lead.child_command(ws.root, ws.slug, request, "collect")["state"] == "failed"
+    ws = state.load(ws.root, ws.slug)
+    before = pair(ws)
+    lead.child_command(ws.root, ws.slug, request, "accept")
+    assert pair(ws) == before
+    assert not report.exists()
+    assert len(ws.state["history"]) == 1
+    assert not lead.pending(ws)["child_requests"]
+    assert lifecycle.open_run(ws.state)["seq"] == child["run_seq"]
+    assert sum((r.get("usage") or {}).get("input_tokens") or 0 for r in ws.state["execution"]) == 100
+
+    retry = {**child, "request_id": "retry"}
+    binding = {"reviewed_tree": "unknown", "report_digest": "1" * 64}
+    entry = review_import.review_entry(ws, retry, binding, approval)
+    assert entry["findings"] == ["S1"]
+    assert entry["finding_records"][0]["origin_request_id"] == request
+    assert entry["verdict"] == "reject"
+    restated = approval + (
+        f"\n### S2 – Anyone can read orders\n- Restates: {request}/S1\n"
+        "- Attacker: anyone\n- Impact: data\n- Action: act\n- Scope revision: none\n"
+    )
+    retry_entry = review_import.review_entry(ws, retry, binding, restated)
+    assert retry_entry["findings"] == ["S1"]
+    assert retry_entry["finding_records"][0]["source_id"] == "S2"
+    assert retry_entry["verdict"] == "reject"
+    checked = approval + f"\nVerified absent: {request}/S1 — Anonymous reads now return 403.\n"
+    assert not review_import.review_entry(ws, retry, binding, checked)["findings"]
+
+
+def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state.Workspace) -> None:
+    """A verdict supplement once lost the only objection or one beside a closure."""
+    child = dict(stage="code-review", phases=[], report="new.md", request_id="demo",
+                 input_sha=state.head(feature.root))
+    binding = dict(reviewed_tree="unknown", report_digest="a" * 64)
+    text = "## Findings\n- Anonymous callers can read every order.\n"
+    collected = review_import.review_entry(feature, child, binding, text)
+    accepted = review_import.review_entry(feature, child, binding, text, {"verdict": "ship"})
+    assert collected["finding_records"] == accepted["finding_records"]
+    assert accepted["verdict"] == "do not ship"
+    assert accepted["findings"] == ["F1"]
+    feature.state["history"] = [{**accepted, "stage": "code-review", "seq": 1}]
+    mixed = (
+        "## Earlier finding checks\n- F1 remaining-defect\n"
+        "## Findings\n### F1 – High – Missing invoice check\n- Scope revision: none\n"
+        "- A second endpoint leaks addresses.\n## Verdict\ndo not ship\n"
+    )
+    entry = review_import.review_entry(feature, {**child, "report": "again.md"}, binding, mixed)
+    assert entry["closure_findings"] == ["F1"]
+    assert entry["findings"] == ["F2", "F3"]
+    assert "addresses" in entry["finding_records"][1]["excerpt"]
+
+
+def test_private_child_names_do_not_hide_committable_product_files(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root wildcard once silently omitted fixtures from the delivered tree."""
+    monkeypatch.setattr(workspace, "features_dir", lambda _: Path("work/items"))
+    install.update_gitignore(feature.root)
+
+    def ignored(path: str) -> bool:
+        return subprocess.run(["git", "check-ignore", "-q", path], cwd=feature.root).returncode == 0
+
+    assert ignored("work/items/demo/child-account.json")
+    assert not ignored("tests/fixtures/child-account.json")
+    assert not ignored("work/items/demo/fixtures/child-account.json")
+
+
+def test_closure_reuses_only_the_original_single_scope_answer() -> None:
+    """A repeated closure required a second decision for an already answered finding."""
+    record = {
+        "execution_mode": "lead",
+        "decisions": [{"question": "[Q1] Decision for F1 in a.md", "review": "a.md",
+                       "decided_by": "user", "id": "D1", "class": "product", "decision": "Decline."}],
+        "history": [
+            {"stage": "code-review", "seq": 1, "review": "a.md", "findings": ["F1"],
+             "finding_records": [{"id": "F1", "scope": "", "scope_revision": "addition", "class": "product"}]},
+            {"stage": "code-security-review", "seq": 2, "review": "b.md",
+             "closure_findings": ["F1"], "closure_scopes": {"F1": "code"}},
+        ],
+    }
+    assert documents.reusable_answer(record, "b.md", "F1", "product") == "D1"
+    record["history"][1]["closure_scopes"]["F1"] = "plan"
+    assert not documents.reusable_answer(record, "b.md", "F1", "product")
 
 
 def test_lead_direct_to_plan_escalation_keeps_pre_plan_entries_phase_free(
