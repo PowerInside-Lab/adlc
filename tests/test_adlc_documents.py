@@ -863,3 +863,108 @@ def test_unphased_direct_route_code_review_uses_code_scope_across_rounds(
     assert mixed_ctx.rounds == {"code": 1}
     assert mixed_ctx.previous == ()
     assert mixed_ctx.older == ()
+
+
+def test_review_closure_allows_process_observation_and_plain_bullets_in_author_fixes(
+    tmp_path: Path,
+) -> None:
+    """Keep-list item 7: `## Author fixes` is prose read by later authors and
+    never parsed by ADLC; critics also place process observations in the bound
+    report, so non-`Fix:`/`Note:` bullets must not reject a completed review."""
+    report = (
+        "# Code review\n\n"
+        "## Review context\n\n"
+        "| Scope | Round | Status |\n"
+        "| --- | --- | --- |\n"
+        "| code | 1 | new |\n\n"
+        "## Earlier finding checks\n\n"
+        "None.\n\n"
+        "## Findings\n\n"
+        "### F1 — Medium — Missing error guard\n\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Author fixes\n\n"
+        "- Note: Receiver: close; minor follow-up without extra labels.\n\n"
+        "Process observations for the Lead to record:\n\n"
+        "- The brief mentioned `./adlc verify --debug` while the assignment forbade ADLC commands.\n\n"
+        "## Verdict\n\n"
+        "ship with fixes\n\n"
+        "## Simplicity result\n\n"
+        "Result: pass\n"
+    )
+    (tmp_path / "code-review.md").write_text(report, encoding="utf-8")
+    assert (
+        documents.review_closure_problems(
+            tmp_path,
+            "code-review.md",
+            {"history": []},
+            "code-review",
+            (),
+            "ship with fixes",
+        )
+        == []
+    )
+
+    # Finding-field extraction stops at the next heading, so an `- Evidence:` or
+    # `- Scope:` bullet under `## Author fixes` cannot satisfy the last finding.
+    r2_record = {
+        "history": [
+            {
+                "seq": 1,
+                "stage": "code-review",
+                "phases": [],
+                "verdict": "do not ship",
+                "review": "code-review.md",
+                "findings": ["F1"],
+                "closure_findings": [],
+                "resolution": [{"seq": 2, "outcome": "revised"}],
+            }
+        ]
+    }
+    leaked = (
+        "# Code review\n\n"
+        "## Review context\n\n"
+        "| Scope | Round | Status |\n"
+        "| --- | --- | --- |\n"
+        "| code | 2 | returning |\n\n"
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| F1 | code-review.md | fix now | verified-fix | fixed in commit | no | code |\n\n"
+        "## Findings\n\n"
+        "### F2 — Medium — Missing evidence on repeat round\n\n"
+        "- Scope: code.\n"
+        "- Basis: required-result.\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: fix now.\n\n"
+        "## Author fixes\n\n"
+        "- Evidence: unrelated process observation bullet.\n"
+        "- Scope: ph1.\n\n"
+        "## Verdict\n\n"
+        "do not ship\n\n"
+        "## Simplicity result\n\n"
+        "Result: pass\n"
+    )
+    (tmp_path / "code-review-2.md").write_text(leaked, encoding="utf-8")
+    assert any(
+        "F2: repeat scope needs Basis" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-review-2.md",
+            r2_record,
+            "code-review",
+            (),
+            "do not ship",
+        )
+    )
+    assert any(
+        "F2: state a reviewed Scope" in p
+        for p in documents.review_closure_problems(
+            tmp_path,
+            "code-review-2.md",
+            {"history": []},
+            "code-review",
+            ("ph1", "ph2"),
+            "do not ship",
+        )
+    )

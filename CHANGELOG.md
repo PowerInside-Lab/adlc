@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.29 — 2026-12-12
+
+### Fixed
+
+- `documents.review_closure_problems` no longer rejects a completed review report when bullets under `## Author fixes` omit a `Fix:` or `Note:` prefix (or `Evidence:` / `Nonblocking:` keywords), so headless critic reports that include process observations or plain author-fix bullets are accepted cleanly by `./adlc child accept` and `./adlc finish`.
+- Finding-field extraction (`Scope:`, `Basis:`, `Evidence:`) in `documents.review_closure_problems` now scans outside code fences and stops at the next Markdown heading, so bullets in `## Author fixes` cannot satisfy missing fields of the final finding.
+
 ## 0.2.28 — 2026-12-12
 
 ### Fixed

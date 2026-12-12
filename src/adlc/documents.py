@@ -834,10 +834,22 @@ def review_closure_problems(
             problems.append(
                 f"simplicity {recorded_simplicity!r} differs from derived {expected_simplicity!r}"
             )
+    unmasked = _outside_fences(text)
+    finding_blocks: dict[str, str] = {}
+    for index, line in enumerate(unmasked):
+        match = _FINDING_HEADING.match(line)
+        if match is None:
+            continue
+        body: list[str] = []
+        for tail in unmasked[index + 1 :]:
+            if tail.startswith("#"):
+                break
+            body.append(tail)
+        finding_blocks[match.group(1)] = "\n".join(body)
     for finding in findings:
         # These explicit fields bind repeat findings to a scope and a concrete
         # obligation. The reviewer, not a keyword classifier, judges the proof.
-        block = text.split("### " + finding.id, 1)[-1].split("### ", 1)[0]
+        block = finding_blocks.get(finding.id, "")
         fields = dict(re.findall(r"^- (Scope|Basis|Evidence): (.+)$", block, re.M))
         # A review of one scope needs no `Scope:` line: the scope is known.
         reviewed = (
@@ -854,13 +866,6 @@ def review_closure_problems(
                 problems.append(
                     f"{finding.id}: repeat scope needs Basis and concrete requirement/counterexample or repair Evidence"
                 )
-    for line in sections.get("Author fixes", []):
-        if line.startswith("- "):
-            if line.startswith("- Note:"):
-                if not all(token in line for token in ("Evidence:", "Nonblocking:")):
-                    problems.append("note needs Evidence: and Nonblocking:")
-            elif not line.startswith("- Fix:"):
-                problems.append("Author fixes items must start Fix: or Note:")
     rejection = {
         "spec-review": {"reject"},
         "plan-review": {"reject"},
