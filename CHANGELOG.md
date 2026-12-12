@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.22 — 2026-12-11
+
+### Fixed
+
+- `lead.check_review_evidence` now allows a failed bound review verification run to be superseded when the latest matching run on the exact same `scope`, `stage`, `head`, stable tree (`tree_before == tree_after`), `selection_base`, `selector`, `feature_reader_modules`, and `keyword`/`marker` filters passed with complete suite results (`required_selection_complete` and `has_complete_suite_results`).
+  Different trees, narrower filters, incomplete original runs, and later re-failures continue to fail closed.
+- `install._atomic_write_text` and `_atomic_write_bytes` now preserve the existing file mode and skip rewriting files whose bytes and mode are already unchanged (still allowing explicit mode replacement on unreadable files), preventing `./adlc upgrade` and `./adlc sync` from turning `0644` tracked files into `0600` and breaking Lead `output_fingerprint` checks.
+
 ## 0.2.21 — 2026-12-11
 
 ### Changed

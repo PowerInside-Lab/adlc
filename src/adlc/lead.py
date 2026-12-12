@@ -2459,7 +2459,12 @@ def check_review_evidence(
         }
 
         def _covered_by_open_code_review(run: dict[str, Any]) -> bool:
-            if not cited_failed_runs or run.get("result") != "failed":
+            if (
+                not cited_failed_runs
+                or run.get("scope") == "static"
+                or run.get("required_selection_complete") is not True
+                or run.get("result") != "failed"
+            ):
                 return False
             run_tree = str(run.get("tree_after") or "")
             if not run_tree or run_tree not in cited_trees:
@@ -2471,16 +2476,73 @@ def check_review_evidence(
             }
             return bool(run_failed) and run_failed <= cited_failed_tests
 
-        if any(
-            run.get("passed") is not True
-            if run.get("scope") == "static"
-            else (
-                run.get("required_selection_complete") is not True
-                or (
-                    run.get("result") != "passed"
-                    and not _covered_by_open_code_review(run)
-                )
+        def _run_passes(candidate: dict[str, Any]) -> bool:
+            if candidate.get("scope") == "static":
+                return candidate.get("passed") is True
+            return (
+                candidate.get("required_selection_complete") is True
+                and candidate.get("result") == "passed"
             )
+
+        def _superseded_by_passing_run(run: dict[str, Any]) -> bool:
+            run_seq = run.get("seq")
+            run_head = str(run.get("head") or "")
+            run_tree = str(run.get("tree_after") or "")
+            if (
+                type(run_seq) is not int
+                or not run_head
+                or not run_tree
+                or run_tree == "unknown"
+                or run_head != child.get("input_sha")
+                or str(run.get("tree_before") or "") != run_tree
+            ):
+                return False
+            is_static = run.get("scope") == "static"
+            if not is_static and (
+                run.get("required_selection_complete") is not True
+                or run.get("result") != "failed"
+            ):
+                return False
+            run_base = str(run.get("selection_base") or "")
+            if not is_static and (not run_base or run_base == "unresolved"):
+                return False
+            later_same_tree = [
+                later
+                for later in runs
+                if type(later.get("seq")) is int
+                and later["seq"] > run_seq
+                and later.get("scope") == run.get("scope")
+                and later.get("stage") == run.get("stage")
+                and str(later.get("head") or "") == run_head
+                and str(later.get("tree_before") or "") == run_tree
+                and str(later.get("tree_after") or "") == run_tree
+                and (
+                    is_static
+                    or (
+                        str(later.get("selection_base") or "") == run_base
+                        and later.get("selector") == run.get("selector")
+                        and later.get("feature_reader_modules")
+                        == run.get("feature_reader_modules")
+                        and (later.get("keyword") or None)
+                        == (run.get("keyword") or None)
+                        and (later.get("marker") or None)
+                        == (run.get("marker") or None)
+                    )
+                )
+            ]
+            if not later_same_tree:
+                return False
+            latest = max(later_same_tree, key=lambda item: item["seq"])
+            if not _run_passes(latest):
+                return False
+            return is_static or verify.has_complete_suite_results(
+                latest.get("suites") or {}, root=ws.root
+            )
+
+        if any(
+            not _run_passes(run)
+            and not _covered_by_open_code_review(run)
+            and not _superseded_by_passing_run(run)
             for run in selected
         ):
             raise state.StateError(

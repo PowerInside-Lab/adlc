@@ -466,29 +466,27 @@ def install_consented_codex_rule(root: Path) -> bool:
 
 
 def _atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        if mode is not None:
-            tmp_path.chmod(mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(path, content.encode("utf-8"), mode=mode)
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if path.is_file() and not path.is_symlink():
+        existing_mode = stat.S_IMODE(path.stat().st_mode)
+        try:
+            if path.read_bytes() == data and (mode is None or existing_mode == mode):
+                return
+        except OSError:
+            pass
+    effective_mode = mode if mode is not None else existing_mode
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        if mode is not None:
-            tmp_path.chmod(mode)
+        if effective_mode is not None:
+            tmp_path.chmod(effective_mode)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

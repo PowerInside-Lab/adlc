@@ -1933,3 +1933,143 @@ def test_lead_publish_notes_reports_and_runs_lead_retry_command(
     assert coord_res["retry"] == f"./adlc orca after-wake {slug} --json"
     with pytest.raises(state.StateError):
         lead.publish_notes(root, slug, orca=SimpleNamespace())
+
+
+def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preserves_mode(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list item 7 (v0.2.22 incident): a failed review verification run
+    superseded by a passing run on the exact same head and stable tree allows
+    accepting a successful verdict, while different-tree or re-failed runs still
+    fail closed; atomic writes preserve tracked file modes so child fingerprints
+    do not break across sync/upgrade."""
+    import stat
+
+    from adlc import install
+
+    head = state.head(feature.root)
+    tree = "d3e36e54c673169a8420274ced60649114dd8cb4"
+    base = "26acc03a9fea7b8519a7a3b37e10ee5cd57d35d3"
+    static_ok = {
+        "seq": 15,
+        "scope": "static",
+        "stage": None,
+        "head": head,
+        "tree_before": tree,
+        "tree_after": tree,
+        "passed": True,
+    }
+    debug_fail = {
+        "seq": 16,
+        "scope": "debug",
+        "stage": "code-review",
+        "head": head,
+        "tree_before": tree,
+        "tree_after": tree,
+        "selection_base": base,
+        "selector": "feature change and bounded readers",
+        "feature_reader_modules": [],
+        "keyword": None,
+        "marker": None,
+        "passed": False,
+        "result": "failed",
+        "required_selection_complete": True,
+    }
+    complete_suites = {
+        suite: {
+            "status": "bounded",
+            "collection": "complete",
+            "execution": "complete",
+            "ids": [],
+            "cases": {},
+            "pending": [],
+            "unfinished": [],
+            "missing_required": [],
+            "uncollected": [],
+        }
+        for suite in ("adlc", "unit", "integration")
+    }
+    debug_pass = {
+        "seq": 17,
+        "scope": "debug",
+        "stage": "code-review",
+        "head": head,
+        "tree_before": tree,
+        "tree_after": tree,
+        "selection_base": base,
+        "selector": "feature change and bounded readers",
+        "feature_reader_modules": [],
+        "keyword": None,
+        "marker": None,
+        "suites": complete_suites,
+        "passed": True,
+        "result": "passed",
+        "required_selection_complete": True,
+    }
+    child = {
+        "stage": "code-review",
+        "phases": ["ph1"],
+        "input_sha": head,
+        "verification_runs": [15, 16],
+    }
+
+    # Same-tree passing retry supersedes the earlier failed run.
+    monkeypatch.setattr(
+        verify, "_load_records", lambda _p: ([static_ok, debug_fail, debug_pass], [])
+    )
+    lead.check_review_evidence(feature, child, "ship with fixes")
+
+    # Control 1: different tree on the later passing run still refuses.
+    other_tree_pass = {**debug_pass, "tree_before": "0" * 40, "tree_after": "0" * 40}
+    monkeypatch.setattr(
+        verify,
+        "_load_records",
+        lambda _p: ([static_ok, debug_fail, other_tree_pass], []),
+    )
+    with pytest.raises(state.StateError, match="failed or incomplete"):
+        lead.check_review_evidence(feature, child, "ship with fixes")
+
+    # Control 2: an even later failure on the same tree invalidates the passing retry.
+    debug_refail = {**debug_fail, "seq": 18}
+    monkeypatch.setattr(
+        verify,
+        "_load_records",
+        lambda _p: ([static_ok, debug_fail, debug_pass, debug_refail], []),
+    )
+    with pytest.raises(state.StateError, match="failed or incomplete"):
+        lead.check_review_evidence(feature, child, "ship with fixes")
+
+    # Control 3: narrower keyword filter or incomplete original run still refuses.
+    narrow_pass = {**debug_pass, "keyword": "only_one_case"}
+    monkeypatch.setattr(
+        verify,
+        "_load_records",
+        lambda _p: ([static_ok, debug_fail, narrow_pass], []),
+    )
+    with pytest.raises(state.StateError, match="failed or incomplete"):
+        lead.check_review_evidence(feature, child, "ship with fixes")
+
+    incomplete_orig = {**debug_fail, "required_selection_complete": False}
+    monkeypatch.setattr(
+        verify,
+        "_load_records",
+        lambda _p: ([static_ok, incomplete_orig, debug_pass], []),
+    )
+    with pytest.raises(state.StateError, match="failed or incomplete"):
+        lead.check_review_evidence(feature, child, "ship with fixes")
+
+    # Atomic write preserves existing 0644 mode, skips identical rewrites, and
+    # still replaces unreadable files when explicit mode is given.
+    tracked = feature.root / "mode-check.txt"
+    tracked.write_text("hello\n", encoding="utf-8")
+    tracked.chmod(0o644)
+    install._atomic_write_text(tracked, "hello\n")
+    assert stat.S_IMODE(tracked.stat().st_mode) == 0o644
+    install._atomic_write_text(tracked, "updated\n")
+    assert stat.S_IMODE(tracked.stat().st_mode) == 0o644
+    assert tracked.read_text(encoding="utf-8") == "updated\n"
+    tracked.chmod(0o111)
+    install._atomic_write_text(tracked, "repaired\n", mode=0o755)
+    assert stat.S_IMODE(tracked.stat().st_mode) == 0o755
+    assert tracked.read_text(encoding="utf-8") == "repaired\n"
