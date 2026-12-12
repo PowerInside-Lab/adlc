@@ -354,6 +354,59 @@ def is_static_check_input(path: str, *, root: Path | None = None) -> bool:
     )
 
 
+def inert_checker(root: Path | None = None) -> Callable[[str], bool]:
+    """Return a predicate matching `is_inert(path, root=root)` with config and
+    test-map lookups hoisted once for loops over large path lists."""
+    resolved = root if root is not None else resolve_repo_root()
+    cfg = config.load_config(resolved)
+    tm = config.load_test_map(resolved)
+    adlc_files = frozenset(
+        (
+            config.CONFIG_PATH.as_posix(),
+            config.TEST_MAP_PATH.as_posix(),
+            *tm.adlc_code_files,
+        )
+    )
+    adlc_trees = tm.adlc_code_trees
+    checks = cfg.checks
+    reverse_map = tm.reverse_map
+    reverse_trees = tuple(
+        sorted(
+            (
+                (entry, value.readers)
+                for entry, value in reverse_map.items()
+                if entry.endswith("/")
+            ),
+            key=lambda item: len(item[0]),
+            reverse=True,
+        )
+    )
+
+    def _is_inert(path: str) -> bool:
+        normalized = path.removeprefix("./")
+        if not normalized:
+            return False
+        if normalized in adlc_files or any(
+            normalized.startswith(tree) for tree in adlc_trees
+        ):
+            return False
+        if any(
+            (not check.paths or _names(normalized, check.paths))
+            and not _names(normalized, check.exclude_paths)
+            for check in checks
+        ):
+            return False
+        exact = reverse_map.get(normalized)
+        if exact is not None:
+            return exact.readers == ()
+        for prefix, readers in reverse_trees:
+            if normalized.startswith(prefix):
+                return readers == ()
+        return False
+
+    return _is_inert
+
+
 def is_inert(path: str, *, root: Path | None = None) -> bool:
     """True when no check can observe a change to `path`: it is no suite's
     subject, it has no reader, and no static check reads it.
@@ -366,14 +419,7 @@ def is_inert(path: str, *, root: Path | None = None) -> bool:
     `./adlc validate` reads it: validation runs at every commit, which no
     selected test run adds to.
     """
-    normalized = path.removeprefix("./")
-    if (
-        not normalized
-        or is_adlc_code(normalized, root=root)
-        or is_static_check_input(normalized, root=root)
-    ):
-        return False
-    return reach.reverse_readers(normalized, root=root) == ()
+    return inert_checker(root)(path)
 
 
 def _declared_readers_decision(
@@ -872,6 +918,7 @@ def tree_hash(root: Path, slug: str) -> str:
             # corpus and removing it afterward dominated measured ownership.
             # The fresh index still hashes every relevant byte, including an
             # edit that preserves size and timestamps; no stat cache certifies it.
+            inert = inert_checker(root)
             paths = list(
                 dict.fromkeys(
                     path
@@ -879,7 +926,7 @@ def tree_hash(root: Path, slug: str) -> str:
                         "ls-files", "--cached", "--others", "--exclude-standard", "-z"
                     ).split("\0")
                     if path
-                    and not is_inert(path, root=root)
+                    and not inert(path)
                     and (
                         excluded is None
                         or not (path == excluded or path.startswith(excluded + "/"))
@@ -1108,11 +1155,12 @@ def qualified_readers(
         return index
 
     candidates: dict[str, set[str]] = {}
+    inert = inert_checker(root)
     application = [
         p
         for p in changed
         if not is_adlc_only(p, root=root)
-        and not is_inert(p, root=root)
+        and not inert(p)
         and not reach.is_session_start(p, root=root)
     ]
     suite_path = full_suite(root)

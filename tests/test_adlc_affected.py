@@ -705,6 +705,42 @@ def test_an_inert_path_leaves_the_identity_and_every_other_path_stays(
         before = after
 
 
+def test_tree_hash_hoists_config_and_test_map_lookups_once_across_all_paths(
+    temporary_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list item 7 (AD-638 / v0.2.26 incident): `affected.tree_hash` must
+    resolve config and test-map declarations once rather than reloading them per
+    repository path, while matching `is_inert` identically."""
+    root = temporary_repository
+    for _, path, _ in INERT_EXAMPLES:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("original\n", encoding="utf-8")
+    for idx in range(40):
+        extra = root / "docs" / "features" / f"extra-{idx}" / "note.md"
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text(f"note {idx}\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "many paths")
+
+    checker = affected.inert_checker(root)
+    for case, path, inert in INERT_EXAMPLES:
+        assert checker(path) is inert, case
+        assert checker(path) is affected.is_inert(path, root=root), case
+
+    test_map_calls = 0
+    real_load_test_map = config.load_test_map
+
+    def _counting_load_test_map(path: Path) -> config.TestMapConfig:
+        nonlocal test_map_calls
+        test_map_calls += 1
+        return real_load_test_map(path)
+
+    monkeypatch.setattr(config, "load_test_map", _counting_load_test_map)
+    hashed = affected.tree_hash(root, "demo")
+    assert hashed != "unknown"
+    assert test_map_calls == 1
+
+
 # --- Required selection scope against the merge target -------------------
 
 

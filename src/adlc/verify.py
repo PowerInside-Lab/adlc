@@ -540,11 +540,11 @@ def relevant_dirty(root: Path, slug: str) -> list[str]:
     An inert path (`affected.is_inert`) is left out, as the result's identity
     (`affected.tree_hash`) leaves it out: no check can observe it.
     """
-    return [
-        path
-        for path in uncommitted(root, slug)
-        if not affected.is_inert(path, root=root)
-    ]
+    dirty = uncommitted(root, slug)
+    if not dirty:
+        return []
+    inert = affected.inert_checker(root)
+    return [path for path in dirty if not inert(path)]
 
 
 def uncommitted(root: Path, slug: str) -> list[str]:
