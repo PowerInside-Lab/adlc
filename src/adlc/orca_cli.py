@@ -533,8 +533,10 @@ class Orca:
     def worktree_list(self) -> tuple[ListedWorktree, ...]:
         """The worktrees Orca manages, as `worktree list` reports them.
 
-        A row without an absolute path, a branch, and a boolean primary flag
-        raises: a defaulted field would confirm a checkout Orca never named.
+        A row without an absolute path, a string branch (which may be empty for
+        a detached HEAD or an uninitialized checkout), and a boolean primary
+        flag raises: a defaulted field would confirm a checkout Orca never
+        named.
         """
         rows = []
         for row in self._call("worktree", "list").get("worktrees") or []:
@@ -545,7 +547,6 @@ class Orca:
                 isinstance(path, str)
                 and Path(path).is_absolute()
                 and isinstance(branch, str)
-                and branch
                 and isinstance(is_main, bool)
             ):
                 raise OrcaError(

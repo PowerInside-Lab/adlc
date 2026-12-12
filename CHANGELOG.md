@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.25 — 2026-12-12
+
+### Fixed
+
+- `orca_cli.Orca.worktree_list` now accepts rows whose `branch` is an empty string (such as an unrelated detached-HEAD or uninitialized checkout registered in Orca) while continuing to reject missing or non-string paths, branches, and non-boolean `isMainWorktree` fields with `incomplete_identity`.
+  Previously an unrelated empty-branch checkout in Orca blocked `./adlc orca start` and `./adlc begin` for every repository on the machine.
+
 ## 0.2.24 — 2026-12-11
 
 ### Fixed
