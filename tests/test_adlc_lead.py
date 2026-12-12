@@ -27,6 +27,7 @@ from adlc import (
     documents,
     install,
     lead,
+    lifecycle,
     policy,
     runtime_identity,
     stage_selection,
@@ -2424,3 +2425,84 @@ def test_closed_idle_lead_checkpoint_and_resume_do_not_dirty_tracked_records(
     assert persisted["next_command"] == f"./adlc merge {feature.slug}"
     assert usage_calls == ["called"]
     assert state.load(feature.root, feature.slug).state["lead"]["checkpoint"] == persisted
+
+
+def test_lead_direct_to_plan_escalation_keeps_pre_plan_entries_phase_free(
+    feature: state.Workspace,
+) -> None:
+    """Keep-list item 7: a Lead feature that starts direct (no plan, `phases: []`),
+    blocks in `implement`, and later writes a `plan` must allow freezing the plan's
+    phase inventory without retroactively rejecting pre-plan `phases: []` entries,
+    while still rejecting empty `phases: []` on post-plan entries."""
+    now = state.now()
+    base = state.head(feature.root)
+    feature.state["risk"] = "medium"
+    feature.state["workflow"] = {"route": "plan", "stops": "no-stops"}
+    feature.state["stage"] = "plan"
+    feature.state["phases"] = [{"id": "ph1-server-support", "status": "required"}]
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "verdict": "done",
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "high",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "notes": "specified directly",
+        },
+        {
+            "seq": 2,
+            "stage": "implement",
+            "phases": [],
+            "verdict": "blocked",
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "high",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "notes": "blocked pending server plan",
+        },
+        {
+            "seq": 3,
+            "stage": "plan",
+            "verdict": "done",
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "high",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "notes": "planned server support",
+        },
+    ]
+    assert lifecycle._lifecycle_shape_problems(feature.state) == []
+
+    # Control: a post-plan non-repair implement entry with empty phases is still refused.
+    feature.state["stage"] = "implement"
+    feature.state["history"].append(
+        {
+            "seq": 4,
+            "stage": "implement",
+            "phases": [],
+            "verdict": "done",
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "high",
+            "started": now,
+            "finished": now,
+            "base_commit": base,
+            "notes": "missing post-plan phase ids",
+        }
+    )
+    assert any(
+        "history[3] implement entry needs phases: [ids]" in p
+        for p in lifecycle._lifecycle_shape_problems(feature.state)
+    )

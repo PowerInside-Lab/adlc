@@ -4,6 +4,13 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.30 — 2026-12-12
+
+### Fixed
+
+- `lifecycle._lifecycle_shape_problems` now preserves the `phase_free` exemption for Lead-mode history entries recorded before the feature's first `plan` entry even after a later `plan` freezes `phases`.
+  Previously, escalating a direct-route Lead feature to `plan` caused `./adlc begin implement` to fail with `implement entry needs phases: [ids]` on the pre-plan entry; post-plan non-repair phased entries continue to require explicit phase IDs.
+
 ## 0.2.29 — 2026-12-12
 
 ### Fixed

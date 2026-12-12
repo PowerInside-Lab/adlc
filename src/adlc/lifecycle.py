@@ -578,7 +578,28 @@ def _lifecycle_shape_problems(state: dict[str, Any]) -> list[str]:
     if not isinstance(history, list):
         problems.append("history must be a list")
         history = []
-    problems.extend(_seq_problems(history, phase_free=state.get("execution_mode") == "lead" and not has_inventory(state)))
+    is_lead = state.get("execution_mode") == "lead"
+    first_plan_seq = (
+        min(
+            (
+                entry["seq"]
+                for entry in history
+                if isinstance(entry, dict)
+                and entry.get("stage") == "plan"
+                and type(entry.get("seq")) is int
+            ),
+            default=None,
+        )
+        if is_lead
+        else None
+    )
+    problems.extend(
+        _seq_problems(
+            history,
+            phase_free=is_lead and not has_inventory(state),
+            phase_free_before=first_plan_seq,
+        )
+    )
     problems.extend(_boundary_problems(history))
     problems.extend(_lifecycle_problems(state, history))
     problems.extend(_finding_id_problems(state, history))
@@ -755,15 +776,25 @@ def _open_question_problems(state: dict[str, Any]) -> list[str]:
     return problems
 
 
-def _seq_problems(history: list[Any], *, phase_free: bool = False) -> list[str]:
+def _seq_problems(
+    history: list[Any],
+    *,
+    phase_free: bool = False,
+    phase_free_before: int | None = None,
+) -> list[str]:
     """Entry and pass shape, and one `seq` per event across both lists."""
     problems: list[str] = []
     seen_seq: dict[int, tuple[str, tuple[Any, ...]]] = {}
     last_entry_seq = 0
     for index, entry in enumerate(history):
         where = f"history[{index}]"
-        problems.extend(_entry_problems(entry, where, phase_free=phase_free))
         seq = entry.get("seq")
+        entry_phase_free = phase_free or (
+            phase_free_before is not None
+            and type(seq) is int
+            and seq < phase_free_before
+        )
+        problems.extend(_entry_problems(entry, where, phase_free=entry_phase_free))
         if type(seq) is int:
             if seq <= last_entry_seq:
                 problems.append(f"{where} seq {seq} is not increasing")
