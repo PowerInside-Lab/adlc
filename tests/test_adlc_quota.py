@@ -349,13 +349,20 @@ def test_critic_independence_survives_the_quota_order(
         return chosen.tool
 
     assert review(None) == "antigravity"
-    # Claude Code has the most left but shares the producer's provider; Grok
-    # has more left than the least-used Antigravity.
-    assert review(_reading(claude=1, codex=50, gemini=60, grok=10)) == "grok"
-    held = review(_reading(claude=1, codex=99, gemini=99, grok=98))
+    # Claude Code has the most left but shares the producer's provider; Codex
+    # has more left than the least-used Antigravity, while Grok is outside the
+    # automatic reviewer pool unless explicitly selected.
+    assert review(_reading(claude=1, codex=50, gemini=60, grok=10)) == "codex"
+    held = review(_reading(claude=1, codex=99, gemini=99, grok=10))
     assert held.startswith("usage-limit: ")
-    # The control step: only Grok is below the cutoff, and it is chosen.
-    assert review(_reading(claude=1, codex=99, gemini=99, grok=97)) == "grok"
+    # The control step: only Codex is below the cutoff, and it is chosen.
+    assert review(_reading(claude=1, codex=97, gemini=99, grok=10)) == "codex"
+    # Explicit manual selection still admits Grok.
+    explicit_state = {**ws.state, "runners": {"review": ["grok"]}}
+    explicit_grok = stage_selection.select_stage(
+        table, explicit_state, "spec-review", reading=_reading(claude=1, codex=99, gemini=99, grok=10)
+    )
+    assert explicit_grok is not None and explicit_grok.tool == "grok" and explicit_grok.independent
     # A repository model preference cannot make its actual provider independent.
     preference = {
         "tool": "antigravity",

@@ -1212,6 +1212,9 @@ def _select_reviewer(
     eligible = _independent_reviewers(
         table, runners, stage_class, complexity, runs, preference=preference, reading=reading, lead=lead
     )
+    if lead and stage_class == "review" and not runners.review:
+        configured = table.lead_order("review", table.reviewers)
+        eligible.sort(key=lambda pair: configured.index(pair[0]))
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
     used = {
         tool: sum(

@@ -1,6 +1,9 @@
 # ADLC model and provider policy
 
-The policy recommends the harness, model, and effort for each stage.
+In Lead mode, ADLC selects one author for the lifecycle from the initial request.
+The Lead manages the process, analyzes the request, writes the specification and any plan, implements the change, and resolves findings.
+In coordinator mode, the coordinator launches separate workers for author stages.
+Both modes select critics independently of the author.
 The agent records what ran and any deviation; it never asks the operator to identify or change its runtime.
 The coordinator launches the selected harness through ADLC; a manual operator starts the harness named in the completion message.
 
@@ -26,6 +29,10 @@ A measured provider that disagrees with that mapping, or a model no family cover
 The brief prints which source supplied the identity.
 
 ## Stage classes
+
+The following classes select coordinator workers and critics.
+In Lead mode, `build` also selects an optional coding delegate.
+An ordinary stage change keeps the saved Lead and effort (see [Continuing Lead](#continuing-lead)).
 
 | Class | Stages | Need |
 | --- | --- | --- |
@@ -57,7 +64,7 @@ The measured evidence for these rules and for the cells is in each feature's `ti
 
 ## Complexity classification
 
-A feature's complexity is one of three values, stored as the record's `complexity` key; it selects the cell of every stage class (section "Candidates").
+A feature's `complexity` selects the cells for critics, coding delegates, and coordinator workers after specification.
 These rules are the one definition, and the chooser reads this section verbatim: a harness chooser's prompt quotes it, and Jev's question takes each value's bullet as that option's criteria.
 It measures the reasoning load of doing and reviewing the work correctly: how easy it is for a capable engineer or reviewer to get the change wrong.
 It is not the workflow, not the security risk class, and not the diff size; and a rule or checklist item that only routes a question to the operator does not by itself make a feature complex.
@@ -90,7 +97,7 @@ A record without the key reads as `complex` until the completion records the val
 When the specification completes, `finish` runs the chooser once on the finished feature specification — the declared `feature_spec`, else the workspace's allocated `spec.md`, which it then records — and records the value with one decision that names the chooser and its reason; every later stage uses that value.
 A finish with neither document is refused, because classifying no text would record `standard` exactly as a chooser failure does.
 The chooser list is `chooser` in `references/model-policy.yml`: permitted candidates run at most once in configured order — Jev when its key is available, a harness when its executable is on PATH, headless.
-The current default order is Claude Sonnet 5.5 medium, Codex GPT-6.1 Sol medium, then Jev 1.13.0.
+The current default order is Claude Sonnet 5.5 medium, Codex GPT-6.2 Sol medium, then Jev 1.13.0.
 The `adlc-estimator-fallbacks` paired proof records 58 valid answers per arm and the operator's adoption of that order with the disputed-assessment limits stated; it does not claim the original numerical comparison passed.
 An excluded candidate, a missing key or executable, or a harness at the quota cutoff (section "Quota") skips the entry; a timeout, a failed call, or an answer without one conforming value advances to the next candidate.
 A harness at the cutoff starts no process and takes no share of the budget; Jev has no quota entry and is never skipped for quota.
@@ -110,7 +117,7 @@ A harness whose session log states no context window states `context_limit`, the
 Claude Code states 180,000: 90% of the lowest of 25 automatic compaction points counted from local `compact_boundary` records (203,553 tokens; the same model compacted as late as 786,217), so it is a tunable estimate, not a property of the model.
 A transcript with an automatic compaction uses that compaction's point instead, and a Codex rollout states its window, so Codex needs no value.
 The check estimates the next phase from the largest phase this session measured; it does not guarantee that every next phase fits.
-`.agents/skills/adlc/scripts/adlc/policy.py` is its only reader; the brief, the completion advice, the KPI audit, and the driver all classify a run from it.
+`adlc.policy` reads this file for the brief, completion advice, KPI audit, and driver.
 
 A cell is one stage class crossed with one feature complexity — `trivial`, `standard`, or `complex`, the record's `complexity` key ([feature-workspaces.md](feature-workspaces.md)).
 Every harness with ordinary candidates states all nine ordinary cells and all three `spec_review` cells explicitly, because a lighter cell derived by formula cannot express a model change, such as the trivial review running on a lighter model than the complex one.
@@ -120,14 +127,13 @@ A record without the key, or with `""`, reads as `complex`.
 Specification critics read `spec_review`.
 Plan-review and plan-security-review read `plan_review` when the harness states it, and ordinary `review` candidates otherwise.
 Code-review and code-security-review read ordinary `review` candidates.
-The YAML file owns the exact model and effort choices for both maps.
-Code critics use Sonnet 5.5 and GPT-6.1 Sol at medium effort for trivial and standard work, and high for complex work.
-Plan critics are stronger: Claude uses Sonnet 5.5 medium for trivial work and Opus 5.5 at medium and high for standard and complex work, and Codex uses GPT-6.1 Sol at medium, high, and high.
-On Antigravity, Gemini 4 Carbon writes and reviews specifications and plans, and Gemini 4 Neon writes and reviews code and does the light work (operator decision, 2026-12-06).
-Every Antigravity review cell uses high effort.
-These cells are an initial operating policy, not measured quality equivalence.
+The YAML file specifies the model and effort for each role.
+For standard code reviews, the candidates are Opus 5.5, GPT-6.3 Astra, and Gemini 4 Neon at high effort.
+For complex work these three models review specifications, plans, and code at xhigh effort.
+Gemini 4 Carbon reviews trivial and standard specifications and plans at high effort.
+Equal effort labels across providers do not establish equal quality or speed.
 A run meets a cell only when both its model and its effort rank at or above the cell's.
-Where a cell moved to a cheaper model at a higher effort — Sonnet 5.5 for Opus 5.5, GPT-6.1 Sol for GPT-6 Astra — an earlier run on the stronger model at the lower effort now audits as a deviation, so a table change can turn an archived verdict from met to deviated.
+Increasing the required effort can change an archived verdict from met to deviated even if the recorded model ranks higher.
 An earlier run on a model that the table no longer names audits as unknown, and its recorded provider still identifies who reviewed the object.
 The selector takes the cell of the feature's current complexity, and the audit reads each run against that cell; a later correction therefore re-reads earlier runs against the corrected value.
 Every reader that reports a selection names the cell, because one model and effort pair fills several cells.
@@ -142,7 +148,8 @@ Each harness keeps its own effort spelling; there is no cross-harness alias.
 ## Quota
 
 In Lead mode, when every candidate has a reading, quota room per active assignment ranks first; otherwise active work ranks first.
-Repository role preference comes next, and existing rotation/policy order last.
+ADLC next applies repository role preferences and the role's usage rotation.
+The [Lead order](#continuing-lead) resolves any remaining tie.
 A missing reading stays unknown and contributes no guessed capacity.
 Startup refreshes these facts under the shared allocation lock immediately before reserving the Lead launch.
 The assessment runs outside that lock; optional future children reserve no capacity.
@@ -261,13 +268,15 @@ It stores each override in the feature record; the brief, the completion advice,
 
 ## Explicit critics and admission
 
-The ordinary pool is `antigravity,codex,claude-code,grok`, in that tie order.
-Thus Antigravity normally makes the first review of a feature, and the critics then alternate.
-When a Google model wrote the reviewed object, the provider filter skips Antigravity, and the least-used eligible critic of another provider reviews it.
+The ordinary pool is `antigravity,codex,claude-code`.
+This order resolves final ties for coordinator reviews and Lead document reviews.
+Lead code reviews have their own order.
+An explicit reviewer list retains the operator's order.
+To request Grok explicitly, use `./adlc runners <slug> --critic grok`.
 The driver also reads the quota (section "Quota"): eligible critics at the cutoff drop out, and when each remaining one has a reading, the one with the most remaining quota reviews, then the least-used, then the first in list order; a reviewer list the operator set is judged the same way, and an explicit critic model is not judged.
 When no eligible critic remains, selection holds with a `usage-limit:` reason that names the critics at the cutoff.
-`./adlc runners <slug> --critic antigravity` gives every review of one feature to Antigravity: Carbon for the specification and the plan, Neon for the code.
-With that list, ADLC holds the review of an object that a Google model wrote and starts nothing.
+`./adlc runners <slug> --critic antigravity` restricts the feature's reviewers to Antigravity.
+The quota route can change the candidate's provider, so ADLC checks the selected model for independence.
 Existing routes retain their current review counts and security criteria.
 
 `./adlc runners <slug> --review-model MODEL [--review-effort EFFORT] [--review-reason TEXT]` saves `runners.review_model` and reports `spec-review × operator` for a specification critic, `plan-review × operator` for a plan critic, and `review × operator` for a code critic.
@@ -288,7 +297,6 @@ A directory name, generic API change, or completed review with findings supplies
 Reviewer admission requires deterministic evidence for argv, provider attribution, completion and error handling, and assignment ownership.
 Live qualification is recorded separately as measured or unmeasured, so integration does not force an unauthorized provider trial or delay delivery.
 On 2026-12-02, Neon made the plan review and the code review of LT-1018 through ADLC.
-No Neon specification review and no Carbon specification have run yet.
 If an operator prohibits that destination or a local executable is unavailable, the selector filters it before rotation and holds when the pool is exhausted.
 This replaces the former live-stage-proof prerequisite while preserving provider independence and completion proof.
 
@@ -307,14 +315,14 @@ Argv joins the saved base and effort once to produce those exact selectors.
 Already-suffixed bases, unknown variants, and unsupported efforts are refused before critic launch.
 An explicit Neon critic selection without an effort defaults to High.
 An explicit Carbon critic selection without an effort also defaults to High.
-A `--spec-model gemini-4-carbon` selection without an effort uses High, from the Antigravity complex review cell.
+A `--spec-model gemini-4-carbon` selection without an effort uses High from `specification_default_effort`.
 The model list puts Carbon after Neon for operational rank; this order asserts no measured quality superiority.
 
-For a code critic, explicit Neon Low and Medium need no reason but do not meet the class.
-Neon High needs no reason and meets it; Neon XHigh needs a reason and meets it.
-For a specification or plan critic, Neon ranks below the Carbon default and never meets the class: Neon Low, Medium, and High need no reason, and Neon XHigh needs a reason because its effort ranks above High.
-For a specification or plan critic, explicit Carbon Low and Medium need no reason but do not meet the class, and Carbon High needs no reason and meets it.
-For a code critic, every explicit Carbon effort needs a reason, and only High meets the class.
+For trivial and standard code reviews, Neon High meets the default and Neon XHigh also needs a reason.
+For trivial and standard specification and plan reviews, Carbon High meets the default.
+Neon ranks below Carbon for those reviews even at XHigh.
+All complex reviews require Neon XHigh within the Gemini pool.
+An explicit Carbon choice for those reviews needs a reason and cannot meet the required effort.
 Supplying a reason does not change the class result.
 
 Catalog metadata and deterministic fixtures do not establish live qualification.
@@ -344,22 +352,46 @@ The worker's effective identity retains the separately recorded launch pair and 
 
 ## Build selection and model overrides
 
-New Lead work uses the initial request need rather than `build × complex` to select its continuing author.
+### Continuing Lead
+
+Automatic selection uses the initial request need to read `specification.<need>` once for each eligible harness.
+The saved Lead keeps the selected model and effort through planning, implementation, and resolution.
+Replacement requires exact writer release and exclusion of prior critic families.
+
+| Request need | Claude Code · Fable 5.2 | Codex · GPT-6.3 Astra | Antigravity · Gemini 4 Neon | Initial child complexity |
+| --- | --- | --- | --- | --- |
+| bounded | medium | medium | medium | trivial |
+| ordinary | medium | high | high | standard |
+| substantial | high | xhigh | xhigh | complex |
+| exceptional | xhigh | ultra | xhigh | complex |
+
+For a final tie, bounded and ordinary requests use `build_harness` order (Codex, Claude Code, Antigravity).
+The `lead_tiebreak` map puts Antigravity first for substantial requests, then Claude Code and Codex.
+For exceptional requests it puts Claude Code first, then Antigravity and Codex.
+For code and code security reviews it puts Codex first, then Antigravity and Claude Code.
+The order applies only within the eligible pool.
+When delegates otherwise tie, ADLC prefers a delegate that leaves the first independent code critic available.
+
+At startup, the initial child complexity selects the optional delegate from `build` and the provisional code critic from `review`.
+Only Codex and Antigravity can take delegated coding work.
+At child launch ADLC checks the current complexity, reviewer stage, available quota, and contributing providers again.
+
+An explicit `--lead [<harness>:]<model>` selects the model directly.
+The CLI uses that harness's `build.complex` effort when the model supports it and otherwise tries the model family's default.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` accept `tool` and optional supported `model`/`effort`.
-An omitted identity uses the role's policy cell; an explicit model without effort uses its model family's default.
+With only a tool, a repository preference uses the role's policy cell.
+With a model and no effort, it uses the family's default effort when available and otherwise keeps the cell's effort.
 An effort without a model must work for every applicable role candidate; invalid configuration refuses startup before launch.
 A known but uninstalled or quota-limited harness is unavailable preference capacity, not malformed syntax.
 Explicit feature restrictions constrain candidates before preferences; a preference substitutes an identity only on its own harness.
-The saved Lead remains the author through stage changes; replacement still requires exact writer release and exclusion of prior critic families.
 
-| Request need | Lead cell | Delegate / initial code critic cells |
-| --- | --- | --- |
-| bounded | specification.bounded | build.trivial / review.trivial |
-| ordinary | specification.ordinary | build.standard / review.standard |
-| substantial | specification.substantial | build.complex / review.complex |
-| exceptional | specification.exceptional | build.complex / review.complex |
+### Coordinator mode
 
-The following build rotation and new-worker rules apply to coordinator mode.
+The specification worker uses the same four request levels as the Lead.
+After specification, `plan` and `build` use the recorded complexity.
+The YAML aliases map `trivial` to the bounded choice, `standard` to ordinary, and `complex` to substantial on each harness.
+An exceptional request can therefore start with a higher effort than a later complex worker.
+The coordinator itself uses the separate `coordinator` list.
 
 `build_harness` is an ordered list, currently `[codex, claude-code, antigravity]`.
 An empty list, duplicate or unknown entries, and the scalar form are refused.
@@ -403,7 +435,6 @@ These initial operating choices do not claim measured equivalence.
 An explicit plan model stores `runners.plan: {tool, model, effort}` and reports `plan × operator`.
 A tied model family yields to the one eligible build harness among the matches.
 An omitted effort uses that harness's plan candidate at the feature complexity.
-Fable remains explicitly selectable; the standard and complex Claude defaults use Opus.
 A writing resolve of plan findings uses the same saved selection, else the plan candidate on the producer's harness.
 An unknown or multiple producer uses the effective build harness.
 An excluded plan harness yields to the effective build's plan default with the existing exclusion reason.
@@ -439,8 +470,8 @@ A start without `--spec-model` and `--spec-effort` saves no selection, and the c
 ### Select one executable stage
 
 The operator can select Claude Opus 5.5 or Sonnet 5.5 through Antigravity for one stage of one feature, including implementation.
-These Antigravity Claude models require an explicit harness choice because the approved scope excludes automatic selection.
-Automatic policy candidates, chooser executors, and prediction executors keep their existing choices.
+To select a Claude model through Antigravity explicitly, include the harness.
+The automatic quota route can also select Sonnet 5.5 when the Gemini pool reaches its cutoff.
 For a new feature, use `./adlc orca start <slug> --title TITLE --description TEXT --spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high`.
 `--spec-harness` requires `--spec-model` and saves only `runners.stages.specification`, without a specification-need assessment.
 The startup request carries the resolved triple before the first dispatch; first `begin` imports it without replacing an existing stage choice.
@@ -513,7 +544,7 @@ A driver-managed completion must suppress only that model-switch wait: the drive
 The `coordinator` list in `model-policy.yml` holds the ordered coordinator candidates, each a `{tool, model, effort}` separate from stage workers.
 Each eligible harness has `coordinator_launch` arguments with `{session}`.
 The selected model must match that harness's model families, and the effort must belong to its effort scale.
-The shipped list is Claude Code `claude-sonnet-5-5` at `medium`, then Codex `gpt-6.1-sol` at `medium`.
+The shipped list is Claude Code `claude-sonnet-5-5` at `medium`, then Codex `gpt-6.2-sol` at `medium`.
 Build order and light-stage defaults do not change with this coordinator choice.
 
 The operator chooses the coordinator for a feature or for a project, because on 7 December 2026 a provider failure stopped every coordinator, and moving them took an edit of each installed policy (AD-587).

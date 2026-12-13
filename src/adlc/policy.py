@@ -265,6 +265,13 @@ class Policy:
     coordinator: tuple[Coordinator, ...] = ()
     #: The need a specification without a saved selection takes.
     specification_fallback: str = ""
+    lead_tiebreak: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def lead_order(self, role: str, tools: tuple[str, ...]) -> tuple[str, ...]:
+        """Reorder only the supplied automatic candidates for a final tie."""
+        order = self.lead_tiebreak.get(role, ())
+        rank = {tool: index for index, tool in enumerate(order)}
+        return tuple(sorted(tools, key=lambda tool: rank.get(tool, len(order))))
 
     @property
     def author_harnesses(self) -> tuple[str, ...]:
@@ -405,6 +412,19 @@ def problems_of(body: Any) -> list[str]:
                 problems.append(f"reviewers entry {item!r} is not one of {known}")
         if len(set(reviewers)) != len(reviewers):
             problems.append("reviewers lists a harness twice")
+    ties = body.get("lead_tiebreak", {})
+    if not isinstance(ties, dict):
+        problems.append("lead_tiebreak must be a map")
+    else:
+        for role, tools in ties.items():
+            if role not in (*SPECIFICATION_NEEDS, "review"):
+                problems.append(f"lead_tiebreak has unknown key {role!r}")
+                continue
+            pool = reviewers if role == "review" else build
+            if isinstance(pool, list):
+                problems += _tool_list_problems(
+                    f"lead_tiebreak.{role}", tools, pool, nonempty=True
+                )
     configured = body.get("coordinator")
     if configured is not None and (not isinstance(configured, list) or not configured):
         problems.append("coordinator must be a non-empty list")
@@ -794,6 +814,9 @@ def _parsed(body: dict[str, Any]) -> Policy:
             for entry in body.get("chooser") or []
         ),
         specification_fallback=str(body["specification_fallback"]),
+        lead_tiebreak={
+            role: tuple(tools) for role, tools in body.get("lead_tiebreak", {}).items()
+        },
     )
 
 

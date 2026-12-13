@@ -30,14 +30,16 @@ New features default to this mode on a compatible 0.2 runner.
 Repository `workflow.execution_mode` can select coordinator mode; explicit startup choices take precedence:
 
 ```bash
-./adlc orca start <slug> --linear-issue <key> --lead codex:gpt-6.1-sol
+./adlc orca start <slug> --linear-issue <key> --lead codex:gpt-6.3-astra
 ./adlc orca start <slug> --title "<name>" --description "<request>" --execution-mode lead
 ./adlc orca start <slug> --title "<name>" --description "<request>" --execution-mode coordinator
-./adlc orca start <slug> --linear-issue <key> --lead gpt-6.1-sol --base-branch batch/wave-1 --route plan --stops start-only
+./adlc orca start <slug> --linear-issue <key> --lead gpt-6.3-astra --base-branch batch/wave-1 --route plan --stops start-only
 ```
 
 `--lead [<harness>:]<model>` saves an explicit model selection.
 Without the harness prefix, installed policy harnesses are checked in policy order.
+An explicit Lead model uses the harness's `build.complex` effort when supported.
+For automatic effort selection by request level, use `--execution-mode lead` without `--lead`.
 `--execution-mode lead` selects the applicable author choice on the first start.
 Startup prints the chosen harness, model, and effort.
 Ordinary stage changes keep this choice; a stage recommendation does not replace the Lead or increase its model tier.
@@ -73,8 +75,9 @@ Automatic build and critic selection applies each pool's quota cutoff (98% used,
 Among eligible candidates, when all readings exist, it prefers the most quota left before the cutoff divided by the active assignments on the applicable subscription and model windows plus one; otherwise fewer active assignments; then the role's existing least-used rotation and policy order.
 An automatic Antigravity candidate whose Gemini pool is at its cutoff takes Claude through Antigravity's third-party pool when that pool has room.
 Unavailable quota readings remain unknown.
-To pin one feature to Antigravity, `--build antigravity` selects Gemini 4 Carbon for specification and plan, and Gemini 4 Neon for implementation under the current policy.
-Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon only for its specification, and `--critic codex` to select Codex as its critic.
+To select a continuing Gemini 4 Neon Lead, use `--lead antigravity:gemini-4-neon`.
+In coordinator mode, `--build antigravity` selects Neon for specification, planning, and implementation under the default Gemini route.
+Add `--spec-model gemini-4-carbon --spec-effort high` to select Carbon for the coordinator's specification worker.
 For an existing feature, `./adlc runners <slug> --build antigravity` changes its build choice and preserves explicit model overrides.
 Orca launches an Antigravity author as a native agent with one suffixed model ID and no separate effort option.
 To select Claude through that subscription for a new specification, add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` to `./adlc orca start`.
@@ -328,7 +331,7 @@ No timeout or missing liveness evidence opens a second editor.
 
 The agent coordinator is the one driver; `./adlc orca coordinator <slug>` opens or recovers it.
 The selected coordinator can be Claude Code, Grok, or Codex, through each harness's `coordinator_launch` arguments.
-The `coordinator` list of the model policy names the default candidates in order: Claude Code `claude-sonnet-5-5`, then Codex `gpt-6.1-sol`.
+The `coordinator` list of the model policy names the default candidates in order: Claude Code `claude-sonnet-5-5`, then Codex `gpt-6.2-sol`.
 A new coordinator session opens on the first candidate whose quota is below the 98% cutoff, else on the first candidate; a live coordinator is never replaced because of its quota.
 You choose another for a feature with `./adlc runners <slug> --coordinator TOOL` or `./adlc orca start <slug> --coordinator TOOL`, with optional `--coordinator-model` and `--coordinator-effort`, or for the project with the `coordinator` key of `.adlc/config.yml`; the feature's choice wins over the key, and the key over the policy list, also when the chosen harness is at the cutoff.
 `./adlc runners` changes no terminal; the next `./adlc orca coordinator <slug>` or `./adlc orca start <slug>` replaces a live coordinator that differs from your choice, on the same Run, and closes the earlier terminal after the new one opens.

@@ -1,22 +1,15 @@
-# The model policy as data: which harness runs which stage class, on which
-# model and effort, and which harnesses review. `references/model-policy.md`
-# states the rules; `.agents/skills/adlc/scripts/adlc/policy.py` is the only reader.
+# The model policy as data. `references/model-policy.md` states the selection
+# rules and `adlc.policy` reads this file.
 #
 # Each harness keeps its own model and effort spellings. A recorded model id
 # matches the longest `family` that prefixes it, so `claude-fable-5-2` is the
 # `claude-fable-5` family. Scales are ordered weakest first: a model or effort
 # above a cell's candidate satisfies that cell.
 #
-# `candidates` holds one explicit cell per stage class and feature complexity
-# (`trivial`, `standard`, `complex`). The `complex` column is the one every
-# record without a `complexity` key runs and is audited against. Its
-# Ordinary critic cells are the approved initial operating policy, not
-# measured quality equivalence. Stronger explicit critics remain available.
-# A run meets a
-# cell when both its model and its effort rank at or above the cell's, so a
-# cell that moved to a cheaper model at a higher effort (Sonnet 5.5 for Opus
-# 5.5, GPT-6.1 Sol for GPT-6 Astra) reads an earlier run on the stronger model
-# at the lower effort as deviated.
+# The initial request sets the Lead's need before feature complexity exists.
+# Stage candidates use `trivial`, `standard`, or `complex`. A missing
+# complexity defaults to `complex` for those candidates. The audit checks
+# both model rank and effort rank against the applicable selection.
 #
 # `launch` is an argument list, never shell text: the driver substitutes
 # `{model}` and `{effort}` and quotes the complete argv once at the terminal.
@@ -32,21 +25,21 @@
 # candidate; a live coordinator is never replaced for quota.
 coordinator:
   - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
-  - {tool: codex, model: gpt-6.1-sol, effort: medium}
+  - {tool: codex, model: gpt-6.2-sol, effort: medium}
 
 build_harness: [codex, claude-code, antigravity]
-# The need a specification without a saved selection takes. Each harness in
-# `build_harness` states one `specification` candidate per need (`bounded`,
-# `ordinary`, `substantial`, `exceptional`): the model and effort of the
-# specification author, selected by the rule in model-policy.md, section "Build
-# selection and model overrides". These candidates are initial operating
-# choices, not measured equivalences; no `review` cell reads them, and they
-# read no feature complexity, because the specification runs before it exists.
-# Each harness with ordinary candidates also states `spec_review` candidates
-# per complexity; specification critics read this map instead of `review`.
-# Each build harness also states a plan candidate per feature complexity.
-# Plan authors and writing plan resolves read this map, never critic cells.
-# These are initial operating choices, not measured equivalences.
+# Final ties only. Other Lead requests use build_harness order. A code
+# critic must first be eligible for the contributing providers.
+lead_tiebreak:
+  substantial: [antigravity, claude-code, codex]
+  exceptional: [claude-code, antigravity, codex]
+  review: [codex, antigravity, claude-code]
+
+# specification selects the continuing Lead by initial request need.
+# In coordinator mode it selects only the specification author. The plan
+# and build workers reuse the first three Lead choices by feature complexity.
+# A Lead can also delegate bounded coding work using the build candidates.
+# Critics have separate choices in both modes.
 specification_fallback: ordinary
 # The models that propose a feature's complexity when its specification
 # completes, in order: each permitted candidate runs at most once with the criteria of
@@ -69,12 +62,13 @@ specification_fallback: ordinary
 # its limits for this order; the original numerical conditions did not pass.
 chooser:
   - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
-  - {tool: codex, model: gpt-6.1-sol, effort: medium}
+  - {tool: codex, model: gpt-6.2-sol, effort: medium}
   - {tool: jev, model: jev-1.13.0}
 # Ordered; rotate over the least-used installed independent critic, and a tie
 # goes to the first in the list. Thus Antigravity normally makes the first
-# review of a feature.
-reviewers: [antigravity, codex, claude-code, grok]
+# review of a feature. Grok remains defined under `harnesses` for explicit
+# manual selection (`--critic grok`).
+reviewers: [antigravity, codex, claude-code]
 
 harnesses:
   claude-code:
@@ -101,35 +95,32 @@ harnesses:
       - {family: claude-opus-5-5, provider: anthropic}
       - {family: claude-fable-5, provider: anthropic}
     efforts: [low, medium, high, xhigh, max]
+    specification:
+      bounded: &claude_bounded {model: claude-fable-5-2, effort: medium}
+      ordinary: &claude_ordinary {model: claude-fable-5-2, effort: medium}
+      substantial: &claude_substantial {model: claude-fable-5-2, effort: high}
+      exceptional: {model: claude-fable-5-2, effort: xhigh}
+    plan: &claude_authors
+      trivial: *claude_bounded
+      standard: *claude_ordinary
+      complex: *claude_substantial
     candidates:
       light:
         trivial: {model: claude-sonnet-5-5, effort: medium}
-        standard: {model: claude-sonnet-5-5, effort: high}
-        complex: {model: claude-sonnet-5-5, effort: high}
-      build:
-        trivial: {model: claude-sonnet-5-5, effort: high}
-        standard: {model: claude-sonnet-5-5, effort: high}
-        complex: {model: claude-opus-5-5, effort: xhigh}
-      review:
-        trivial: {model: claude-sonnet-5-5, effort: medium}
         standard: {model: claude-sonnet-5-5, effort: medium}
-        complex: {model: claude-sonnet-5-5, effort: high}
+        complex: {model: claude-sonnet-5-5, effort: medium}
+      build: *claude_authors
+      review:
+        trivial: {model: claude-opus-5-5, effort: medium}
+        standard: {model: claude-opus-5-5, effort: high}
+        complex: {model: claude-opus-5-5, effort: xhigh}
     spec_review:
       trivial: {model: claude-opus-5-5, effort: low}
       standard: {model: claude-opus-5-5, effort: medium}
-      complex: {model: claude-opus-5-5, effort: high}
+      complex: {model: claude-opus-5-5, effort: xhigh}
     plan_review:
       trivial: {model: claude-sonnet-5-5, effort: medium}
       standard: {model: claude-opus-5-5, effort: medium}
-      complex: {model: claude-opus-5-5, effort: high}
-    specification:
-      bounded: {model: claude-sonnet-5-5, effort: high}
-      ordinary: {model: claude-fable-5-2, effort: medium}
-      substantial: {model: claude-fable-5-2, effort: high}
-      exceptional: {model: claude-fable-5-2, effort: max}
-    plan:
-      trivial: {model: claude-sonnet-5-5, effort: medium}
-      standard: {model: claude-opus-5-5, effort: high}
       complex: {model: claude-opus-5-5, effort: xhigh}
   codex:
     specification_default_effort: xhigh
@@ -141,39 +132,37 @@ harnesses:
     models:
       - {family: gpt-5.6-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra]}
       - {family: gpt-6.1-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra], default_effort: medium}
+      - {family: gpt-6.2-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra], default_effort: medium}
       - {family: gpt-6-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra]}
-      - {family: gpt-6.3-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra, persistent]}
+      - {family: gpt-6.3-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra, persistent], default_effort: medium}
     efforts: [low, medium, high, xhigh, max, ultra, persistent]
+    specification:
+      bounded: &codex_bounded {model: gpt-6.3-astra, effort: medium}
+      ordinary: &codex_ordinary {model: gpt-6.3-astra, effort: high}
+      substantial: &codex_substantial {model: gpt-6.3-astra, effort: xhigh}
+      exceptional: {model: gpt-6.3-astra, effort: ultra}
+    plan: &codex_authors
+      trivial: *codex_bounded
+      standard: *codex_ordinary
+      complex: *codex_substantial
     candidates:
       light:
-        trivial: {model: gpt-6.1-sol, effort: medium}
-        standard: {model: gpt-6.1-sol, effort: high}
-        complex: {model: gpt-6.1-sol, effort: high}
-      build:
-        trivial: {model: gpt-6.1-sol, effort: high}
-        standard: {model: gpt-6.1-sol, effort: xhigh}
-        complex: {model: gpt-6.1-sol, effort: xhigh}
+        trivial: {model: gpt-6.2-sol, effort: medium}
+        standard: {model: gpt-6.2-sol, effort: medium}
+        complex: {model: gpt-6.2-sol, effort: medium}
+      build: *codex_authors
       review:
-        trivial: {model: gpt-6.1-sol, effort: medium}
-        standard: {model: gpt-6.1-sol, effort: medium}
-        complex: {model: gpt-6.1-sol, effort: high}
+        trivial: {model: gpt-6.3-astra, effort: medium}
+        standard: {model: gpt-6.3-astra, effort: high}
+        complex: {model: gpt-6.3-astra, effort: xhigh}
     spec_review:
-      trivial: {model: gpt-6.1-sol, effort: medium}
-      standard: {model: gpt-6.1-sol, effort: xhigh}
+      trivial: {model: gpt-6.3-astra, effort: medium}
+      standard: {model: gpt-6.3-astra, effort: medium}
       complex: {model: gpt-6.3-astra, effort: xhigh}
     plan_review:
-      trivial: {model: gpt-6.1-sol, effort: medium}
-      standard: {model: gpt-6.1-sol, effort: high}
-      complex: {model: gpt-6.1-sol, effort: high}
-    specification:
-      bounded: {model: gpt-6.1-sol, effort: medium}
-      ordinary: {model: gpt-6.1-sol, effort: ultra}
-      substantial: {model: gpt-6.3-astra, effort: xhigh}
-      exceptional: {model: gpt-6.3-astra, effort: ultra}
-    plan:
-      trivial: {model: gpt-6.1-sol, effort: medium}
-      standard: {model: gpt-6.1-sol, effort: high}
-      complex: {model: gpt-6.3-astra, effort: high}
+      trivial: {model: gpt-6.3-astra, effort: medium}
+      standard: {model: gpt-6.3-astra, effort: medium}
+      complex: {model: gpt-6.3-astra, effort: xhigh}
   grok:
     coordinator_launch: ["--agent", ".adlc/local/share/adlc/coordinator/grok.md", "--session-id", "{session}", "-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions"]
     command: grok
@@ -203,11 +192,8 @@ harnesses:
   antigravity:
     # Google's Antigravity agent CLI. Its model ids carry the effort as a
     # suffix, so the launch joins the base and effort once. Each model states
-    # the efforts that `agy models` lists for it. Gemini 4 Carbon writes and
-    # reviews specifications and plans; Gemini 4 Neon writes and reviews code
-    # and does the light work (operator decision, 2026-12-06). Each review
-    # cell uses high. Carbon follows Neon in operational rank, not measured
-    # quality.
+    # the efforts that `agy models` lists for it. Neon stays with a feature
+    # through implementation. Carbon reviews simpler specifications and plans.
     #
     # Antigravity also reaches Anthropic models through a separate quota pool
     # (`3p-weekly`, `3p-5h`). When the Gemini windows of an automatic
@@ -218,17 +204,18 @@ harnesses:
     # (operator decision, 2026-12-10).
     command: agy
     orca_agent: antigravity
+    specification_default_effort: high
     headless: ["--print", "{prompt}", "--print-timeout", "0", "--input-format", "text", "--output-format", "stream-json", "--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     launch: ["--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     specification:
-      bounded: {model: gemini-4-carbon, effort: medium}
-      ordinary: {model: gemini-4-carbon, effort: high}
-      substantial: {model: gemini-4-carbon, effort: high}
-      exceptional: {model: gemini-4-carbon, effort: high}
-    plan:
-      trivial: {model: gemini-4-carbon, effort: medium}
-      standard: {model: gemini-4-carbon, effort: high}
-      complex: {model: gemini-4-carbon, effort: high}
+      bounded: &gemini_bounded {model: gemini-4-neon, effort: medium}
+      ordinary: &gemini_ordinary {model: gemini-4-neon, effort: high}
+      substantial: &gemini_substantial {model: gemini-4-neon, effort: xhigh}
+      exceptional: {model: gemini-4-neon, effort: xhigh}
+    plan: &gemini_authors
+      trivial: *gemini_bounded
+      standard: *gemini_ordinary
+      complex: *gemini_substantial
     models:
       - {family: gemini-4-neon, provider: google, exact: true, efforts: [low, medium, high, xhigh], default_effort: high}
       - {family: gemini-4-carbon, provider: google, exact: true, efforts: [low, medium, high], default_effort: high}
@@ -243,21 +230,18 @@ harnesses:
         trivial: {model: gemini-4-neon, effort: medium}
         standard: {model: gemini-4-neon, effort: medium}
         complex: {model: gemini-4-neon, effort: high}
-      build:
-        trivial: {model: gemini-4-neon, effort: medium}
-        standard: {model: gemini-4-neon, effort: high}
-        complex: {model: gemini-4-neon, effort: xhigh}
+      build: *gemini_authors
       review:
         trivial: {model: gemini-4-neon, effort: high}
         standard: {model: gemini-4-neon, effort: high}
-        complex: {model: gemini-4-neon, effort: high}
+        complex: {model: gemini-4-neon, effort: xhigh}
     spec_review:
       trivial: {model: gemini-4-carbon, effort: high}
       standard: {model: gemini-4-carbon, effort: high}
-      complex: {model: gemini-4-carbon, effort: high}
+      complex: {model: gemini-4-neon, effort: xhigh}
     # Plan critics; a harness without this map reviews plans at its review
     # cells.
     plan_review:
       trivial: {model: gemini-4-carbon, effort: high}
       standard: {model: gemini-4-carbon, effort: high}
-      complex: {model: gemini-4-carbon, effort: high}
+      complex: {model: gemini-4-neon, effort: xhigh}

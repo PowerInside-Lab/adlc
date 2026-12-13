@@ -694,14 +694,14 @@ def role_candidates(
             else tuple(
                 dict.fromkeys(
                     (
-                        *table.build_harness,
+                        *table.lead_order(need, table.build_harness),
                         *((profile["tool"],) if profile.get("tool") else ()),
                     )
                 )
             )
         )
         if role != "critic"
-        else (runners.review or table.reviewers)
+        else (runners.review or table.lead_order("review", table.reviewers))
     )
     if role == "delegate":
         tools = tuple(tool for tool in tools if tool in ("codex", "antigravity"))
@@ -777,6 +777,20 @@ def ranked_candidates(
     return sorted(candidates, key=lambda c: ordered.index((c["tool"], c["model"])))
 
 
+def _delegate_order(
+    table: policy.Policy,
+    reading: quota.Reading,
+    pairs: list[tuple[str, str]],
+    preferred: str,
+    critic: tuple[str, str] | None,
+) -> list[tuple[str, str]]:
+    """On a final delegate tie, keep the first independent critic available."""
+    if critic:
+        provider = table.provider_of(*critic)
+        pairs.sort(key=lambda pair: table.provider_of(*pair) == provider)
+    return reading.order(pairs, preferred=preferred)
+
+
 def select_pairing(
     root: Path,
     record: dict[str, Any],
@@ -823,7 +837,17 @@ def select_pairing(
             if remaining:
                 permitted_delegates.append(candidate)
         if permitted_delegates:
-            delegate = ranked_candidates(root, view, "delegate", permitted_delegates, reading)[0]
+            first = ranked_candidates(root, view, "critic", independent, reading)[0]
+            order = _delegate_order(
+                table,
+                reading,
+                [(c["tool"], c["model"]) for c in permitted_delegates],
+                config.load_config(root).lead.get("delegate", {}).get("tool", ""),
+                (first["tool"], first["model"]),
+            )
+            delegate = next(
+                c for c in permitted_delegates if (c["tool"], c["model"]) == order[0]
+            )
             independent = [c for c in independent if table.provider_of(c["tool"], c["model"]) != table.provider_of(delegate["tool"], delegate["model"])]
         critic = ranked_candidates(root, view, "critic", independent or critics, reading)[0]
         return {
@@ -1748,9 +1772,20 @@ def launch_child(
                     if future.independent:
                         preferred_choices.append(candidate)
             eligible_choices = preferred_choices or eligible_choices
-            ordered = reading.order(
-                ((c.tool, c.model) for c in eligible_choices),
-                preferred=profile.get("delegate", {}).get("tool", ""),
+            first = stage_selection.select_stage(
+                table,
+                ws.state,
+                "code-review",
+                phases=phases,
+                reading=reading,
+                review_preference=profile.get("critic"),
+            ) if len(eligible_choices) > 1 else None
+            ordered = _delegate_order(
+                table,
+                reading,
+                [(c.tool, c.model) for c in eligible_choices],
+                profile.get("delegate", {}).get("tool", ""),
+                (first.tool, first.model) if first and first.independent else None,
             )
             chosen = next((c for c in eligible_choices if (c.tool, c.model) == ordered[0]), None) if ordered else None
             if chosen is None:

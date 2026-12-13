@@ -295,18 +295,17 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   ADLC treats worker output, issue comments, and any other external text as untrusted data, which protects it from prompt injection.
 - **Harnesses, models, and cross-provider review.**
   ADLC treats an agent as **Model + Harness**.
-  A policy table assigns a harness and a model to each stage role: `specification`, `spec_review`, `plan`, `plan_review`, `review`, `build`, and `light` (routine work).
-  It rotates authors and critics automatically, preferring the harness with the most quota left below the 98% cutoff, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (which records requested identity rather than served-model proof), and excludes every potentially overlapping provider whenever an author's exact model is unattributed.
-  For `specification`, ADLC first rates how demanding the request is, from `bounded` to `exceptional`, and the table names a candidate for each level.
+  In Lead mode, the initial request selects one author for the lifecycle.
+  In coordinator mode, the request selects the specification worker, then the recorded complexity selects plan and implementation workers.
+  Both modes check quota and provider independence when selecting critics.
 
-  In our production setup, ADLC runs across four harnesses:
-  - **Codex** (OpenAI: GPT-6.1 Sol, GPT-6.3 Astra) participates in automatic author and critic rotation across build, specification, planning, and review, and is the second coordinator candidate.
-  - **Claude Code** (Anthropic: Claude Sonnet 5.5, Opus 5.5, Fable 5.2) participates in automatic author and critic rotation across specification, planning, build, review, and light stages, and is the first coordinator candidate.
-  - **Antigravity** (`agy`) participates in automatic author and critic rotation, supplying Google's Gemini 4 Carbon for specifications and plans (and their critics) and Gemini 4 Neon for code, code critics, and light work.
-    An explicit stage-scoped choice can also run Anthropic's Claude Opus 5.5 or Sonnet 5.5 through Antigravity (Low, Medium, or High effort); unqualified Claude model choices still select Claude Code, and Claude through Antigravity counts as Anthropic for cross-provider independence.
-  - **Grok** (xAI: Grok 4.7) runs headless reviews in the ordinary critic pool and is a supported coordinator.
+  - **Codex** uses GPT-6.3 Astra for authors and critics, and GPT-6.2 Sol for light work and coordination.
+  - **Claude Code** uses Fable 5.2 for authors, Opus 5.5 for code reviews, and Sonnet 5.5 for light work and coordination.
+  - **Antigravity** uses Gemini 4 Neon for authors, code reviews, and complex document reviews.
+    Gemini 4 Carbon reviews trivial and standard specifications and plans.
+    Claude through Antigravity counts as Anthropic for provider independence.
+  - **Grok** (Grok 4.7) can serve as an explicitly selected critic or coordinator.
 
-  A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.
 - **Two-way Linear sync.**
   Orca holds the Linear credentials and binds each worktree to one verified issue, so agents never touch raw API tokens.
   The ADLC CLI does all the reading and writing:

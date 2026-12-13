@@ -140,13 +140,13 @@ ADLC treats issue text, comments, and worker output as untrusted data, to preven
 ### How ADLC decides
 
 1. **At launch, before `specification`.**
-   ADLC selects the installed build harness (`Codex`, `Claude Code`, or `Antigravity`) that is below its quota cutoff and has the most quota left.
-   When it cannot rank those harnesses by quota, it selects the least used among the last ten features.
-   When every build harness is at the cutoff, it still selects the least used one, and the first launch waits.
-   The coordinator then assesses how deep the specification needs to be (`bounded`, `ordinary`, `substantial`, or `exceptional`) and assigns the matching model and effort to the specification author.
+   In Lead mode, the chooser reads the request once to select the continuing author.
+   ADLC checks quota, active assignments, and provider independence before launch.
+   In coordinator mode, the coordinator assesses the request and selects the specification worker.
+   Both modes use four request levels from `bounded` to `exceptional`.
 2. **At `specification`.**
-   A classifier chain reads the request, then the finished specification.
-   The chain is tried in this order: Claude Sonnet 5.5, then GPT-6.1 Sol, then **Jev**, a tool-free TypeSafe classification model.
+   ADLC uses the finished specification to assess complexity and the applicable workflow evidence to choose the route and stops.
+   The chooser tries Claude Sonnet 5.5 medium, then GPT-6.2 Sol medium, then **Jev**, a tool-free TypeSafe classification model.
    The [overview](ADLC%20-%20overview.md#automatic-routing-ai-sizes-the-process-not-the-human) states the rows that turn those judgments into a review route and a stop level.
    Bookkeeping whose risk is not high uses `no-stops`.
    An exact request uses `end-only`.
@@ -308,22 +308,26 @@ Resume with `./adlc orca start <slug>`; a conversion attempt starts no second wr
 Repository `lead.author`, `lead.delegate`, and `lead.critic` are soft preferences with `tool` and optional supported `model`/`effort`.
 Startup ranks quota room per active assignment when every reading exists (active work first otherwise), then preference and existing rotation/policy order, while preserving explicit restrictions and an independent critic provider.
 Missing readings stay unknown, and optional delegation yields before independent review.
-Bounded requests use bounded specification capability and trivial child cells; ordinary requests use ordinary/standard; substantial and exceptional requests use their specification cells and complex child cells.
-The author stays selected through stage changes, while actual children use completed-specification complexity and recheck quota at launch.
+The [Lead table](../src/adlc/resources/references/model-policy.md#continuing-lead) sets the author model and effort for the selected lifecycle.
+Startup uses the request level to suggest an optional delegate and a provisional critic.
+At child launch ADLC checks the recorded complexity, quota, and contributing providers again.
 The matched pilot supports this operating choice but establishes no general speed, cost, capability-equivalence, or cache guarantee.
 
 ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects cross-provider critics automatically:
 
-- **Codex** (GPT-6.1 Sol, GPT-6.3 Astra) — automatic author and critic rotation across build, specification, planning, and review; the second coordinator candidate.
-- **Claude Code** (Claude Sonnet 5.5, Opus 5.5, Fable 5.2) — automatic author and critic rotation across specification, planning, build, review, and lightweight stages; the first coordinator candidate.
-- **Antigravity** (Gemini 4 Carbon, Gemini 4 Neon; Claude Opus 5.5 and Sonnet 5.5 through its separate third-party pool) — participates in automatic author and critic rotation: Carbon writes and reviews specifications and plans, and Neon writes and reviews code and does light work.
-  When the Gemini pool is at its cutoff and the third-party pool has room, automatic selection routes both Carbon and Neon work to Claude Sonnet 5.5; Claude Opus 5.5 remains available by explicit choice.
+- **Codex** uses GPT-6.3 Astra for Lead, delegated coding, and reviews.
+  GPT-6.2 Sol handles light work and is the second coordinator candidate.
+- **Claude Code** uses Fable 5.2 for Lead and Opus 5.5 for code reviews.
+  Sonnet 5.5 handles light work and is the first coordinator candidate.
+- **Antigravity** uses Gemini 4 Neon for Lead, delegated coding, code reviews, and complex document reviews.
+  Gemini 4 Carbon reviews trivial and standard specifications and plans.
+  When the Gemini pool reaches its cutoff and the third-party pool has room, automatic selection can route a Gemini candidate to Claude Sonnet 5.5.
   You can also choose Claude through Antigravity explicitly for one executable stage of one feature, including implementation.
   Use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`, or add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` at feature start.
   Both Claude families support Low, Medium, and High; an unqualified Claude model still selects Claude Code.
   Reviews must use a provider different from the producer; Claude through Antigravity remains Anthropic, and an unattributed author conservatively excludes every provider its harness can run.
   `./adlc runners <slug> --stage implement --clear-stage` restores that stage's defaults.
-- **Grok** (Grok 4.7) — a headless cross-provider critic in the ordinary pool; a supported coordinator.
+- **Grok** (Grok 4.7) can serve as an explicitly selected critic or coordinator.
 
 ADLC reads each harness's remaining quota from Orca (`orca account list`) and skips a harness whose applicable window reaches its cutoff: 98% used by default, or the cutoff you set for that pool.
 A new coordinator session opens on the first candidate below its cutoff, else on the first candidate, and the complexity chooser starts no process on a harness at the cutoff.
@@ -341,7 +345,7 @@ A live coordinator is never replaced because of its quota.
 In coordinator mode, automatic author and critic selection follows its existing quota policy, and an explicitly chosen author can launch at the cutoff.
 Lead role selection refuses known quota-cutoff assignments, including explicitly constrained ones, and retains the request for recovery when no pairing is eligible.
 An independent critic still uses a provider different from every retained author contribution.
-You can set a repository-wide coordinator in `.adlc/config.yml` (`coordinator: {tool: codex, model: gpt-6.1-sol, effort: medium}`) or override it for one feature (`./adlc runners <slug> --coordinator codex`); your choice opens also at the cutoff.
+You can set a repository-wide coordinator in `.adlc/config.yml` (`coordinator: {tool: codex, model: gpt-6.2-sol, effort: medium}`) or override it for one feature (`./adlc runners <slug> --coordinator codex`); your choice opens also at the cutoff.
 
 A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.
 

@@ -147,7 +147,7 @@ A judgment takes its fail-safe answer only when the chooser exhausts permitted c
 The calculation then continues through its other rows and keeps any stronger automatic stop already selected; an explicit operator choice remains effective.
 The unavailable judgment is recorded as a default decision that names exhaustion and the skipped or failed candidates.
 Each permitted candidate has at most one attempt per judgment, in policy order; a skipped candidate, failed call, timeout, or malformed answer permits the next candidate.
-The policy currently orders Claude Sonnet 5.5 medium, Codex GPT-6.1 Sol medium, then Jev 1.13.0 for these judgments as well as complexity.
+The policy currently orders Claude Sonnet 5.5 medium, Codex GPT-6.2 Sol medium, then Jev 1.13.0 for these judgments as well as complexity.
 The first valid closed answer ends selection.
 All attempts and credential waits share one 90-second decision budget, with time reserved for later candidates.
 Successful decisions name the answering candidate and preceding skipped or failed candidates; safe reasons omit credentials and provider error bodies.

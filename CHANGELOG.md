@@ -4,6 +4,14 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.33 — 2026-12-12
+
+### Changed
+
+- Updated bundled `references/model-policy.yml` Codex defaults to register `gpt-6.2-sol` (`medium` for `coordinator`, `chooser`, and `light` stages) and select `gpt-6.3-astra` across `specification`, `plan`, `build`, `review`, `spec_review`, and `plan_review` stages while keeping `gpt-6.1-sol` registered for historical records.
+- Aligned continuing Lead and coordinator `plan`/`build` author defaults across `claude-fable-5-2`, `gpt-6.3-astra`, and `gemini-4-neon`, raised complex review defaults across providers, and added `lead_tiebreak` ordering plus delegate tie-breaking that preserves the preferred independent reviewer.
+- Removed `grok` from the default automatic `reviewers` pool while keeping its harness configured for explicit manual selection (`./adlc runners <slug> --critic grok`).
+
 ## 0.2.32 — 2026-12-12
 
 ### Fixed

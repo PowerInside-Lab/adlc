@@ -1735,7 +1735,7 @@ def test_invalid_start_reviews_accept_no_request_and_start_no_worker(
 @pytest.mark.parametrize(
     ("key", "option"),
     [
-        ({"tool": "codex", "model": "gpt-6.1-sol", "effort": "medium"}, None),
+        ({"tool": "codex", "model": "gpt-6.2-sol", "effort": "medium"}, None),
         (None, "codex"),
         ({"tool": "grok", "model": "grok-4.7", "effort": "high"}, "codex"),
     ],
@@ -1765,7 +1765,7 @@ def test_the_coordinator_starts_on_the_harness_the_operator_chose(
     ).coordinator["sessions"][-1]
     assert (session["tool"], session["model"], session["effort"]) == (
         "codex",
-        "gpt-6.1-sol",
+        "gpt-6.2-sol",
         "medium",
     )
     launched = shlex.split(
@@ -2181,7 +2181,7 @@ CLAUDE_COORDINATOR = {
     "model": "claude-sonnet-5-5",
     "effort": "medium",
 }
-CODEX_COORDINATOR = {"tool": "codex", "model": "gpt-6.1-sol", "effort": "medium"}
+CODEX_COORDINATOR = {"tool": "codex", "model": "gpt-6.2-sol", "effort": "medium"}
 
 
 def _weekly_at_cutoff(*providers: str) -> quota.Reading:
