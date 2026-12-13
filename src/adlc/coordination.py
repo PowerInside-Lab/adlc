@@ -3516,6 +3516,7 @@ def _open_blockers(
         }
     )
     blockers: list[str] = []
+    origin_cache: dict[str, Any] = {}
     for key in keys:
         if not re.fullmatch(documents.ISSUE_KEY, key):
             blockers.append("an issue whose key is not a Linear key")
@@ -3524,7 +3525,9 @@ def _open_blockers(
         found = read.get("issue") or {}
         kind = str((found.get("state") or {}).get("type") or "unknown")
         if kind == "completed" and root is not None:
-            problem = _completion_dependency(root, key, read, feature=feature)
+            problem = _completion_dependency(
+                root, key, read, feature=feature, origin_cache=origin_cache
+            )
             if problem:
                 raise StateError(
                     f"{key}: {problem}",
@@ -3541,77 +3544,116 @@ def _completion_dependency(
     read: dict[str, Any],
     *,
     feature: str | dict[str, Any] | None = None,
+    origin_cache: dict[str, Any] | None = None,
 ) -> str:
     """A completed same-repository blocker must reach the dependent target."""
     completions = linear.completion_data(read)
     if not completions:
         return ""
     try:
-        records = []
-        needle = f"/issue/{issue}"
-        for path in workspace.state_paths(root):
-            text = path.read_text(encoding="utf-8")
-            if needle in text:
-                records.append(yaml.safe_load(text))
-        fetched = _retry_locked(
-            lambda: _git(
-                root,
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
+        cache = origin_cache if origin_cache is not None else {}
+        if not cache.get("fetched"):
+            fetched = _retry_locked(
+                lambda: _git(
+                    root,
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                )
             )
-        )
-        if fetched.returncode:
-            return "origin history could not be fetched for the completion proof"
-        refs = _git(
-            root, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"
-        )
-        if refs.returncode:
-            return "origin histories could not be listed for repository ownership"
-        revisions = set(refs.stdout.split())
+            if fetched.returncode:
+                return "origin history could not be fetched for the completion proof"
+            refs = _git(
+                root, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"
+            )
+            if refs.returncode:
+                return "origin histories could not be listed for repository ownership"
+            cache["fetched"] = True
+            cache["revisions"] = list(dict.fromkeys(refs.stdout.split()))
+
+        features_dir = workspace.features_dir(root).as_posix()
+        needle = f"/issue/{issue}"
+        records: list[Any] = []
+        resolved_commits: dict[str, str] = {}
         for row in completions:
-            if row.commit:
+            if row.commit and row.commit not in resolved_commits:
                 resolved = _git(
                     root, "rev-parse", "--verify", f"{row.commit}^{{commit}}"
                 )
                 if not resolved.returncode:
-                    revisions.add(resolved.stdout.strip())
-        for revision in revisions:
-            listed = _git(
-                root,
-                "grep",
-                "-l",
-                "-z",
-                "-F",
-                needle,
-                revision,
-                "--",
-                workspace.features_dir(root).as_posix(),
+                    resolved_commits[row.commit] = resolved.stdout.strip()
+
+        # Fast path: check each named slug directly in the local checkout and in
+        # its completion commit before scanning every remote branch.
+        for row in completions:
+            if not row.slug or workspace.slug_problems(row.slug):
+                continue
+            rel = f"{features_dir}/{row.slug}/adlc.yml"
+            local_file = root / rel
+            if local_file.is_file() and not local_file.is_symlink():
+                text = local_file.read_text(encoding="utf-8")
+                if needle in text:
+                    records.append(yaml.safe_load(text))
+            commit_sha = resolved_commits.get(row.commit)
+            if commit_sha:
+                shown = _git(root, "show", f"{commit_sha}:{rel}")
+                if not shown.returncode and needle in shown.stdout:
+                    records.append(yaml.safe_load(shown.stdout))
+
+        def _owned_matching() -> tuple[list[dict[str, Any]], list[Any]]:
+            found_owned = [
+                record
+                for record in records
+                if isinstance(record, dict)
+                and linear.identifier_of(str(record.get("task") or "")) == issue
+            ]
+            found_matching = [
+                row
+                for row in completions
+                if any(record.get("slug") == row.slug for record in found_owned)
+            ]
+            return found_owned, found_matching
+
+        owned, matching = _owned_matching()
+        fast_resolved = (len(completions) == 1 and len(matching) == 1) or len(
+            matching
+        ) > 1
+        if not fast_resolved:
+            for path in workspace.state_paths(root):
+                text = path.read_text(encoding="utf-8")
+                if needle in text:
+                    records.append(yaml.safe_load(text))
+            revisions = list(
+                dict.fromkeys((*cache["revisions"], *resolved_commits.values()))
             )
-            if listed.returncode not in (0, 1):
-                return "a repository history could not be read for blocker ownership"
-            for entry in listed.stdout.split("\0"):
-                if not entry.endswith("/adlc.yml"):
-                    continue
-                content = _git(root, "show", entry)
-                if content.returncode:
-                    return "a feature record could not be read for blocker ownership"
-                records.append(yaml.safe_load(content.stdout))
-        owned = [
-            record
-            for record in records
-            if isinstance(record, dict)
-            and linear.identifier_of(str(record.get("task") or "")) == issue
-        ]
+            escaped_dir = re.sub(r"([*?\[\\])", r"\\\1", features_dir)
+            pathspec = f":(glob){escaped_dir}/**/adlc.yml"
+            for revision in revisions:
+                listed = _git(
+                    root,
+                    "grep",
+                    "-l",
+                    "-z",
+                    "-F",
+                    needle,
+                    revision,
+                    "--",
+                    pathspec,
+                )
+                if listed.returncode not in (0, 1):
+                    return "a repository history could not be read for blocker ownership"
+                for entry in listed.stdout.split("\0"):
+                    if not entry.endswith("/adlc.yml"):
+                        continue
+                    content = _git(root, "show", entry)
+                    if content.returncode:
+                        return "a feature record could not be read for blocker ownership"
+                    records.append(yaml.safe_load(content.stdout))
+            owned, matching = _owned_matching()
         if not owned:
             return ""
-        matching = [
-            row
-            for row in completions
-            if any(record.get("slug") == row.slug for record in owned)
-        ]
         if len(matching) != 1:
             return "the same-repository completion identity is missing or ambiguous"
         row = matching[0]
@@ -3619,11 +3661,14 @@ def _completion_dependency(
             return row.problem
         # Only origin's fetched objects can establish this proof. A comment
         # cannot supply a remote, a command, or an operator override.
-        resolved = _git(root, "rev-parse", "--verify", f"{row.commit}^{{commit}}")
-        if resolved.returncode:
-            return "the required completion commit is missing or ambiguous"
+        commit_sha = resolved_commits.get(row.commit)
+        if not commit_sha:
+            resolved = _git(root, "rev-parse", "--verify", f"{row.commit}^{{commit}}")
+            if resolved.returncode:
+                return "the required completion commit is missing or ambiguous"
+            commit_sha = resolved.stdout.strip()
         target = workspace.selected_branch_head(root, feature)[1]
-        if workspace.is_ancestor(root, resolved.stdout.strip(), target) is not True:
+        if workspace.is_ancestor(root, commit_sha, target) is not True:
             return "the completion commit is not proved on the dependent target"
         return ""
     except (OSError, ValueError, yaml.YAMLError) as error:
@@ -6199,7 +6244,16 @@ def _under(path: str, named: str) -> bool:
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Decode Git bytes without changing carriage returns in file names."""
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, check=False)
+    env = None
+    if args and args[0] == "grep":
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_GLOB_PATHSPECS")
+        }
+    result = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, check=False, env=env
+    )
     return subprocess.CompletedProcess(
         result.args,
         result.returncode,

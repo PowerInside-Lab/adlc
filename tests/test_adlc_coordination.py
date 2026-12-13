@@ -1545,6 +1545,75 @@ def test_a_start_from_a_blocked_issue_asks_the_operator_once(
     assert start_fixture(fake, linear_issue="LT-9")[0] == 0
 
 
+def test_open_blockers_fetches_once_and_uses_fast_path_for_completed_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AD-666: multiple completed same-repo blockers fetch origin once and resolve
+    ownership directly from their completion commit without scanning every remote
+    branch with git grep; cross-repo fallback scans only adlc.yml records."""
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True)
+    for key, slug in (("LT-101", "blocker-one"), ("LT-102", "blocker-two")):
+        path = repo / "docs/features" / slug / "adlc.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"slug: {slug}\ntask: https://linear.app/team/issue/{key}/{slug}\n",
+            encoding="utf-8",
+        )
+    subprocess.run(["git", "add", "docs/features"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add blockers"], cwd=repo, check=True)
+    merged_sha = state.head(repo)
+    subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        cwd=repo,
+        check=True,
+    )
+
+    class BlockerOrca:
+        def linear(self, *args: str) -> dict[str, Any]:
+            key = args[2]
+            if key == "LT-200":
+                return {
+                    "issue": {"identifier": key, "state": {"type": "unstarted"}},
+                    "relations": [
+                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-101"}},
+                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-102"}},
+                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-103"}},
+                    ],
+                }
+            bodies = {
+                "LT-101": f"🤖 adlc — blocker-one\nMerged in {merged_sha}.",
+                "LT-102": f"🤖 adlc — blocker-two\nMerged in {merged_sha}.",
+                "LT-103": "🤖 adlc — other-repo-slug\nMerged in deadbeef.",
+            }
+            return {
+                "issue": {"identifier": key, "state": {"type": "completed"}},
+                "comments": [{"body": bodies[key]}],
+            }
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = coordination._git
+
+    def tracked_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        git_calls.append(args)
+        return real_git(root, *args)
+
+    monkeypatch.setattr(coordination, "_git", tracked_git)
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    assert coordination._open_blockers(BlockerOrca(), "LT-200", root=repo) == []
+    assert sum(1 for call in git_calls if call and call[0] == "fetch") == 1
+    grep_calls = [call for call in git_calls if call and call[0] == "grep"]
+    assert grep_calls
+    assert all(call[-1] == ":(glob)docs/features/**/adlc.yml" for call in grep_calls)
+    assert not any("/issue/LT-101" in call or "/issue/LT-102" in call for call in grep_calls)
+
+
 REASON = "ordinary research of one existing mechanism"
 
 

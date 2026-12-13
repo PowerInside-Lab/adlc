@@ -1262,6 +1262,11 @@ def reusable_answer(record: dict[str, Any], review: str, finding: str, klass: st
     return ""
 
 
+def _matches_finding_question(subject: str, finding: str, review: str) -> bool:
+    expected = f"Decision for {finding} in {review}"
+    return subject == expected or subject.startswith(f"{expected}:")
+
+
 def _has_bound_answer(
     record: dict[str, Any], review: str, finding: str, cells: str, klass: str
 ) -> bool:
@@ -1274,7 +1279,9 @@ def _has_bound_answer(
     open_ids = {q.get("id") for q in record.get("open_questions") or []}
     for decision in record.get("decisions") or []:
         question = re.fullmatch(
-            r"\[(Q[1-9][0-9]*)\] (.+)", str(decision.get("question") or "")
+            r"\[(Q[1-9][0-9]*)\] (.+)",
+            str(decision.get("question") or ""),
+            re.DOTALL,
         )
         if (
             decision.get("id") in cited
@@ -1283,7 +1290,9 @@ def _has_bound_answer(
             and _same_decision_scope(record, review, decision.get("review", ""), finding)
             and question
             and question[1] not in open_ids
-            and question[2] == f"Decision for {finding} in {decision.get('review')}"
+            and _matches_finding_question(
+                question[2], finding, str(decision.get("review") or "")
+            )
             and str(decision.get("decision") or "").strip().lower()
             not in ("", "explain")
         ):
@@ -1637,8 +1646,11 @@ def closure_decision(
             decision
             for decision in reversed(record.get("decisions") or [])
             if _same_decision_scope(record, review, decision.get("review", ""), finding.id)
-            and str(decision.get("question") or "").split("] ", 1)[-1]
-            in (closure_question(finding.id, decision["review"]), f"Decision for {finding.id} in {decision['review']}")
+            and (
+                (subject := str(decision.get("question") or "").split("] ", 1)[-1])
+                == closure_question(finding.id, decision["review"])
+                or _matches_finding_question(subject, finding.id, decision["review"])
+            )
         ),
         {},
     )

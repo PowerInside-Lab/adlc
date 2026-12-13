@@ -240,10 +240,12 @@ def review_context(
     *,
     before_seq: int | None = None,
 ) -> ReviewContext:
-    """A revised resolve advances only its covered scopes, once per pass.
+    """A closed resolve (`revised` or `all-closed`) advances only its covered
+    scopes, once per pass.
 
-    Both critics share a round. Attempts and non-revised passes do not advance
-    it; a newly implemented phase keeps its first full examination.
+    Both critics share a round. Attempts and non-closing passes (`partial`,
+    `record`) do not advance it; a newly implemented phase keeps its first full
+    examination.
     """
     from adlc import stops
 
@@ -290,13 +292,22 @@ def review_context(
             for e in history
             if applies(e, scope) and e.get("stage") == first_critic
         }
+        # In Lead mode, an `all-closed` resolve that edited code triggers a
+        # returning review, so both `revised` and `all-closed` advance the round
+        # consistently across brief generation, import, and revalidation.
+        # Legacy coordinator records keep `revised`-only round advancement.
+        advancing = (
+            ("revised", "all-closed")
+            if state.get("execution_mode") == "lead"
+            else ("revised",)
+        )
         events.update(
             (p["seq"], "revised")
             for e in history
             if applies(e, scope)
             for p in e.get("resolution") or []
             if isinstance(p, dict)
-            and p.get("outcome") == "revised"
+            and p.get("outcome") in advancing
             and type(p.get("seq")) is int
         )
         number, seen, pending = 1, False, False

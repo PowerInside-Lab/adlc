@@ -777,6 +777,58 @@ def test_unphased_direct_route_code_review_uses_code_scope_across_rounds(
     ctx2 = workflow_rules.review_context(r2_record, "code-review", ())
     assert ctx2.rounds == {"code": 2}
     assert [e["seq"] for e in ctx2.previous] == [9]
+    # AD-656: in Lead mode, an all-closed resolve pass that triggers a returning
+    # review advances the round consistently for both live briefs and historical
+    # revalidation, whereas a non-closing partial pass does not and legacy
+    # coordinator records keep revised-only advancement.
+    all_closed_lead = {
+        "execution_mode": "lead",
+        "history": [
+            *r1_record["history"],
+            {
+                **r2_record["history"][-1],
+                "resolution": [{"seq": 10, "outcome": "all-closed"}],
+            },
+            {
+                "seq": 11,
+                "stage": "code-review",
+                "phases": [],
+                "verdict": "do not ship",
+                "review": "code-review-2.md",
+                "findings": ["F2"],
+                "closure_findings": [],
+                "resolution": [{"seq": 12, "outcome": "all-closed"}],
+            },
+        ],
+    }
+    ctx_ac2 = workflow_rules.review_context(all_closed_lead, "code-review", (), before_seq=11)
+    assert ctx_ac2.rounds == {"code": 2}
+    assert [e["seq"] for e in ctx_ac2.previous] == [9]
+    ctx_ac3 = workflow_rules.review_context(all_closed_lead, "code-review", ())
+    assert ctx_ac3.rounds == {"code": 3}
+    assert [e["seq"] for e in ctx_ac3.previous] == [11]
+    assert workflow_rules.review_context(
+        all_closed_lead, "code-review", (), before_seq=13
+    ).rounds == {"code": 3}
+    legacy_all_closed = {
+        "history": all_closed_lead["history"][:2],
+    }
+    assert workflow_rules.review_context(legacy_all_closed, "code-review", ()).rounds == {
+        "code": 1
+    }
+    partial_lead = {
+        "execution_mode": "lead",
+        "history": [
+            *r1_record["history"],
+            {
+                **r2_record["history"][-1],
+                "resolution": [{"seq": 10, "outcome": "partial"}],
+            },
+        ],
+    }
+    assert workflow_rules.review_context(partial_lead, "code-review", ()).rounds == {
+        "code": 1
+    }
     # kpi.py passes ("code",) for unphased code records.
     assert (
         workflow_rules.review_context(r2_record, "code-review", ("code",)).rounds
@@ -968,3 +1020,47 @@ def test_review_closure_allows_process_observation_and_plain_bullets_in_author_f
             "do not ship",
         )
     )
+
+
+def test_bound_answer_accepts_colon_explanation_suffix() -> None:
+    """AD-667: a bound finding question formatted with ': <what is needed>' must
+    satisfy _has_bound_answer without matching a different review or finding ID."""
+    review = "docs/features/demo/code-review.md"
+    record = {
+        "open_questions": [],
+        "decisions": [
+            {
+                "id": "D10",
+                "class": "product",
+                "decided_by": "user",
+                "review": review,
+                "question": f"[Q1] Decision for F1 in {review}: keep archived scope or widen",
+                "decision": "Keep archived scope.",
+            }
+        ],
+    }
+    assert documents._has_bound_answer(record, review, "F1", "defer — D10 | user", "product")
+    multiline = {
+        **record,
+        "decisions": [
+            {
+                **record["decisions"][0],
+                "question": f"[Q1] Decision for F1 in {review}:\nkeep archived scope\nor widen",
+            }
+        ],
+    }
+    assert documents._has_bound_answer(multiline, review, "F1", "defer — D10 | user", "product")
+    assert not documents._has_bound_answer(record, review, "F10", "defer — D10 | user", "product")
+    assert not documents._has_bound_answer(
+        record, "docs/features/demo/code-review-2.md", "F1", "defer — D10 | user", "product"
+    )
+    bad_suffix = {
+        **record,
+        "decisions": [
+            {
+                **record["decisions"][0],
+                "question": f"[Q1] Decision for F1 in {review}-extra",
+            }
+        ],
+    }
+    assert not documents._has_bound_answer(bad_suffix, review, "F1", "defer — D10 | user", "product")

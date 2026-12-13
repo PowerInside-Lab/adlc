@@ -7667,12 +7667,16 @@ def _normalized_execution_environment(
 
 
 def _execution_settings(root: Path) -> str:
-    """Identify settings outside the source tree without starting pytest."""
+    """Identify settings outside the source tree without starting pytest.
+
+    The machine name is no setting: one process compares its own two readings,
+    and macOS renamed the machine during a queue wait, which cost the run its
+    turn (AD-652).
+    """
     python = suite_python(root)
     return _fingerprint(
         {
             "runtime": _runtime_profile_reader(root)(),
-            "host": socket.gethostname(),
             "python": python,
             "environment": _normalized_execution_environment(root),
         }

@@ -4,6 +4,18 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.35 — 2026-12-13
+
+### Fixed
+
+- `./adlc verify` and `./adlc merge` no longer include the machine hostname in the execution-settings fingerprint or require an equal hostname to read local `heavy-run.lock` holder progress.
+  A dynamic hostname change during a queue wait now keeps the prepared queue turn instead of dropping it as stale, and waiting runs continue to see live holder progress.
+- Lead review import (`./adlc child collect` and `./adlc child accept`) no longer promotes top-level criterion-note bullets under `## Findings` into malformed findings when the independent critic states an unconditional clean verdict (`ship`, `approve`, or `security-approved`) with no request gap, no defects, no structured findings or failed closures, and an explicit `None.` or `No findings.` opening line.
+  The bundled `review.md` template now also directs critics to write only `None.` under `## Findings` when no findings exist and to place criterion check notes under `## Request check` or `## Process notes`.
+- `./adlc resolve-pass` and `./adlc finish` now accept bound finding-decision questions written with a colon-delimited explanation (`Decision for <finding> in <review path>: <explanation>`, including multiline text) in addition to the bare subject.
+- Lead-mode review context (`./adlc brief`, `./adlc critic launch`, and `./adlc child accept`) now advances the review round and populates preceding-round `Prior reports` after an `all-closed` resolve pass, while legacy coordinator records retain `revised`-only round advancement.
+- `./adlc orca start` now fetches `origin` at most once across all completed blockers, checks each blocker's named `adlc.yml` directly in the local checkout and completion commit before scanning remote refs, and restricts fallback `git grep` scans to `adlc.yml` files regardless of host pathspec environment variables.
+
 ## 0.2.34 — 2026-12-13
 
 ### Changed

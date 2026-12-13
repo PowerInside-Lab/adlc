@@ -609,7 +609,7 @@ Delivery after close writes no execution wait row.
 Every heavy caller retries nonblocking acquisition at most one second apart and ends acquisition after 4,500 seconds from its original start.
 It reports the current holder immediately and at most 30 seconds apart: command, feature, PID, checkout, Toronto start, holder age, waiter age, and recorded suite/operation and progress age when verified.
 Holder changes never renew the waiter's deadline.
-Progress is current or stale only when host, monotonic clock, and process-start identity match; otherwise it is not available.
+Progress is current or stale only when the monotonic clock and process-start identity match; otherwise it is not available.
 An unreadable or partial record proves no abandonment.
 Only verified progress beyond the holder's inactivity limit reports `blocked by a stale holder`; a healthy queue expiry reports its queue deadline.
 A waiter never removes the lock or signals its holder, because that could overlap the holder's surviving tests.

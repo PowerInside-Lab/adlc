@@ -3121,6 +3121,40 @@ def test_changed_prepared_inputs_start_no_command_after_admission(
             pytest.fail("stale work started")
 
 
+def test_a_renamed_machine_keeps_the_prepared_work_at_admission(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (AD-652): macOS renamed the machine during a
+    51-minute queue wait, and the run repeated its preparation at the back of
+    the queue until its admission wait ended with no test executed."""
+    module, decision = _prepared_request_fixture(
+        tmp_path, git_template, clone_repository
+    )
+    monkeypatch.setattr("socket.gethostname", lambda: "MacBookPro")
+
+    @contextlib.contextmanager
+    def admitted(*args, **kwargs):
+        monkeypatch.setattr("socket.gethostname", lambda: "DI-MacBookPro.local")
+        yield heavy_run.Waited(1, "holder")
+
+    monkeypatch.setattr(heavy_run, "held", admitted)
+    with verify._prepared_lock(
+        tmp_path,
+        "fixture",
+        "ready",
+        decision,
+        [],
+        "reach",
+        budget=heavy_run.AdmissionBudget(),
+        retain_from="debug",
+        cases={"unit": [module]},
+    ) as (waited, _):
+        assert waited is not None
+
+
 def test_reduction_keeps_values_of_aliases_outside_case_mappings():
     from adlc import workspace
 

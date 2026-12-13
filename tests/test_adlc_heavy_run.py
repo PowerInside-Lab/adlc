@@ -384,3 +384,24 @@ def test_command_check_after_pytest_never_reports_stale_prior_suite(
 
         after_browser = json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
         assert "progress" not in after_browser
+
+
+def test_a_renamed_machine_keeps_holder_progress_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (AD-652): macOS renamed the machine, and waiting
+    runs read no progress for a live holder on the same machine."""
+    monkeypatch.setattr("platform.node", lambda: "MacBookPro")
+    with heavy_run.held("./adlc verify --debug", "sample-slug"):
+        heavy_run.update_progress(
+            "integration",
+            "tests",
+            5,
+            "case-1",
+            time.monotonic(),
+            verify.INACTIVITY_SECONDS,
+        )
+        monkeypatch.setattr("platform.node", lambda: "DI-MacBookPro.local")
+        with heavy_run.lock_path().open("r", encoding="utf-8") as reader:
+            description = heavy_run._holder_record(reader)
+    assert "progress current: integration/tests" in description

@@ -213,9 +213,10 @@ def _progress_description(record: dict[str, Any]) -> str:
     valid_limit = limit is None or (
         type(limit) in (float, int) and math.isfinite(limit) and limit > 0
     )
+    # The process number and start time identify the holder; its recorded machine
+    # name does not, because macOS renames a machine while it runs (AD-652).
     if (
-        record.get("host") != platform.node()
-        or record.get("monotonic_clock") != get_clock_info("monotonic").implementation
+        record.get("monotonic_clock") != get_clock_info("monotonic").implementation
         or type(record.get("pid")) is not int
         or not record.get("process_start")
         or record["process_start"] != _process_start(record["pid"])

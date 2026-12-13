@@ -2072,6 +2072,46 @@ def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state
     assert entry["findings"] == ["F2", "F3", "F4"]
     assert "addresses" in entry["finding_records"][2]["excerpt"]
     assert all("cached token" not in r["excerpt"] for r in entry["finding_records"])
+    clean_ship = (
+        "## Request check\nMeets the request: yes\nDefects: none\n"
+        "## Findings\nNone.\n\nCriterion notes:\n"
+        "- Architecture: views call composables only.\n"
+        "- Regression: callers updated.\n"
+        "## Verdict\nship\n## Simplicity result\nResult: pass\n"
+    )
+    for label, variant in (
+        ("blank", clean_ship),
+        ("tight", clean_ship.replace("None.\n\nCriterion notes:", "None.\nCriterion notes:")),
+        ("bullet", clean_ship.replace("None.\n\nCriterion notes:", "- None.\n\nCriterion notes:")),
+        ("zero", clean_ship.replace("Defects: none", "Defects: 0")),
+    ):
+        clean_entry = review_import.review_entry(
+            feature, {**child, "report": f"{label}.md"}, binding, variant
+        )
+        assert clean_entry["verdict"] == "ship"
+        assert clean_entry["findings"] == []
+    nonzero_entry = review_import.review_entry(
+        feature,
+        {**child, "report": "nonzero.md"},
+        binding,
+        clean_ship.replace("Defects: none", "Defects: 0 blockers, 1 defect: export drops rows"),
+    )
+    assert len(nonzero_entry["findings"]) == 2
+    assert nonzero_entry["verdict"] == "do not ship"
+    unmarked_ship = (
+        "## Findings\n- Anonymous callers can read every order.\n## Verdict\nship\n"
+    )
+    unmarked_entry = review_import.review_entry(feature, {**child, "report": "unmarked.md"}, binding, unmarked_ship)
+    assert len(unmarked_entry["findings"]) == 1
+    assert unmarked_entry["verdict"] == "do not ship"
+    with_fixes = clean_ship.replace("## Verdict\nship\n", "## Verdict\nship with fixes\n")
+    fixes_entry = review_import.review_entry(feature, {**child, "report": "fixes.md"}, binding, with_fixes)
+    assert len(fixes_entry["findings"]) == 2
+    assert fixes_entry["verdict"] == "do not ship"
+    gap_ship = clean_ship.replace("Meets the request: yes", "Meets the request: partly")
+    gap_entry = review_import.review_entry(feature, {**child, "report": "gap.md"}, binding, gap_ship)
+    assert len(gap_entry["findings"]) == 2
+    assert gap_entry["verdict"] == "do not ship"
 
 
 def test_private_child_names_do_not_hide_committable_product_files(

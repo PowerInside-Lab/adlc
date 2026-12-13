@@ -63,6 +63,7 @@ For a replacement visual baseline, identify the candidate, compare source values
 
 ## Findings
 
+When there are no findings, write only "None." here and place criterion check notes under `## Request check` or `## Process notes`.
 Ids are continuous per feature and carry their kind: `F<n>` ordinary, `S<n>` security, `K<n>` simplicity.
 The brief prints the next id of each. Every finding carries a proposed decision; the resolve cycle starts from it.
 Use the heading forms below, including the `—` delimiter after the ID, so completion can read each finding and its classification.

@@ -301,6 +301,13 @@ def review_entry(
             i for i in workflow_rules.unresolved_findings(earlier) if i not in checked
         )
     defects = _field(visible, "Defects")
+    has_defects = bool(
+        defects
+        and not (
+            documents.listed_value(defects, ("none", "no", "n/a"))
+            or defects.strip(" *_.").lower() == "0"
+        )
+    )
     defined = {item["source_id"] for item in items}
     for ref in dict.fromkeys(IDENTIFIER.findall(defects)):
         if ref in defined:
@@ -324,16 +331,38 @@ def review_entry(
         )
     # Establish the objections before considering any Lead-supplied verdict.
     known = defined | set(closures)
-    reasons = _objections(sections.get("findings", []), known)
+    findings_lines = sections.get("findings", [])
+    first_finding = next(
+        (
+            line.strip().lstrip("-*+ ").strip(" *_.").lower()
+            for line in findings_lines
+            if line.strip()
+        ),
+        "",
+    )
+    explicitly_clean_findings = (
+        stated == POSITIVE[stage][0]
+        and not gap
+        and not has_defects
+        and not items
+        and not closures
+        and first_finding
+        in {"none", "n/a", "no findings", "no new findings", "nothing"}
+    )
+    reasons = (
+        []
+        if explicitly_clean_findings
+        else _objections(findings_lines, known)
+    )
     if stated in NEGATIVE or not stated:
         reasons.extend(_objections(sections.get("verdict", []), known))
     for reason in dict.fromkeys(reasons):
         items.append(_record("", reason, [reason]))
-    unclassified = "\n".join(sections.get("findings", [])).strip(" .\n*_")
+    unclassified = "\n".join(findings_lines).strip(" .\n*_")
     if not items and not closures and (
         stated in NEGATIVE or gap or (not stated and unclassified.lower() not in {"", "none", "n/a", "no findings"})
         or (not stated and (not verdict or verdict in NEGATIVE))
-        or (defects and not documents.listed_value(defects, ("none", "no", "n/a")))
+        or has_defects
     ):
         items.append(_record("", visible.strip().split("\n")[0], [visible]))
     _carry_drafts(ws.state, child, visible, items)
