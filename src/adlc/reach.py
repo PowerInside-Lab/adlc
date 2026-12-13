@@ -97,6 +97,7 @@ class Selection:
     integration: tuple[str, ...]
     reason: str
     notes: tuple[str, ...] = field(default_factory=tuple)
+    map_age_note: str = ""
     #: True when the map records no integration module: for that suite it is a
     #: missing bound, so execution remains incomplete and `integration` is empty.
     integration_unresolved: bool = False
@@ -113,6 +114,96 @@ def shard_dir(root: Path) -> Path:
     return root / CACHE_DIR / SHARD_DIR_NAME
 
 
+def _commit_paths(root: Path, commit: str) -> set[str] | None:
+    """Every tracked path in `commit`, or `None` when `commit` cannot be read from Git."""
+    if not commit or not (root / ".git").exists():
+        return None
+    listed = _git_reach(
+        root, "ls-tree", "-r", "--name-only", "-z", f"{commit}^{{tree}}"
+    )
+    if listed.returncode != 0:
+        return None
+    return {
+        path
+        for path in listed.stdout.decode("utf-8", errors="replace").split("\0")
+        if path
+    }
+
+
+def commit_age_counts(
+    root: Path, map_head: str, target_head: str
+) -> tuple[int, int] | None:
+    """Return `(ahead, behind)` commit counts between `map_head` and `target_head`,
+    where `behind` counts commits reachable from `target_head` and not `map_head`,
+    or `None` when either commit cannot be resolved in Git."""
+    if not map_head or not target_head or not (root / ".git").exists():
+        return None
+    if map_head == target_head:
+        return (0, 0)
+    counted = _git_reach(
+        root, "rev-list", "--left-right", "--count", f"{map_head}...{target_head}"
+    )
+    if counted.returncode != 0:
+        return None
+    parts = counted.stdout.decode("utf-8", errors="replace").strip().split()
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        return None
+    return (int(parts[0]), int(parts[1]))
+
+
+def format_map_age(
+    root: Path, map_head: str, target_head: str, *, target_label: str = ""
+) -> str:
+    """Human-readable commit distance from `map_head` to `target_head`."""
+    if not target_head:
+        return ""
+    suffix = f" {target_label}" if target_label else ""
+    counts = commit_age_counts(root, map_head, target_head)
+    if counts is None:
+        return "" if map_head == target_head else "commit age unknown"
+    ahead, behind = counts
+    if ahead == 0:
+        return f"{behind} commit(s) behind{suffix}"
+    return (
+        f"{behind} commit(s) behind{suffix} "
+        f"(not an ancestor; {ahead} map-only commit(s))"
+    )
+
+
+def _prune_missing_modules(
+    root: Path, commit: str, modules: dict[str, frozenset[str]]
+) -> dict[str, frozenset[str]]:
+    """Drop modules absent from `commit` when `commit` resolves in Git."""
+    present = _commit_paths(root, commit)
+    if present is None:
+        return modules
+    return {
+        module: files for module, files in modules.items() if module in present
+    }
+
+
+def status_summary(root: Path, target_head: str, target_label: str = "") -> str:
+    """Read-only summary of the newest local or remote reachability map for `status`."""
+    ok, exists, _ = _fetch_remote_reach(root)
+    remote = _read_remote_ref(root, ORIGIN_REACH_REF) if ok and exists else None
+    try:
+        local = _read(root)
+    except ReachError:
+        local = None
+    if remote is not None and local is not None:
+        chosen = remote if _is_newer(remote, local) else local
+    else:
+        chosen = remote or local
+    if chosen is None:
+        return "none"
+    age = format_map_age(root, chosen.head, target_head, target_label=target_label)
+    head_text = chosen.head[:12] if chosen.head else "unknown"
+    return (
+        f"{head_text} ({chosen.recorded}, {len(chosen.modules)} module(s))"
+        + (f"; {age}" if age else "")
+    )
+
+
 def merge_shards(root: Path, *, head: str = "") -> ReachMap | None:
     """Fold every worker's recording into the map and write it.
 
@@ -124,7 +215,8 @@ def merge_shards(root: Path, *, head: str = "") -> ReachMap | None:
 
     Union by module: a run that executed only some modules refreshes those and
     leaves the rest, because an unrun module's recorded files are still what it
-    executed the last time it ran.
+    executed the last time it ran. Modules absent from the recorded commit tree
+    are removed.
     """
     shards = sorted(shard_dir(root).glob("*.json"))
     if not shards:
@@ -137,18 +229,24 @@ def merge_shards(root: Path, *, head: str = "") -> ReachMap | None:
         existing = None
     if existing is not None:
         modules = {module: set(files) for module, files in existing.modules.items()}
-        head = head or existing.head
 
+    shard_head = ""
     for shard in shards:
         recorded = json.loads(shard.read_text(encoding="utf-8"))
-        head = recorded.get("head") or head
+        shard_head = recorded.get("head") or shard_head
         for module, files in recorded.get("modules", {}).items():
             modules.setdefault(module, set()).update(files)
 
+    resolved_head = head or shard_head or (existing.head if existing is not None else "")
+    frozen = _prune_missing_modules(
+        root,
+        resolved_head,
+        {module: frozenset(files) for module, files in modules.items()},
+    )
     merged = ReachMap(
-        head=head,
+        head=resolved_head,
         recorded=state.now(),
-        modules={module: frozenset(files) for module, files in modules.items()},
+        modules=frozen,
     )
     write(root, merged)
     for shard in shards:
@@ -332,29 +430,41 @@ def publish_remote(root: Path) -> str:
         if parent_proc.returncode == 0:
             parent = parent_proc.stdout.decode("utf-8", errors="replace").strip()
             remote = _read_remote_ref(root, ORIGIN_REACH_REF)
-    to_publish = local
-    if remote is not None:
-        if _is_newer(remote, local):
-            merged_modules: dict[str, set[str]] = {
-                m: set(files) for m, files in remote.modules.items()
-            }
-            for module, files in local.modules.items():
-                merged_modules.setdefault(module, set()).update(files)
-        else:
-            merged_modules = {m: set(files) for m, files in remote.modules.items()}
-            for module, files in local.modules.items():
-                merged_modules[module] = set(files)
-        merged_frozen = {m: frozenset(files) for m, files in merged_modules.items()}
+    remote_newer = remote is not None and _is_newer(remote, local)
+    local_behind_remote = (
+        remote is not None
+        and (counts := commit_age_counts(root, remote.head, local.head)) is not None
+        and counts[0] > 0
+        and counts[1] == 0
+    )
+    merged_modules: dict[str, set[str]] = (
+        {m: set(files) for m, files in remote.modules.items()}
+        if remote is not None
+        else {}
+    )
+    for module, files in local.modules.items():
+        merged_modules.setdefault(module, set()).update(files)
+    if remote is None:
+        target_head = local.head
+    elif remote_newer or local_behind_remote:
+        target_head = remote.head or local.head
+    else:
         target_head = local.head or remote.head
-        if remote.head == target_head and remote.modules == merged_frozen:
-            return "unchanged"
-        if merged_frozen != local.modules or _is_newer(remote, local):
-            to_publish = ReachMap(
-                head=target_head,
-                recorded=state.now(),
-                modules=merged_frozen,
-            )
-            write(root, to_publish)
+    merged_frozen = _prune_missing_modules(
+        root,
+        target_head,
+        {m: frozenset(files) for m, files in merged_modules.items()},
+    )
+    if remote is not None and remote.head == target_head and remote.modules == merged_frozen:
+        return "unchanged"
+    to_publish = local
+    if merged_frozen != local.modules or target_head != local.head or remote_newer:
+        to_publish = ReachMap(
+            head=target_head,
+            recorded=state.now(),
+            modules=merged_frozen,
+        )
+        write(root, to_publish)
     payload = gzip.compress(_serialize_reach(to_publish), mtime=0)
     blob_proc = _git_reach(root, "hash-object", "-w", "--stdin", input_bytes=payload)
     if blob_proc.returncode != 0:
@@ -1381,8 +1491,15 @@ def select(
     tm = _test_map(root)
     reach = load(root)
     notes: list[str] = []
+    map_age_note = ""
     if head and reach.head != head:
-        notes.append(f"the map was recorded at {reach.head[:12]} ({reach.recorded})")
+        age = format_map_age(root, reach.head, head)
+        map_age_note = (
+            f"the map was recorded at {reach.head[:12]} ({reach.recorded}"
+            + (f", {age}" if age else "")
+            + ")"
+        )
+        notes.append(map_age_note)
 
     known_files = reach.files
     selected: set[str] = set()
@@ -1524,6 +1641,7 @@ def select(
         integration=integration,
         reason=reason,
         notes=tuple(notes),
+        map_age_note=map_age_note,
         integration_unresolved=integration_unresolved,
         unresolved=unresolved,
     )

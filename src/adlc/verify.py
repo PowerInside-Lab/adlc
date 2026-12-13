@@ -454,15 +454,14 @@ def run_check(
                 if check.stopped is not None:
                     heavy_run.stop(process)
                     exited = heavy_run.poll_cleanup(process)
-                if events is not None:
-                    heavy_run.update_progress(
-                        suite,
-                        "cleanup" if check.stopped else name,
-                        now - last_progress,
-                        events.last_event,
-                        now,
-                        INACTIVITY_SECONDS,
-                    )
+                heavy_run.update_progress(
+                    suite,
+                    "cleanup" if check.stopped else name,
+                    now - last_progress,
+                    events.last_event if events is not None else "",
+                    now,
+                    INACTIVITY_SECONDS if events is not None else None,
+                )
                 if exited and not output_open:
                     break
                 timeout = MONITOR_SECONDS
@@ -475,6 +474,8 @@ def run_check(
                         chunk = os.read(key.fd, CHUNK_BYTES)
                     except BlockingIOError:
                         continue
+                    if events is None and chunk:
+                        last_progress = time.monotonic()
                     pending += decoder.decode(chunk, final=not chunk)
                     if not chunk:
                         selector.unregister(process.stdout)
@@ -501,6 +502,7 @@ def run_check(
             max(0, ended - cleanup_began) if cleanup_began is not None else 0.0
         )
         check.seconds = round(ended - began - check.cleanup_seconds)
+        heavy_run.clear_progress()
     if check.stopped:
         check.decision.append(check.stopped)
         tail.add(check.stopped)
@@ -7698,6 +7700,7 @@ def run_selected_cases(
     prepared: PreparedCases | None = None,
     execute: bool = True,
     environment: dict[str, str] | None = None,
+    record_reach: bool = False,
 ) -> tuple[dict[str, Any], str, list[Check]]:
     """Collect the complete required selection before executing any selected case.
 
@@ -7823,7 +7826,7 @@ def run_selected_cases(
             request, events = directory / "request.json", directory / "events.jsonl"
             # Each invocation writes the request again, and a reader of the
             # directory must not meet the file empty.
-            payload = {
+            payload: dict[str, Any] = {
                 "suite": suite,
                 "invocation": f"p{invocation_number}",
                 "root": str(root),
@@ -7840,6 +7843,9 @@ def run_selected_cases(
                 "events": str(events),
                 "environment": environment,
             }
+            if record_reach and not collect:
+                payload["record_reach"] = True
+                payload["source_trees"] = list(config.load_test_map(root).source_trees)
             workspace.write_text_atomically(request, json.dumps(payload))
             built = _build_pytest_invocation(root, payload, request)
             if built is None:
@@ -8709,7 +8715,7 @@ def _build_pytest_invocation(
         ("0" if request.get("ordered") else os.environ.get("CASE_WORKERS", "auto")),
     ]
     command += [
-        "--dist=worksteal",
+        "--dist=loadfile" if request.get("record_reach") else "--dist=worksteal",
         *shlex.split(os.environ.get("CASE_EXTRA_ARGS", "")),
     ]
     command += [

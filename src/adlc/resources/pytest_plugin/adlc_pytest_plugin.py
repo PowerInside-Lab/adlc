@@ -644,15 +644,39 @@ def pytest_configure(config: pytest.Config) -> None:
         ):
             delegate(config, context)
 
+    request_data: dict[str, Any] | None = None
     request = config.getoption("case_request")
     events = config.getoption("case_events")
     if request and events:
-        data = json.loads(Path(request).read_text(encoding="utf-8"))
-        config.pluginmanager.register(PytestCaseRecorder(config, data, Path(events)))
+        request_data = json.loads(Path(request).read_text(encoding="utf-8"))
+        config.pluginmanager.register(
+            PytestCaseRecorder(config, request_data, Path(events))
+        )
 
-    if os.environ.get(REACH_RECORD_VARIABLE) == "1":
-        root = _find_reach_root(config)
-        source_trees = _source_trees(root)
+    record_from_request = bool(request_data and request_data.get("record_reach"))
+    if os.environ.get(REACH_RECORD_VARIABLE) == "1" or record_from_request:
+        root = (
+            Path(request_data["root"]).resolve()
+            if record_from_request
+            and request_data is not None
+            and isinstance(request_data.get("root"), str)
+            and request_data["root"]
+            else _find_reach_root(config)
+        )
+        raw_trees = (
+            request_data.get("source_trees")
+            if record_from_request and request_data is not None
+            else None
+        )
+        source_trees = (
+            tuple(
+                item.strip()
+                for item in raw_trees
+                if isinstance(item, str) and item.strip()
+            )
+            if isinstance(raw_trees, list) and raw_trees
+            else _source_trees(root)
+        )
         config.pluginmanager.register(ReachRecorder(root, source_trees))
 
 
@@ -925,17 +949,22 @@ class ReachRecorder:
     def _start(self, module: str) -> None:
         if not self._source_paths:
             return
-        import coverage
+        try:
+            import coverage
+
+            cov = coverage.Coverage(
+                data_file=None,
+                branch=False,
+                config_file=False,
+                source=self._source_paths,
+            )
+            cov.set_option("run:core", "sysmon")
+            cov.start()
+        except Exception:
+            return
 
         self._current = module
-        self._coverage = coverage.Coverage(
-            data_file=None,
-            branch=False,
-            config_file=False,
-            source=self._source_paths,
-        )
-        self._coverage.set_option("run:core", "sysmon")
-        self._coverage.start()
+        self._coverage = cov
 
     def stop(self) -> None:
         if self._coverage is None or self._current is None:

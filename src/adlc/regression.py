@@ -1121,6 +1121,7 @@ def status(root: Path) -> list[str]:
         f"  after the last tested commit: {found.commits_after} commit(s), "
         f"{found.features_after} delivered feature(s)"
         + ("" if last else " (no last tested commit: the whole history)"),
+        f"  reachability map: {reach.status_summary(root, found.head, f'origin/{found.name}')}",
         f"  open failure: {failure_line(failure) if failure else 'none'}",
         *([f"  reminder: {note}"] if note else []),
         "  noted commits, newest first:" if found.noted else "  noted commits: none",
@@ -1204,6 +1205,10 @@ def run(root: Path) -> tuple[int, list[str]]:
                     "run the same command again: it tests the checked-out commit",
                 )
             tree = prepared.tree
+            reach_problem = _reach_recorder_problem(root)
+            record_reach = not reach_problem
+            if record_reach:
+                _fold_shards_safely(root)
             # The output of each suite goes to the log as it arrives: a run that
             # hangs is then found at its suite, where a log that held nothing until
             # the end showed only the time limit of the hosted job.
@@ -1216,8 +1221,11 @@ def run(root: Path) -> tuple[int, list[str]]:
                 continue_after_failure=True,
                 echo=sys.stdout,
                 prepared=prepared,
+                record_reach=record_reach,
             )
-            slow, slow_checks = _run_slow_suites(root, commit, scopes)
+            slow, slow_checks = _run_slow_suites(
+                root, commit, scopes, record_reach=record_reach
+            )
             scopes |= slow
             checks += slow_checks
             browser = _run_browser_suites(root, commit)
@@ -1226,6 +1234,8 @@ def run(root: Path) -> tuple[int, list[str]]:
                 or tree == "unknown"
                 or affected.tree_hash(root, "") != tree
             ):
+                for shard in reach.shard_dir(root).glob("*.json"):
+                    shard.unlink(missing_ok=True)
                 raise StateError(
                     f"no record names {commit}: the checkout changed during the tests, "
                     "or its tree cannot be read, so their outcomes belong to no one "
@@ -1241,7 +1251,11 @@ def run(root: Path) -> tuple[int, list[str]]:
                 commit,
                 [*_lines(notes.get(commit, "")), attempt.line()],
             )
+            if record_reach:
+                reach_problem = _fold_shards_safely(root, head=commit)
             lines = ["regression run", *describe(attempt)]
+            if reach_problem:
+                lines.append(f"regression: reachability map not recorded: {reach_problem}")
             # The log keeps what the record does not: the end of each unsuccessful
             # suite command's output.
             for check in checks:
@@ -1271,6 +1285,56 @@ def _publish_reach_lines(root: Path) -> list[str]:
     return [
         f"regression: published reachability map to origin's {reach.REMOTE_REACH_REF} ({reach_commit[:12]})"
     ]
+
+
+def _reach_recorder_problem(root: Path) -> str:
+    """Return why configured suite interpreters cannot run `sysmon` reach recording, or `""`."""
+    if not config.load_test_map(root).source_trees:
+        return ""
+    cfg = config.load_config(root)
+    checked: set[str] = set()
+    probe_code = (
+        "import coverage; "
+        "c = coverage.Coverage(data_file=None, branch=False, config_file=False); "
+        "c.set_option('run:core', 'sysmon')"
+    )
+    for suite in ("unit", "integration"):
+        suite_cfg = cfg.pytest_suites.get(suite)
+        try:
+            python = verify.suite_python(
+                root, configured=suite_cfg.python if suite_cfg else None
+            )
+        except StateError:
+            continue
+        if python in checked:
+            continue
+        checked.add(python)
+        try:
+            probe = subprocess.run(
+                [python, "-c", probe_code],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"{python}: {error}"
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout).strip().splitlines()
+            return f"{python}: {detail[-1] if detail else f'exit {probe.returncode}'}"
+    return ""
+
+
+def _fold_shards_safely(root: Path, *, head: str = "") -> str:
+    """Fold pending reach shards without endangering the batch regression record."""
+    try:
+        reach.merge_shards(root, head=head)
+    except (OSError, ValueError, TypeError, reach.ReachError) as error:
+        for shard in reach.shard_dir(root).glob("*.json"):
+            shard.unlink(missing_ok=True)
+        return str(error)
+    return ""
 
 
 def _clean_head(root: Path) -> str:
@@ -1331,7 +1395,11 @@ def _whole_suites(commit: str, root: Path | None = None) -> affected.Decision:
 
 
 def _run_slow_suites(
-    root: Path, commit: str, ordinary: dict[str, Any]
+    root: Path,
+    commit: str,
+    ordinary: dict[str, Any],
+    *,
+    record_reach: bool = False,
 ) -> tuple[dict[str, Any], list[verify.Check]]:
     """Run the slow tier after the ordinary suites, as its own selection: the
     unit and integration suites with `-m slow`.
@@ -1362,6 +1430,7 @@ def _run_slow_suites(
         tier="slow",
         continue_after_failure=True,
         echo=sys.stdout,
+        record_reach=record_reach,
     )
     # Keep the persisted batch schema: adlc-slow now carries the unit slow tier.
     return {"adlc-slow": scopes["unit"], "integration-slow": scopes["integration"]}, checks

@@ -299,3 +299,88 @@ def test_pending_work_changed_while_waiting_prepares_again(
     with pytest.raises(verify.StalePreparation):
         start()
     assert bool(admitted) == (when == "while-waiting")
+
+
+def test_command_check_after_pytest_never_reports_stale_prior_suite(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list item 7 (AD-647): finishing a pytest suite clears its lock
+    progress, and a long command check (`browser-e2e`) reports its own current
+    progress past `INACTIVITY_SECONDS` without false `blocked by a stale holder`."""
+    import threading
+
+    events = tmp_path / "events.jsonl"
+    events.write_text("", encoding="utf-8")
+    started_flag = tmp_path / "browser-started"
+    release_flag = tmp_path / "browser-release"
+
+    with heavy_run.held("./adlc verify --debug", "sample-slug"):
+        pytest_check = verify.run_check(
+            "tests",
+            (sys.executable, "-c", "pass"),
+            tmp_path,
+            events_path=events,
+            suite="integration",
+        )
+        assert pytest_check.passed
+        after_pytest = json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
+        assert "progress" not in after_pytest
+
+        # Control: an active pytest suite past its inactivity limit still reports stale.
+        heavy_run.update_progress(
+            "integration",
+            "tests",
+            verify.INACTIVITY_SECONDS + 25,
+            "case-1",
+            time.monotonic(),
+            verify.INACTIVITY_SECONDS,
+        )
+        with heavy_run.lock_path().open("r", encoding="utf-8") as reader:
+            stale_desc = heavy_run._holder_record(reader)
+        assert "blocked by a stale holder: integration/tests" in stale_desc
+
+        # Subsequent command check (`events_path=None`) replaces and clears progress.
+        observed: list[dict[str, object]] = []
+
+        def watch() -> None:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and not started_flag.exists():
+                time.sleep(0.02)
+            while time.monotonic() < deadline:
+                record = json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
+                prog = record.get("progress")
+                if isinstance(prog, dict) and prog.get("operation") == "browser-e2e":
+                    observed.append(record)
+                    break
+                time.sleep(0.02)
+            release_flag.touch()
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        cmd_script = (
+            "import pathlib, sys, time; "
+            f"pathlib.Path({str(started_flag)!r}).touch(); "
+            "print('running e2e', flush=True); "
+            f"deadline = time.time() + 30\n"
+            f"while not pathlib.Path({str(release_flag)!r}).exists() and time.time() < deadline:\n"
+            "    time.sleep(0.02)\n"
+        )
+        browser_check = verify.run_check(
+            "browser-e2e",
+            (sys.executable, "-c", cmd_script),
+            tmp_path,
+        )
+        watcher.join(timeout=30)
+        assert browser_check.passed
+        assert observed, "browser-e2e never published progress"
+        aged_record = dict(observed[0])
+        aged_progress = dict(aged_record["progress"])  # type: ignore[arg-type]
+        aged_progress["age_seconds"] = verify.INACTIVITY_SECONDS + 120
+        aged_record["progress"] = aged_progress
+        desc = heavy_run._describe(aged_record)
+        assert "progress current: browser-e2e" in desc
+        assert "blocked by a stale holder" not in desc
+        assert "integration/tests" not in desc
+
+        after_browser = json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
+        assert "progress" not in after_browser

@@ -311,6 +311,9 @@ def _reach_decision(
                 continue
             problems.setdefault(suite, []).append(f"{path}: {why}")
             deferring.setdefault(suite, []).append(path)
+    if selection.map_age_note:
+        for suite_reasons in problems.values():
+            suite_reasons.append(selection.map_age_note)
     return (
         Decision(
             selection=(

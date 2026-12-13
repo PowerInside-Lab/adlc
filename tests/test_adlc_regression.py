@@ -120,7 +120,7 @@ def batch(
     _write(
         clone,
         {
-            ".gitignore": "__pycache__/\n.pytest_cache/\n.venv/\n",
+            ".gitignore": "__pycache__/\n.pytest_cache/\n.adlc-cache/\n.venv/\n",
             "src/app.py": "VALUE = 1\n",
             EARLY_UNIT: PASSING,
             UNIT: PASSING,
@@ -1029,3 +1029,100 @@ def test_source_audits_validate_against_module_suite_when_adlc_suite_is_empty(
     loaded = regression.load(tmp_path)
     assert loaded.source_audits["all"] == (valid_node,)
     assert loaded.source_audits["adlc"] == ()
+
+
+def test_regression_run_records_and_prunes_reach_map_across_all_test_trees(
+    batch: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-646): `regression run` records the
+    reachability map across `unit`, `integration`, and `tools/` test trees,
+    prunes modules absent from the recorded commit (even when `origin`'s
+    `refs/adlc/reach` held them), and reports stale map identity in `status`
+    and selection reasons."""
+    from adlc import affected, reach
+
+    # Create a diverged commit that holds a later-deleted test module, as in AD-646.
+    base_head = _git(batch, "rev-parse", "HEAD")
+    _git(batch, "switch", "-q", "-c", "old-map-branch")
+    stale_head = _commit(
+        batch,
+        {"backend/tests/test_deleted_legacy.py": PASSING},
+        "diverged map commit",
+    )
+    stale_map = reach.ReachMap(
+        head=stale_head,
+        recorded="2026-10-26T10:00:00Z",
+        modules={
+            "backend/tests/test_deleted_legacy.py": frozenset({"src/app.py"}),
+            EARLY_UNIT: frozenset({"src/retained_edge.py"}),
+        },
+    )
+    reach.write(batch, stale_map)
+    assert len(reach.publish_remote(batch)) == 40
+
+    # Return to `main` and advance commits adding executed code and tools/ tests.
+    _git(batch, "switch", "-q", "main")
+    assert base_head == _git(batch, "rev-parse", "HEAD")
+    _commit(
+        batch,
+        {
+            "src/app.py": "def compute_value() -> int:\n    return 42\n",
+            "src/unimported.py": "ORPHAN = True\n",
+            "tools/cli/helper.py": "def run_tool() -> str:\n    return 'ok'\n",
+        },
+        "add executed sources",
+    )
+    current_head = _commit(
+        batch,
+        {
+            UNIT: "from src.app import compute_value\n\ndef test_case():\n    assert compute_value() == 42\n",
+            INTEGRATION: "from src.app import compute_value\n\ndef test_case():\n    assert compute_value() == 42\n",
+            "tools/cli_tests/test_cli_fixture.py": (
+                "from tools.cli.helper import run_tool\n\ndef test_cli():\n    assert run_tool() == 'ok'\n"
+            ),
+            "tools/persona_harness_tests/test_harness_fixture.py": (
+                "from tools.cli.helper import run_tool\n\ndef test_harness():\n    assert run_tool() == 'ok'\n"
+            ),
+        },
+        "wire unit, integration, and tools test trees",
+    )
+    _push(batch)
+
+    # Read-only `status` and both bounded/unresolved selections surface the stale map head.
+    code, status_before, _ = _command(batch, capsys, "status")
+    assert code == 0
+    assert stale_head[:12] in status_before
+    bounded_decision, _ = affected._reach_decision(
+        batch, ["tools/cli/helper.py"], current_head
+    )
+    assert bounded_decision is not None
+    assert stale_head[:12] in bounded_decision.reason
+    unresolved_decision, _ = affected._reach_decision(
+        batch, ["src/unimported.py"], current_head
+    )
+    assert unresolved_decision is not None
+    assert stale_head[:12] in (unresolved_decision.suite_problems or {})["unit"]
+
+    # Run full batch regression; it must record all suites, prune the deleted module, and publish.
+    code, out, err = _command(batch, capsys, "run")
+    assert code == 0, out + err
+
+    code, status_after, _ = _command(batch, capsys, "status")
+    assert code == 0
+    assert current_head[:12] in status_after
+    assert stale_head[:12] not in status_after
+
+    second = _second_clone(batch)
+    assert reach.sync_from_origin(second) is True
+    published = reach.load(second)
+    assert published.head == current_head
+    assert "backend/tests/test_deleted_legacy.py" not in published.modules
+    assert "src/retained_edge.py" in published.modules[EARLY_UNIT]
+    assert "src/app.py" in published.modules[UNIT]
+    assert "src/app.py" in published.modules[INTEGRATION]
+    assert "tools/cli/helper.py" in published.modules["tools/cli_tests/test_cli_fixture.py"]
+    assert (
+        "tools/cli/helper.py"
+        in published.modules["tools/persona_harness_tests/test_harness_fixture.py"]
+    )

@@ -4,6 +4,15 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.32 — 2026-12-12
+
+### Fixed
+
+- Lead review import (`./adlc child collect` and `./adlc child accept`) now skips prose and example bullets inside numbered finding blocks (`### F<n>`, `### K<n>`, `### S<n>`, and nested subheadings) instead of promoting them into phantom incomplete findings, while continuing to preserve top-level unnumbered objections outside numbered findings.
+- `./adlc verify` now clears `heavy-run.lock` progress as each child command finishes and publishes live progress without a pytest inactivity timeout during non-pytest command checks, stopping false stale-holder warnings on waiting worktrees while long browser or command checks run.
+- `./adlc regression run` now records reachability shards (`--dist=loadfile`) across all configured pytest trees when `coverage` supports `sysmon`, merges shards fail-open after saving the regression note, and prunes modules absent from the recorded commit without erasing remote edges or regressing behind `origin`.
+- `./adlc regression status` and selector reasons now report the reachability map's age in commits.
+
 ## 0.2.31 — 2026-12-12
 
 ### Action needed

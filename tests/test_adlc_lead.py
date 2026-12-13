@@ -2046,7 +2046,7 @@ def test_interrupted_critic_cannot_lose_security_objection(
 
 
 def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state.Workspace) -> None:
-    """A verdict supplement once lost the only objection or one beside a closure."""
+    """A verdict supplement once lost objections, while AD-651 stopped bullets inside findings."""
     child = dict(stage="code-review", phases=[], report="new.md", request_id="demo",
                  input_sha=state.head(feature.root))
     binding = dict(reviewed_tree="unknown", report_digest="a" * 64)
@@ -2059,13 +2059,19 @@ def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state
     feature.state["history"] = [{**accepted, "stage": "code-review", "seq": 1}]
     mixed = (
         "## Earlier finding checks\n- F1 remaining-defect\n"
-        "## Findings\n### F1 – High – Missing invoice check\n- Scope revision: none\n"
-        "- A second endpoint leaks addresses.\n## Verdict\ndo not ship\n"
+        "## Findings\n- A second endpoint leaks addresses.\n"
+        "### F1 – High – Missing invoice check\n"
+        "Two actions reach this state:\n- A guest opens `/invoices/1`.\n"
+        "- Scope revision: none\n"
+        "#### F2 – Low – Nested note\n- Scope revision: none\n"
+        "#### Details\n- A cached token skips the check.\n"
+        "## Verdict\ndo not ship\n"
     )
     entry = review_import.review_entry(feature, {**child, "report": "again.md"}, binding, mixed)
     assert entry["closure_findings"] == ["F1"]
-    assert entry["findings"] == ["F2", "F3"]
-    assert "addresses" in entry["finding_records"][1]["excerpt"]
+    assert entry["findings"] == ["F2", "F3", "F4"]
+    assert "addresses" in entry["finding_records"][2]["excerpt"]
+    assert all("cached token" not in r["excerpt"] for r in entry["finding_records"])
 
 
 def test_private_child_names_do_not_hide_committable_product_files(

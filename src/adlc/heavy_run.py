@@ -210,6 +210,9 @@ def _progress_description(record: dict[str, Any]) -> str:
         for key in ("age_seconds", "sampled_monotonic", "inactivity_seconds")
     )
     now = time.monotonic()
+    valid_limit = limit is None or (
+        type(limit) in (float, int) and math.isfinite(limit) and limit > 0
+    )
     if (
         record.get("host") != platform.node()
         or record.get("monotonic_clock") != get_clock_info("monotonic").implementation
@@ -217,19 +220,28 @@ def _progress_description(record: dict[str, Any]) -> str:
         or not record.get("process_start")
         or record["process_start"] != _process_start(record["pid"])
         or not all(
-            type(n) in (float, int) and math.isfinite(n) for n in (age, sampled, limit)
+            type(n) in (float, int) and math.isfinite(n) for n in (age, sampled)
         )
+        or not valid_limit
         or age < 0
         or sampled > now
-        or limit <= 0
     ):
         return "progress not available"
     current_age = age + now - sampled
-    status = "blocked by a stale holder" if current_age >= limit else "progress current"
-    return (
-        f"{status}: {progress.get('suite', 'unknown')}/"
-        f"{progress.get('operation', 'unknown')}, progress age {round(current_age)} s"
+    status = (
+        "blocked by a stale holder"
+        if limit is not None and current_age >= limit
+        else "progress current"
     )
+    target = "/".join(
+        part
+        for part in (
+            str(progress.get("suite") or ""),
+            str(progress.get("operation") or ""),
+        )
+        if part
+    ) or "unknown"
+    return f"{status}: {target}, progress age {round(current_age)} s"
 
 
 def _holder_record(stream: TextIO) -> str:
@@ -428,7 +440,7 @@ def update_progress(
     age: float,
     last_event: str,
     sampled: float,
-    inactivity_seconds: float,
+    inactivity_seconds: float | None = None,
 ) -> None:
     """Publish only this holder's progress on its already open lock descriptor."""
     if _holder_stream is None or _holder_data.get("pid") != os.getpid():
@@ -442,6 +454,21 @@ def update_progress(
         "last_event": last_event,
         "inactivity_seconds": inactivity_seconds,
     }
+    _holder_stream.seek(0)
+    _holder_stream.truncate()
+    _holder_stream.write(json.dumps(_holder_data))
+    _holder_stream.flush()
+
+
+def clear_progress() -> None:
+    """Clear finished command progress so later non-pytest work never looks stale."""
+    if (
+        _holder_stream is None
+        or _holder_data.get("pid") != os.getpid()
+        or "progress" not in _holder_data
+    ):
+        return
+    _holder_data.pop("progress", None)
     _holder_stream.seek(0)
     _holder_stream.truncate()
     _holder_stream.write(json.dumps(_holder_data))

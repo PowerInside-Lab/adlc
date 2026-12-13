@@ -86,9 +86,20 @@ def _record(source: str, title: str, body: list[str]) -> dict[str, Any]:
 
 
 def _objections(lines: list[str], known: set[str]) -> list[str]:
-    """Preserve top-level prose bullets alongside numbered findings and closures."""
+    """Preserve top-level prose bullets outside numbered finding blocks."""
     reasons = []
+    finding_level = 0
     for line in lines:
+        heading = re.match(r"^(#{1,6})\s+", line)
+        if heading:
+            level = len(heading[1])
+            if HEADING.match(line):
+                finding_level = min(finding_level, level) if finding_level else level
+            elif finding_level and level <= finding_level:
+                finding_level = 0
+            continue
+        if finding_level:
+            continue
         match = re.match(r"^[-*+]\s+(.+)", line)
         if not match:
             continue
