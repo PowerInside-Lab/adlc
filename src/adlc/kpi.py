@@ -289,17 +289,14 @@ def read_verification_runs(root: Path, slug: str) -> list[dict[str, Any]]:
         return []
 
 
-def collect(
-    root: Path,
-    state: dict[str, Any],
-    workspace_dir: Path,
-    *,
-    verification_runs: list[dict[str, Any]] | None = None,
-) -> Inputs:
-    """Read state-dependent facts with optionally already loaded evidence."""
-    if verification_runs is None:
-        slug = str(state.get("slug") or workspace_dir.name)
-        verification_runs = read_verification_runs(root, slug)
+def review_texts(
+    root: Path, state: dict[str, Any], workspace_dir: Path
+) -> dict[str, str]:
+    """Each review report's text, by the path its history entry records.
+
+    An archived feature's record can still name the active location, so a path
+    that no longer exists is read from the workspace the record sits in.
+    """
     review_text: dict[str, str] = {}
     for entry in state.get("history") or []:
         path = entry.get("review") if isinstance(entry, dict) else None
@@ -311,6 +308,21 @@ def collect(
             file = workspace_dir / suffix
         if file.is_file():
             review_text[str(path)] = file.read_text(encoding="utf-8")
+    return review_text
+
+
+def collect(
+    root: Path,
+    state: dict[str, Any],
+    workspace_dir: Path,
+    *,
+    verification_runs: list[dict[str, Any]] | None = None,
+) -> Inputs:
+    """Read state-dependent facts with optionally already loaded evidence."""
+    if verification_runs is None:
+        slug = str(state.get("slug") or workspace_dir.name)
+        verification_runs = read_verification_runs(root, slug)
+    review_text = review_texts(root, state, workspace_dir)
     # Imported here for the same reason as `brief`: `policy` reaches `state`.
     from adlc import policy
     from adlc.state import StateError

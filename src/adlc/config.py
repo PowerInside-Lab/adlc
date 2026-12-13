@@ -33,6 +33,12 @@ PYTEST_PLUGIN_FILES: frozenset[str] = frozenset(
 
 _VALID_CHECK_SCOPES = frozenset({"static", "final"})
 
+#: The values of `lock` on a pytest suite and a command check: `machine` is the
+#: machine-wide heavy-run lock, and `none` states that the suite or check
+#: shares no machine resource with another run.
+MACHINE_LOCK = "machine"
+_VALID_LOCKS = (MACHINE_LOCK, "none")
+
 _CONFIG_TOP_KEYS = frozenset(
     {
         "version",
@@ -125,6 +131,8 @@ class CheckConfig:
     requires: CheckRequirements = field(default_factory=CheckRequirements)
     redact_output: bool = False
     results_json: str = ""
+    selection: bool = False
+    lock: str = MACHINE_LOCK
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,7 @@ class PytestSuiteConfig:
     readiness_command: tuple[str, ...] = ()
     readiness_hint: str = ""
     env: dict[str, str] = field(default_factory=dict)
+    lock: str = MACHINE_LOCK
 
 
 @dataclass(frozen=True)
@@ -518,6 +527,18 @@ def _parse_linear(raw: Any, source: str) -> LinearConfig:
     )
 
 
+def _parse_lock(data: dict[str, Any], source: str, field_name: str) -> str:
+    lock = data.get("lock")
+    if lock is None:
+        return MACHINE_LOCK
+    if not isinstance(lock, str) or lock not in _VALID_LOCKS:
+        raise _fail(
+            source,
+            f"`{field_name}.lock` must be one of {list(_VALID_LOCKS)}, got {lock!r}",
+        )
+    return lock
+
+
 def _parse_check_item(
     raw: Any, source: str, index: int, root: Path | None
 ) -> CheckConfig:
@@ -538,6 +559,8 @@ def _parse_check_item(
         "requires",
         "redact_output",
         "results_json",
+        "selection",
+        "lock",
     }
     unknown = sorted(set(data) - allowed)
     if unknown:
@@ -606,6 +629,16 @@ def _parse_check_item(
         if data.get("results_json") is not None
         else ""
     )
+    selection = (
+        _require_bool(data["selection"], source, f"{field_name}.selection")
+        if "selection" in data
+        else False
+    )
+    if selection and not results_json:
+        raise _fail(
+            source,
+            f"`{field_name}.selection: true` requires `{field_name}.results_json`",
+        )
     return CheckConfig(
         name=name,
         command=command,
@@ -616,6 +649,8 @@ def _parse_check_item(
         requires=CheckRequirements(primary_checkout, urls, required_env),
         redact_output=redact_output,
         results_json=results_json,
+        selection=selection,
+        lock=_parse_lock(data, source, field_name),
     )
 
 
@@ -633,6 +668,7 @@ def _parse_pytest_suite(
         "readiness_command",
         "readiness_hint",
         "env",
+        "lock",
     }
     # `paths` is retired (`retired_keys`).
     unknown = sorted(set(data) - allowed - {"paths"})
@@ -700,6 +736,7 @@ def _parse_pytest_suite(
         readiness_command=readiness_command,
         readiness_hint=readiness_hint,
         env=env,
+        lock=_parse_lock(data, source, field_name),
     )
 
 

@@ -4,6 +4,22 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.36 — 2026-12-13
+
+### New
+
+- Added the `lock` key (`machine` by default, or `none`) on `checks.pytest.<suite>` and `checks.commands` entries in `.adlc/config.yml` (documented in [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#the-machine-wide-test-lock)).
+  When every suite and final check that `./adlc verify` or `./adlc merge` starts declares `lock: none`, the run skips waiting on `heavy-run.lock` while preserving stale-input checks and owned-process tracking.
+- Added the read-only `./adlc findings` command (`--since`, `--after-commit`, `--at-commit`) and the bundled `references/review-findings-audit.md` procedure to extract confirmed review findings across active and archived feature records into tab-separated rows for recurring-defect analysis.
+- Added an opt-in `selection: true` contract on `checks.commands` entries in `.adlc/config.yml` (requiring `results_json`, documented in [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md)).
+  `./adlc verify`, `./adlc merge`, and `./adlc regression run` pass changed-path and mode context through `ADLC_CHECK_INPUT`, validate structured selected and executed test case results with redaction, refuse invalid exit-0 selections, and show focused versus full coverage in verification output and critic briefs.
+
+### Fixed
+
+- Reachability selection in `./adlc verify` and `./adlc merge` now honors explicit `declared_only` entries in `.adlc/test-map.yml` for unindexed Python source files before running importer discovery.
+  A declared standalone Python script no longer defers the `unit` and `integration` suites when another changed path leaves the safe trees.
+- Lead review import (`./adlc child collect` and `./adlc child accept`) now uses `## Verdict` bullets only as a fallback when the critic lists no structured findings or failed earlier-finding checks, preventing verdict summary bullets from becoming duplicate malformed findings while keeping new objections visible when ADLC carries an omitted earlier check forward.
+
 ## 0.2.35 — 2026-12-13
 
 ### Fixed

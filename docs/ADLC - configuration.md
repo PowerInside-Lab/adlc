@@ -191,14 +191,232 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `scope` | `static` | `static`: the check runs at each `./adlc verify`. `final`: the check runs only in the final and delivery checks, after the tests. |
 | `prerequisite` | none | A command that runs once before the checks, for example `[uv, sync, --quiet]`. When it fails, the verification fails. |
 | `requires` | `{}` | Execution conditions: `{primary_checkout: true, urls: [...], env: [...]}`. Missing conditions defer this check. |
-| `redact_output` | `false` | The record keeps the exit code and the counts, but not the output. Use it for a check whose output can contain secrets. |
-| `results_json` | none | A file with `{"cases": [{"status": ...}]}` that the command writes; ADLC deletes it before the run and reads the counts from it. |
+| `redact_output` | `false` | The record keeps the exit code and the counts, but omits raw command output tails and decision lines. Use it for a check whose output can contain secrets. With `selection: true`, ADLC also stores redacted test identifiers, closed-set reasons, and case outcomes from `results_json`. |
+| `results_json` | none | A file with `{"cases": [{"status": ...}]}` that the command writes; ADLC deletes it before the run and reads the counts from it. Required when `selection: true`. |
+| `selection` | `false` | Opt in to ADLC project test selection: ADLC passes changed paths and request mode via `ADLC_CHECK_INPUT`, validates extended `results_json` selection and execution evidence, and records redacted outcomes. Checks without `selection: true` keep their existing execution, count reading, and pass/fail behavior unchanged. |
+| `lock` | `machine` | For a `scope: final` check: `machine` queues the run under the machine-wide test lock; `none` states that the check shares no database, server, or other machine resource with another run ([The machine-wide test lock](#the-machine-wide-test-lock)). |
 
 A `requires` block has optional `primary_checkout` (boolean), `urls` (HTTP(S) URLs), and `env` (nonempty environment variable names).
 ADLC defers the check when a declared condition is missing, without a separate defer switch.
 A failing prerequisite remains a failure.
 Prerequisites receive `VIRTUAL_ENV` for the applicable repository or suite environment without a separate prerequisite environment map.
 `{root}` is not replaced in `command`; use a path relative to the repository root.
+
+#### Project test selection (`selection: true`)
+
+Set `selection: true` together with `results_json` on a `checks.commands` entry so the repository owns test dependency selection while ADLC owns verification enforcement and evidence.
+Ordinary checks without `selection: true` run without `ADLC_CHECK_INPUT` and keep existing count-only `results_json` handling.
+
+**Input contract (`ADLC_CHECK_INPUT`).**
+Before launching an opted-in check, ADLC deletes `results_json`, writes one JSON request file in a temporary directory outside the checkout (leaving the repository tree hash unchanged), and passes its path in `ADLC_CHECK_INPUT` merged into the process environment:
+
+```json
+{
+  "version": 1,
+  "request_id": "a1b2c3d4e5f64789a0b1c2d3e4f5a6b7",
+  "check": "browser-e2e",
+  "mode": "changed",
+  "baseline": "2058ff6cca6e14deea77ccd39543e14372d22937",
+  "tree": "8f6e97968d518599933b92e407e401fe60a7de6b",
+  "changed_paths": [
+    "web/tests/login flow.spec.ts",
+    "web/tests/old login.spec.ts"
+  ]
+}
+```
+
+ADLC sets `mode` to one of three values:
+
+- `changed`: supplies the sorted, deduplicated repository-relative POSIX paths from the change decision that selected the check, covering additions, deletions, both endpoints of renames, and filenames with spaces.
+  The list is unfiltered; a consumer selector can ignore paths outside its check's `paths`, and runs the full suite when a changed path inside those `paths` selects no narrower test.
+- `unavailable`: applies when the verification baseline is unresolved or the input tree is unknown (`changed_paths` is `null`); requires the full suite.
+- `full`: applies on explicit `--full` runs and batch regression runs (`changed_paths` is `null`); requires the full suite and never inherits a narrowed selection.
+
+**Extended `results_json` schema.**
+Opted-in checks extend the same `results_json` file (ADLC reads no second results file) with allowlisted keys only; extra keys such as raw logs, traces, or screenshots are ignored and discarded:
+
+```json
+{
+  "version": 1,
+  "request_id": "a1b2c3d4e5f64789a0b1c2d3e4f5a6b7",
+  "scope": "focused",
+  "reason": "changed-tests",
+  "selected": [
+    "web/tests/login flow.spec.ts::signs in"
+  ],
+  "cases": [
+    {"id": "web/tests/login flow.spec.ts::signs in", "status": "passed"}
+  ]
+}
+```
+
+- `version` must be integer `1`, and `request_id` must match the request file's `request_id`.
+- `scope` must be `focused` or `full`.
+- `reason` must come from ADLC's closed set: `changed-tests`, `changed-sources`, `shared-input`, `unknown-input`, `full-requested`, or `context-unavailable`.
+- `selected` is the non-empty list of unique raw test identifiers selected for this run.
+- `cases` is the list of `{"id": "<identifier>", "status": "<status>"}` entries for selected tests, with `status` in `passed`, `failed`, `skipped`, or `incomplete` (only the first three count as completed).
+- Each raw identifier must be a single non-empty line with no control characters or Unicode line separators in the form `<repo-relative-posix-path>` or `<repo-relative-posix-path>::<case-name>`.
+  The path part before the first `::` cannot start with a leading slash, backslash, or tilde, cannot contain `:` in its first segment (rejecting Windows drive prefixes and URI schemes such as `file:`), cannot contain backslashes, empty segments, `.` segments, or `..` segments, and must resolve inside the checkout root.
+
+**Refusal rules and focused labeling.**
+ADLC validates every structural, uniqueness, unexpected-case, and completeness rule on the raw identifiers before redaction.
+Any of the five refusal conditions below fails the required check even when the command exits `0`, never claims full coverage, and allows repair on the next run:
+
+1. **Missing or malformed (`missing`, `malformed`):** `results_json` is absent, unreadable, invalid JSON, fails schema validation, uses a reason outside the closed set, has duplicate raw identifiers, reports an unexpected case outside `selected`, uses an unknown status, or contains an invalid test identifier (retains completed counts only; `selected`, `cases`, and `failed_tests` stay empty).
+2. **Stale (`stale`):** `request_id` does not match the current invocation (retains no stale counts or identifiers).
+3. **Empty (`empty`):** `selected` is empty (`[]`).
+4. **Narrowed (`narrowed`):** `scope` is `focused` when ADLC requested mode `full` or `unavailable` (preserves valid redacted `selected` and `cases`).
+5. **Incomplete (`incomplete`):** any selected test identifier lacks a completed outcome (`passed`, `failed`, or `skipped`) (preserves valid redacted `selected` and `cases`).
+
+When selection evidence is valid and complete, the command exit status decides pass or fail while reported failed cases remain recorded.
+`./adlc verify` output and the bound verification evidence in critic briefs label focused passes as `focused (not full coverage)` and show mode, scope, reason, counts, and redacted identifiers without claiming full coverage from a filtered run.
+
+**Redaction and residual risk.**
+After raw validation succeeds, ADLC redacts every identifier before storing it in the verification record.
+The validated repository-relative path part receives secret-shape redaction (Linear API key shapes) only, so repository directories named `home` or `users` remain intact.
+The case-name suffix after `::` receives secret-shape redaction and replaces local paths under macOS and Linux home directories (including `/var` home mounts), Windows user profiles (including WSL mounts and spaced profile names), and the checkout root with `[local-path-omitted]`.
+For opted-in checks, `failed_tests` comes solely from validated redacted `cases` with status `failed` (never stdout or stderr `FAILED`/`ERROR` lines), and refusal `selection.problem` messages use fixed ADLC sentences with ADLC counts only.
+When `redact_output: true`, ADLC keeps raw command output tails and decision lines omitted while recording redacted test identifiers, closed-set reasons, and case outcomes.
+Residual risk: ADLC does not remove a secret of an unknown shape placed inside a consumer test name; each consumer repository owns keeping secrets out of its test names.
+
+**Inspecting the verification record.**
+Each run entry in `$(git rev-parse --git-common-dir)/adlc/verification/<slug>.yml` keeps `head`, `tree_before`, `tree_after`, `selection_base`, and `selection_baseline` at run level and stores `selection` (`mode`, optional `changed_paths_sha256`, `scope`, `reason`, `status`, `selected`, `cases`, and optional `problem`) on each opted-in check.
+Inspect the latest run's selection records with:
+
+```bash
+uv run --quiet --no-project --with pyyaml python -c '
+import subprocess, sys, yaml
+from pathlib import Path
+common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], text=True).strip()
+slug = sys.argv[1]
+runs = yaml.safe_load((Path(common) / "adlc" / "verification" / f"{slug}.yml").read_text())["runs"]
+latest = runs[-1]
+print(yaml.safe_dump({
+    "seq": latest["seq"],
+    "head": latest.get("head"),
+    "tree_before": latest.get("tree_before"),
+    "tree_after": latest.get("tree_after"),
+    "selection_base": latest.get("selection_base"),
+    "checks": [
+        {"name": c["name"], "returncode": c["returncode"], "selection": c.get("selection")}
+        for c in latest.get("checks", []) if "selection" in c
+    ],
+}, sort_keys=False))
+' my-feature
+```
+
+**Consumer example.**
+Configure the opted-in check in `.adlc/config.yml`:
+
+```yaml
+checks:
+  commands:
+    - name: web-e2e
+      command: [python3, scripts/run_web_tests.py]
+      scope: final
+      paths: [web/]
+      redact_output: true
+      results_json: report/web-e2e-results.json
+      selection: true
+```
+
+Implement `scripts/run_web_tests.py` so the project maps `ADLC_CHECK_INPUT` paths to stable test identifiers, falls back to the full suite for `full`, `unavailable`, shared inputs, or unknown inputs under `web/`, executes the selected cases, and writes `report/web-e2e-results.json`:
+
+```python
+import json
+import os
+import re
+from pathlib import Path
+
+SOURCE_TO_SPECS = {
+    "web/src/login.ts": ["web/tests/login flow.spec.ts"],
+    "web/src/billing.ts": ["web/tests/billing.spec.ts"],
+    "web/src/settings.ts": ["web/tests/settings.spec.ts"],
+}
+SHARED_PREFIXES = ("web/shared/",)
+CASE_RE = re.compile(r"test\(\s*['\"]([^'\"]+)['\"]")
+
+
+def discover_specs(root: Path) -> dict[str, list[str]]:
+    specs: dict[str, list[str]] = {}
+    tests_dir = root / "web" / "tests"
+    if not tests_dir.is_dir():
+        return specs
+    for path in sorted(tests_dir.rglob("*.spec.ts")):
+        rel = path.relative_to(root).as_posix()
+        names = CASE_RE.findall(path.read_text(encoding="utf-8"))
+        specs[rel] = [f"{rel}::{name}" for name in names] if names else [rel]
+    return specs
+
+
+def all_case_ids(specs: dict[str, list[str]]) -> list[str]:
+    return [case_id for spec in sorted(specs) for case_id in specs[spec]]
+
+
+def select_cases(req: dict, specs: dict[str, list[str]]) -> tuple[str, str, list[str]]:
+    full_ids = all_case_ids(specs)
+    mode = req["mode"]
+    if mode == "full":
+        return "full", "full-requested", full_ids
+    if mode == "unavailable" or req.get("changed_paths") is None:
+        return "full", "context-unavailable", full_ids
+    relevant = [p for p in req["changed_paths"] if p.startswith("web/")]
+    if not relevant:
+        return "full", "unknown-input", full_ids
+    selected_specs: set[str] = set()
+    saw_source = False
+    for path in relevant:
+        if any(path.startswith(prefix) for prefix in SHARED_PREFIXES):
+            return "full", "shared-input", full_ids
+        if path.startswith("web/tests/") and path.endswith(".spec.ts"):
+            if path in specs:
+                selected_specs.add(path)
+        elif path in SOURCE_TO_SPECS:
+            saw_source = True
+            for mapped in SOURCE_TO_SPECS[path]:
+                if mapped in specs:
+                    selected_specs.add(mapped)
+                else:
+                    return "full", "unknown-input", full_ids
+        else:
+            return "full", "unknown-input", full_ids
+    if not selected_specs:
+        return "full", "unknown-input", full_ids
+    reason = "changed-sources" if saw_source else "changed-tests"
+    selected = [case_id for spec in sorted(selected_specs) for case_id in specs[spec]]
+    return "focused", reason, selected
+
+
+def main() -> int:
+    root = Path.cwd()
+    specs = discover_specs(root)
+    req = json.loads(Path(os.environ["ADLC_CHECK_INPUT"]).read_text(encoding="utf-8"))
+    scope, reason, selected = select_cases(req, specs)
+    # Replace this stub loop with your test runner invocation (for example Playwright).
+    cases = [{"id": case_id, "status": "passed"} for case_id in selected]
+    out = root / "report" / "web-e2e-results.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "request_id": req["request_id"],
+                "scope": scope,
+                "reason": reason,
+                "selected": selected,
+                "cases": cases,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return 0 if all(c["status"] != "failed" for c in cases) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
 
 ### `checks.pytest`
 
@@ -213,8 +431,29 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 | `readiness_command` | none | A command that must succeed before the suite starts, for example a database connection test. The token `{python}` becomes the suite interpreter. |
 | `readiness_hint` | `""` | The text that ADLC shows when the readiness command fails, for example how to start the database. |
 | `env` | `{}` | Environment variables for pytest and for the readiness command. `{root}` in a value becomes the absolute repository root. |
+| `lock` | `machine` | `machine` queues the run under the machine-wide test lock; `none` states that the suite's tests share no database, server, or other machine resource with another run ([The machine-wide test lock](#the-machine-wide-test-lock)). |
 
 `./adlc verify` starts pytest with the ADLC plugin (`-p adlc_pytest_plugin`); the pytest configuration of the repository needs no change for it.
+
+### The machine-wide test lock
+
+One test run at a time holds the machine-wide test lock on a workstation, and every other run waits for it, because runs that share a database, a server, or the processor slow or disturb each other.
+`lock` states whether a pytest suite or a `scope: final` check needs that lock: `machine`, the default, or `none`.
+A debugging run, or a run of the tests before a merge, that starts only suites and final checks with `lock: none` starts at once, also while another checkout holds the lock.
+A run with one part that needs the lock takes it for the whole run.
+
+```yaml
+checks:
+  pytest:
+    unit:
+      lock: none
+```
+
+State `lock: none` only for tests and final checks that start no database and no server and that use no fixed port or shared file outside the checkout.
+Two runs without the lock can slow each other, because each one uses all processor cores.
+A command that the tests start under `./adlc heavy-run` still waits for the lock.
+The full test run after a merge (`regression`) always takes the lock.
+A release that does not know the key refuses the configuration, so add the line after every checkout of the repository runs a release that has it.
 
 ### Other keys
 

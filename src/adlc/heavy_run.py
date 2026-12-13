@@ -1,8 +1,10 @@
-"""One machine-wide lock that queues every heavy test run.
+"""One machine-wide lock that queues the heavy test runs.
 
 Two or three heavy runs (an ADLC suite, an application suite, a merge full run)
 started on one workstation at the same time each took several times as long as
-one alone, so every heavy run takes this lock and waits for the one before it.
+one alone, so a heavy run takes this lock and waits for the one before it. A
+verification run that starts only suites and final checks whose configuration
+states `lock: none` takes no lock (`verify._prepared_lock`).
 The lock is a `flock` on a file in the operator's state directory: the kernel
 releases a dead holder's lock. A holder retains it until its owned test
 processes have exited.

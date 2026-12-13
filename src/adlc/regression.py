@@ -1451,7 +1451,13 @@ def _run_browser_suites(root: Path, commit: str) -> dict[str, BrowserResult] | N
         }
     checks = {
         check.name: check
-        for check in verify.run_browser_suites(root, _whole_suites(commit, root), "full")
+        for check in verify.run_browser_suites(
+            root,
+            _whole_suites(commit, root),
+            "full",
+            selection_base=commit,
+            tree=affected.tree_hash(root, "", revision=commit),
+        )
     }
     return {
         name: _browser_result(checks.get(f"browser-{name}") or checks.get(name))

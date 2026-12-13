@@ -2045,6 +2045,51 @@ def test_interrupted_critic_cannot_lose_security_objection(
     assert not review_import.review_entry(ws, retry, binding, checked)["findings"]
 
 
+@pytest.mark.parametrize("verdict", ["reject", ""])
+def test_verdict_bullets_are_a_fallback_for_unstructured_reviews(
+    feature: state.Workspace, verdict: str
+) -> None:
+    """In issue 672 the importer counted ten criteria notes as separate findings."""
+    child = dict(
+        stage="spec-review",
+        phases=[],
+        report="spec-review.md",
+        request_id="demo",
+        input_sha=state.head(feature.root),
+    )
+    binding = dict(reviewed_tree="unknown", report_digest="a" * 64)
+    heading = f"## Verdict\n{verdict}\n"
+    notes = heading + "- 1. Scope: unchanged.\n- The examples cover the happy path.\n"
+    report = "## Findings\n### F1 — High — Missing error case\n- Scope revision: none\n"
+    first = review_import.review_entry(feature, child, binding, report + notes)
+    assert first["verdict"] == "reject"
+    assert first["findings"] == ["F1"]
+
+    objections = ["The export drops rows.", "The preview counts duplicates."]
+    bare = heading + "".join(f"- {text}\n" for text in objections)
+    entry = review_import.review_entry(feature, child, binding, bare)
+    assert entry["verdict"] == "reject"
+    assert [item["title"] for item in entry["finding_records"]] == objections
+
+    feature.state["history"] = [
+        {
+            **first,
+            "stage": "spec-review",
+            "seq": 1,
+            "resolution": [{"seq": 2, "outcome": "all-closed"}],
+        }
+    ]
+    follow_up = {**child, "report": "again.md"}
+    checked = "## Earlier finding checks\n- F1 remaining-defect\n" + notes
+    again = review_import.review_entry(feature, follow_up, binding, checked)
+    assert again["closure_findings"] == ["F1"]
+    assert not again["findings"]
+
+    skipped = review_import.review_entry(feature, follow_up, binding, bare)
+    assert skipped["closure_findings"] == ["F1"]
+    assert [item["title"] for item in skipped["finding_records"]] == objections
+
+
 def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state.Workspace) -> None:
     """A verdict supplement once lost objections, while AD-651 stopped bullets inside findings."""
     child = dict(stage="code-review", phases=[], report="new.md", request_id="demo",

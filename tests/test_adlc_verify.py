@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -27,6 +28,8 @@ import yaml
 from _repo import REPO_ROOT, SRC_ROOT, write_fixture_test_map
 from adlc import (
     affected,
+    brief,
+    config,
     control,
     heavy_run,
     reach,
@@ -3500,3 +3503,1171 @@ def test_unit_source_audits_route_verify_and_invalidate_without_adlc_suite(
     scope = verify._base_input_scope(tmp_path, "unit", commit_base, state.head(tmp_path))
     assert not scope.problem
     assert audit_node in scope.source_audits
+
+
+def _selection_check_config(
+    command: tuple[str, ...],
+    *,
+    name: str = "browser-e2e",
+    results_json: str = "report/results.json",
+    redact_output: bool = False,
+) -> config.CheckConfig:
+    return config.CheckConfig(
+        name=name,
+        command=command,
+        paths=("app/",),
+        scope="final",
+        redact_output=redact_output,
+        results_json=results_json,
+        selection=True,
+    )
+
+
+def _brief_text_for_check(tmp_path: Path, check: verify.Check) -> str:
+    """Persist one verification run and render `brief.critic_evidence`."""
+    ws_dir = tmp_path / "docs" / "features" / "demo"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    record_path = verify._records_path(tmp_path, "demo")
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "seq": 1,
+        "scope": "final",
+        "result": "passed" if check.passed else "failed",
+        "passed": check.passed,
+        "checks": [verify._check_to_dict(check)],
+        "suites": {},
+    }
+    record_path.write_text(
+        yaml.safe_dump({"runs": [entry]}, sort_keys=False), encoding="utf-8"
+    )
+    ws = Workspace(slug="demo", root=tmp_path, path=ws_dir, state={})
+    return "\n".join(brief.critic_evidence(ws, [1]))
+
+
+def test_project_selection_refuses_invalid_subset_results_with_passing_controls(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list items 2, 6: every subset-evidence refusal fails `Check.passed`
+    even on command exit 0, malformed results keep counts only, valid colliding
+    redacted cases keep separate outcomes, and passing controls succeed."""
+    results_rel = "report/results.json"
+    results_path = tmp_path / results_rel
+    seen_input = tmp_path / "seen_input.json"
+    behavior_path = tmp_path / "behavior.json"
+    script_cmd = _script(
+        tmp_path,
+        "sel_runner",
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "input_env = os.environ['ADLC_CHECK_INPUT']\n"
+        "req = json.loads(Path(input_env).read_text(encoding='utf-8'))\n"
+        f"Path({str(seen_input)!r}).write_text(json.dumps({{'env': input_env, 'req': req}}), encoding='utf-8')\n"
+        f"cfg = json.loads(Path({str(behavior_path)!r}).read_text(encoding='utf-8'))\n"
+        f"out = Path({str(results_path)!r})\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "if 'raw_text' in cfg:\n"
+        "    out.write_text(cfg['raw_text'], encoding='utf-8')\n"
+        "elif 'payload' in cfg:\n"
+        "    payload = dict(cfg['payload'])\n"
+        "    if payload.get('request_id') == '__MATCH__':\n"
+        "        payload['request_id'] = req['request_id']\n"
+        "    out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(cfg.get('exit_code', 0))\n",
+    )
+    cfg_check = _selection_check_config(script_cmd, results_json=results_rel)
+    changed_decision = affected.Decision(
+        (),
+        "app",
+        baseline="base-sha",
+        changed=("./app/b spec.ts", "app/a.ts", "app/b spec.ts", "docs/readme.md"),
+    )
+    changed_ctx = verify._build_check_selection_context(
+        changed_decision,
+        selection_mode="reach",
+        selection_base="base-sha",
+        tree="tree-sha",
+    )
+    full_ctx = verify._build_check_selection_context(
+        changed_decision,
+        selection_mode="full",
+        selection_base="base-sha",
+        tree="tree-sha",
+    )
+    unavailable_ctx = verify._build_check_selection_context(
+        affected.Decision((), "unresolved", baseline="unresolved"),
+        selection_mode="reach",
+        selection_base="unresolved",
+        tree="unknown",
+    )
+
+    def run_case(
+        behavior: dict[str, Any], ctx: verify._CheckSelectionContext
+    ) -> verify.Check:
+        behavior_path.write_text(json.dumps(behavior), encoding="utf-8")
+        return verify._run_configured_command_check(
+            tmp_path, cfg_check, selection_context=ctx
+        )
+
+    # Refusal 1: missing results_json on exit 0.
+    missing = run_case({}, changed_ctx)
+    assert not missing.passed and missing.returncode == 0
+    assert missing.selection is not None and missing.selection["status"] == "missing"
+    assert missing.selection["selected"] == [] and missing.selection["cases"] == []
+    assert missing.failed_tests == []
+
+    # Verify ADLC_CHECK_INPUT was written outside checkout with unfiltered sorted paths.
+    captured = json.loads(seen_input.read_text(encoding="utf-8"))
+    assert not Path(captured["env"]).resolve().is_relative_to(tmp_path.resolve())
+    assert captured["req"]["version"] == 1
+    assert captured["req"]["check"] == "browser-e2e"
+    assert captured["req"]["mode"] == "changed"
+    assert captured["req"]["baseline"] == "base-sha"
+    assert captured["req"]["tree"] == "tree-sha"
+    assert captured["req"]["changed_paths"] == [
+        "app/a.ts",
+        "app/b spec.ts",
+        "docs/readme.md",
+    ]
+
+    # Refusal 2: malformed payloads (invalid JSON, wrong version, bool version,
+    # unknown reason, absolute path, file: URI with home or checkout root,
+    # `..` traversal, duplicate selected ID, unexpected case ID, unknown status)
+    # all fail exit 0 and keep counts only.
+    abs_id = "/" + "Users" + "/alice/tests/a.spec.ts::case"
+    file_uri_home_id = "file:" + "/" + "Users" + "/alice/repo/tests/a.spec.ts::case"
+    file_uri_root_id = f"file:{tmp_path.resolve().as_posix()}/tests/a.spec.ts::case"
+    malformed_cases: list[dict[str, Any]] = [
+        {"raw_text": "{not-json"},
+        {"payload": {"version": 2, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "passed"}]}},
+        {"payload": {"version": True, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "custom-reason", "selected": ["app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": [abs_id], "cases": [{"id": abs_id, "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": [file_uri_home_id], "cases": [{"id": file_uri_home_id, "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": [file_uri_root_id], "cases": [{"id": file_uri_root_id, "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["../escape.spec.ts::x"], "cases": [{"id": "../escape.spec.ts::x", "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["app/a.ts::x", "app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "passed"}, {"id": "app/b.ts::y", "status": "passed"}]}},
+        {"payload": {"version": 1, "request_id": "__MATCH__", "scope": "focused", "reason": "changed-tests", "selected": ["app/a.ts::x"], "cases": [{"id": "app/a.ts::x", "status": "errored"}]}},
+    ]
+    for idx, behavior in enumerate(malformed_cases):
+        bad = run_case(behavior, changed_ctx)
+        assert not bad.passed and bad.returncode == 0, f"malformed case {idx}"
+        assert bad.selection is not None and bad.selection["status"] == "malformed"
+        assert bad.selection["selected"] == [] and bad.selection["cases"] == []
+        assert bad.failed_tests == []
+    # Malformed identifier with matching request_id still preserves completed counts only.
+    bad_id_counts = run_case(malformed_cases[4], changed_ctx)
+    assert bad_id_counts.summaries == [{"passed": 1}]
+
+    # Refusal 3: stale request_id fails exit 0 and stores no stale IDs or counts.
+    stale = run_case(
+        {
+            "payload": {
+                "version": 1,
+                "request_id": "stale-from-earlier-run",
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": ["app/a.ts::x"],
+                "cases": [{"id": "app/a.ts::x", "status": "passed"}],
+            }
+        },
+        changed_ctx,
+    )
+    assert not stale.passed and stale.returncode == 0
+    assert stale.selection is not None and stale.selection["status"] == "stale"
+    assert stale.selection["selected"] == [] and stale.selection["cases"] == []
+    assert stale.summaries == [] and stale.failed_tests == []
+
+    # Refusal 4: empty selected list fails exit 0.
+    empty = run_case(
+        {
+            "payload": {
+                "version": 1,
+                "request_id": "__MATCH__",
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": [],
+                "cases": [],
+            }
+        },
+        changed_ctx,
+    )
+    assert not empty.passed and empty.returncode == 0
+    assert empty.selection is not None and empty.selection["status"] == "empty"
+
+    # Refusal 5: narrowed focused scope on full and unavailable requests fails exit 0
+    # while preserving valid redacted selected and case entries.
+    for req_ctx in (full_ctx, unavailable_ctx):
+        narrowed = run_case(
+            {
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": ["app/a.ts::x"],
+                    "cases": [{"id": "app/a.ts::x", "status": "passed"}],
+                }
+            },
+            req_ctx,
+        )
+        assert not narrowed.passed and narrowed.returncode == 0
+        assert narrowed.selection is not None and narrowed.selection["status"] == "narrowed"
+        assert narrowed.selection["selected"] == ["app/a.ts::x"]
+        assert narrowed.selection["cases"] == [{"id": "app/a.ts::x", "status": "passed"}]
+
+    # Refusal 6: incomplete (missing case or status == "incomplete") fails exit 0
+    # and preserves valid case outcomes.
+    for cases_list in (
+        [{"id": "app/a.ts::first", "status": "passed"}],
+        [
+            {"id": "app/a.ts::first", "status": "passed"},
+            {"id": "app/a.ts::second", "status": "incomplete"},
+        ],
+    ):
+        incomplete = run_case(
+            {
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": ["app/a.ts::first", "app/a.ts::second"],
+                    "cases": cases_list,
+                }
+            },
+            changed_ctx,
+        )
+        assert not incomplete.passed and incomplete.returncode == 0
+        assert incomplete.selection is not None and incomplete.selection["status"] == "incomplete"
+        assert verify._project_selection_unrun(incomplete.selection) == ["app/a.ts::second"]
+        assert incomplete.summaries == [{"passed": 1}]
+
+    # Positive controls: focused/changed, full/full, and full/unavailable pass.
+    focused_ok = run_case(
+        {
+            "payload": {
+                "version": 1,
+                "request_id": "__MATCH__",
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": ["app/b spec.ts::signs in"],
+                "cases": [{"id": "app/b spec.ts::signs in", "status": "passed"}],
+            }
+        },
+        changed_ctx,
+    )
+    assert focused_ok.passed
+    assert focused_ok.selection is not None and focused_ok.selection["status"] == "valid"
+    assert focused_ok.selection["changed_paths_sha256"] == changed_ctx.changed_paths_sha256
+
+    for req_ctx, reason in (
+        (full_ctx, "full-requested"),
+        (unavailable_ctx, "context-unavailable"),
+    ):
+        full_ok = run_case(
+            {
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": "full",
+                    "reason": reason,
+                    "selected": ["app/a.ts::one", "app/b spec.ts::two"],
+                    "cases": [
+                        {"id": "app/a.ts::one", "status": "passed"},
+                        {"id": "app/b spec.ts::two", "status": "passed"},
+                    ],
+                }
+            },
+            req_ctx,
+        )
+        assert full_ok.passed
+        assert full_ok.selection is not None and full_ok.selection["status"] == "valid"
+        assert "changed_paths_sha256" not in full_ok.selection
+        req_seen = json.loads(seen_input.read_text(encoding="utf-8"))["req"]
+        assert req_seen["changed_paths"] is None
+
+    # F15: two distinct raw cases whose redacted IDs collide stay valid and keep
+    # both outcomes in order without collapsing or hiding the failed case.
+    key_a = "lin_api_" + "A" * 24
+    key_b = "lin_api_" + "B" * 24
+    colliding = run_case(
+        {
+            "exit_code": 1,
+            "payload": {
+                "version": 1,
+                "request_id": "__MATCH__",
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": [
+                    f"app/auth.spec.ts::login[{key_a}]",
+                    f"app/auth.spec.ts::login[{key_b}]",
+                ],
+                "cases": [
+                    {"id": f"app/auth.spec.ts::login[{key_a}]", "status": "failed"},
+                    {"id": f"app/auth.spec.ts::login[{key_b}]", "status": "passed"},
+                ],
+            },
+        },
+        changed_ctx,
+    )
+    assert not colliding.passed and colliding.returncode == 1
+    assert colliding.selection is not None and colliding.selection["status"] == "valid"
+    colliding_selected = colliding.selection["selected"]
+    assert len(colliding_selected) == 2 and colliding_selected[0] == colliding_selected[1]
+    assert colliding_selected[0].startswith("app/auth.spec.ts::login[")
+    assert key_a not in colliding_selected[0] and key_b not in colliding_selected[0]
+    assert colliding.selection["cases"] == [
+        {"id": colliding_selected[0], "status": "failed"},
+        {"id": colliding_selected[0], "status": "passed"},
+    ]
+    assert colliding.failed_tests == [colliding_selected[0]]
+    assert colliding.summaries == [{"failed": 1, "passed": 1}]
+    assert verify._project_selection_unrun(colliding.selection) == []
+
+    # D14: exit status decides pass/fail when selection evidence is valid and
+    # complete, while failed cases stay recorded.
+    exit_zero_with_failed = run_case(
+        {
+            "exit_code": 0,
+            "payload": {
+                "version": 1,
+                "request_id": "__MATCH__",
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": ["app/a.ts::x"],
+                "cases": [{"id": "app/a.ts::x", "status": "failed"}],
+            },
+        },
+        changed_ctx,
+    )
+    assert exit_zero_with_failed.passed
+    assert exit_zero_with_failed.selection is not None
+    assert exit_zero_with_failed.selection["status"] == "valid"
+    assert exit_zero_with_failed.failed_tests == ["app/a.ts::x"]
+
+
+def test_project_selection_redacts_secrets_and_local_paths_without_leaking_output_or_refusals(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list items 2, 4: opted-in `redact_output: true` strips raw output
+    tail and stdout `FAILED`/`ERROR` tokens from `failed_tests` (S3), preserves
+    repository-relative `home/` test paths while scrubbing secret shapes and local
+    workstation paths from case names (F17), discards extra `results_json` keys,
+    and never puts refused values into `selection.problem`, records, render, or brief (S2)."""
+    results_rel = "report/results.json"
+    results_path = tmp_path / results_rel
+    linear_key = "lin_api_" + "9" * 24
+    mac_path = "/" + "Users" + "/alice/work/app.ts"
+    linux_path = "/" + "home" + "/bob/repo/app.ts"
+    var_home_path = "/var" + "/" + "home" + "/dave/repo/app.ts"
+    wsl_path = "/mnt/c" + "/" + "Users" + "/erin/AppData/x"
+    wsl_four_word_path = "/mnt/c" + "/" + "Users" + "/Mary Ann De Vries/AppData/x"
+    win_path = "C:" + "\\" + "Users" + "\\" + "Ana Maria da Silva\\AppData\\app.ts"
+    win_bracketed_profile = "test_profile[" + "C:" + "\\" + "Users" + "\\" + "John Smith]"
+    file_uri_case_path = "file://" + "/" + "Users" + "/frank/repo/app.ts"
+    pytest_param_home = "test_cfg[default-" + "/" + "home" + "/carol/.config/app.yml]"
+    go_subtest_home = "TestLoad/reads_" + "/" + "home" + "/carol/.config"
+    pytest_param_win = "test_x[default-" + "C:" + "\\" + "Users" + "\\carol\\AppData\\x]"
+    file_localhost_uri = "file://localhost" + "/" + "Users" + "/carol/x"
+    file_localhost_win = "file://localhost/C:" + "/" + "Users" + "/carol/x"
+    go_slash_home = "TestLoad/" + "/" + "home" + "/carol/.config/tool.toml"
+    go_slash_users = "TestLoad/" + "/" + "Users" + "/carol/Library/x"
+    pytest_escaped_win = (
+        "test_cfg[win-accent-space-"
+        + "C:"
+        + "\\\\"
+        + "Users"
+        + "\\\\Jos\\xe9 Garc\\xeda\\\\AppData\\\\x.yml]"
+    )
+    pytest_escaped_wsl = (
+        "test_cfg[wsl-accent-space-/mnt/c"
+        + "/"
+        + "Users"
+        + "/Jos\\xe9 Garc\\xeda/x.yml]"
+    )
+    pytest_escaped_cjk = (
+        "test_cfg[win-cjk-space-"
+        + "C:"
+        + "\\\\"
+        + "Users"
+        + "\\\\\\u5f20 \\u4f1f\\\\AppData\\\\x.yml]"
+    )
+    win_apostrophe = "C:" + "\\" + "Users" + "\\Sean O'Brien\\AppData\\x"
+    win_paren_profile = "C:" + "\\" + "Users" + "\\Bob (Work) Turner\\AppData\\x"
+    home_repo_path = "tests/e2e/" + "home" + "/landing.spec.ts"
+    valid_raw_id = (
+        f"{home_repo_path}::loads {linear_key} from {mac_path}, "
+        f"{linux_path}, {var_home_path}, {wsl_path}, {wsl_four_word_path}, "
+        f"{win_path}, {win_bracketed_profile}, {file_uri_case_path}, "
+        f"{pytest_param_home}, {go_subtest_home}, {pytest_param_win}, "
+        f"{file_localhost_uri}, {file_localhost_win}, {go_slash_home}, "
+        f"{go_slash_users}, {pytest_escaped_win}, {pytest_escaped_wsl}, "
+        f"{pytest_escaped_cjk}, {win_apostrophe}, {win_paren_profile}, "
+        f"and {tmp_path}/secret.env"
+    )
+    stdout_failed_token = mac_path + "::stdout_leak_case"
+    stdout_error_url = "https://e2e:secret-pw-99@staging.example.test/login"
+    payload_path = tmp_path / "payload_mode.json"
+    script_cmd = (sys.executable, "redacted_runner.py")
+    (tmp_path / "redacted_runner.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "req = json.loads(Path(os.environ['ADLC_CHECK_INPUT']).read_text(encoding='utf-8'))\n"
+        f"print('FAILED ' + {stdout_failed_token!r})\n"
+        f"print('ERROR ' + {stdout_error_url!r})\n"
+        "print('raw-browser-output-sentinel')\n"
+        f"cfg = json.loads(Path({str(payload_path)!r}).read_text(encoding='utf-8'))\n"
+        "payload = dict(cfg['payload'])\n"
+        "payload['request_id'] = req['request_id']\n"
+        f"out = Path({str(results_path)!r})\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(cfg.get('exit_code', 1))\n",
+        encoding="utf-8",
+    )
+    cfg_check = _selection_check_config(
+        script_cmd, results_json=results_rel, redact_output=True
+    )
+    ctx = verify._CheckSelectionContext(
+        mode="changed",
+        baseline="base-sha",
+        tree="tree-sha",
+        changed_paths=(home_repo_path,),
+    )
+
+    payload_path.write_text(
+        json.dumps(
+            {
+                "exit_code": 1,
+                "payload": {
+                    "version": 1,
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": [valid_raw_id],
+                    "cases": [{"id": valid_raw_id, "status": "failed"}],
+                    "stdout": "extra-json-stdout-secret",
+                    "trace": "extra-json-trace-secret",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    check = verify._run_configured_command_check(
+        tmp_path, cfg_check, selection_context=ctx
+    )
+    assert not check.passed and check.returncode == 1
+    assert check.tail == []
+    assert check.selection is not None and check.selection["status"] == "valid"
+    stored_id = check.selection["selected"][0]
+    assert stored_id.startswith(f"{home_repo_path}::")
+    assert check.failed_tests == [stored_id]
+
+    serialized = json.dumps(verify._check_to_dict(check))
+    rendered = verify.render(
+        _report(checks=[check], scope="final", final_result="failed")
+    )
+    brief_text = _brief_text_for_check(tmp_path, check)
+    for leak in (
+        linear_key,
+        mac_path,
+        linux_path,
+        var_home_path,
+        wsl_path,
+        wsl_four_word_path,
+        win_path,
+        file_uri_case_path,
+        "alice",
+        "bob",
+        "carol",
+        "dave",
+        "erin",
+        "frank",
+        str(tmp_path),
+        str(tmp_path.resolve()),
+        stdout_failed_token,
+        stdout_error_url,
+        "secret-pw-99",
+        "raw-browser-output-sentinel",
+        "extra-json-stdout-secret",
+        "extra-json-trace-secret",
+    ):
+        assert leak not in serialized
+        assert leak not in rendered
+        assert leak not in brief_text
+    for name_word in (
+        "Mary",
+        "Ann",
+        "De",
+        "Vries",
+        "Ana",
+        "Maria",
+        "Silva",
+        "John",
+        "Smith",
+        "Garc",
+        "Sean",
+        "Brien",
+        "Turner",
+    ):
+        word_re = re.compile(rf"\b{re.escape(name_word)}\b")
+        assert not word_re.search(serialized)
+        assert not word_re.search(rendered)
+        assert not word_re.search(brief_text)
+    for raw_fragment in ("\\u4f1f", "\\xe9", "\\xeda"):
+        assert raw_fragment not in serialized
+        assert raw_fragment not in rendered
+        assert raw_fragment not in brief_text
+
+    # S2: refused absolute identifier and unknown free-text reason never appear
+    # in selection.problem, stored record, render, or critic brief.
+    refused_abs = "/" + "Users" + "/eve/private/secret.spec.ts::boom"
+    refused_reason = "free-text-reason-leak-sentinel"
+    for bad_payload, secret_marker in (
+        (
+            {
+                "version": 1,
+                "scope": "focused",
+                "reason": "changed-tests",
+                "selected": [refused_abs],
+                "cases": [{"id": refused_abs, "status": "failed"}],
+            },
+            refused_abs,
+        ),
+        (
+            {
+                "version": 1,
+                "scope": "focused",
+                "reason": refused_reason,
+                "selected": ["tests/e2e/ok.spec.ts::case"],
+                "cases": [{"id": "tests/e2e/ok.spec.ts::case", "status": "failed"}],
+            },
+            refused_reason,
+        ),
+    ):
+        payload_path.write_text(
+            json.dumps({"exit_code": 0, "payload": bad_payload}), encoding="utf-8"
+        )
+        refused = verify._run_configured_command_check(
+            tmp_path, cfg_check, selection_context=ctx
+        )
+        assert not refused.passed and refused.failed_tests == []
+        assert refused.selection is not None and refused.selection["status"] == "malformed"
+        for sink in (
+            json.dumps(verify._check_to_dict(refused)),
+            verify.render(_report(checks=[refused], scope="final", final_result="failed")),
+            _brief_text_for_check(tmp_path, refused),
+        ):
+            assert secret_marker not in sink
+            assert stdout_failed_token not in sink
+            assert stdout_error_url not in sink
+
+
+def test_project_selection_round_trips_through_check_serialization() -> None:
+    """ADLC keep-list item 2: `_check_to_dict` and `_check_from_dict` preserve
+    `Check.selection` across measured and carried (`measured=False`) records
+    without duplicating run-level revision fields, and preserve `Check.passed`."""
+    selection = {
+        "mode": "changed",
+        "changed_paths_sha256": "a" * 64,
+        "scope": "focused",
+        "reason": "changed-tests",
+        "status": "valid",
+        "selected": ["tests/e2e/login spec.ts::signs in"],
+        "cases": [{"id": "tests/e2e/login spec.ts::signs in", "status": "passed"}],
+    }
+    valid_check = verify.Check(
+        name="browser-e2e",
+        command="python scripts/run_tests.py",
+        returncode=0,
+        seconds=4,
+        selection=selection,
+    )
+    for measured in (True, False):
+        saved = verify._check_to_dict(valid_check, measured=measured)
+        assert saved["selection"] == selection
+        restored = verify._check_from_dict(saved)
+        assert restored.selection == selection
+        assert restored.passed
+
+    invalid_check = verify.Check(
+        name="browser-e2e",
+        command="python scripts/run_tests.py",
+        returncode=0,
+        selection={
+            "mode": "changed",
+            "scope": "focused",
+            "reason": "changed-tests",
+            "status": "incomplete",
+            "selected": ["tests/e2e/a.spec.ts::x"],
+            "cases": [],
+            "problem": "1 selected test(s) did not complete",
+        },
+    )
+    restored_invalid = verify._check_from_dict(verify._check_to_dict(invalid_check))
+    assert not restored_invalid.passed
+    assert not restored_invalid.selection_valid
+
+    legacy = verify._check_from_dict(
+        {"name": "legacy", "command": "echo ok", "returncode": 0}
+    )
+    assert legacy.selection is None and legacy.passed
+
+
+def _init_selection_git_fixture(
+    root: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    *,
+    commands: list[dict[str, Any]],
+    slug: str = "demo",
+) -> Workspace:
+    """Create a real Git repository fixture with opted-in configured checks and
+    python-independent `web/` files so final checks run without spawning pytest."""
+    clone_repository(git_template, root)
+    _write_delivery_settings(root)
+    write_fixture_test_map(
+        root,
+        batch_features=3,
+        evening_hour=23,
+        overrides={
+            "safe_trees": ["web/"],
+            "reverse_map": {"web/": []},
+        },
+    )
+    _write_checks_config(
+        root,
+        commands=commands,
+        pytest_suites={"unit": {"config_file": "pyproject.toml"}},
+    )
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (root / ".gitignore").write_text(
+        ".adlc/local/\n.adlc-locks/\nreport/\nseen_input.json\nbehavior.json\n",
+        encoding="utf-8",
+    )
+    (root / "web" / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (root / "web" / "tests" / "login.spec.ts").write_text(
+        "test('signs in', () => {});\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "checkout", "-qB", "main"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture base"], cwd=root, check=True)
+    base_sha = state.head(root)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", base_sha],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(["git", "checkout", "-qb", slug], cwd=root, check=True)
+    ws = state.create(root, slug, "2026-12-13T00:00:00Z")
+    ws.state["base_commit"] = base_sha
+    ws.state["base_branch"] = "main"
+    ws.state["risk"] = "low"
+    ws.state["workflow"] = {"reviews": "reviewed", "stops": "every-stop"}
+    ws.state["history"].append(
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": "2026-12-13T00:00:00Z",
+            "finished": "2026-12-13T00:05:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "max",
+            "base_commit": base_sha,
+            "verdict": "specified",
+            "notes": "fixture specification",
+        }
+    )
+    ws.state["execution"].append(
+        {
+            "seq": 2,
+            "kind": "run",
+            "stage": "implement",
+            "started": "2026-12-13T00:06:00Z",
+            "ended": None,
+            "tool": "claude-code",
+        }
+    )
+    state.save(ws)
+    return ws
+
+
+def _write_selection_script(root: Path, filename: str = "run_sel.py") -> tuple[str, ...]:
+    """Write a repo-relative Python check script controlled by `behavior.json`."""
+    (root / filename).write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "req = json.loads(Path(os.environ['ADLC_CHECK_INPUT']).read_text(encoding='utf-8'))\n"
+        "Path('seen_input.json').write_text(json.dumps(req), encoding='utf-8')\n"
+        "cfg = json.loads(Path('behavior.json').read_text(encoding='utf-8'))\n"
+        "out = Path('report/results.json')\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "if 'payload' in cfg:\n"
+        "    payload = dict(cfg['payload'])\n"
+        "    if payload.get('request_id') == '__MATCH__':\n"
+        "        payload['request_id'] = req['request_id']\n"
+        "    out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(cfg.get('exit_code', 0))\n",
+        encoding="utf-8",
+    )
+    return (sys.executable, filename)
+
+
+def test_project_selection_merge_candidate_moved_base_and_refusals(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6: `run_for_merge` passes the moved merge-candidate
+    baseline and changed paths to opted-in final checks, fails with `final_result == 'failed'`
+    on exit-0 incomplete/stale/empty evidence, and passes after repair."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    script_cmd = _write_selection_script(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-e2e",
+                "command": list(script_cmd),
+                "scope": "final",
+                "paths": ["web/"],
+                "results_json": "report/results.json",
+                "selection": True,
+            }
+        ],
+    )
+    original_base = ws.state["base_commit"]
+    # Feature commit on `demo`.
+    (tmp_path / "web" / "tests" / "login.spec.ts").write_text(
+        "test('signs in', () => { /* feature edit */ });\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "web/tests/login.spec.ts"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "feature change"], cwd=tmp_path, check=True)
+    # Advance `main` and merge it into `demo` so merge-base moves past `base_commit`.
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    (tmp_path / "web" / "other.ts").write_text("export const y = 2;\n", encoding="utf-8")
+    subprocess.run(["git", "add", "web/other.ts"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "main advance"], cwd=tmp_path, check=True)
+    moved_main = state.head(tmp_path)
+    assert moved_main != original_base
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True
+    )
+
+    # Refusal proofs: exit-0 incomplete, stale, and empty must fail delivery as `failed`.
+    for refusal_payload in (
+        {
+            "version": 1,
+            "request_id": "__MATCH__",
+            "scope": "focused",
+            "reason": "changed-tests",
+            "selected": ["web/tests/login.spec.ts::signs in", "web/tests/login.spec.ts::logs out"],
+            "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+        },
+        {
+            "version": 1,
+            "request_id": "stale-earlier-run",
+            "scope": "focused",
+            "reason": "changed-tests",
+            "selected": ["web/tests/login.spec.ts::signs in"],
+            "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+        },
+        {
+            "version": 1,
+            "request_id": "__MATCH__",
+            "scope": "focused",
+            "reason": "changed-tests",
+            "selected": [],
+            "cases": [],
+        },
+    ):
+        (tmp_path / "behavior.json").write_text(
+            json.dumps({"exit_code": 0, "payload": refusal_payload}), encoding="utf-8"
+        )
+        refused = verify.run_for_merge(ws, target=moved_main)
+        assert not refused.passed
+        assert refused.final_result == "failed"
+
+    # Confirm the input carried the moved merge base and changed paths for that baseline.
+    seen = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert seen["mode"] == "changed"
+    assert seen["baseline"] == moved_main
+    assert seen["tree"] == affected.tree_hash(tmp_path, "demo")
+    assert "web/tests/login.spec.ts" in seen["changed_paths"]
+    assert "web/other.ts" not in seen["changed_paths"]
+
+    # Positive control: valid focused evidence passes delivery.
+    (tmp_path / "behavior.json").write_text(
+        json.dumps(
+            {
+                "exit_code": 0,
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": ["web/tests/login.spec.ts::signs in"],
+                    "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    passed = verify.run_for_merge(ws, target=moved_main)
+    assert passed.passed
+    assert passed.final_result == "passed"
+    web_check = next(c for c in passed.checks if c.name == "web-e2e")
+    assert web_check.selection is not None and web_check.selection["status"] == "valid"
+    assert web_check.selection["scope"] == "focused"
+    assert "changed_paths_sha256" in web_check.selection
+
+
+def test_project_selection_full_and_batch_regression_refuse_focused(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6: explicit `--full` and `regression._run_browser_suites`
+    request `mode == 'full'`, refuse `scope == 'focused'` on exit 0, and pass when
+    the check returns `scope == 'full'`."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    monkeypatch.setenv("SEL_READY", "1")
+    script_cmd = _write_selection_script(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "browser-e2e",
+                "command": list(script_cmd),
+                "scope": "final",
+                "paths": ["web/"],
+                "requires": {"env": ["SEL_READY"]},
+                "results_json": "report/results.json",
+                "selection": True,
+            }
+        ],
+    )
+    (tmp_path / "web" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+    subprocess.run(["git", "add", "web/app.ts"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "edit app"], cwd=tmp_path, check=True)
+    head = state.head(tmp_path)
+
+    focused_payload = {
+        "version": 1,
+        "request_id": "__MATCH__",
+        "scope": "focused",
+        "reason": "changed-sources",
+        "selected": ["web/tests/login.spec.ts::signs in"],
+        "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+    }
+    full_payload = {
+        "version": 1,
+        "request_id": "__MATCH__",
+        "scope": "full",
+        "reason": "full-requested",
+        "selected": [
+            "web/tests/login.spec.ts::signs in",
+            "web/tests/login.spec.ts::logs out",
+        ],
+        "cases": [
+            {"id": "web/tests/login.spec.ts::signs in", "status": "passed"},
+            {"id": "web/tests/login.spec.ts::logs out", "status": "passed"},
+        ],
+    }
+
+    # Explicit `--full`: refuses focused, passes full.
+    (tmp_path / "behavior.json").write_text(
+        json.dumps({"exit_code": 0, "payload": focused_payload}), encoding="utf-8"
+    )
+    full_refused = verify.run_with_wait(ws, full=True)
+    assert not full_refused.passed
+    assert full_refused.final_result == "failed"
+    seen_full = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert seen_full["mode"] == "full"
+    assert seen_full["changed_paths"] is None
+    browser_refused = next(c for c in full_refused.checks if c.name == "browser-e2e")
+    assert browser_refused.selection is not None
+    assert browser_refused.selection["status"] == "narrowed"
+
+    (tmp_path / "behavior.json").write_text(
+        json.dumps({"exit_code": 0, "payload": full_payload}), encoding="utf-8"
+    )
+    full_passed = verify.run_with_wait(ws, full=True)
+    assert full_passed.passed
+    assert full_passed.final_result == "passed"
+
+    # Batch regression `_run_browser_suites`: passes full mode/commit/tree,
+    # refuses focused, passes full.
+    (tmp_path / "behavior.json").write_text(
+        json.dumps({"exit_code": 0, "payload": focused_payload}), encoding="utf-8"
+    )
+    reg_refused = regression._run_browser_suites(tmp_path, head)
+    assert reg_refused is not None and reg_refused["e2e"].counts.get("error") == 1
+    seen_reg = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert seen_reg["mode"] == "full"
+    assert seen_reg["baseline"] == head
+    assert seen_reg["tree"] == affected.tree_hash(tmp_path, "", revision=head)
+    assert seen_reg["changed_paths"] is None
+
+    (tmp_path / "behavior.json").write_text(
+        json.dumps({"exit_code": 0, "payload": full_payload}), encoding="utf-8"
+    )
+    reg_passed = regression._run_browser_suites(tmp_path, head)
+    assert reg_passed is not None
+    assert reg_passed["e2e"].counts == {"passed": 2}
+    assert "error" not in reg_passed["e2e"].counts
+
+
+def test_project_selection_derived_coverage_and_reuse_delivery(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 2, 6: `_derived_coverage_problems` refuses an
+    exit-0 opted-in check with invalid selection (control passes after repair),
+    and `_reuse_delivery` retains `Check.selection` on carried passed checks
+    while never carrying an invalid selection."""
+    # Part 1: `_derived_coverage_problems` refusal and positive control.
+    base_entry: dict[str, Any] = {
+        "seq": 4,
+        "head": "abc123456789",
+        "tree_before": "tree123456789",
+        "tree_after": "tree123456789",
+        "result": "passed",
+        "selected_modules": {},
+        "required_selection_complete": True,
+        "suites": _empty_suites(),
+        "checks": [
+            {
+                "name": "web-e2e",
+                "command": "python run_sel.py",
+                "returncode": 0,
+                "skipped": None,
+                "summaries": [{"passed": 1}],
+                "decision": [],
+                "selection": {
+                    "mode": "changed",
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "status": "incomplete",
+                    "selected": ["web/a.spec.ts::1", "web/a.spec.ts::2"],
+                    "cases": [{"id": "web/a.spec.ts::1", "status": "passed"}],
+                    "problem": "1 selected test(s) did not complete",
+                },
+            }
+        ],
+    }
+    problems = verify._derived_coverage_problems(
+        base_entry,
+        "abc123456789",
+        "tree123456789",
+        {},
+        expected_final_checks=("web-e2e",),
+    )
+    assert problems
+    base_entry["checks"][0]["selection"] = {
+        "mode": "changed",
+        "scope": "focused",
+        "reason": "changed-tests",
+        "status": "valid",
+        "selected": ["web/a.spec.ts::1"],
+        "cases": [{"id": "web/a.spec.ts::1", "status": "passed"}],
+    }
+    assert (
+        verify._derived_coverage_problems(
+            base_entry,
+            "abc123456789",
+            "tree123456789",
+            {},
+            expected_final_checks=("web-e2e",),
+        )
+        == []
+    )
+
+    # Part 2: `_reuse_delivery` retains `selection` on carried passed check and
+    # refuses to carry a check whose `selection.status != 'valid'`.
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    script_cmd = _write_selection_script(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-e2e",
+                "command": list(script_cmd),
+                "scope": "final",
+                "paths": ["web/"],
+                "results_json": "report/results.json",
+                "selection": True,
+            }
+        ],
+    )
+    (tmp_path / "web" / "tests" / "login.spec.ts").write_text(
+        "test('signs in', () => { /* changed */ });\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "add", "web/tests/login.spec.ts"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "change test"], cwd=tmp_path, check=True)
+    target = ws.state["base_commit"]
+    (tmp_path / "behavior.json").write_text(
+        json.dumps(
+            {
+                "exit_code": 0,
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": ["web/tests/login.spec.ts::signs in"],
+                    "cases": [
+                        {"id": "web/tests/login.spec.ts::signs in", "status": "passed"}
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        verify,
+        "_carried_check_environment",
+        lambda _root, check: {"status": "verified"} if check.passed else None,
+    )
+    first = verify.run_for_merge(ws, target=target)
+    assert first.passed
+    runs, _ = verify._load_records(verify._records_path(tmp_path, "demo"))
+    decision, _base = affected.decide("demo", root=tmp_path, target=target, predict=False)
+    tree = affected.tree_hash(tmp_path, "demo")
+    reused, _probes = verify._reuse_delivery(ws, target, tree, runs, decision)
+    assert reused is not None and reused.passed
+    carried = next(c for c in reused.checks if c.name == "web-e2e")
+    assert carried.origin_run == first.seq
+    assert carried.selection is not None
+    assert carried.selection["scope"] == "focused"
+    assert carried.selection["status"] == "valid"
+    assert verify._check_to_dict(carried, measured=False)["selection"] == carried.selection
+
+    # Tampered invalid selection on an exit-0 check must never be carried.
+    bad_runs = json.loads(json.dumps(runs))
+    for entry in bad_runs:
+        for chk in entry.get("checks") or []:
+            if chk.get("name") == "web-e2e":
+                chk["selection"]["status"] = "incomplete"
+                chk["selection"]["problem"] = "1 selected test(s) did not complete"
+    refused_reuse, _ = verify._reuse_delivery(ws, target, tree, bad_runs, decision)
+    assert refused_reuse is None
+
+
+def test_project_selection_end_to_end_redaction_to_record_render_and_brief(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 4: secrets, raw browser output, stdout `FAILED`/`ERROR`
+    tokens, and local workstation paths never appear in `verification.yml`,
+    `verify.render`, or `brief.critic_evidence` while stored redacted identifiers
+    reach each sink."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    linear_key = "lin_api_" + "Z" * 24
+    mac_path = "/" + "Users" + "/alice/private/browser.ts"
+    stdout_failed = mac_path + "::stdout_only_failure"
+    stdout_error = "https://e2e:top-secret-pw@staging.example.test/auth"
+    home_repo_path = "web/tests/" + "home" + "/landing.spec.ts"
+    raw_id_1 = f"{home_repo_path}::uses {linear_key} at {mac_path}"
+    raw_id_2 = f"{home_repo_path}::second case"
+    (tmp_path / "e2e_redacted.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "req = json.loads(Path(os.environ['ADLC_CHECK_INPUT']).read_text(encoding='utf-8'))\n"
+        f"print('FAILED ' + {stdout_failed!r})\n"
+        f"print('ERROR ' + {stdout_error!r})\n"
+        "print('raw-browser-dom-dump-secret')\n"
+        "cfg = json.loads(Path('behavior.json').read_text(encoding='utf-8'))\n"
+        "payload = dict(cfg['payload'])\n"
+        "payload['request_id'] = req['request_id']\n"
+        "out = Path('report/results.json')\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(cfg.get('exit_code', 0))\n",
+        encoding="utf-8",
+    )
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "browser-e2e",
+                "command": [sys.executable, "e2e_redacted.py"],
+                "scope": "static",
+                "paths": ["web/"],
+                "redact_output": True,
+                "results_json": "report/results.json",
+                "selection": True,
+            }
+        ],
+    )
+    (tmp_path / "web" / "app.ts").write_text("export const x = 9;\n", encoding="utf-8")
+    # Run 1: incomplete subset on exit 0 with secrets in stdout, extra JSON, and case name.
+    (tmp_path / "behavior.json").write_text(
+        json.dumps(
+            {
+                "exit_code": 0,
+                "payload": {
+                    "version": 1,
+                    "scope": "focused",
+                    "reason": "changed-tests",
+                    "selected": [raw_id_1, raw_id_2],
+                    "cases": [{"id": raw_id_1, "status": "passed"}],
+                    "raw_log": "extra-raw-log-secret",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = verify.run_all(tmp_path, "demo", scope="static")
+    verify._record(ws, report)
+    assert not report.passed
+
+    record_text = verify._records_path(tmp_path, "demo").read_text(encoding="utf-8")
+    rendered = verify.render(report)
+    brief_text = "\n".join(brief.critic_evidence(ws, [report.seq]))
+
+    # Positive controls: each sink carries the redacted stored identifiers.
+    browser_check = next(c for c in report.checks if c.name == "browser-e2e")
+    assert browser_check.selection is not None
+    stored_selected = browser_check.selection["selected"]
+    assert stored_selected[0].startswith(f"{home_repo_path}::")
+    assert stored_selected[0] in record_text
+    assert stored_selected[1] in rendered
+    assert stored_selected[1] in brief_text
+
+    for sink in (record_text, rendered, brief_text):
+        for leak in (
+            linear_key,
+            mac_path,
+            stdout_failed,
+            stdout_error,
+            "top-secret-pw",
+            "raw-browser-dom-dump-secret",
+            "extra-raw-log-secret",
+        ):
+            assert leak not in sink

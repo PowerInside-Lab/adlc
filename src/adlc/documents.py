@@ -235,6 +235,28 @@ def read_findings(text: str) -> list[Finding]:
     return findings
 
 
+def finding_bodies(text: str) -> dict[str, str]:
+    """The text under each finding heading, up to the next heading, by id.
+
+    `read_findings` keeps the classified fields only; the cross-feature
+    extractor also needs the paths a finding cites, and those stand in its
+    prose. The first heading of an id wins, as `finding_decision_rows` does.
+    """
+    bodies: dict[str, str] = {}
+    lines = _outside_fences(text)
+    for index, line in enumerate(lines):
+        match = _FINDING_HEADING.match(line)
+        if match is None or match.group(1) in bodies:
+            continue
+        body: list[str] = []
+        for following in lines[index + 1 :]:
+            if following.startswith("#"):
+                break
+            body.append(following)
+        bodies[match.group(1)] = "\n".join(body)
+    return bodies
+
+
 #: The listed values of each field `_FIELD` reads.
 _FIELD_VALUES: dict[str, tuple[str, ...]] = {
     "attacker": ATTACKERS,

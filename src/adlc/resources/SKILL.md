@@ -13,6 +13,11 @@ Repository-specific rules and paths live in `.adlc/config.yml`, `.adlc/test-map.
 For an installation or repository-configuration request, follow [Set up ADLC through an agent](references/setup.md).
 It owns discovery, the configuration draft, separate informed optional-rule consent, and the approved first-feature trial; setup creates no additional lifecycle stage.
 
+## Review-findings audit
+
+For a request to audit the review findings, follow [Audit the review findings](references/review-findings-audit.md).
+It reads the recorded finding decisions across features and proposes checks, author rules, and review rules for the operator to select; it is no lifecycle stage and adds no step to a feature.
+
 ## Workflow
 
 1. **Start or resume the feature:** for a new Orca request, run `./adlc orca start <slug> --title <name> --description <request>` (or `--linear-issue <key>`) and follow its selected mode.

@@ -479,6 +479,47 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
         failed = [node for _, node, _ in verify.failed_cases(suites)]
         failed.extend(test for c in checks for test in c.get("failed_tests", []))
         gaps = [c["skipped"] for c in checks if c.get("skipped")]
+        selections: list[str] = []
+        for c in checks:
+            sel = c.get("selection")
+            if not isinstance(sel, dict):
+                continue
+            name = str(c.get("name", ""))
+            selected_ids, ran, passed_cnt, failed_cnt, skipped_cnt, unrun = (
+                verify._project_selection_summary(sel)
+            )
+            sel_mode = str(sel.get("mode") or "unknown")
+            sel_scope = sel.get("scope")
+            sel_reason = sel.get("reason")
+            sel_status = str(sel.get("status") or "unknown")
+            fields = [f"mode={sel_mode}"]
+            if sel_scope == "focused":
+                fields.append("scope=focused (not full coverage)")
+            elif sel_scope:
+                fields.append(f"scope={sel_scope}")
+            if sel_reason:
+                fields.append(f"reason={sel_reason}")
+            if sel_status != "valid":
+                fields.append(f"status={sel_status}")
+            fields.append(f"selected={len(selected_ids)}")
+            fields.append(
+                f"ran={ran} (passed={passed_cnt}, failed={failed_cnt}, skipped={skipped_cnt}, unrun={len(unrun)})"
+            )
+            if unrun:
+                shown_unrun = unrun[: verify.MAX_PRINTED_FAILURES]
+                extra = len(unrun) - len(shown_unrun)
+                suffix = f" (+{extra} more)" if extra > 0 else ""
+                fields.append(f"unrun={shown_unrun!r}{suffix}")
+            elif sel_scope == "focused" and selected_ids:
+                shown_sel = selected_ids[: verify.MAX_PRINTED_FAILURES]
+                extra = len(selected_ids) - len(shown_sel)
+                suffix = f" (+{extra} more)" if extra > 0 else ""
+                fields.append(f"tests={shown_sel!r}{suffix}")
+            selections.append(f"{name}: {', '.join(fields)}")
+            if sel_status != "valid":
+                problem = sel.get("problem")
+                detail = f"{sel_status}: {problem}" if problem else sel_status
+                gaps.append(f"{name}: invalid selection ({detail})")
         gaps.extend(f"{name}: {s.get('reason') or s.get('status')}" for name, s in suites.items()
                     if s.get("status") in ("unresolved", "incomplete", "unbounded", "deferred"))
         if row.get("required_selection_complete") is False:
@@ -488,6 +529,10 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
         lines.extend([
             f"Verification run: {seq} ({row['scope']}, {status})",
             f"Checks and suites: {', '.join(labels) or 'none'}",
+        ])
+        if selections:
+            lines.append(f"Project selections: {'; '.join(selections)}")
+        lines.extend([
             f"Failed tests: {list(dict.fromkeys(failed))!r}",
             f"Coverage gaps: {gaps!r}",
         ])

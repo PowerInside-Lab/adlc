@@ -27,12 +27,14 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import unicodedata
 import urllib.request
-from collections import deque
+import uuid
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 import yaml
@@ -46,6 +48,7 @@ from adlc import (
     heavy_run,
     kpi,
     lifecycle,
+    linear,
     reach,
     resolve_repo_root,
     resources,
@@ -124,6 +127,44 @@ _FAILED = re.compile(r"^(?:FAILED|ERROR) (\S+)")
 #: The most failed-test identifiers one check keeps; the rest are counted.
 MAX_FAILED_TESTS = 200
 
+#: Environment variable carrying the per-invocation input JSON path for opted-in
+#: project test-selection checks (`checks.commands[].selection: true`).
+CHECK_INPUT_ENV = "ADLC_CHECK_INPUT"
+PROJECT_SELECTION_REASONS: tuple[str, ...] = (
+    "changed-tests",
+    "changed-sources",
+    "shared-input",
+    "unknown-input",
+    "full-requested",
+    "context-unavailable",
+)
+PROJECT_SELECTION_SCOPES: tuple[str, ...] = ("focused", "full")
+PROJECT_COMPLETED_STATUSES: tuple[str, ...] = ("passed", "failed", "skipped")
+PROJECT_ALLOWED_CASE_STATUSES: tuple[str, ...] = (
+    "passed",
+    "failed",
+    "skipped",
+    "incomplete",
+)
+LOCAL_PATH_PLACEHOLDER = "[local-path-omitted]"
+_PROFILE_WORD = (
+    r"(?:\([^/\\\s\"'`,;:\)\]]*\)"
+    r"|[^/\\\s\"'`,;:\)\]]"
+    r"|['`](?=[^/\\\s\"'`,;:\)\]])"
+    r"|\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}))+"
+)
+_LOCAL_PATH_PATTERN = re.compile(
+    rf"(?:(?<![A-Za-z0-9.])(?<!:/)(?:file://(?:localhost)?)?/(?:[A-Za-z0-9._-]+/)*"
+    rf"(?:(?:(?<=/mnt/[A-Za-z]/)Users|(?-i:Users))/"
+    rf"(?:{_PROFILE_WORD}(?:[ ]{_PROFILE_WORD})*(?=[/\"'`,;:\)\]]|$)|{_PROFILE_WORD})"
+    rf"|(?:Users|home)/[^/\\\s\"'`,;:\)\]]+)"
+    rf"[^\s\"'`,;:\)\]]*"
+    rf"|(?<![A-Za-z0-9.])(?:file://(?:localhost)?/)?[A-Za-z]:[\\/]+Users[\\/]+"
+    rf"(?:{_PROFILE_WORD}(?:[ ]{_PROFILE_WORD})*(?=[\\/\"'`,;:\)\]]|$)|{_PROFILE_WORD})"
+    rf"[^\s\"'`,;:\)\]]*)",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class Check:
@@ -156,12 +197,19 @@ class Check:
     #: The run that executed a carried frontend or browser check; None when
     #: this run executed it.
     origin_run: int | None = None
+    #: Structured selection and execution evidence for checks configured with
+    #: `selection: true`; None for ordinary checks.
+    selection: dict[str, Any] | None = None
     # Invocation-local boundary; not part of the check record.
     signal_events_limit: int | None = None
 
     @property
+    def selection_valid(self) -> bool:
+        return self.selection is None or self.selection.get("status") == "valid"
+
+    @property
     def passed(self) -> bool:
-        return self.returncode == 0 and self.stopped is None
+        return self.returncode == 0 and self.stopped is None and self.selection_valid
 
 
 @dataclass
@@ -843,6 +891,410 @@ def _read_results_counts(path: Path) -> dict[str, int]:
     return counts
 
 
+@dataclass(frozen=True)
+class _CheckSelectionContext:
+    """Selection request context supplied to an opted-in command check."""
+
+    mode: str
+    baseline: str
+    tree: str
+    changed_paths: tuple[str, ...] | None
+
+    @property
+    def changed_paths_sha256(self) -> str | None:
+        if self.mode != "changed" or self.changed_paths is None:
+            return None
+        payload = json.dumps(
+            list(self.changed_paths), ensure_ascii=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+def _build_check_selection_context(
+    decision: affected.Decision,
+    *,
+    selection_mode: str,
+    selection_base: str = "",
+    tree: str = "",
+) -> _CheckSelectionContext:
+    """Build the request context for opted-in checks from the selecting decision."""
+    decision_baseline = decision.baseline
+    effective_base = selection_base or decision_baseline
+    resolved_tree = tree or "unknown"
+    if selection_mode == "full":
+        return _CheckSelectionContext(
+            mode="full",
+            baseline=effective_base or "unresolved",
+            tree=resolved_tree,
+            changed_paths=None,
+        )
+    invalid_bases = {"", "unresolved", "unknown"}
+    if (
+        selection_base in invalid_bases
+        or decision_baseline in invalid_bases
+        or tree in ("", "unknown")
+    ):
+        unavailable_base = (
+            "unresolved"
+            if "unresolved" in (selection_base, decision_baseline)
+            else (effective_base or "unresolved")
+        )
+        return _CheckSelectionContext(
+            mode="unavailable",
+            baseline=unavailable_base,
+            tree=resolved_tree,
+            changed_paths=None,
+        )
+    paths = tuple(
+        sorted(
+            {
+                cleaned
+                for path in decision.changed
+                if (cleaned := path.removeprefix("./"))
+            }
+        )
+    )
+    return _CheckSelectionContext(
+        mode="changed",
+        baseline=effective_base,
+        tree=resolved_tree,
+        changed_paths=paths,
+    )
+
+
+def _validate_project_test_id(
+    raw_id: Any, root: Path
+) -> tuple[str, str | None] | None:
+    """Validate raw `<repo-relative-posix-path>[::<case-name>]` before redaction."""
+    if not isinstance(raw_id, str) or not raw_id:
+        return None
+    if any(
+        unicodedata.category(ch) == "Cc" or ch in ("\u2028", "\u2029")
+        for ch in raw_id
+    ):
+        return None
+    if "::" in raw_id:
+        path_part, case_name = raw_id.split("::", 1)
+        if not case_name or not case_name.strip():
+            return None
+    else:
+        path_part, case_name = raw_id, None
+    if not path_part or path_part.startswith(("/", "\\", "~")) or "\\" in path_part:
+        return None
+    segments = path_part.split("/")
+    if ":" in segments[0] or any(segment in ("", ".", "..") for segment in segments):
+        return None
+    resolved_root = root.resolve()
+    try:
+        candidate = (resolved_root / PurePosixPath(path_part)).resolve()
+    except OSError:
+        return None
+    if candidate == resolved_root or not candidate.is_relative_to(resolved_root):
+        return None
+    return path_part, case_name
+
+
+def _redact_project_identifier(
+    path_part: str, case_name: str | None, root: Path
+) -> str:
+    """Single write point for project-reported test identifiers after validation.
+
+    The validated repository-relative `<path_part>` receives secret-shape
+    redaction only so repository directories such as `home/` or `users/` stay
+    intact. Checkout-root and workstation home-directory scrubbing run on the
+    `<case_name>` suffix after `::` only.
+    """
+    redacted_path = linear.redact_secret_shaped(path_part)
+    if case_name is None:
+        return redacted_path
+    redacted_case = linear.redact_secret_shaped(case_name)
+    resolved_root = root.resolve()
+    root_variants = sorted(
+        {
+            variant
+            for variant in (
+                str(resolved_root),
+                str(root),
+                resolved_root.as_posix(),
+                root.as_posix(),
+            )
+            if variant and variant not in ("/", "\\")
+        },
+        key=len,
+        reverse=True,
+    )
+    for variant in root_variants:
+        redacted_case = redacted_case.replace(variant, LOCAL_PATH_PLACEHOLDER)
+    redacted_case = _LOCAL_PATH_PATTERN.sub(LOCAL_PATH_PLACEHOLDER, redacted_case)
+    return f"{redacted_path}::{redacted_case}"
+
+
+def _counts_from_cases(cases: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for case in cases:
+        status = case.get("status")
+        if status in PROJECT_COMPLETED_STATUSES:
+            counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
+def _project_selection_unrun(selection: Mapping[str, Any]) -> list[str]:
+    """Derive unrun identifiers by subtracting completed case entries from `selected`."""
+    selected = [str(item) for item in selection.get("selected") or []]
+    completed = Counter(
+        str(case.get("id", ""))
+        for case in selection.get("cases") or []
+        if isinstance(case, Mapping)
+        and case.get("status") in PROJECT_COMPLETED_STATUSES
+    )
+    unrun: list[str] = []
+    for item in selected:
+        if completed[item] > 0:
+            completed[item] -= 1
+        else:
+            unrun.append(item)
+    return unrun
+
+
+def _project_selection_summary(
+    selection: Mapping[str, Any],
+) -> tuple[list[str], int, int, int, int, list[str]]:
+    """Return `(selected, ran, passed, failed, skipped, unrun)` for one selection record."""
+    selected = [str(item) for item in selection.get("selected") or []]
+    cases = [c for c in selection.get("cases") or [] if isinstance(c, Mapping)]
+    counts = _counts_from_cases(cases)
+    passed = counts.get("passed", 0)
+    failed = counts.get("failed", 0)
+    skipped = counts.get("skipped", 0)
+    ran = passed + failed + skipped
+    unrun = _project_selection_unrun(selection)
+    return selected, ran, passed, failed, skipped, unrun
+
+
+def _format_selection_ids(items: Sequence[str], slug: str) -> str:
+    shown = ", ".join(items[:MAX_PRINTED_FAILURES])
+    extra = len(items) - MAX_PRINTED_FAILURES
+    if extra > 0:
+        location = (
+            f"<git-common-dir>/adlc/verification/{slug}.yml"
+            if slug
+            else "the local verification record"
+        )
+        return f"{shown} and {extra} more — inspect {location}"
+    return shown
+
+
+def _base_selection_record(
+    context: _CheckSelectionContext,
+    *,
+    status: str,
+    scope: str | None = None,
+    reason: str | None = None,
+    selected: list[str] | None = None,
+    cases: list[dict[str, str]] | None = None,
+    problem: str | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {"mode": context.mode}
+    sha = context.changed_paths_sha256
+    if sha is not None:
+        record["changed_paths_sha256"] = sha
+    if scope is not None:
+        record["scope"] = scope
+    if reason is not None:
+        record["reason"] = reason
+    record["status"] = status
+    record["selected"] = list(selected) if selected is not None else []
+    record["cases"] = list(cases) if cases is not None else []
+    if problem is not None:
+        record["problem"] = problem
+    return record
+
+
+def _parse_project_selection_results(
+    results_path: Path,
+    root: Path,
+    *,
+    request_id: str,
+    context: _CheckSelectionContext,
+) -> tuple[dict[str, Any], dict[str, int], list[str], int]:
+    """Validate an opted-in check's `results_json` on raw IDs, then redact once."""
+
+    def refuse(
+        status: str,
+        problem: str,
+        *,
+        scope: str | None = None,
+        reason: str | None = None,
+        counts: dict[str, int] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, int], list[str], int]:
+        return (
+            _base_selection_record(
+                context,
+                status=status,
+                scope=scope,
+                reason=reason,
+                problem=problem,
+            ),
+            dict(counts) if counts else {},
+            [],
+            0,
+        )
+
+    if not results_path.exists():
+        return refuse("missing", "results_json is missing")
+    data = _read_json_object(results_path)
+    if data is None:
+        return refuse("malformed", "results_json is malformed")
+    version = data.get("version")
+    raw_request_id = data.get("request_id")
+    if (
+        type(version) is not int
+        or version != 1
+        or not isinstance(raw_request_id, str)
+        or not raw_request_id
+    ):
+        return refuse("malformed", "results_json is malformed")
+    if raw_request_id != request_id:
+        return refuse(
+            "stale",
+            "results_json request_id does not match this verification run",
+        )
+    raw_scope = data.get("scope")
+    raw_reason = data.get("reason")
+    raw_selected = data.get("selected")
+    raw_cases = data.get("cases")
+    fallback_counts = (
+        _counts_from_cases([c for c in raw_cases if isinstance(c, dict)])
+        if isinstance(raw_cases, list)
+        else {}
+    )
+    valid_scope = (
+        raw_scope
+        if isinstance(raw_scope, str) and raw_scope in PROJECT_SELECTION_SCOPES
+        else None
+    )
+    valid_reason = (
+        raw_reason
+        if isinstance(raw_reason, str) and raw_reason in PROJECT_SELECTION_REASONS
+        else None
+    )
+    if (
+        valid_scope is None
+        or valid_reason is None
+        or not isinstance(raw_selected, list)
+        or not isinstance(raw_cases, list)
+    ):
+        return refuse(
+            "malformed",
+            "results_json is malformed",
+            scope=valid_scope,
+            reason=valid_reason,
+            counts=fallback_counts,
+        )
+    parsed_selected: list[tuple[str, str, str | None]] = []
+    seen_selected: set[str] = set()
+    for item in raw_selected:
+        parsed = _validate_project_test_id(item, root)
+        if parsed is None or item in seen_selected:
+            return refuse(
+                "malformed",
+                "results_json is malformed",
+                scope=valid_scope,
+                reason=valid_reason,
+                counts=fallback_counts,
+            )
+        seen_selected.add(item)
+        parsed_selected.append((item, parsed[0], parsed[1]))
+    parsed_cases: list[tuple[str, str, str | None, str]] = []
+    seen_cases: set[str] = set()
+    for entry in raw_cases:
+        if not isinstance(entry, dict):
+            return refuse(
+                "malformed",
+                "results_json is malformed",
+                scope=valid_scope,
+                reason=valid_reason,
+                counts=fallback_counts,
+            )
+        raw_id = entry.get("id")
+        case_status = entry.get("status")
+        parsed = _validate_project_test_id(raw_id, root)
+        if (
+            parsed is None
+            or not isinstance(case_status, str)
+            or case_status not in PROJECT_ALLOWED_CASE_STATUSES
+            or raw_id in seen_cases
+            or raw_id not in seen_selected
+        ):
+            return refuse(
+                "malformed",
+                "results_json is malformed",
+                scope=valid_scope,
+                reason=valid_reason,
+                counts=fallback_counts,
+            )
+        seen_cases.add(raw_id)
+        parsed_cases.append((raw_id, parsed[0], parsed[1], case_status))
+    if not parsed_selected:
+        return refuse(
+            "empty",
+            "selected test list is empty",
+            scope=valid_scope,
+            reason=valid_reason,
+        )
+    completed_raw = {
+        raw_id
+        for raw_id, _path_part, _case_name, case_status in parsed_cases
+        if case_status in PROJECT_COMPLETED_STATUSES
+    }
+    raw_unrun_count = sum(
+        1 for raw_id, _, _ in parsed_selected if raw_id not in completed_raw
+    )
+    redacted_selected = [
+        _redact_project_identifier(path_part, case_name, root)
+        for _raw_id, path_part, case_name in parsed_selected
+    ]
+    redacted_cases = [
+        {
+            "id": _redact_project_identifier(path_part, case_name, root),
+            "status": case_status,
+        }
+        for _raw_id, path_part, case_name, case_status in parsed_cases
+    ]
+    counts = _counts_from_cases(redacted_cases)
+    all_failed = [
+        entry["id"] for entry in redacted_cases if entry["status"] == "failed"
+    ]
+    failed_tests = all_failed[:MAX_FAILED_TESTS]
+    failed_tests_more = max(0, len(all_failed) - MAX_FAILED_TESTS)
+    if context.mode in ("full", "unavailable") and valid_scope == "focused":
+        status, problem = (
+            "narrowed",
+            "focused scope cannot satisfy full or unavailable request",
+        )
+    elif raw_unrun_count > 0:
+        status, problem = (
+            "incomplete",
+            f"{raw_unrun_count} selected test(s) did not complete",
+        )
+    else:
+        status, problem = "valid", None
+    return (
+        _base_selection_record(
+            context,
+            status=status,
+            scope=valid_scope,
+            reason=valid_reason,
+            selected=redacted_selected,
+            cases=redacted_cases,
+            problem=problem,
+        ),
+        counts,
+        failed_tests,
+        failed_tests_more,
+    )
+
+
 def _missing_deferred_prerequisite(
     root: Path, cfg_check: config.CheckConfig
 ) -> str | None:
@@ -880,8 +1332,16 @@ def _redacted_check_record(
     check: Check,
     result: str,
     counts: dict[str, int],
+    *,
+    selection: dict[str, Any] | None = None,
+    failed_tests: Sequence[str] = (),
+    failed_tests_more: int = 0,
 ) -> Check:
-    """Record a check without stdout/stderr tail, raw decision lines, or failed-test names."""
+    """Record a check without stdout/stderr tail or raw decision lines.
+
+    Non-opting checks keep `failed_tests` empty; opted-in selection checks pass
+    redacted failed case identifiers parsed from validated `results_json`.
+    """
     return Check(
         name,
         check.command,
@@ -889,8 +1349,11 @@ def _redacted_check_record(
         summaries=[counts] if counts else [],
         decision=[f"{name} result: {result}"],
         seconds=check.seconds,
+        failed_tests=list(failed_tests),
+        failed_tests_more=failed_tests_more,
         cleanup_seconds=check.cleanup_seconds,
         stopped=check.stopped,
+        selection=selection,
     )
 
 
@@ -898,11 +1361,12 @@ def _run_configured_command_check(
     root: Path,
     cfg_check: config.CheckConfig,
     *,
+    selection_context: _CheckSelectionContext,
     owned: bool = False,
     prerequisite_results: dict | None = None,
 ) -> Check:
     """Execute one configured `CheckConfig` command, honoring deferral,
-    `results_json`, and `redact_output`."""
+    `results_json`, `selection`, and `redact_output`."""
     command_text = " ".join(cfg_check.command)
     if bool(cfg_check.requires):
         missing = _missing_deferred_prerequisite(root, cfg_check)
@@ -919,14 +1383,66 @@ def _run_configured_command_check(
     results_path = root / cfg_check.results_json if cfg_check.results_json else None
     if results_path is not None:
         results_path.unlink(missing_ok=True)
-    check = run_check(cfg_check.name, cfg_check.command, root, owned=owned)
-    counts = _read_results_counts(results_path) if results_path is not None else {}
+    if not cfg_check.selection:
+        check = run_check(cfg_check.name, cfg_check.command, root, owned=owned)
+        counts = _read_results_counts(results_path) if results_path is not None else {}
+        if cfg_check.redact_output:
+            return _redacted_check_record(
+                cfg_check.name, check, "run" if check.passed else "failed", counts
+            )
+        if counts and not check.summaries:
+            check.summaries.append(counts)
+        return check
+    context = selection_context
+    request_id = uuid.uuid4().hex
+    payload: dict[str, Any] = {
+        "version": 1,
+        "request_id": request_id,
+        "check": cfg_check.name,
+        "mode": context.mode,
+        "baseline": context.baseline,
+        "tree": context.tree,
+        "changed_paths": (
+            list(context.changed_paths)
+            if context.mode == "changed" and context.changed_paths is not None
+            else None
+        ),
+    }
+    with tempfile.TemporaryDirectory(prefix="adlc-check-selection-") as temp_dir:
+        input_path = Path(temp_dir) / "input.json"
+        input_path.write_text(
+            json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
+        child_env = {**os.environ, CHECK_INPUT_ENV: str(input_path)}
+        check = run_check(
+            cfg_check.name,
+            cfg_check.command,
+            root,
+            owned=owned,
+            env=child_env,
+        )
+    selection, counts, failed_tests, failed_tests_more = (
+        _parse_project_selection_results(
+            root / cfg_check.results_json,
+            root,
+            request_id=request_id,
+            context=context,
+        )
+    )
+    check.selection = selection
+    check.failed_tests = failed_tests
+    check.failed_tests_more = failed_tests_more
     if cfg_check.redact_output:
         return _redacted_check_record(
-            cfg_check.name, check, "run" if check.passed else "failed", counts
+            cfg_check.name,
+            check,
+            "run" if check.passed else "failed",
+            counts,
+            selection=selection,
+            failed_tests=failed_tests,
+            failed_tests_more=failed_tests_more,
         )
-    if counts and not check.summaries:
-        check.summaries.append(counts)
+    check.summaries = [counts] if counts else []
     return check
 
 
@@ -937,11 +1453,22 @@ def run_browser_suites(
     *,
     owned: bool = False,
     prerequisite_results: dict | None = None,
+    selection_base: str = "",
+    tree: str = "",
 ) -> list[Check]:
     """Run all configured deferred final-scope checks selected by `decision`."""
+    context = _build_check_selection_context(
+        decision,
+        selection_mode=selection_mode,
+        selection_base=selection_base or decision.baseline,
+        tree=tree,
+    )
     return _run_command_checks(
-        root, _selected_final_checks(root, decision, selection_mode, deferred=True),
-        owned=owned, prerequisite_results=prerequisite_results
+        root,
+        _selected_final_checks(root, decision, selection_mode, deferred=True),
+        owned=owned,
+        prerequisite_results=prerequisite_results,
+        selection_context=context,
     )
 
 
@@ -951,7 +1478,11 @@ def _prerequisite_env(root: Path, suite: config.PytestSuiteConfig | None = None)
 
 
 def _run_command_checks(
-    root: Path, checks: Sequence[config.CheckConfig], *, owned: bool = False,
+    root: Path,
+    checks: Sequence[config.CheckConfig],
+    *,
+    selection_context: _CheckSelectionContext,
+    owned: bool = False,
     prerequisite_results: dict | None = None,
 ) -> list[Check]:
     prerequisites = prerequisite_results if prerequisite_results is not None else {}
@@ -963,7 +1494,13 @@ def _run_command_checks(
         and _missing_deferred_prerequisite(root, check) is None
     ]))
     return [
-        _run_configured_command_check(root, check, owned=owned, prerequisite_results=prerequisites)
+        _run_configured_command_check(
+            root,
+            check,
+            owned=owned,
+            prerequisite_results=prerequisites,
+            selection_context=selection_context,
+        )
         for check in checks
     ]
 
@@ -1293,7 +1830,27 @@ def _prepared_lock(
         for suite, modules in required.items():
             if modules and (check := _readiness_check(root, suite)):
                 raise _NotReady(check)
-    with heavy_run.held(command, slug, on_wait=on_wait, budget=budget) as waited:
+    # A suite or final check that states `lock: none` shares no machine resource
+    # with another run, so a run that starts only such parts takes no lock. A
+    # suite without settings, the internal `adlc` suite included, keeps the lock,
+    # and so does a run that starts no part, as before the key existed. A
+    # retained result starts no suite: only the final checks run.
+    scoped = {suite: scope["modules"] for suite, scope in prepared.scopes.items()}
+    starting = {
+        suite
+        for selection in (scoped, required, cases or {}, readers or {})
+        for suite, selected in selection.items()
+        if selected and prepared.retained_result is None
+    }
+    parts = [*map(cfg.pytest_suites.get, starting), *final_checks]
+    needs_lock = not parts or any(
+        part is None or part.lock == config.MACHINE_LOCK for part in parts
+    )
+    with (
+        heavy_run.held(command, slug, on_wait=on_wait, budget=budget)
+        if needs_lock
+        else heavy_run.owned_processes()
+    ) as waited:
         if not unchanged():
             raise StalePreparation
         yield waited, prepared
@@ -1319,8 +1876,9 @@ def run_all(
     """Run cheap checks concurrently, then tests only when every check passes.
 
     The tests run under the machine-wide heavy-run lock (`heavy_run.held`),
-    which `holder_command` names to a run that waits for it; the static checks
-    take no lock.
+    which `holder_command` names to a run that waits for it, unless every
+    started suite and final check states `lock: none` (`_prepared_lock`); the
+    static checks take no lock.
 
     `target` is the merge target commit the tests measure the change set
     against (`run_for_merge`); without one, the selector uses the default
@@ -1424,6 +1982,12 @@ def run_all(
                 continue
         tasks.append((name, command, note, cfg_check))
 
+    static_selection_context = _build_check_selection_context(
+        decision,
+        selection_mode=selection_mode,
+        selection_base=selection_base,
+        tree=tree_before,
+    )
     runnable_count = sum(1 for task in tasks if task[1] is not None)
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max(runnable_count, 1)
@@ -1441,7 +2005,13 @@ def run_all(
             if command is None:
                 future = None
             elif cfg_check is not None:
-                future = pool.submit(_run_configured_command_check, root, cfg_check, prerequisite_results=prereq_results)
+                future = pool.submit(
+                    _run_configured_command_check,
+                    root,
+                    cfg_check,
+                    prerequisite_results=prereq_results,
+                    selection_context=static_selection_context,
+                )
             else:
                 future = pool.submit(run_check, name, command, root)
             submitted.append((name, command, note, cfg_check, future))
@@ -1551,11 +2121,29 @@ def run_all(
                         and selection_mode == "reach",
                     )
                     if selection_mode == "full":
-                        command_checks = _run_command_checks(root, final_non_deferred_runnable, prerequisite_results=prereq_results)
+                        full_context = _build_check_selection_context(
+                            decision,
+                            selection_mode="full",
+                            selection_base=selection_base,
+                            tree=tree_before,
+                        )
+                        command_checks = _run_command_checks(
+                            root,
+                            final_non_deferred_runnable,
+                            prerequisite_results=prereq_results,
+                            selection_context=full_context,
+                        )
                         test_checks.extend(command_checks)
                         if any(not check.passed for check in command_checks):
                             final_result = "failed"
-                        deferred_checks = run_browser_suites(root, decision, "full", prerequisite_results=prereq_results)
+                        deferred_checks = run_browser_suites(
+                            root,
+                            decision,
+                            "full",
+                            prerequisite_results=prereq_results,
+                            selection_base=selection_base,
+                            tree=tree_before,
+                        )
                         test_checks.extend(deferred_checks)
                         if any(not check.passed for check in deferred_checks):
                             final_result = "failed"
@@ -1853,11 +2441,24 @@ def render(report: Report) -> str:
             word = "deferred" if check.name in deferred_names else "skipped"
             lines.append(f"  {check.command}: {word} — {check.skipped}")
             continue
-        verdict = (
-            f"flaky pass with confirmed owner (original exit {check.returncode})"
-            if report.flaky_check(check)
-            else ("passed" if check.passed else f"FAILED (exit {check.returncode})")
-        )
+        if report.flaky_check(check):
+            verdict = f"flaky pass with confirmed owner (original exit {check.returncode})"
+        elif check.passed:
+            sel_scope = (
+                check.selection.get("scope")
+                if isinstance(check.selection, dict)
+                else None
+            )
+            verdict = (
+                f"passed ({sel_scope})"
+                if sel_scope in PROJECT_SELECTION_SCOPES
+                else "passed"
+            )
+        elif check.selection is not None and not check.selection_valid:
+            sel_status = check.selection.get("status") or "invalid"
+            verdict = f"FAILED (invalid selection: {sel_status}, exit {check.returncode})"
+        else:
+            verdict = f"FAILED (exit {check.returncode})"
         counted = "; ".join(
             ", ".join(f"{summary[word]} {word}" for word in COUNTED if word in summary)
             for summary in check.summaries
@@ -1867,6 +2468,37 @@ def render(report: Report) -> str:
             f"  {check.command}: {verdict}{f' — {counted}' if counted else ''}"
             + (took if check.summaries else "")
         )
+        if check.selection is not None:
+            sel = check.selection
+            selected_ids, ran, passed_cnt, failed_cnt, skipped_cnt, unrun = (
+                _project_selection_summary(sel)
+            )
+            sel_mode = str(sel.get("mode") or "unknown")
+            sel_scope = sel.get("scope")
+            sel_reason = sel.get("reason")
+            header_parts = [f"mode {sel_mode}"]
+            if sel_scope == "focused":
+                header_parts.append("scope focused (not full coverage)")
+            elif sel_scope:
+                header_parts.append(f"scope {sel_scope}")
+            if sel_reason:
+                header_parts.append(f"reason {sel_reason}")
+            lines.append(
+                f"    selection: {', '.join(header_parts)}; "
+                f"selected {len(selected_ids)}, ran {ran} "
+                f"({passed_cnt} passed, {failed_cnt} failed, {skipped_cnt} skipped, {len(unrun)} unrun)"
+            )
+            problem = sel.get("problem")
+            if problem:
+                lines.append(f"    selection problem: {problem}")
+            if unrun:
+                lines.append(
+                    f"    unrun tests: {_format_selection_ids(unrun, report.slug)}"
+                )
+            elif sel_scope == "focused" and selected_ids:
+                lines.append(
+                    f"    selected tests: {_format_selection_ids(selected_ids, report.slug)}"
+                )
         for decision in check.decision:
             lines.append(f"    {decision}")
         failed = len(check.failed_tests) + check.failed_tests_more
@@ -2265,6 +2897,8 @@ def _check_to_dict(check: Check, *, measured: bool = True) -> dict[str, Any]:
     }
     if check.origin_run is not None:
         entry["origin_run"] = check.origin_run
+    if check.selection is not None:
+        entry["selection"] = copy.deepcopy(check.selection)
     if check.stopped is not None:
         entry["stopped"] = check.stopped
     if measured and check.seconds is not None:
@@ -2281,6 +2915,7 @@ def _check_to_dict(check: Check, *, measured: bool = True) -> dict[str, Any]:
 def _check_from_dict(data: dict[str, Any]) -> Check:
     origin_run = data.get("origin_run")
     seconds = data.get("seconds")
+    raw_selection = data.get("selection")
     return Check(
         name=str(data.get("name", "")),
         command=str(data.get("command", "")),
@@ -2303,6 +2938,9 @@ def _check_from_dict(data: dict[str, Any]) -> Check:
             origin_run
             if isinstance(origin_run, int) and not isinstance(origin_run, bool)
             else None
+        ),
+        selection=(
+            copy.deepcopy(raw_selection) if isinstance(raw_selection, dict) else None
         ),
     )
 
@@ -3225,7 +3863,8 @@ def run_debug_cases(
     one selection behave the same. A derived run and a selection that holds a
     module entry run with the pytest workers under the heavy-run lock, because
     each can hold several modules, unless the proof pass below finds nothing to
-    execute; a selection of node IDs only takes no lock and runs serially, so
+    execute or every started suite and final check states `lock: none`
+    (`_prepared_lock`); a selection of node IDs only takes no lock and runs serially, so
     one reproducer never waits behind a whole suite. Both lock-holding kinds
     execute every suite after a completed failure: a failed case is never retained,
     so a pre-existing failure in an earlier suite would otherwise leave the
@@ -3468,9 +4107,17 @@ def run_debug_cases(
                     environment=environment,
                 )
                 if frontend_tests and not delivery_shape:
+                    debug_context = _build_check_selection_context(
+                        decision,
+                        selection_mode="reach",
+                        selection_base=decision.baseline,
+                        tree=prepared.tree if prepared is not None else tree_before,
+                    )
                     command_checks = _run_command_checks(
-                        root, selected_final_checks,
+                        root,
+                        selected_final_checks,
                         prerequisite_results=prepared.prerequisite_results if prepared else None,
+                        selection_context=debug_context,
                     )
                     checks.extend(command_checks)
                     if any(not check.passed for check in command_checks):
@@ -5562,10 +6209,11 @@ def _derived_coverage_problems(
                 f"derived debug run {seq} did not run {check_name}, and the "
                 "change selects it"
             ]
-        if check.get("returncode") != 0 or check.get("stopped"):
+        loaded_check = _check_from_dict(check)
+        if not loaded_check.passed:
             return [
                 f"derived debug run {seq} has a failed {check_name} check "
-                f"(exit {check.get('returncode')}); the pre-existing proof of a "
+                f"(exit {loaded_check.returncode}); the pre-existing proof of a "
                 "base run covers pytest cases only"
             ]
     suites = entry.get("suites") if isinstance(entry.get("suites"), dict) else {}
@@ -7774,15 +8422,34 @@ def run_selected_cases(
     )
     if prepared.retained_result is not None:
         suites, result, checks = prepared.retained_result
+        retained_context = _build_check_selection_context(
+            decision,
+            selection_mode=mode,
+            selection_base=decision.baseline,
+            tree=tree,
+        )
         if frontend_tests:
-            checks.extend(_run_command_checks(
-                root, _selected_final_checks(root, decision, mode, deferred=False),
-                owned=True, prerequisite_results=prepared.prerequisite_results,
-            ))
+            checks.extend(
+                _run_command_checks(
+                    root,
+                    _selected_final_checks(root, decision, mode, deferred=False),
+                    owned=True,
+                    prerequisite_results=prepared.prerequisite_results,
+                    selection_context=retained_context,
+                )
+            )
         if browser_tests and all(check.passed for check in checks):
-            checks.extend(run_browser_suites(
-                root, decision, mode, owned=True, prerequisite_results=prepared.prerequisite_results,
-            ))
+            checks.extend(
+                run_browser_suites(
+                    root,
+                    decision,
+                    mode,
+                    owned=True,
+                    prerequisite_results=prepared.prerequisite_results,
+                    selection_base=decision.baseline,
+                    tree=tree,
+                )
+            )
         return suites, result if all(check.passed for check in checks) else "failed", checks
     facts = prepared.facts
     refinements = facts.refinements
@@ -8581,15 +9248,32 @@ def _run_delivery_cases(
         if scope["missing_required"] or not execute(suite, scope["required_ids"]):
             blocked = True
             break
+    delivery_context = _build_check_selection_context(
+        decision,
+        selection_mode="reach",
+        selection_base=decision.baseline,
+        tree=tree,
+    )
     if not blocked and frontend_tests:
         command_checks = _run_command_checks(
-            root, _selected_final_checks(root, decision, "reach", deferred=False), owned=True,
+            root,
+            _selected_final_checks(root, decision, "reach", deferred=False),
+            owned=True,
             prerequisite_results=prerequisite_results,
+            selection_context=delivery_context,
         )
         checks.extend(command_checks)
         blocked = any(not check.passed for check in command_checks)
     if not blocked and browser_tests:
-        browser = run_browser_suites(root, decision, "reach", owned=True, prerequisite_results=prerequisite_results)
+        browser = run_browser_suites(
+            root,
+            decision,
+            "reach",
+            owned=True,
+            prerequisite_results=prerequisite_results,
+            selection_base=decision.baseline,
+            tree=tree,
+        )
         checks.extend(browser)
         blocked = any(not check.passed for check in browser)
     for scope in scopes.values():
@@ -8607,7 +9291,8 @@ def _run_delivery_cases(
     final_check_names = _final_command_check_names(root)
     failed |= any(
         check.name in final_check_names
-        and check.returncode not in (None, 0)
+        and not check.passed
+        and check.skipped is None
         and check.stopped is None
         for check in checks
     )

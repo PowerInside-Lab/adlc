@@ -196,6 +196,7 @@ To check on, steer, or resume a feature, you can also ask from any agent session
 | Skip plan review on a low-risk feature | *"skip plan review for `<slug>`: `<your reason>`"* |
 | Recover a closed or stuck coordinator | *"recover the ADLC coordinator for `<slug>`"* |
 | Inspect KPIs, costs, or retrospective | *"show ADLC KPIs and retrospective for `<slug>`"* / *"compare ADLC KPIs across features"* |
+| Find review findings that repeat across features | *"audit the ADLC review findings"* / *"audit the ADLC review findings since October 1"* |
 | Archive finished feature workspaces | *"archive ADLC feature `<slug>`"* |
 
 ### Common scenarios — automatic defaults vs. manual overrides

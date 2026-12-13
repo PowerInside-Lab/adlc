@@ -1581,6 +1581,10 @@ def select(
             if path in known_files:
                 selected |= reach.executors(path)
                 continue
+            declared = reverse_entry(path, root=root)
+            if declared is not None and declared.declared_only:
+                selected.update(declared.readers)
+                continue
             importers = direct_importers(root, path, index=index(direct_only=True))
             if not importers:
                 unresolved[path] = (

@@ -5393,6 +5393,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     retrospective_command.add_argument("slug")
 
+    findings_command = commands.add_parser(
+        "findings",
+        help="one row per decided review finding, across active and archived features",
+    )
+    findings_command.add_argument(
+        "--since",
+        default="",
+        metavar="YYYY-MM-DD",
+        help="only findings decided on or after this day",
+    )
+    findings_command.add_argument(
+        "--after-commit",
+        default="",
+        metavar="COMMIT",
+        help="only findings that the records of this commit do not hold",
+    )
+    findings_command.add_argument(
+        "--at-commit",
+        default="",
+        metavar="COMMIT",
+        help="read the records of this commit, not the files of the checkout",
+    )
+
     kpi_command = commands.add_parser(
         "kpi", help="what a feature cost, or one row per feature"
     )
@@ -6432,6 +6455,16 @@ def _run(args: argparse.Namespace, root: Path) -> int:
 
         print(retrospective.render(state.load(root, args.slug)), end="")
         return 0
+
+    if args.command == "findings":
+        from adlc import findings
+
+        return findings.main(
+            root,
+            since=args.since,
+            after_commit=args.after_commit,
+            at_commit=args.at_commit,
+        )
 
     if args.command == "kpi":
         if args.slug and (args.all_features or args.review_convergence):

@@ -118,7 +118,12 @@ def _objections(lines: list[str], known: set[str]) -> list[str]:
     return reasons
 
 
-def findings(text: str) -> list[dict[str, Any]]:
+def finding_texts(text: str) -> list[tuple[dict[str, Any], str]]:
+    """Each finding heading of a report as its record and its whole text.
+
+    The record keeps only the first 1,024 characters as `excerpt`; the
+    cross-feature extractor reads the paths of the whole finding.
+    """
     lines = documents._outside_fences(text)
     found = []
     for index, line in enumerate(lines):
@@ -128,10 +133,15 @@ def findings(text: str) -> list[dict[str, Any]]:
         end = index + 1
         while end < len(lines) and not lines[end].startswith("#"):
             end += 1
+        body = lines[index + 1 : end]
         found.append(
-            _record(match[1].upper(), match[2].strip(), lines[index + 1 : end])
+            (_record(match[1].upper(), match[2].strip(), body), "\n".join(body))
         )
     return found
+
+
+def findings(text: str) -> list[dict[str, Any]]:
+    return [record for record, _ in finding_texts(text)]
 
 
 def _supplement(item: dict[str, Any], fields: dict[str, Any]) -> None:
@@ -295,6 +305,9 @@ def review_entry(
     for line in checks:
         if "remaining-defect" in line.lower():
             closures.extend(i for i in IDENTIFIER.findall(line) if i in origins)
+    # A skipped recheck carries an old finding forward, but the critic may
+    # still have put the only new objections in the verdict.
+    reported_closure = bool(closures)
     context = workflow_rules.review_context(ws.state, stage, tuple(child["phases"]))
     for earlier in context.previous:
         closures.extend(
@@ -314,6 +327,7 @@ def review_entry(
             continue
         if ref in origins:
             closures.append(ref)
+            reported_closure = True
         else:
             items.append(_record(ref, defects, []))
     closures = list(dict.fromkeys(closures))
@@ -354,7 +368,7 @@ def review_entry(
         if explicitly_clean_findings
         else _objections(findings_lines, known)
     )
-    if stated in NEGATIVE or not stated:
+    if not (defined or reported_closure) and (stated in NEGATIVE or not stated):
         reasons.extend(_objections(sections.get("verdict", []), known))
     for reason in dict.fromkeys(reasons):
         items.append(_record("", reason, [reason]))

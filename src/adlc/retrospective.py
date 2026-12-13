@@ -36,6 +36,7 @@ from adlc import (
     state,
     stops,
     timeline,
+    verify,
     workflow_rules,
     workspace,
 )
@@ -379,7 +380,9 @@ def _delivery(runs: list[dict[str, Any]], entries: list[dict[str, Any]]) -> list
         checks = [
             f"`{c.get('name')}`"
             for c in run.get("checks") or []
-            if isinstance(c, dict) and c.get("returncode") != 0 and not c.get("skipped")
+            if isinstance(c, dict)
+            and not verify._check_from_dict(c).passed
+            and not c.get("skipped")
         ]
         cases = [
             f"`{node}`"

@@ -439,6 +439,22 @@ def test_a_new_python_file_nothing_imports_is_unresolved(mapped: Path) -> None:
     assert "backend/services/orphan.py" in selection.unresolved
 
 
+def test_a_mixed_change_respects_a_standalone_python_worker(mapped: Path) -> None:
+    """Changing a script alongside the worker used to defer both suites (issue 669)."""
+    worker = "backend/scripts/worker.py"
+    script = "scripts/check.sh"
+    reader = "backend/tests/test_lifecycle.py"
+    entries = {worker: {"readers": [], "declared_only": True}, script: [reader]}
+    write_fixture_test_map(mapped, overrides={"reverse_map": entries})
+    _write(mapped, worker, "")
+
+    selection = reach.select(mapped, [worker, script])
+
+    assert not selection.unresolved
+    assert selection.unit == (reader,)
+    assert selection.integration == ()
+
+
 # --- The naming search ------------------------------------------------------
 
 
