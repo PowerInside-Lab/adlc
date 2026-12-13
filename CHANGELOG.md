@@ -4,6 +4,22 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.34 — 2026-12-13
+
+### Changed
+
+- In Lead mode, `./adlc orca start` now selects the Lead based on the work needed to deliver the whole feature, including integration, verification, and repairs.
+  ADLC tries Codex GPT-6.2 Sol at medium effort first, then Claude Sonnet 5.5 at medium effort, then Jev.
+  Retry and resume reuse the saved assessment.
+  An explicit `--lead` choice still takes precedence.
+
+### Fixed
+
+- The [review instructions](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/model-policy.md#the-provider-pairing-rule) now distinguish the two execution modes.
+  Lead mode prefers a different provider for review and can use the author’s provider in a separate session.
+  Coordinator mode requires a different provider.
+  Automatic Lead replacement also permits a previous reviewer’s provider when no other eligible provider is available.
+
 ## 0.2.33 — 2026-12-12
 
 ### Changed

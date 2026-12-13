@@ -7523,13 +7523,25 @@ def _specification_assessment(
     start: dict[str, Any],
     preconditions: Callable[[], Any] | None,
 ) -> dict[str, Any]:
-    """The `assess` answer: the need criteria, the request, and the one command.
+    """Return the coordinator's criteria, request and selection command."""
+    evidence, available = request_evidence(slug, start, preconditions)
+    return {
+        "action": "assess",
+        "criteria": chooser.criteria(root, chooser.SPECIFICATION_NEED),
+        "evidence": evidence,
+        "evidence_available": available,
+        "next": f"./adlc orca specification-model {slug} --need "
+        f"<{'|'.join(SPECIFICATION_ANSWERS)}> --reason '<one line>'",
+    }
 
-    The request is the only evidence, and nothing here is saved. An issue's
-    title and description are read only through `preconditions`, which
-    `./adlc orca plan` alone passes, so the Stop hook and `launch` never wait
-    for Linear; both fields are printed as untrusted text, and no comment,
-    media reference, or URL is read.
+
+def request_evidence(
+    slug: str, start: dict[str, Any], preconditions: Callable[[], Any] | None
+) -> tuple[str, bool]:
+    """Fence only the initial title and description for either assessment.
+
+    Lead startup and coordinator planning supply the reader for linked issues.
+    Callers without a reader can report missing evidence without waiting for Linear.
     """
     issue = str(start.get("linear_issue") or "")
     available = True
@@ -7561,14 +7573,7 @@ def _specification_assessment(
                     str(fields.get("description") or ""),
                 ),
             ]
-    return {
-        "action": "assess",
-        "criteria": chooser.criteria(root, chooser.SPECIFICATION_NEED),
-        "evidence": "\n".join(evidence),
-        "evidence_available": available,
-        "next": f"./adlc orca specification-model {slug} --need "
-        f"<{'|'.join(SPECIFICATION_ANSWERS)}> --reason '<one line>'",
-    }
+    return "\n".join(evidence), available
 
 
 def save_specification_selection(

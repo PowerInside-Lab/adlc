@@ -1,6 +1,6 @@
 # ADLC Operator Guide
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-13*
 
 This is the daily handbook for the **Product Owner** who runs features with the Agent-Driven Development Lifecycle (ADLC) through Orca.
 ADLC records call the Product Owner the `operator`.
@@ -48,7 +48,7 @@ ADLC does four things on its own:
 ```text
 Product Owner (plain-language request)
   → Lead Author (in isolated feature worktree, local or remote)
-    → Built-in AI routing + Optional sequential delegate + Cross-provider critics
+    → Built-in AI routing + Optional sequential delegate + Critics in separate sessions
       → You step in only when a tab says " · waiting for you"
         → Verified merge to the remote default branch + the Linear completed state
 ```
@@ -97,9 +97,18 @@ In Lead mode, answer required questions and approvals in the same continuing Lea
 
 ## How automatic routing works
 
-Initial request need selects the Lead's capability before the specification exists; it does not select route, stops, risk, or a larger spending limit.
-An unavailable assessment records the policy fallback and its cause.
-The completed specification still determines feature complexity and the review route.
+ADLC chooses one Lead for the work through delivery.
+It uses the initial title and description to estimate the reasoning needed to analyze, design, implement, integrate, verify and repair the change.
+For example, a spelling correction with an existing check can be `bounded`.
+A short request to retry a payment without a second charge requires `substantial` reasoning about recovery.
+The [Lead criteria](../src/adlc/resources/references/model-policy.md#lead-need) define all four levels.
+
+For this choice, ADLC tries Codex GPT-6.2 Sol medium, then Claude Sonnet 5.5 medium, then Jev if available.
+It skips excluded or unavailable candidates and stops at the first valid answer within the shared time limit.
+If the request gives too little evidence or no assessor answers, ADLC uses the policy fallback (currently `ordinary`) and records why.
+Startup shows the assessor separately from the selected Lead.
+An explicit Lead choice still applies, and retry or resume reuses the saved assessment.
+The assessment leaves the spending limit, risk, complexity, route and approval decisions to their existing rules.
 
 ADLC chooses the process on its own, so you configure no modes before starting work.
 Knowing what it picks still helps: you can predict how a task will run, and when to override it.
@@ -110,9 +119,9 @@ Knowing what it picks still helps: you can predict how a task will run, and when
 
 | Route | What runs |
 | --- | --- |
-| `direct` | Implementation and cross-provider code review only |
-| `plan` | Plan, implementation, and cross-provider code review, without intermediate reviews |
-| `plan-reviewed` | Adds planning and cross-provider plan review before code is written |
+| `direct` | Implementation and code review only |
+| `plan` | Plan, implementation, and code review, without intermediate reviews |
+| `plan-reviewed` | Adds planning and plan review before code is written |
 | `spec-reviewed` | Adds spec review before implementation |
 | `all-reviews` | Full spec, plan, and code reviews, available as an explicit choice |
 | `doc-only` | Spec and spec review only, for design proposals, architecture decision records, or non-code deliverables with a known check (open-ended research runs outside the lifecycle) |
@@ -201,7 +210,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
   1. **Direction check (stop 1).**
      The specification agent shows the concrete customer experience, the scope boundary, and any open product question (one per dialog) before spending tokens on building the wrong thing.
   2. **Autonomous middle.**
-     Planning when required, implementation, cross-provider code review, and author fix passes run without interrupting you.
+     Planning when required, implementation, code review, and author fix passes run without interrupting you.
   3. **Acceptance trial (stop 2).**
      A lightweight agent runs the spec's objective checks itself and shows you only the **real observed result** and any unverified **gaps**.
      If a defect is fixed, you re-check only what changed.
@@ -219,7 +228,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
     Review visual polish once in a live browser across an assembled batch rather than pausing every screen feature.
   - **Net-new visual design (opt-in prototype loop):** a request or linked issue that names a design reference, or a repository rule that explicitly requires mockups, activates the screen contract and comparison requirements, including under `no-stops`.
     Phase 1 builds a working prototype at the development route that the repository's UI rules name.
-    An independent cross-provider design critic opens the prototype in a browser and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
+    An independent design critic opens the prototype in a browser and measures layout, contrast, responsiveness, and keyboard flow against the repository's design rubric.
     Only then does the run pause for your visual review in **Orca Design Mode** or browser annotations, and later phases and `code-review` check the implementation against your approved design.
 - **Optional manual overrides:** if an issue only tweaks copy or an existing control and already references an approved screen contract, describe the exact change in the issue so the run uses `end-only` (or `no-stops` when `workflow.unattended_merge: true` is configured).
 
@@ -256,7 +265,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
   The number of files, and concurrency, do not select `plan-reviewed`.
   You say *"start ADLC feature from Linear issue PROJ-412"* (or attach a browser recording or a Design Mode note).
   Because the expected behavior is settled, ADLC skips the direction check and `accept`.
-  It traces the root cause, writes a reproducing regression test alongside the fix, runs cross-provider review, and pauses only once, at `Merge`.
+  It traces the root cause, writes a reproducing regression test alongside the fix, requests a review, and pauses only once, at `Merge`.
 - **Optional manual overrides:**
   - add *"with no stops"* when you launch a batch of clear, low-risk bug tickets, so that they fix, review, verify, and merge with **0 stops**;
   - ask for `start-and-end` if you want to verify the fix interactively in `accept` before merging.
@@ -280,7 +289,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
     High-risk bookkeeping keeps the merge stop.
 - **Optional manual overrides:**
   - *"use `end-only`"* on a bookkeeping task — if you still want to confirm `Merge` yourself;
-  - *"review with Grok"* or *"review with Antigravity"* on a design document — to pick a specific cross-provider critic for `spec-review`.
+  - *"review with Grok"* or *"review with Antigravity"* on a design document — to pick a specific critic for `spec-review`.
 
 ---
 
@@ -301,19 +310,27 @@ feature_budget_usd = 50.00
 
 ### Models, harnesses, and critics
 
+By default, you work with one Lead from request to delivery.
+In coordinator mode, a coordinator assigns each stage to a worker and you talk to the author of the current stage.
+
+Every review runs in a separate session.
+In Lead mode, ADLC prefers a reviewer from a different AI provider.
+If only the author’s provider is available and eligible, the review still runs.
+In coordinator mode, the reviewer must use a different provider from every author who contributed to the work under review.
+
 For new work, explicit `--lead` or `--execution-mode` takes precedence over repository `workflow.execution_mode`, then the built-in Lead default applies.
 Use `--execution-mode coordinator` for a separate coordinator; coordinator-specific startup options also select that mode.
 Saved Lead and coordinator features, including legacy records without a mode, retain their saved mode and owner after defaults change.
 Resume with `./adlc orca start <slug>`; a conversion attempt starts no second writer.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` are soft preferences with `tool` and optional supported `model`/`effort`.
-Startup ranks quota room per active assignment when every reading exists (active work first otherwise), then preference and existing rotation/policy order, while preserving explicit restrictions and an independent critic provider.
+Startup ranks quota room per active assignment when every reading exists (active work first otherwise), then preference and existing rotation/policy order, while respecting explicit restrictions and the [provider-pairing rule](../src/adlc/resources/references/model-policy.md#the-provider-pairing-rule).
 Missing readings stay unknown, and optional delegation yields before independent review.
 The [Lead table](../src/adlc/resources/references/model-policy.md#continuing-lead) sets the author model and effort for the selected lifecycle.
 Startup uses the request level to suggest an optional delegate and a provisional critic.
 At child launch ADLC checks the recorded complexity, quota, and contributing providers again.
 The matched pilot supports this operating choice but establishes no general speed, cost, capability-equivalence, or cache guarantee.
 
-ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects cross-provider critics automatically:
+ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects critics automatically.
 
 - **Codex** uses GPT-6.3 Astra for Lead, delegated coding, and reviews.
   GPT-6.2 Sol handles light work and is the second coordinator candidate.
@@ -325,7 +342,8 @@ ADLC treats an agent as **Model + Harness**, resolves effective model and effort
   You can also choose Claude through Antigravity explicitly for one executable stage of one feature, including implementation.
   Use `./adlc runners <slug> --stage implement --harness antigravity --model claude-sonnet-5-5 --effort medium`, or add `--spec-harness antigravity --spec-model claude-opus-5-5 --spec-effort high` at feature start.
   Both Claude families support Low, Medium, and High; an unqualified Claude model still selects Claude Code.
-  Reviews must use a provider different from the producer; Claude through Antigravity remains Anthropic, and an unattributed author conservatively excludes every provider its harness can run.
+  Claude through Antigravity counts as Anthropic.
+  In coordinator mode, if the author’s model is unknown, ADLC excludes every provider the author’s harness can use.
   `./adlc runners <slug> --stage implement --clear-stage` restores that stage's defaults.
 - **Grok** (Grok 4.7) can serve as an explicitly selected critic or coordinator.
 
@@ -344,12 +362,10 @@ Your explicit choice of a harness or model is never moved to another model; in L
 A live coordinator is never replaced because of its quota.
 In coordinator mode, automatic author and critic selection follows its existing quota policy, and an explicitly chosen author can launch at the cutoff.
 Lead role selection refuses known quota-cutoff assignments, including explicitly constrained ones, and retains the request for recovery when no pairing is eligible.
-An independent critic still uses a provider different from every retained author contribution.
 You can set a repository-wide coordinator in `.adlc/config.yml` (`coordinator: {tool: codex, model: gpt-6.2-sol, effort: medium}`) or override it for one feature (`./adlc runners <slug> --coordinator codex`); your choice opens also at the cutoff.
 
 A *headless* critic runs as a non-interactive command, and the *ordinary pool* is the set of critics that ADLC rotates through by default.
 
-Every review runs on a **different AI provider** from the author's.
 To override any harness or model on a feature, ask an agent: for example, *"review this feature with Antigravity"*.
 
 ### Visual UI design loop
@@ -361,7 +377,7 @@ When the triggered branch needs a new mockup, ADLC runs this loop before data co
 
 - **Browser-measured critic first.**
   The agent builds a live prototype at the repository's prototype route across all screen states, light and dark themes, and desktop and mobile widths.
-  An independent cross-provider design critic then opens that prototype in a browser and measures it against the repository's design rubric, so obvious layout, contrast, and interaction defects are fixed before you look.
+  An independent design critic then opens that prototype in a browser and measures it against the repository's design rubric, so obvious layout, contrast, and interaction defects are fixed before you look.
 - **Interactive browser review.**
   You inspect only passing candidates, clicking and commenting directly on elements in **Orca Design Mode** (or in interactive browser annotations that the agent opens).
   Your verdicts calibrate the critic rubric over time, and the approved prototype becomes the contract checked during `code-review`.
@@ -389,7 +405,7 @@ Separating Production from your integration trunk lets everyday low- and medium-
   In attended runs, the close worker asks for your `Merge` confirmation **before** it runs the final merge check.
   The question shows the remote branch state, the batch regression status, and the follow-up tickets.
   Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against the feature's remote target branch (`origin/HEAD` or `--base-branch`) without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes the target branch, and moves the Linear issue to its completed state.
-  If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue, runs fresh cross-provider code review when non-inert repository code changed after `close`, and asks again.
+  If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue, runs fresh code review when non-inert repository code changed after `close`, and asks again.
 - **Full repository regression.**
   Feature checks run only the tests that the change can affect.
   The full repository regression, the slow tests included, runs locally in batches, after a group of merged features.

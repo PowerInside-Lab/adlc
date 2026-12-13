@@ -1,6 +1,6 @@
 """Try policy candidates in order to answer one closed feature question.
 
-It assesses initial specification need from a request and answers complexity
+It assesses the continuing Lead's work from a request and answers complexity
 and workflow questions. The complexity selects the model and effort
 of every later stage, and the preset table in `references/model-policy.yml` is
 the source of truth for what each value runs; the chooser proposes the value
@@ -125,13 +125,14 @@ JUDGMENTS: dict[str, Question] = {
         ("exact-request", "Exact request"),
     )
 }
-#: Initial specification need, judged from the request before author launch.
+#: The coordinator and the continuing Lead share levels but assess different work.
 SPECIFICATION_NEED = Question(
     "need",
     CRITERIA_PATH,
     "## Specification need",
     (*policy.SPECIFICATION_NEEDS, policy.INSUFFICIENT_EVIDENCE),
 )
+LEAD_NEED = replace(SPECIFICATION_NEED, heading="## Lead need")
 
 
 @dataclass(frozen=True)
@@ -246,8 +247,8 @@ def assess_request(
     *,
     excluded: tuple[str, ...] = (),
 ) -> Proposal | Failure:
-    """Assess initial capability with the existing closed-question executor."""
-    return _ask(root, SPECIFICATION_NEED, text, "request", None, None, excluded)
+    """Assess the work one Lead must carry through delivery."""
+    return _ask(root, LEAD_NEED, text, "request", None, None, excluded)
 
 
 def _ask(
@@ -266,7 +267,8 @@ def _ask(
     table = policy.load(root)
     environment = dict(os.environ if environ is None else environ)
     outcomes: list[str] = []
-    allowed = [c for c in table.chooser if c.tool not in excluded]
+    candidates = table.lead_assessors if question is LEAD_NEED else table.chooser
+    allowed = [c for c in candidates if c.tool not in excluded]
     # A harness at the quota cutoff starts no process and takes no share of
     # the budget; the quota is read only when a harness could run.
     reading = (
@@ -276,7 +278,7 @@ def _ask(
     )
     permitted = len({c for c in allowed if not reading.at_cutoff(c.tool, c.model)})
     seen: set[policy.ChooserCandidate] = set()
-    for candidate in table.chooser:
+    for candidate in candidates:
         if candidate.tool in excluded:
             outcomes.append(_candidate_outcome(candidate, "skipped: excluded"))
             continue

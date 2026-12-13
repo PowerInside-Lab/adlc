@@ -1,6 +1,6 @@
 # ADLC in Orca
 
-*Last updated: 2026-12-10*
+*Last updated: 2026-12-13*
 
 This document states how ADLC features run in Orca, the agent development environment (ADE).
 Orca gives every feature its own Git worktree, an agent terminal in that worktree, a diff view, and an `orca` CLI that agents can drive.
@@ -44,7 +44,7 @@ For automatic effort selection by request level, use `--execution-mode lead` wit
 Startup prints the chosen harness, model, and effort.
 Ordinary stage changes keep this choice; a stage recommendation does not replace the Lead or increase its model tier.
 Without either option, a new feature follows the repository mode, then the built-in Lead default.
-Startup assesses request need once and jointly recommends eligible Lead, optional delegate, and independent critic identities.
+Startup assesses request need once and jointly recommends a Lead, an optional delegate, and a critic for a separate session.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` preferences rank after quota room per active assignment (active work first when a reading is missing), below explicit restrictions.
 Missing quota stays unknown; optional delegation yields before critic independence.
 The reported critic is provisional, and actual child launch checks current quota, declared complexity, and actual contributing providers again.
@@ -86,8 +86,16 @@ Both Claude families support Low, Medium, and High; pass the base model separate
 The explicit stage choice persists across retries and applies only to its named feature and stage, including an individually selected critic.
 Other stages, delivery, and approval presentations keep their own selections.
 Use `./adlc runners <slug> --stage implement --clear-stage` to return to defaults.
-Without the harness input, a Claude model option still selects Claude Code; automatic selection never chooses Claude through Antigravity.
-Claude remains Anthropic for provider independence, so it cannot review an object written by another Anthropic model.
+Without the harness input, an explicit Claude model option selects Claude Code.
+
+Every review runs in a separate session.
+In Lead mode, ADLC prefers a reviewer from a different provider.
+In coordinator mode, ADLC requires a provider that did not contribute to the work under review.
+
+Claude counts as an Anthropic model even when you run it through Antigravity.
+If an Anthropic model wrote the code and only Anthropic qualifies for review, Lead mode can still run the review.
+Coordinator mode waits for another provider.
+
 Orca owns workspace trust, the agent listing, and task delivery.
 
 A first start from an issue reads the issues that block it, and refuses before it creates or saves anything while a blocker is neither done nor canceled; run it again with `--despite-blockers '<your reason>'` only when the feature does not need that work, because a phase started beside unmerged work waits for an answer nobody sees.
@@ -348,7 +356,7 @@ Manual procedure:
 
 - Run every stage from the worktree's agent terminal: `/adlc <stage> <slug>` in Claude Code, `$adlc <stage> <slug>` in Codex.
 `./adlc status <slug>` prints the next stage and the workflow.
-- **Provider hop.** A review runs on a provider other than the producer's (`references/model-policy.md`).
+- **Reviewer selection.** In coordinator mode, the [provider-pairing rule](../src/adlc/resources/references/model-policy.md#the-provider-pairing-rule) requires a reviewer from a different provider.
 In an Orca terminal a completion whose next stage needs another harness prints the coordinator command instead of a `model-switch` wait; to stay manual, open the other agent in the same worktree, in a split or a new tab, and run the next stage there:
   ```bash
   orca terminal create --worktree active --command "codex -c features.default_mode_request_user_input=false -c include_collaboration_mode_instructions=false" --title "codex review" --json
@@ -440,7 +448,7 @@ For coordinator mode, the close worker retains the delivery assignment described
    Valid completed cases retain their original evidence across repairs; failed, affected, new, and unfinished cases rerun.
    When the check passes, the same command publishes the feature branch, creates the merge commit from the tested candidate without a working tree, pushes the selected target branch, and for a linked feature posts the completion comment and completes the Linear issue, never force-pushing; it asks no second question, and it prints each deferred suite and its reason.
    A failed case or a failed check ends the saved answer and merges nothing: after the repair, the next `./adlc merge <slug>` proposes again, and the merge question comes again before the next check.
-   When a post-close repair changes non-inert repository files outside the feature workspace (for example `src/app.py`), `./adlc merge <slug>` refuses to record a replacement proposal, refuses `approve --object merge --answer go`, and refuses unattended `no-stops` delivery until a provider-independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) covers every post-close code commit.
+   When a post-close repair changes non-inert repository files outside the feature workspace (for example `src/app.py`), `./adlc merge <slug>` refuses to record a replacement proposal, refuses `approve --object merge --answer go`, and refuses unattended `no-stops` delivery until a new `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) covers every post-close code commit.
    Run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` (or `./adlc begin next <slug>`) to complete that post-close review without repeating `close` or losing `status: closed`; target advances, transient retries, inert or workspace-only commits, and proved `target` and `evidence` commits need no new review.
    An interruption with no failed case keeps the answer: run `./adlc merge <slug>` again.
    One saved answer covers the reviewed feature and destination across proved target merges and tool-generated evidence commits.

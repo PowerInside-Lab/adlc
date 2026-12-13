@@ -6,6 +6,7 @@ The chooser calls use fake executables and fake HTTP.
 
 from __future__ import annotations
 
+import os
 import sys
 import urllib.error
 from collections.abc import Callable, Mapping
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from adlc import chooser, policy, quota
+from adlc import chooser, coordination, lead, policy, quota, workspace
 
 
 def _no_jev_key(directory: Path) -> dict[str, str]:
@@ -128,6 +129,37 @@ def _at_cutoff(*providers: str) -> quota.Reading:
     return quota.parse(
         {name: {"status": "ok", "weekly": {"usedPercent": 99}} for name in providers}
     )
+
+
+def test_lead_retry_never_spends_a_second_assessment(
+    fake_harness: Callable[..., dict[str, str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first valid answer spends the request's one assessment, even
+    when the answer selects the fallback. A retry must reuse it."""
+    calls = tmp_path / "calls"
+    for name, answer in (
+        ("codex", "need: insufficient-evidence — The change is missing."),
+        ("claude", "need: ordinary — A local change."),
+    ):
+        fake_harness(
+            tmp_path / "bin",
+            f"with open({str(calls)!r}, 'a') as f: print({name!r}, file=f)\n"
+            f"print({answer!r})",
+            name,
+        )
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    path = workspace.workspace_dir(tmp_path, "demo") / coordination.STATE_FILE
+    path.parent.mkdir(parents=True)
+    saved = coordination.DriverState("demo", str(tmp_path))
+    saved.start = {"title": "Update as discussed", "execution_mode": "lead"}
+    lead.prepare_start(tmp_path, "demo", saved, orca=None)
+    resumed = coordination.DriverState.load(path, "demo", str(tmp_path))
+    lead.prepare_start(tmp_path, "demo", resumed, orca=None)
+    assert calls.read_text().splitlines() == ["codex"]
+    assert resumed.start["lead_assessment"]["source"] == "fallback"
+    assert resumed.start["lead_assessment"] == saved.start["lead_assessment"]
 
 
 def test_chooser_skips_a_harness_at_the_cutoff(

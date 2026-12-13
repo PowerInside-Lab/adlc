@@ -1,20 +1,5 @@
 # Agent-Driven Development Lifecycle (ADLC)
 
-## What a review protects
-
-Suppose a critic finds a defect and the author edits the code before the Lead collects the report.
-The objection still matters.
-The Lead keeps the report, resolves the defect and obtains review of the changed code before delivery.
-That lets work continue without treating the earlier review as evidence for later edits.
-
-ADLC starts with the requested result and names the harm a check prevents.
-It limits the action that could cause that harm, respects the decisions you reserve and keeps useful work after failure.
-It reuses evidence and measures the effect on delivery, cost and your time.
-The release lists these principles and the corresponding actions in `references/requirements.yml`.
-The Python dependency lockfile serves a separate purpose.
-
-## How ADLC works
-
 **When AI agents can write code quickly, human attention becomes the bottleneck in software delivery.**
 ADLC is an operating model built around a single human **Product Owner** — a product manager, founder, or technical lead — that turns one person's product judgment into the output of an entire engineering team.
 
@@ -68,7 +53,7 @@ Even with strong modern harnesses, running autonomous agents across a real produ
    Without clear boundaries, you either babysit routine questions and parallel branches or risk silent changes to customer behavior, pricing, or security.
 2. **Same-harness review leaves blind spots.**
    Built-in reviewer subagents help, but they share the author's model family and assumptions, and agents can write tests that confirm their own mistakes.
-   Without independent cross-provider review and a clean handoff to acceptance, verifying the work falls back on a human.
+   Without independent review and a clear acceptance process, verifying the work falls back on a human.
 3. **Harness memory is siloed, and prompt rules can slip.**
    Built-in memory stays tied to one tool and one machine, while long sessions gradually lose track of Markdown rules.
    Multi-feature products need shared Git-backed memory and deterministic tooling, so that any harness follows the same state and decisions.
@@ -86,22 +71,16 @@ Only the Product Owner is a human; every other role below is an AI agent.
   Some engineering literacy helps when weighing technical trade-offs, but how technical the Product Owner is stays flexible by design, because AI agents handle architecture, coding, testing, and tooling.
   As Product Owner, you do not babysit edits or approve every step of a pipeline, and no agent asks you to run a command, repair tooling, or verify a technical fact it can check itself.
   You step in only where product judgment changes the outcome: confirming what the feature should do, settling product or security forks, trying the finished result, and approving the merge.
-- **Lead Author (AI agent) — continues through a feature by default.**
-  Each feature runs in its own isolated copy of the repository on its own branch.
-  One continuing Lead writes, invokes checked lifecycle commands, optionally delegates one coding contribution at a time, and presents required decisions in its terminal.
-  Independent critics run in separate background sessions; the Lead checks and accepts their request-bound results.
-- **Coordinator (AI agent) — dispatches workers when selected.**
-  Explicit coordinator selection and existing saved coordinator features retain the separate driver and stage-author workflow.
-- **Authors (AI agents) — build and converse.**
-  Each deliverable — the specification, the implementation plan, and the code — has one author agent.
-  The author of the current deliverable talks to you, answers review findings, and edits the work.
-  The coordinator asks only when it is holding for you, and the close worker asks the merge question.
-- **Independent critics (AI agents) — check and report.**
-  Every review runs in a fresh session.
-  Lead mode prefers a different provider and keeps the review when only an overlapping provider qualifies or the harness omits the answering model.
-  Coordinator mode requires another provider.
-  A critic assumes nothing, verifies claims against the real code, checks security and simplicity, writes a structured verdict, and exits without touching the code.
-  Errors are caught before they ever reach you.
+- **Lead Author (AI agent) — takes your request through delivery.**
+  Each feature has its own workspace and branch.
+  The Lead writes the specification, plans the work when needed, implements the change, and runs the checks.
+  It can delegate part of the coding to another agent.
+  You discuss the feature and make decisions in the same conversation with the Lead.
+- **Independent critics (AI agents) — check the work.**
+  Each critic works in a separate session, checks the author’s claims against the code, and reports defects to the Lead.
+  ADLC prefers a different AI provider for review.
+  If only the author’s provider is eligible, the review still runs.
+  The Lead addresses the findings.
 
 ## What it feels like in practice
 
@@ -127,11 +106,13 @@ Of its five steps, only three need you:
 1. **You write the request in plain words** (or point at an issue).
    ADLC opens an isolated workspace and one continuing Lead on its own branch.
 2. **Direction check (human checkpoint 1).**
-   Before writing code or a full plan, the specification agent shows you the concrete customer experience, confirms what stays out of scope, and asks any product questions one at a time — before spending tokens on building the wrong thing.
-3. **Autonomous design, build, and cross-provider review.**
-   Behind the scenes, the coordinator routes the feature through planning, independent review on another AI provider, phased implementation, automated verification, code review, and an author fix pass, recovering stuck or rate-limited workers on its own.
+   Before writing code or a full plan, the Lead shows you the concrete customer experience, confirms what stays out of scope, and asks any product questions one at a time — before spending tokens on building the wrong thing.
+3. **Autonomous design, build, and review.**
+   Behind the scenes, the Lead plans the work, requests the required reviews, implements the change in phases, runs automated checks, and addresses code review findings.
+   Critics review the work in separate sessions, using a different AI provider when possible.
+   The Lead recovers stalled or rate-limited agents automatically.
 4. **Acceptance trial (human checkpoint 2).**
-   A lightweight acceptance agent verifies the objective checklist itself and presents only the observed result, plus any checks it could not run, for your verdict.
+   The Lead verifies the objective checklist and presents only the observed result, plus any checks it could not run, for your verdict.
    If a defect is fixed, you re-check only what changed.
 5. **Clean close and merge (human checkpoint 3).**
    ADLC reconciles documentation, writes a short retrospective with measured costs and follow-up tickets, and asks whether to merge.
@@ -153,7 +134,7 @@ Of its five steps, only three need you:
 - **Visual UI design built into the loop.**
   Visual design is notoriously hard for AI agents to get right on their own.
   When the request names a design reference or repository rules require mockups, ADLC preserves that reference or builds the required live prototype before data connection.
-  A cross-provider design critic measures it in a browser against the repository's design rubric, and you review the candidate before data connection.
+  A design critic measures it in a browser against the repository's design rubric, and you review the candidate before data connection.
 - **KPIs designed to reduce human load, plus transparent economics.**
   ADLC treats the Product Owner's attention as a measurable KPI, not an afterthought.
   Every feature tracks how many times it interrupted you (**stops**), how long work waited on a human answer (**human wait**), how often you overrode an agent's default (**override rate**), and how many review findings were rejected.
@@ -202,7 +183,7 @@ If code inspection uncovers ambiguity, they add human checkpoints automatically,
 
 ### 1. Review route
 
-The **AI specification agent** reads the codebase and answers two yes/no questions to determine which reviews run:
+The **Lead** reads the codebase and answers two yes/no questions to determine which reviews run:
 
 1. *Does this change a rule of the product (what a user gets, pays, sees, or is allowed to do)?*
 2. *Does it contain a design decision (a schema migration, a public API/contract change, multi-phase work, or a new standing rule for agents)?*
@@ -222,7 +203,7 @@ Explicit choices remain effective; the legacy `secured` alias requires high risk
 Select stages at startup with `./adlc orca start <slug> --route <entry>`; `--critic` selects reviewer harnesses instead.
 
 A design proposal, architecture decision record, or non-code analysis whose deliverable and verification check are already defined uses the `doc-only` route (`specification` → `spec-review` → `close`); open-ended research whose outcome cannot yet be stated runs outside the feature lifecycle.
-If implementation later uncovers an unexpected design decision, the worker records it and follows the plan and reviews required by the effective route.
+If implementation later uncovers an unexpected design decision, the Lead records it and follows the plan and reviews required by the effective route.
 
 ### 2. Human-in-the-loop (HITL) stops
 
@@ -242,7 +223,7 @@ Even under `end-only` or `no-stops`, decisions that belong to the Product Owner 
 
 ### 3. Security risk
 
-The **AI specification agent** classifies risk (`low`, `medium`, `high`) from whether the feature changes a security control or boundary (authentication, permissions, billing, secrets, or untrusted input) — never from which files or folders it touches.
+The **Lead** classifies risk (`low`, `medium`, `high`) from whether the feature changes a security control or boundary (authentication, permissions, billing, secrets, or untrusted input) — never from which files or folders it touches.
 High risk automatically adds `plan-security-review` (when planning runs) and `code-security-review` (when implementation runs); no route removes them, and only a recorded Product Owner risk acceptance can skip one.
 Every security finding follows a deterministic attacker-and-impact matrix where only `act` findings block security approval.
 
@@ -258,7 +239,7 @@ Four rules keep interactions clean across all three objects:
 
 - **Authors converse; critics report.**
   A critic inspects the change in a separate session and writes a report without editing product files.
-  Only the object's author talks to the Product Owner, and it applies fixes in a single `resolve` pass after all critics finish.
+  The Lead talks to the Product Owner and applies fixes in a single `resolve` pass after all critics finish.
 - **The Product Owner approves objects, not individual stages.**
   Whenever a feature's stop level includes an approval, it happens once at the end of an object — never after every internal step.
 - **The Product Owner can steer at any moment.**
@@ -282,29 +263,26 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   It assesses request need once, then jointly recommends a Lead, optional delegate, and separately launched critic using active work, complete quota readings, repository preferences, and existing policy order.
   Unknown quota stays unknown; the startup recommendation reserves no future child capacity and changes no spending limit.
   The saved Lead remains the author through stage changes, while actual children recheck launch eligibility and contributing providers.
-  A failed attempt preserves its concrete objections for a replacement critic.
+  <a name="what-a-review-protects"></a>
+  If a review fails, the Lead passes the findings to the replacement critic.
   A later product edit needs a review of the new tree, even if the original report approved the earlier version.
-  Repository `workflow.execution_mode` or explicit `--execution-mode coordinator` can select the separate coordinator workflow; existing saved modes are never converted by a default change.
-  In coordinator mode, the coordinator dispatches stage workers under its existing configured policy.
-  It reuses author sessions to preserve context across `resolve` and approval presentations when that session can be resumed, runs consecutive implementation phases in one session until the **context window** fills, and monitors workers through fast **hooks** that report activity, turn endings, and checked questions without carrying worker prose.
+  See the [Operator Guide](ADLC%20-%20guide.md#models-harnesses-and-critics) for other execution modes and how to select them.
   New features fetch the remote default branch at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and idle open stages can synchronize without a reset.
-  A stuck stage gets up to three attempts (the first, a restart, and a restart on a stronger model), failed attempts can commit diagnostic evidence (`--verdict failed`) while keeping phases pending, and post-acceptance defects run through dedicated repair workers (`--repair`) rather than unowned coordinator edits.
 - **A deterministic CLI and agent-driven setup.**
   One repository CLI owns everything that has a single deterministic answer: agent-led repository initialization and diagnostics (`./adlc init`, `./adlc doctor` without installing unapproved command-allow rules), next-stage derivation, state validation, record writes, timeline rendering, test selection (with static-reader fallback whenever AI prediction is unavailable or returns unknown paths), and merge-candidate assembly.
   Agents keep the judgment.
   ADLC treats worker output, issue comments, and any other external text as untrusted data, which protects it from prompt injection.
-- **Harnesses, models, and cross-provider review.**
+- **Harnesses, models, and review.**
   ADLC treats an agent as **Model + Harness**.
-  In Lead mode, the initial request selects one author for the lifecycle.
-  In coordinator mode, the request selects the specification worker, then the recorded complexity selects plan and implementation workers.
-  Both modes check quota and provider independence when selecting critics.
+  ADLC selects the Lead from the initial request.
+  When selecting critics, ADLC checks quota and prefers a provider that did not contribute to the work.
 
-  - **Codex** uses GPT-6.3 Astra for authors and critics, and GPT-6.2 Sol for light work and coordination.
-  - **Claude Code** uses Fable 5.2 for authors, Opus 5.5 for code reviews, and Sonnet 5.5 for light work and coordination.
+  - **Codex** uses GPT-6.3 Astra for authors and critics, and GPT-6.2 Sol for light work.
+  - **Claude Code** uses Fable 5.2 for authors, Opus 5.5 for code reviews, and Sonnet 5.5 for light work.
   - **Antigravity** uses Gemini 4 Neon for authors, code reviews, and complex document reviews.
     Gemini 4 Carbon reviews trivial and standard specifications and plans.
     Claude through Antigravity counts as Anthropic for provider independence.
-  - **Grok** (Grok 4.7) can serve as an explicitly selected critic or coordinator.
+  - **Grok** (Grok 4.7) can serve as an explicitly selected critic.
 
 - **Two-way Linear sync.**
   Orca holds the Linear credentials and binds each worktree to one verified issue, so agents never touch raw API tokens.
@@ -358,20 +336,20 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   This loop applies when the request or linked issue names a design reference, or repository rules explicitly require a mockup phase, including under `no-stops`.
   With neither trigger, screen work uses ordinary routing and behavior checks without compulsory mockups or visual approval.
   The agent builds a working prototype in code, using the shared design system, for every screen state, theme, and screen size.
-  A cross-provider design critic then opens the running page in a real browser (Playwright) and measures it against the repository's design rubric.
+  A design critic then opens the running page in a real browser (Playwright) and measures it against the repository's design rubric.
   Only a passing candidate reaches the Product Owner, who clicks and comments directly on live elements in the browser, through Orca Design Mode or interactive browser annotations.
   Product Owner verdicts calibrate the critic over time.
   The approved design becomes the contract for later code review and visual regression checks.
 - **Incremental acceptance (`accept`).**
   The Product Owner gets no long manual test checklist.
-  The acceptance agent runs the objective checks from the specification itself and shows two things: the **real result** produced by real code, and any **gaps** it could not verify.
+  The Lead runs the objective checks from the specification and shows you the **real result** and any **gaps** it could not verify.
   After a defect fix, the Product Owner re-checks only what changed.
 - **Verification and spending budgets.**
   Verification deepens stage by stage:
-  - **Implementation** runs fast static checks for each phase, then tests selected from the diff when the worker finishes its assignment.
+  - **Implementation** runs fast static checks for each phase, then tests selected from the diff when the Lead finishes the implementation.
   - **Code review** runs one focused regression check.
   - **Merge preparation** runs the full set of required tests, including tests that read changed content, with no artificial time cutoff.
-    A case that fails here blocks the merge and stays owed until it passes, and any non-inert code repair committed after `close` requires fresh cross-provider `code-review` (plus `code-security-review` at high risk) before delivery can proceed.
+    A case that fails here blocks the merge and stays owed until it passes, and any non-inert code repair committed after `close` requires fresh `code-review` (plus `code-security-review` at high risk) before delivery can proceed.
   - **After delivery**, full-repository regression runs in batches.
 
   Each feature also has a configurable spending budget for metered runs: runs that spend paid provider calls.
@@ -444,7 +422,8 @@ graph TB
 
 How to read the diagram:
 
-- Each rectangle is an AI agent: dark slate for an author, slate blue for a general critic, dashed rose for a high-risk security critic, and teal for `close`.
+- The Lead handles the dark slate author stages and the teal `close` stage.
+  Critics handle the slate blue reviews and the dashed rose security reviews for high-risk changes.
 - The violet pill, `accept`, is the only human stage.
   Depending on the stop level, the Product Owner also approves objects and the merge.
 - A dotted arrow shows `resolve`, which returns findings to the author.
@@ -462,7 +441,7 @@ How to read the diagram:
 | `plan` | Produce feature-wide impact, simplicity proof, and dependency-ordered implementation phases | Executable phased plan |
 | `plan-review` | Start by asking "What will fail" to challenge unverified premises, then verify coverage, sequencing, and simplicity | Verdict and findings |
 | `plan-security-review` | High risk only: analyze trust boundaries, threats, and authorization before code is written | Threat model, authZ matrix, verdict |
-| `implement` | Build phases in order (one worker continues across pending phases until an external precondition or a full context window requires a new session), verify changes, and write the delivery note | Code, tests, delivery note, commits |
+| `implement` | Build phases in order, verify changes, and write the delivery note | Code, tests, delivery note, commits |
 | `code-review` | Review code against the spec and plan in a separate session, running static checks and one focused regression check | Verdict and findings |
 | `code-security-review` | High risk only: trace every approved mitigation into real code and run negative security checks | Mitigation trace, verdict |
 | `accept` | Run the spec's objective done-when checks itself, then present named result parts and gap parts for the Product Owner's verdict | Part-by-part verdicts, defect findings if any |
@@ -475,9 +454,9 @@ Every stage obeys fifteen rules that the executable skill enforces.
 Cite a rule by its name, not its number, so that a renumbered list never sends a citation to the wrong rule.
 
 1. `approval-stops` — stop only where the feature's workflow, confirmation, plan-declared stop, or manual model handover requires the Product Owner; continue everywhere else.
-2. `question-policy` — every decision has a class (`product`, `security`, `engineering-structural`, `engineering-local`) that determines whether the Product Owner answers or the agent decides and reports; blocked workers ask the Product Owner directly rather than failing silently.
+2. `question-policy` — every decision has a class (`product`, `security`, `engineering-structural`, `engineering-local`) that determines whether the Product Owner answers or the agent decides and reports; the Lead asks the Product Owner directly when a decision requires their judgment.
 3. `operator-decides` — the Product Owner decides and agents establish facts; no agent asks a person to run a command, repair tooling, or verify technical state, and only a closed list of human decisions reaches the Product Owner.
-4. `scope-discipline` — change only what the stage asks, record any necessary deviation with its reason, check what exists before creating anything new, and inspect repository product source whenever assigned work needs it while leaving the pinned `.adlc/local/` runner and hooks outside worker repair.
+4. `scope-discipline` — change only what the stage asks, record any necessary deviation with its reason, check what exists before creating anything new, and inspect repository product source whenever assigned work needs it while leaving the pinned `.adlc/local/` runner and hooks outside the scope of repairs.
 5. `branching` — one branch per feature from the integration head; implementation and code-changing resolves never run on the integration branch.
 6. `verify-dont-trust` — only authoritative specifications and the real code are proof (notes, plans, state files, memory, and transcripts are claims); a failing test counts as pre-existing only with reusable base proof.
 7. `verification-evidence` — automated evidence always matches the tested code state, and every skipped check is reported with its reason.

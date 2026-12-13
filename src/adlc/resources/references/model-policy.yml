@@ -41,6 +41,12 @@ lead_tiebreak:
 # A Lead can also delegate bounded coding work using the build candidates.
 # Critics have separate choices in both modes.
 specification_fallback: ordinary
+# Only the initial assessment of the work one Lead will deliver.
+lead_assessors:
+  - {tool: codex, model: gpt-6.2-sol, effort: medium}
+  - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
+  - {tool: jev, model: jev-1.13.0}
+
 # The models that propose a feature's complexity when its specification
 # completes, in order: each permitted candidate runs at most once with the criteria of
 # model-policy.md, section "Complexity classification", and the finished

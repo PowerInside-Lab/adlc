@@ -1031,15 +1031,13 @@ def prepare_start(root: Path, slug: str, saved: Any, *, orca: Any) -> None:
     validate_preferences(root)
     if saved.start.get("lead_assessment"):
         return
-    evidence = coordination._specification_assessment(
-        root, slug, saved.start, lambda: orca
-    )
+    evidence, available = coordination.request_evidence(slug, saved.start, lambda: orca)
     record = coordination._feature_record(root, slug, saved.start).state
     answer = (
         chooser.assess_request(
-            root, evidence["evidence"], excluded=policy.runners_of(record).excluded
+            root, evidence, excluded=policy.runners_of(record).excluded
         )
-        if evidence["evidence_available"]
+        if available
         else chooser.Failure("linked request evidence is unavailable")
     )
     judged = (

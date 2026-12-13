@@ -44,7 +44,7 @@ CLASS_ORDER: tuple[str, ...] = ("light", "build", "review")
 COMPLEXITY_ORDER: tuple[str, ...] = execution.COMPLEXITIES
 UNSTATED_COMPLEXITY = "complex"
 
-#: The reasoning that writing a specification needs, weakest first. The words
+#: Request levels for a Lead or a specification author, weakest first. The words
 #: differ from the complexity values, so no reader takes the need for the
 #: feature complexity, which exists only when the specification is finished.
 SPECIFICATION_NEEDS: tuple[str, ...] = (
@@ -234,8 +234,7 @@ JEV_CHOOSER = "jev"
 
 @dataclass(frozen=True)
 class ChooserCandidate:
-    """One small model that may propose a new feature's complexity; `effort`
-    is empty for Jev."""
+    """One candidate for a closed question. Jev has no effort setting."""
 
     tool: str
     model: str
@@ -256,9 +255,9 @@ class Policy:
     build_harness: tuple[str, ...]
     reviewers: tuple[str, ...]
     harnesses: dict[str, Harness] = field(default_factory=dict)
-    #: The complexity choosers, in order; empty when none is configured, and
-    #: then every feature start records the default.
+    #: Complexity and workflow share an order. Lead startup has its own.
     chooser: tuple[ChooserCandidate, ...] = ()
+    lead_assessors: tuple[ChooserCandidate, ...] = ()
 
     #: The coordinator candidates, in order: a new session without the
     #: operator's choice opens on the first one below the quota cutoff.
@@ -451,19 +450,18 @@ def problems_of(body: Any) -> list[str]:
         problems += _candidate_problems(at, entry, families, spec.get("efforts") or [])
         if not spec.get("coordinator_launch"):
             problems.append(f"{at}.tool has no native coordinator launch")
-    problems += _chooser_problems(body.get("chooser", []), harnesses)
     automatic = [
         *(build if isinstance(build, list) else []),
         *(reviewers if isinstance(reviewers, list) else []),
         *(entry.get("tool") for entry in configured or () if isinstance(entry, dict)),
-        *(
-            entry.get("tool")
-            for entry in (
-                body.get("chooser") if isinstance(body.get("chooser"), list) else []
-            )
-            if isinstance(entry, dict)
-        ),
     ]
+    for name in ("chooser", "lead_assessors"):
+        candidates = body.get(name, [])
+        if not isinstance(candidates, list):
+            problems.append(f"{name} must be a list")
+            continue
+        problems += _chooser_problems(name, candidates, harnesses)
+        automatic.extend(c.get("tool") for c in candidates if isinstance(c, dict))
     for tool in automatic:
         spec = harnesses.get(tool) if isinstance(tool, str) else None
         if isinstance(spec, dict) and spec.get("candidates") == {}:
@@ -473,14 +471,14 @@ def problems_of(body: Any) -> list[str]:
     return problems
 
 
-def _chooser_problems(chooser: Any, harnesses: dict[Any, Any]) -> list[str]:
+def _chooser_problems(
+    name: str, chooser: list[Any], harnesses: dict[Any, Any]
+) -> list[str]:
     """Each chooser is Jev, or runs headless on a policy harness at one of its
     cells' kind of value: a model of its families and an effort on its scale."""
-    if not isinstance(chooser, list):
-        return ["chooser must be a list"]
     problems: list[str] = []
     for index, entry in enumerate(chooser):
-        at = f"chooser[{index}]"
+        at = f"{name}[{index}]"
         if not isinstance(entry, dict):
             problems.append(f"{at} is not a map")
             continue
@@ -736,6 +734,17 @@ def _candidate(cell: dict[str, Any]) -> Candidate:
     return Candidate(normalize_model(str(cell["model"])), str(cell["effort"]).lower())
 
 
+def _choosers(entries: list[dict[str, Any]]) -> tuple[ChooserCandidate, ...]:
+    return tuple(
+        ChooserCandidate(
+            str(entry["tool"]),
+            normalize_model(str(entry["model"])),
+            str(entry.get("effort") or "").lower(),
+        )
+        for entry in entries
+    )
+
+
 def _parsed(body: dict[str, Any]) -> Policy:
     harnesses: dict[str, Harness] = {}
     for tool, spec in body["harnesses"].items():
@@ -805,14 +814,8 @@ def _parsed(body: dict[str, Any]) -> Policy:
             Coordinator(str(entry["tool"]), str(entry["model"]), str(entry["effort"]))
             for entry in body.get("coordinator") or ()
         ),
-        chooser=tuple(
-            ChooserCandidate(
-                str(entry["tool"]),
-                normalize_model(str(entry["model"])),
-                str(entry.get("effort") or "").lower(),
-            )
-            for entry in body.get("chooser") or []
-        ),
+        chooser=_choosers(body.get("chooser", [])),
+        lead_assessors=_choosers(body.get("lead_assessors", [])),
         specification_fallback=str(body["specification_fallback"]),
         lead_tiebreak={
             role: tuple(tools) for role, tools in body.get("lead_tiebreak", {}).items()
