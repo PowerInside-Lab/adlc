@@ -145,7 +145,7 @@ execution: []
 #     effort: high # run and abandoned only, optional: captured effort; fallback uses the same open run, never an abandoned one
 #     phase: ph1-database-schema # phase rows only: the complete plan phase identifier
 #     notes: "" # phase rows only, optional: one line on what the phase delivered
-#     reason: approval # human-wait: approval | finding decision | question | model-switch | acceptance. system-wait: tests | provider | tool | queue | other
+#     reason: approval # human-wait: approval | finding decision | question | model-switch | acceptance. system-wait: tests | provider | quota | timer | tool | queue | precondition | other
 #     ref: a1 # agent rows only: the invocation id, unique in this list
 #     source: claude-code # agent rows only: the collector that wrote the row
 #     usage: # agent rows only, optional; a missing number is unavailable, never zero

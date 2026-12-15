@@ -34,6 +34,7 @@ import json
 import math
 import os
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -51,7 +52,7 @@ from typing import Any, TextIO
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from adlc import clock, execution, state
+from adlc import clock, critic_process, execution, state
 
 #: Overrides the lock directory; the test suite points it at a disposable one.
 DIRECTORY_VARIABLE = "ADLC_HEAVY_RUN_DIR"
@@ -88,8 +89,10 @@ class _OwnedProcess:
 _children: list[_OwnedProcess] = []
 _holder_stream: TextIO | None = None
 _holder_data: dict[str, Any] = {}
+_nested_progress_owner: tuple[int, str, str, str] | None = None
 _received = 0
 _forwarding = False
+_OWNERSHIP_ID = re.compile(r"^[0-9a-f]+$")
 
 
 @dataclass
@@ -247,19 +250,127 @@ def _progress_description(record: dict[str, Any]) -> str:
     return f"{status}: {target}, progress age {round(current_age)} s"
 
 
-def _holder_record(stream: TextIO) -> str:
-    """The description of the run that holds the lock, or `UNREADABLE_HOLDER`."""
+def _progress_path(directory: Path, ownership_id: str) -> Path:
+    return directory / f"heavy-run-progress-{ownership_id}.json"
+
+
+def _prune_stale_progress(directory: Path, keep_ownership_id: str) -> None:
+    keep = f"heavy-run-progress-{keep_ownership_id}.json"
+    for pattern in ("heavy-run-progress-*.json", ".heavy-run-progress-*.tmp"):
+        for path in directory.glob(pattern):
+            if path.name == keep:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _attach_nested_progress(
+    record: dict[str, Any], directory: Path
+) -> dict[str, Any]:
+    if "progress" in record:
+        return record
+    ownership_id = record.get("ownership_id")
+    if not isinstance(ownership_id, str) or not _OWNERSHIP_ID.match(ownership_id):
+        return record
+    try:
+        sidecar = json.loads(
+            _progress_path(directory, ownership_id).read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return record
+    if (
+        isinstance(sidecar, dict)
+        and sidecar.get("pid") == record.get("pid")
+        and sidecar.get("process_start") == record.get("process_start")
+        and sidecar.get("monotonic_clock") == record.get("monotonic_clock")
+        and isinstance(sidecar.get("progress"), dict)
+    ):
+        return {**record, "progress": sidecar["progress"]}
+    return record
+
+
+def _parse_record_with_pause(read: Callable[[], str]) -> dict[str, Any] | None:
+    """Parse one lock record JSON with one short retry across truncate-then-write."""
     for attempt in range(2):
         try:
-            stream.seek(0)
-            text = stream.read(65537).strip()
+            text = read().strip()
             record = json.loads(text) if text else None
         except (OSError, UnicodeError, json.JSONDecodeError):
             record = None
         if isinstance(record, dict):
-            return _describe(record)
+            return record
         if attempt == 0:
             time.sleep(READ_PAUSE_SECONDS)
+    return None
+
+
+def _nested_holder_record() -> dict[str, Any] | None:
+    holder_env = os.environ.get(HOLDER_VARIABLE, "").strip()
+    if not holder_env.isdigit():
+        return None
+    holder_pid = int(holder_env)
+    if _holder_stream is not None and _holder_data.get("pid") == holder_pid:
+        return _holder_data
+    path = lock_path()
+
+    def _read_path() -> str:
+        with path.open("r", encoding="utf-8") as stream:
+            return stream.read(65537)
+
+    record = _parse_record_with_pause(_read_path)
+    if record is None or record.get("pid") != holder_pid:
+        return None
+    recorded_start = record.get("process_start")
+    if not recorded_start or recorded_start != _process_start(holder_pid):
+        return None
+    return record
+
+
+def outer_waited() -> Waited | None:
+    """The verified outer holder's queue wait and admission metadata, or `None`."""
+    record = _nested_holder_record()
+    if record is None:
+        return None
+    admission = record.get("admission")
+    if not isinstance(admission, dict):
+        return None
+    seconds = record.get("waited_seconds")
+    intervals = admission.get("ownership_intervals")
+    return Waited(
+        seconds=seconds if type(seconds) is int and seconds >= 0 else 0,
+        holder=str(record.get("waited_holder") or ""),
+        nested=True,
+        registration=(
+            admission.get("registration")
+            if type(admission.get("registration")) is int
+            else None
+        ),
+        acquired=(
+            str(admission["acquired"])
+            if isinstance(admission.get("acquired"), str) and admission.get("acquired")
+            else None
+        ),
+        released=None,
+        owned_seconds=None,
+        cleanup_seconds=float(admission.get("cleanup_seconds") or 0.0),
+        ownership_intervals=list(intervals) if isinstance(intervals, list) else [],
+    )
+
+
+def _holder_record(stream: TextIO) -> str:
+    """The description of the run that holds the lock, or `UNREADABLE_HOLDER`."""
+    name = getattr(stream, "name", None)
+    directory = Path(name).parent if isinstance(name, str) and name else lock_path().parent
+
+    def _read_stream() -> str:
+        stream.seek(0)
+        return stream.read(65537)
+
+    record = _parse_record_with_pause(_read_stream)
+    if record is not None:
+        return _describe(_attach_nested_progress(record, directory))
     return UNREADABLE_HOLDER
 
 
@@ -275,16 +386,15 @@ def _report_unconfirmed(child: _OwnedProcess) -> None:
 
 
 def _live(child: _OwnedProcess) -> bool:
-    child.process.poll()  # Reap the direct child before checking its descendants.
-    try:
-        os.killpg(child.process.pid, 0)
-    except PermissionError:
-        _report_unconfirmed(child)
-        return True
-    except ProcessLookupError:
+    # Reap the direct child before checking its descendants.
+    reaped = child.process.poll() is not None
+    runs = critic_process.group_runs(child.process.pid, reaped=reaped)
+    if runs is False:
         if child in _children:
             _children.remove(child)
         return False
+    if runs is None:
+        _report_unconfirmed(child)
     return True
 
 
@@ -415,6 +525,11 @@ def _forwarding_signals() -> Iterator[list[int]]:
         _forwarding, _received = False, 0
 
 
+# Public alias so an outer coordination lock (such as `delivery_lease.held`) can
+# own termination-signal cleanup and release before `_end_by` terminates the process.
+forwarding_signals = _forwarding_signals
+
+
 @contextmanager
 def owned_processes() -> Iterator[None]:
     """Give named recorded commands the same cleanup without taking the lock."""
@@ -437,6 +552,33 @@ def _process_start(pid: int | None = None) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def _nested_progress_target() -> tuple[int, str, str, Path] | None:
+    global _nested_progress_owner
+    holder_env = os.environ.get(HOLDER_VARIABLE, "").strip()
+    if not holder_env.isdigit():
+        _nested_progress_owner = None
+        return None
+    holder_pid = int(holder_env)
+    directory = lock_path().parent
+    cached = _nested_progress_owner
+    if cached is not None and cached[0] == holder_pid and cached[3] == str(directory):
+        return cached[0], cached[1], cached[2], directory
+    record = _nested_holder_record()
+    if record is None:
+        return None
+    ownership_id = record.get("ownership_id")
+    process_start = record.get("process_start")
+    if (
+        not isinstance(ownership_id, str)
+        or not _OWNERSHIP_ID.match(ownership_id)
+        or not isinstance(process_start, str)
+        or not process_start
+    ):
+        return None
+    _nested_progress_owner = (holder_pid, process_start, ownership_id, str(directory))
+    return holder_pid, process_start, ownership_id, directory
+
+
 def update_progress(
     suite: str,
     operation: str,
@@ -445,10 +587,8 @@ def update_progress(
     sampled: float,
     inactivity_seconds: float | None = None,
 ) -> None:
-    """Publish only this holder's progress on its already open lock descriptor."""
-    if _holder_stream is None or _holder_data.get("pid") != os.getpid():
-        return
-    _holder_data["progress"] = {
+    """Publish this holder's progress on its lock descriptor or nested sidecar."""
+    payload = {
         "suite": suite,
         "operation": operation,
         "age_seconds": age,
@@ -457,25 +597,57 @@ def update_progress(
         "last_event": last_event,
         "inactivity_seconds": inactivity_seconds,
     }
-    _holder_stream.seek(0)
-    _holder_stream.truncate()
-    _holder_stream.write(json.dumps(_holder_data))
-    _holder_stream.flush()
+    if _holder_stream is not None and _holder_data.get("pid") == os.getpid():
+        _holder_data["progress"] = payload
+        _holder_stream.seek(0)
+        _holder_stream.truncate()
+        _holder_stream.write(json.dumps(_holder_data))
+        _holder_stream.flush()
+        return
+    if _holder_stream is not None:
+        return
+    target = _nested_progress_target()
+    if target is None:
+        return
+    holder_pid, process_start, ownership_id, directory = target
+    sidecar = {
+        "pid": holder_pid,
+        "process_start": process_start,
+        "monotonic_clock": get_clock_info("monotonic").implementation,
+        "progress": payload,
+    }
+    tmp = directory / f".heavy-run-progress-{ownership_id}.{os.getpid()}.tmp"
+    try:
+        tmp.write_text(json.dumps(sidecar), encoding="utf-8")
+        tmp.replace(_progress_path(directory, ownership_id))
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def clear_progress() -> None:
     """Clear finished command progress so later non-pytest work never looks stale."""
-    if (
-        _holder_stream is None
-        or _holder_data.get("pid") != os.getpid()
-        or "progress" not in _holder_data
-    ):
+    if _holder_stream is not None and _holder_data.get("pid") == os.getpid():
+        if "progress" not in _holder_data:
+            return
+        _holder_data.pop("progress", None)
+        _holder_stream.seek(0)
+        _holder_stream.truncate()
+        _holder_stream.write(json.dumps(_holder_data))
+        _holder_stream.flush()
         return
-    _holder_data.pop("progress", None)
-    _holder_stream.seek(0)
-    _holder_stream.truncate()
-    _holder_stream.write(json.dumps(_holder_data))
-    _holder_stream.flush()
+    if _holder_stream is not None:
+        return
+    target = _nested_progress_target()
+    if target is None:
+        return
+    _, _, ownership_id, directory = target
+    try:
+        _progress_path(directory, ownership_id).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _end_by(received: list[int]) -> None:
@@ -483,6 +655,9 @@ def _end_by(received: list[int]) -> None:
     for number in received:
         signal.signal(number, signal.SIG_DFL)
         os.kill(os.getpid(), number)
+
+
+end_by = _end_by
 
 
 @contextmanager
@@ -524,7 +699,10 @@ def held(
     """Admit in registration order, retaining owned cleanup."""
     global _holder_stream, _holder_data
     if os.environ.get(HOLDER_VARIABLE):
-        yield Waited(0, "", nested=True)
+        waited = outer_waited() or Waited(0, "", nested=True)
+        with _forwarding_signals() as received:
+            yield waited
+        _end_by(received)
         return
     received: list[int] = []
     budget = budget or AdmissionBudget()
@@ -634,6 +812,7 @@ def held(
                                         }
                                         _append_holder_event(directory, history)
                                         waited.acquired = state.now()
+                                        attempt_waited = round(acquired - queued_began)
                                         budget.queued_seconds += acquired - queued_began
                                         waited.seconds = round(budget.queued_seconds)
                                         ticket_path.unlink()
@@ -689,6 +868,7 @@ def held(
                             file=sys.stderr,
                             flush=True,
                         )
+                    _prune_stale_progress(directory, history["ownership_id"])
                     _holder_data = {
                         "pid": os.getpid(),
                         "slug": slug,
@@ -698,6 +878,9 @@ def held(
                         "process_start": _process_start(),
                         "host": platform.node(),
                         "monotonic_clock": get_clock_info("monotonic").implementation,
+                        "ownership_id": history["ownership_id"],
+                        "waited_seconds": attempt_waited,
+                        "waited_holder": waited.holder,
                         "admission": waited.evidence(),
                     }
                     _holder_stream = stream
@@ -712,6 +895,9 @@ def held(
                         cleanup_began = time.monotonic()
                         _wait_for_the_groups()
                         waited.cleanup_seconds = time.monotonic() - cleanup_began
+                        _progress_path(directory, history["ownership_id"]).unlink(
+                            missing_ok=True
+                        )
                         _holder_stream, _holder_data = None, {}
                         os.environ.pop(HOLDER_VARIABLE, None)
                         stream.seek(0)

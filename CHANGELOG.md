@@ -4,6 +4,36 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.38 — 2026-12-15
+
+### New
+
+- Use `./adlc orca start <slug> --hold-delivery` to let a feature reach `close` and wait before delivery without requesting operator approval.
+  Use `./adlc delivery-hold <slug>` to set a hold, `--status` to inspect it, and `--release` to remove it.
+- `./adlc merge` uses a Git lease to coordinate deliveries from different machines to the same target branch.
+  If the remote cannot store the lease, ADLC warns you and continues with local coordination.
+- The Lead shows the stage and the reason for a wait on the Orca worktree card.
+  `./adlc wait open` accepts `quota` and `timer` as reasons for a system wait.
+
+### Changed
+
+- `./adlc critic launch` and `./adlc verify <slug> --debug --feature` can reuse a passing final command check from an author run or an earlier launch attempt.
+  The tested tree, check inputs, policy, environment and case coverage must match.
+  Use `--rerun` with `./adlc verify` to run the check again.
+- The code review brief explains how to record a missing test reachability map with `./adlc regression run` and fetch it with `./adlc reach sync`.
+- In `resolve`, authors evaluate the defect and the proposed repair separately for decisions the workflow assigns to them.
+  Reviewers flag unnecessary mechanisms and check that a safeguard permits normal work after a restart or handover.
+
+### Fixed
+
+- After moving a Lead session to another account or terminal, run `./adlc lead resume <slug>` in the same worktree to continue the open run once the previous writer and its children exit.
+  ADLC recognizes a reused process number when the start time identifies a different process.
+  A time zone change alone does not prove that the writer exited.
+- In a review with section headings, `./adlc child collect` reads new findings only under `## Findings`.
+  A heading such as `### S2 repair check` under `## Earlier finding checks` no longer creates a finding or changes the verdict.
+- `./adlc merge` waits for the machine lock before it prepares a candidate and keeps the lock through the push.
+  A queued merge checks the current target after it acquires the lock.
+
 ## 0.2.37 — 2026-12-14
 
 ### Action needed

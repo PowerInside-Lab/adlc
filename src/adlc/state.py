@@ -336,6 +336,7 @@ def problems(ws: Workspace) -> list[str]:
                     before_seq=entry["seq"],
                     recorded_closures=entry["closure_findings"],
                     recorded_simplicity=entry.get("simplicity"),
+                    recorded_findings=entry.get("findings"),
                 )
     return found
 
@@ -381,7 +382,7 @@ def save(ws: Workspace) -> None:
     with record_lock(ws.directory) as note:
         from adlc import lead
 
-        lead.check_save(ws)
+        previous = lead.check_save(ws)
         _save_pair(ws)
         note.seek(0)
         note.truncate()
@@ -394,6 +395,8 @@ def save(ws: Workspace) -> None:
             note,
         )
         note.flush()
+        if previous is not None:
+            lead.update_card(ws, previous=previous)
     if (ws.root / ".adlc").is_dir():
         from adlc import install
 

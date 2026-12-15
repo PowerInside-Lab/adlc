@@ -46,7 +46,7 @@ A security review answers the first question for the security needs of the speci
 Meets the request: <yes|partly|no>
 
 Defects: <the finding IDs of the real defects, including security defects that matter now, or none>
-Can be removed: <what the object can lose without missing the request, by finding ID, or nothing>
+Can be removed: <what the whole repair can remove or reuse while meeting the request, by finding ID, or nothing>
 
 <!-- Code review only, when the request or linked issue names a design reference,
 or repository rules explicitly require a mockup phase.
@@ -142,8 +142,8 @@ Omission removes no finding; explicit fail without an applicable K finding is in
 ## Confirmed finding decisions
 
 <Empty until the resolve cycle records one row per new finding and failed closure ID: what was done, and who decided it.
-`default` is the agent applying its own proposal, and is legal only where the workflow does not
-reserve that finding; `agent` in this cell is accepted as `default` and never supplies an operator answer.
+`default` records the author's decision where the workflow permits it.
+`agent` in this cell is accepted as `default` and never supplies an operator answer.
 `user` is a finding decision the operator confirmed, with its bound answer when required.>
 
 | Finding | Decision | Decided by |

@@ -140,6 +140,51 @@ def test_ad662_counts_a_resolve_pass_shared_by_two_reviews_once() -> None:
     assert kpi.compute(record, kpi.Inputs()).resolve_passes == 2
 
 
+def test_unphased_lead_reviews_keep_the_prior_round_and_completed_count() -> None:
+    """AD-664 put all six returning reports in round one and lost their references."""
+    record = _state(
+        execution_mode="lead",
+        workflow={"route": "direct", "stops": "no-stops"},
+        phases=[],
+        history=[_entry(1, "specification"), _entry(7, "implement", phases=[])],
+    )
+    # Review, resolve, new findings and failed earlier checks from the saved record.
+    rounds = [
+        (11, 13, ["F1", "F2", "F3", "F4", "F5", "K1", "K2"], []),
+        (16, 18, ["F6"], ["F1"]),
+        (22, 24, ["F7"], []),
+        (27, 29, ["F8", "K3"], []),
+        (32, 34, ["F9"], ["F8"]),
+        (37, 39, ["F10"], []),
+        (42, 44, ["F11", "F12", "F13", "F14", "F15", "F16", "F17"], []),
+    ]
+    reviews = []
+    for number, (seq, resolve, findings, closures) in enumerate(rounds, 1):
+        context = workflow_rules.review_context(record, "code-review")
+        assert context.rounds == {"code": number}
+        assert context.previous == tuple(reviews[-1:])
+        assert context.older == tuple(reviews[:-1])
+
+        suffix = "" if number == 1 else f"-{number}"
+        review = _entry(
+            seq,
+            "code-review",
+            phases=[],
+            verdict="do not ship",
+            review=f"code-review{suffix}.md",
+            findings=findings,
+            closure_findings=closures,
+            resolution=[_pass(resolve)],
+        )
+        reviews.append(review)
+        record["history"].append(review)
+
+    # The last resolve closed findings without another completed review.
+    assert kpi.object_review_rounds(record)["code"] == kpi.ReviewRounds(
+        "completed", {"code": 7}
+    )
+
+
 def test_resolved_acceptance_defects_require_another_trial_before_close() -> None:
     state = _code_reviewed("low", [])
     state["history"].append(_accepted_entry(7, ["F3"], resolution=[_pass(8)]))

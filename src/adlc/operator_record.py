@@ -309,6 +309,21 @@ def _client(root: Path, orca: Any) -> Any:
     return found
 
 
+def _refresh_views(root: Path, slug: str, orca: Any, terminal: str, *, waiting: bool) -> None:
+    """Refresh after the question record commits, including on a Codex turn end."""
+    from adlc import lead
+
+    _retitle(root, orca, terminal, waiting=waiting)
+    try:
+        if (workspace.workspace_dir(root, slug) / lead.LOCAL_FILE).is_file():
+            with state.record_lock(workspace.workspace_dir(root, slug)):
+                ws = state.load(root, slug)
+                if lead.enabled(ws.state) and lead.local(ws).get("terminal") == terminal:
+                    lead.update_card(ws, orca=orca)
+    except HOOK_FAILURES as error:
+        _report("updating the worktree card", error)
+
+
 def _retitle(root: Path, orca: Any, terminal: str, *, waiting: bool) -> None:
     """Add or remove the waiting mark of the terminal's own tab. A failure is
     printed: the tab is a view, and the record stays the truth."""
@@ -458,7 +473,7 @@ def display(
         _report("recording the shown question", error)
         return ""
     if opened:
-        _retitle(root, orca, terminal, waiting=True)
+        _refresh_views(root, slug, orca, terminal, waiting=True)
     return ""
 
 
@@ -482,7 +497,7 @@ def _close(
                 closed = dict(entry)
     if not closed:
         return
-    _retitle(root, orca, terminal, waiting=False)
+    _refresh_views(root, slug, orca, terminal, waiting=False)
     if closed.get("role") == "worker":
         _attend(root, slug, orca, closed)
 
@@ -592,7 +607,7 @@ def turn_end(
         _report("recording the turn end", error)
         return
     if opened:
-        _retitle(root, orca, terminal, waiting=True)
+        _refresh_views(root, slug, orca, terminal, waiting=True)
     for entry in ended:
         _attend(root, slug, orca, entry)
 
@@ -624,7 +639,7 @@ def _close_exited(root: Path, slug: str, terminal: str, orca: Any) -> None:
         _report(f"saving the exit of the agent in {terminal}", error)
         return
     if closed:
-        _retitle(root, orca, terminal, waiting=False)
+        _refresh_views(root, slug, orca, terminal, waiting=False)
 
 
 def pending(

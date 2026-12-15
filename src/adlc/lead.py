@@ -24,6 +24,7 @@ from adlc import (
     config,
     coordination,
     critic_process,
+    delivery_hold,
     documents,
     events,
     execution,
@@ -156,7 +157,12 @@ def require_writer(ws: state.Workspace) -> None:
         or not pid
         or digest != owner["session_digest"]
         or runtime.get("owner_id") != owner["id"]
-        or (pid, started) != (runtime.get("pid"), runtime.get("pid_started"))
+        or pid != runtime.get("pid")
+        # The same session shows another start text after the time zone changed.
+        or (
+            started != runtime.get("pid_started")
+            and not worker_observation.zone_shift(runtime.get("pid_started"), started)
+        )
     ):
         raise state.StateError(
             "only the current Lead can write this feature's lifecycle record",
@@ -180,19 +186,40 @@ def register_command(ws: state.Workspace) -> None:
             raise state.StateError(
                 "the current command's writer process cannot be observed"
             )
-        writer = coordination.Assignment(
-            stage="lead",
-            pid=runtime["pid"],
-            pid_started=runtime["pid_started"],
-            writer_children=runtime.get("writer_children", []),
-        )
-        worker_observation.remember_children(writer, processes)
-        runtime["writer_children"] = writer.writer_children
+        _remember_children(runtime, processes)
         save_local(current, runtime)
 
 
-def check_save(ws: state.Workspace) -> None:
-    """Check the current disk owner under state.save's record lock."""
+def _remember_children(
+    runtime: dict[str, Any], processes: dict[int, tuple[int, str, str]]
+) -> None:
+    """Save the descendants of this Lead that run now, and drop those that exited.
+
+    `require_writer` proved the caller, so the saved number is this Lead's own,
+    also when `ps` prints its start in another time zone. A saved child stays
+    unless its number is absent or belongs to another process (`start_matches`),
+    because a child that still runs must hold the feature after the Lead exits."""
+    kept = [
+        item
+        for item in runtime.get("writer_children", [])
+        if (observed := processes.get(item["pid"])) is not None
+        and worker_observation.start_matches(item["started"], observed[1]) is not False
+    ]
+    parent = processes.get(runtime["pid"])
+    writer = coordination.Assignment(
+        stage="lead",
+        pid=runtime["pid"],
+        pid_started=parent[1] if parent else runtime["pid_started"],
+    )
+    worker_observation.remember_children(writer, processes)
+    saved = {item["pid"] for item in kept}
+    runtime["writer_children"] = kept + [
+        child for child in writer.writer_children if child["pid"] not in saved
+    ]
+
+
+def check_save(ws: state.Workspace) -> dict[str, Any] | None:
+    """Check the writer and return the previous Lead state under the record lock."""
     require_writer(ws)
     current = state.load(ws.root, ws.slug).state if ws.path.is_file() else {}
     old = current.get("lead") or {}
@@ -272,6 +299,99 @@ def check_save(ws: state.Workspace) -> None:
             for phase in row.get("phases") or []:
                 if phase not in session["phase_ids"]:
                     session["phase_ids"].append(phase)
+    return current
+
+
+def _card_comment(
+    record: dict[str, Any],
+    *,
+    question: bool = False,
+    delivery_hold_active: bool = False,
+) -> str:
+    from adlc import control
+
+    run = lifecycle.open_run(record)
+    stage = (run or record).get("stage")
+    if not stage:
+        return ""
+    rows = record.get("execution") or []
+    if question or control._open_row(rows, "human-wait"):
+        return f"{stage} waiting for you"
+    if control.active_operator_hold(record) or control._open_row(rows, "pause"):
+        return f"{stage} held by you"
+    if wait := control._open_row(rows, "system-wait"):
+        return f"{stage} waiting for {wait['reason']}"
+    if run:
+        return f"{stage} running on {run['tool']}"
+    if record.get("status") == "closed":
+        return (
+            "closed · delivery held"
+            if delivery_hold_active
+            else "closed · delivery pending"
+        )
+    return f"{stage} done" if record.get("history") else ""
+
+
+def update_card(
+    ws: state.Workspace,
+    *,
+    previous: dict[str, Any] | None = None,
+    delivered: bool = False,
+    orca: Any = None,
+) -> None:
+    """Publish only confirmed progress. A card failure cannot undo a saved transition."""
+    from adlc import operator_record
+
+    if not enabled(ws.state) or not orca_cli.in_orca_terminal():
+        return
+    try:
+        checkout = ws.root
+        if delivered:
+            from adlc import merge
+
+            # Delivery recovery can run from a different checkout.
+            branch = workspace.feature_branch(ws.root, ws.slug, ws.state).removeprefix("refs/heads/")
+            target = merge._worktrees(ws.root).get(f"refs/heads/{branch}")
+            if not target:
+                return
+            checkout = Path(target).resolve()
+            comment = "delivered"
+        else:
+            owner = ws.state["lead"]["owner"]
+            try:
+                hold_active = delivery_hold.read(ws.root, ws.slug) is not None
+            except state.StateError:
+                hold_active = False
+            if (
+                previous is not None
+                and previous.get("status") != "closed"
+                and (previous.get("lead") or {}).get("owner") == owner
+                and _card_comment(previous)
+                == _card_comment(ws.state, delivery_hold_active=hold_active)
+            ):
+                return
+            question = any(
+                entry["harness"] == owner["tool"]
+                and collector.session_digest(owner["tool"], entry["session"])
+                == owner["session_digest"]
+                for entry in operator_record.pending(
+                    ws.root, ws.slug, operator_record.never_exited
+                )
+            )
+            comment = _card_comment(
+                ws.state, question=question, delivery_hold_active=hold_active
+            )
+        if comment:
+            client = orca or orca_cli.Orca(
+                cwd=ws.root, timeout=coordination.HOOK_ORCA_TIMEOUT_SECONDS
+            )
+            client.worktree_set(
+                worktree=f"path:{checkout}",
+                comment=comment,
+                workspace_status="completed" if delivered else "in-progress",
+            )
+    except operator_record.HOOK_FAILURES as error:
+        print(f"adlc: the worktree card was not updated: {error}", file=sys.stderr)
 
 
 def fingerprint(ws: state.Workspace) -> str:
@@ -358,8 +478,13 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         and not derived.stage
         and ws.state.get("status") == "closed"
     ):
-        answer["pending_action"] = "complete the existing delivery procedure"
-        answer["next_command"] = f"./adlc merge {ws.slug}"
+        hold = delivery_hold.read(ws.root, ws.slug)
+        if hold is not None:
+            answer["pending_action"] = delivery_hold.format_pending_action(hold)
+            answer["next_command"] = ""
+        else:
+            answer["pending_action"] = "complete the existing delivery procedure"
+            answer["next_command"] = f"./adlc merge {ws.slug}"
     return answer
 
 
@@ -388,20 +513,7 @@ def checkpoint(
     runtime = local(ws)
     processes = worker_observation._processes()
     if processes is not None:
-        live_children = [
-            item
-            for item in runtime.get("writer_children", [])
-            if (observed := processes.get(item["pid"])) is not None
-            and observed[1] == item["started"]
-        ]
-        writer = coordination.Assignment(
-            stage="lead",
-            pid=runtime["pid"],
-            pid_started=runtime["pid_started"],
-            writer_children=live_children,
-        )
-        worker_observation.remember_children(writer, processes)
-        runtime["writer_children"] = writer.writer_children
+        _remember_children(runtime, processes)
         save_local(ws, runtime)
     if persist:
         state.save(ws)
@@ -411,7 +523,12 @@ def checkpoint(
 
 
 def release_state(ws: state.Workspace) -> str:
-    """A lost binding or reused PID cannot establish writer exit."""
+    """Whether the saved Lead, its saved descendants, and its pending children exited.
+
+    A saved process number that now shows another start time belongs to another
+    process, so it is no writer. A lost runtime file, an unreadable process
+    table, or a start time that differs only as between two time zones proves
+    no exit."""
     try:
         runtime = local(ws)
     except state.StateError:
@@ -425,16 +542,13 @@ def release_state(ws: state.Workspace) -> str:
     processes = worker_observation._processes()
     if processes is None:
         return "unresolved"
-    for item in [
+    writers = [
         {"pid": runtime["pid"], "started": runtime["pid_started"]},
         *runtime.get("writer_children", []),
-    ]:
-        observed = processes.get(item["pid"])
-        if observed:
-            if observed[1] != item["started"]:
-                return "unresolved"
-            if not worker_observation._harness_service(observed[2]):
-                return "running"
+    ]
+    evidence, _pid = worker_observation.writer_evidence(processes, writers)
+    if evidence != "exited":
+        return evidence
     if any(
         c.get("status") == "pending"
         and child_state(ws, c) in ("running", "unresolved")
@@ -506,9 +620,21 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
                 from adlc import control
 
                 control.reconcile_test_waits(ws, state.now())
-                return {"owner": ws.state["lead"]["owner"], **checkpoint(ws)}
+                saved_checkpoint = checkpoint(ws)
+                if lifecycle.open_run(ws.state) or ws.state.get("status") == "closed":
+                    # Refresh card for interrupted runs and closed delivery-hold toggles.
+                    update_card(ws)
+                return {
+                    "owner": ws.state["lead"]["owner"],
+                    **saved_checkpoint,
+                    "delivery_hold": delivery_hold.read(ws.root, ws.slug),
+                }
+        # A replacement Lead can use another harness than the first selection,
+        # so a moved session is measured against the owner that it continues.
+        owner_now = (ws.state.get("lead") or {}).get("owner") or {}
         selection = (
             local(ws).get("reservation")
+            or {key: owner_now[key] for key in ("tool", "model", "effort") if owner_now}
             or (ws.state.get("lead") or {}).get("selection")
             or saved.start["lead"]
         )
@@ -558,8 +684,11 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
             collect_owner_usage(
                 ws, owner=ws.state["lead"]["owner"], session=previous["native_session"]
             )
+        # The saved terminal reserves a launch that no session claimed yet. After
+        # a claim it only routes messages, and a session can move to another one.
         if (
-            previous.get("terminal")
+            previous.get("launch_pending")
+            and previous.get("terminal")
             and previous["terminal"] != orca_cli.in_orca_terminal()
         ):
             raise state.StateError("the caller is not the saved Lead launch terminal")
@@ -604,7 +733,11 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
             raise
         finally:
             _claim.reset(token)
-        return {"owner": owner, **lead["checkpoint"]}
+        return {
+            "owner": owner,
+            **lead["checkpoint"],
+            "delivery_hold": delivery_hold.read(ws.root, ws.slug),
+        }
 
 
 def selection_for(root: Path, model: str | None, build: str) -> dict[str, str]:
@@ -1277,7 +1410,12 @@ def status(root: Path, slug: str) -> dict[str, Any]:
     ws = state.load(root, slug)
     if not enabled(ws.state):
         return {"execution_mode": "coordinator"}
-    return {"execution_mode": "lead", **ws.state["lead"], "next": pending(ws)}
+    return {
+        "execution_mode": "lead",
+        **ws.state["lead"],
+        "next": pending(ws),
+        "delivery_hold": delivery_hold.read(ws.root, ws.slug),
+    }
 
 
 def publish_notes(root: Path, slug: str, *, orca: Any = None) -> dict[str, Any]:
@@ -1517,28 +1655,31 @@ def child_state(ws: state.Workspace, child: dict[str, Any]) -> str:
     if not process or processes is None:
         return "unresolved"
     observed = processes.get(process["pid"])
-    if observed and observed[1] != process["pid_started"]:
-        return "unresolved"
     if observed:
-        return "running"
-    group = critic_process.group_runs(process["pid"])
-    if group is not False:
-        return "running" if group else "unresolved"
+        same = worker_observation.start_matches(process["pid_started"], observed[1])
+        if same is not False:
+            return "running" if same else "unresolved"
+    else:
+        # A process group can outlive its leader. The system reassigns the
+        # leader's number only after the group ended, so a reassigned number
+        # needs no group test.
+        group = critic_process.group_runs(process["pid"])
+        if group is not False:
+            return "running" if group else "unresolved"
     runner = processes.get(process["runner_pid"])
-    if runner and runner[1] != process["runner_started"]:
-        return "unresolved"
     if (
         runner
         and process["runner_pid"] != os.getpid()
         and not (ws.root / child["result"]).is_file()
     ):
-        return "running"
-    for item in runtime.get("writer_children", []):
-        observed = processes.get(item["pid"])
-        if observed and observed[1] != item["started"]:
-            return "unresolved"
-        if observed and not worker_observation._harness_service(observed[2]):
-            return "running"
+        same = worker_observation.start_matches(process["runner_started"], runner[1])
+        if same is not False:
+            return "running" if same else "unresolved"
+    evidence, _pid = worker_observation.writer_evidence(
+        processes, runtime.get("writer_children", [])
+    )
+    if evidence != "exited":
+        return evidence
     try:
         code = int(log.with_suffix(".exit").read_text(encoding="utf-8"))
     except (OSError, ValueError):

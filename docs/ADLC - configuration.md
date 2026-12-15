@@ -212,7 +212,10 @@ For a check with `selection: true`, a `focused` result covers only the same chan
 The verification block then shows `result of run <n>, inputs unchanged` for a carried check, and the check adds no command time.
 Use `paths` for files that should select the check, and `invalidate_on` for runtime dependencies (such as API code, database schemas, workers, or runtime-version files for a browser suite) that should invalidate reuse without selecting the check on unrelated features.
 ADLC compares only declared repository paths and no external state, such as a running server, database rows, environment values, or remote services.
-A check without `paths` states no inputs and always runs, and cannot declare non-empty `invalidate_on`.
+A check without `paths` states no inputs, is never carried to a different tree, and cannot declare non-empty `invalidate_on`; review verification can reuse its result only on the same tested tree.
+
+Review verification (`./adlc verify <slug> --debug --feature` in `code-review` or `code-security-review`) reuses a complete passing result of a non-deferred `scope: final` command check from the latest eligible `debug` or `final` run (including `implement`, `resolve`, and failed critic-launch retries) when the tested tree, selection baseline, active policy, check definition, runner environment (`ENVIRONMENT`, `DEBUG`, and no `--env` override), and selection coverage match with no later non-passing check record.
+Outstanding Python cases still run normally, carried checks record `origin_run` without re-queuing or re-executing the covered command, explicit `--rerun` and `resolve` runs still execute the check, and delivery checks (`scope: final`) keep their separate `final`-only reuse rule above.
 
 #### Project test selection (`selection: true`)
 

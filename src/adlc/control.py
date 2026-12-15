@@ -39,6 +39,7 @@ from adlc import (
     SESSION_ID,
     SESSION_VARIABLES,
     acceptance,
+    delivery_hold,
     documents,
     events,
     execution,
@@ -177,7 +178,11 @@ def reconcile_test_waits(ws: Workspace, instant: str) -> None:
     for wait in waits:
         owner = wait["queue"]
         observed = processes.get(owner["pid"]) if processes is not None else None
-        if processes is None or (observed and observed[1] == owner["process_start"]):
+        if processes is None or (
+            observed
+            and worker_observation.start_matches(owner["process_start"], observed[1])
+            is not False
+        ):
             raise StateError(
                 "The verifier still owns its wait or its exit cannot be proved.",
                 f"Wait for verification process {owner['pid']} to exit, then repeat this command.",
@@ -724,6 +729,12 @@ def finish(
     ws.state["status"] = "closed" if (terminal or is_post_close) else "active"
     if terminal:
         applied.append("closed the feature; no approval is owed")
+        if stage == "close":
+            dhold = delivery_hold.read(ws.root, ws.slug)
+            if dhold is not None:
+                applied.append(
+                    f"delivery hold: {delivery_hold.format_problem(ws.slug, dhold)}"
+                )
     elif is_repair:
         following = workflow_rules.derive_next_stage(ws.state)
         applied.append(
@@ -1306,9 +1317,7 @@ def _wrong_requirements(
         undecided = workflow_rules.unresolved_findings(known[path])
         found += [
             finding.id
-            for finding in documents.review_findings(
-                ws.root, ws.state, {"review": path, "closure_findings": undecided}
-            )
+            for finding in documents.review_findings(ws.root, ws.state, known[path])
             if finding.id in undecided and finding.revision == "wrong-requirement"
         ]
     return found
@@ -4412,6 +4421,19 @@ def status(ws: Workspace) -> str:
             f"  operator hold: since {since}, recorded by the {who}; nothing new "
             "starts until the operator's release"
         )
+    try:
+        dhold = delivery_hold.read(ws.root, ws.slug)
+    except StateError as error:
+        lines.append(f"  delivery hold: unreadable ({error})")
+    else:
+        if dhold is not None:
+            since = timeline._display_instant(str(dhold["since"]))
+            suffix = f" ({dhold['reason']})" if dhold["reason"] else ""
+            lines.append(
+                f"  delivery hold: active since {since}{suffix}; delivery paused "
+                "until the delivery manager releases it "
+                f"(`./adlc delivery-hold {ws.slug} --status`)"
+            )
 
     opened = workflow_rules.open_reviews(parsed)
     lines.append("")
@@ -5182,6 +5204,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--by", required=True, choices=OPERATOR_HOLD_PARTIES
     )
 
+    delivery_hold_command = commands.add_parser(
+        "delivery-hold",
+        help="attach, inspect, or release a persistent non-operator delivery hold",
+    )
+    delivery_hold_command.add_argument("slug")
+    delivery_hold_command.add_argument(
+        "--reason",
+        default="",
+        help="one-line reason for holding delivery",
+    )
+    delivery_hold_command.add_argument(
+        "--release",
+        action="store_true",
+        help="release an active delivery hold",
+    )
+    delivery_hold_command.add_argument(
+        "--status",
+        action="store_true",
+        help="inspect the delivery hold without modifying it",
+    )
+    delivery_hold_command.add_argument("--json", action="store_true")
+
     confirm_command = commands.add_parser(
         "confirm",
         help="record the operator's confirmation of the complexity and the workflow",
@@ -5809,6 +5853,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the operator's stops entry of references/stops.yml; the first "
         "begin records it as the operator's decision instead of calculating one",
     )
+    orca_start.add_argument(
+        "--hold-delivery",
+        action="store_true",
+        help="attach a persistent non-operator delivery hold so closed delivery "
+        "waits for explicit release",
+    )
+    orca_start.add_argument(
+        "--hold-delivery-reason",
+        default="",
+        help="one-line reason for the delivery hold attached with --hold-delivery",
+    )
 
     lead_command = commands.add_parser("lead", help="inspect or resume the feature's Lead Author")
     lead_actions = lead_command.add_subparsers(dest="action", required=True)
@@ -5926,6 +5981,11 @@ def build_parser() -> argparse.ArgumentParser:
     # rest to the candidate's own `./adlc`: that command counted the attempt.
     merge_command.add_argument(
         "--attempt-counted", action="store_true", help=argparse.SUPPRESS
+    )
+    # Set only by outer delivery holding `heavy_run` across Git writes so it
+    # releases the lock before `post-completion` and `regression.start_full_run`.
+    merge_command.add_argument(
+        "--stop-after-push", action="store_true", help=argparse.SUPPRESS
     )
 
     commit_command = commands.add_parser(
@@ -6375,9 +6435,15 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         else:
             path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
             with coordination.coordination_lock(path):
-                result = lead.checkpoint(state.load(root, args.slug))
+                result = {
+                    **lead.checkpoint(state.load(root, args.slug)),
+                    "delivery_hold": delivery_hold.read(root, args.slug),
+                }
         print(events.json_result(result))
         return 0
+
+    if args.command == "delivery-hold":
+        return _delivery_hold_command(args, root)
 
     # These commands change local verification or Git files before state.save.
     if args.command in ("verify", "merge", "approve", "commit", "begin"):
@@ -6811,6 +6877,8 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 coordinator=args.coordinator,
                 coordinator_model=args.coordinator_model,
                 coordinator_effort=args.coordinator_effort,
+                hold_delivery=args.hold_delivery,
+                hold_delivery_reason=args.hold_delivery_reason,
             )
 
     if args.command == "regression":
@@ -6901,9 +6969,17 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 summary=args.summary,
                 continuation=args.continuation,
                 candidate=args.attempt_counted,
+                stop_after_push=args.stop_after_push,
             )
-            print(json.dumps(asdict(done)) if args.json else "\n".join(done.lines))
+            if done.merge_commit and not args.attempt_counted:
+                lead.update_card(ws, delivered=True)
+            print(json.dumps(done.to_dict()) if args.json else "\n".join(done.lines))
             return 1 if done.retryable else 0
+        if args.stop_after_push:
+            raise StateError(
+                "--stop-after-push belongs to --execute",
+                f"run `./adlc merge {args.slug}` to prepare or deliver",
+            )
         if args.source or args.target or args.open_failure or args.summary:
             raise StateError(
                 "--source, --target, --open-failure, and --summary belong to --execute",
@@ -6914,21 +6990,34 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 "a delivery continuation requires its saved invocation",
                 "run the outer merge command",
             )
-        prepared = merge_operation.prepare(
-            ws, continuation=args.continuation, operation=args.delivery_operation
-        )
-        if (
-            not args.attempt_counted
-            and prepared.eligible
-            and (prepared.unattended or prepared.approval == "valid for this refresh")
-        ):
-            done = merge_operation.continue_prepared(ws, prepared)
-            print(json.dumps(asdict(done)) if args.json else "\n".join(done.lines))
-            return 1 if done.retryable else 0
+        if not args.attempt_counted:
+            outcome = merge_operation.deliver(ws)
+            if isinstance(outcome, merge_operation.Executed):
+                if outcome.merge_commit:
+                    lead.update_card(ws, delivered=True)
+                print(
+                    json.dumps(outcome.to_dict())
+                    if args.json
+                    else "\n".join(outcome.lines)
+                )
+                return 1 if outcome.retryable else 0
+            prepared = outcome
+        else:
+            prepared = merge_operation.prepare(
+                ws, continuation=args.continuation, operation=args.delivery_operation
+            )
         if not prepared.eligible and not prepared.delivered:
+            held_delivery = (
+                not prepared.already_merged
+                and delivery_hold.read(root, args.slug) is not None
+            )
             reason = (
-                "review-covers-delivery" if any("review" in text for text in prepared.problems)
-                else "delivered-revision-checked" if prepared.verification or prepared.evidence
+                "delivery-authorized"
+                if held_delivery
+                else "review-covers-delivery"
+                if any("review" in text for text in prepared.problems)
+                else "delivered-revision-checked"
+                if prepared.verification or prepared.evidence
                 else "delivery-authorized"
             )
             events.record_reason(reason)
@@ -6938,6 +7027,11 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 print(f"adlc: [{reason}]", file=sys.stderr)
                 print("\n".join(prepared.lines()))
             return 1
+        if (
+            prepared.delivered and not prepared.problems
+            and not prepared.conflicts and not args.attempt_counted
+        ):
+            lead.update_card(ws, delivered=True)
         print(prepared.as_json() if args.json else "\n".join(prepared.lines()))
         return 0 if prepared.eligible or prepared.delivered else 1
 
@@ -7333,11 +7427,14 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 key=lambda result: result["seq"],
             )
             stage = "resolve"
-        next_step = (
-            "merge after operator approval"
-            if stage == "close"
-            else workflow_rules.derive_next(ws.state)
-        )
+        if stage == "close":
+            next_step = (
+                "delivery held until external release"
+                if delivery_hold.read(ws.root, ws.slug) is not None
+                else "merge after operator approval"
+            )
+        else:
+            next_step = workflow_rules.derive_next(ws.state)
         return _post_linear(
             lambda orca: linear.post_stage(
                 orca, ws, stage=stage, entry=completed, next_step=next_step
@@ -7365,6 +7462,62 @@ def _post_linear(write: Any, *, ws: Workspace | None = None) -> int:
         return 1
     for line in lines:
         print(f"adlc: Linear: {line}")
+    return 0
+
+
+def _delivery_hold_command(args: argparse.Namespace, root: Path) -> int:
+    """Attach, inspect, or release a feature's persistent non-operator delivery hold."""
+    if args.release and args.status:
+        raise StateError(
+            "--release and --status cannot be combined",
+            "choose one delivery-hold action",
+        )
+    if args.reason and (args.release or args.status):
+        raise StateError(
+            "--reason belongs only to attaching a delivery hold",
+            "omit --reason with --release or --status",
+        )
+    if args.status:
+        hold = delivery_hold.read(root, args.slug)
+        payload = {
+            "slug": args.slug,
+            "active": hold is not None,
+            "since": hold["since"] if hold is not None else None,
+            "reason": hold["reason"] if hold is not None else "",
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif hold is not None:
+            since = timeline._display_instant(str(hold["since"]))
+            suffix = f" ({hold['reason']})" if hold["reason"] else ""
+            print(f"delivery hold: active since {since}{suffix}")
+        else:
+            print("delivery hold: none")
+        return 0
+    if args.release:
+        changed = delivery_hold.release(root, args.slug)
+        payload = {"slug": args.slug, "active": False, "changed": changed}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif changed:
+            print(f"adlc: released delivery hold on {args.slug}")
+        else:
+            print(f"adlc: no delivery hold is active on {args.slug}")
+        return 0
+    hold, changed = delivery_hold.acquire(root, args.slug, reason=args.reason)
+    payload = {
+        "slug": args.slug,
+        "active": True,
+        "changed": changed,
+        "since": hold["since"],
+        "reason": hold["reason"],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        suffix = f" ({hold['reason']})" if hold["reason"] else ""
+        verb = "delivery hold active" if changed else "delivery hold already active"
+        print(f"adlc: {verb} on {args.slug}{suffix}")
     return 0
 
 
@@ -7433,11 +7586,12 @@ def _task(args: argparse.Namespace, root: Path) -> int:
             print(line)
         return 0
     if args.action == "merged":
-        from adlc import merge
+        from adlc import lead, merge
 
         linear.refuse_secret_shaped(args.summary, "--summary")
         for line in merge.complete(ws, summary=args.summary):
             print(f"adlc: {line}")
+        lead.update_card(ws, delivered=True)
         return 0
     if args.action == "read" and getattr(args, "save", False):
         path, lines = linear.save_request_snapshot(

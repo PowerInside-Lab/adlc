@@ -90,8 +90,10 @@ Use `verified-fix`, `retained-decision`, or `remaining-defect`; a non-fix decisi
 State which older closures the repair affects and check those too; cite unchanged evidence instead of copying it.
 A remaining required-result defect blocks success and enters resolve under its original ID, because a new heading would duplicate the defect and an empty findings list would hide it.
 
-On returning scope, admit a new finding only with a concrete unmet required result and counterexample, or the repair that introduced the regression.
+On returning scope, trace a new finding to a required result and show how a supported input or action breaks it, including when a repair caused the regression.
 The required result includes the agreed outcome, authoritative requirements, repository invariants, and accepted decisions.
+For an unnecessary mechanism introduced by a repair, a `K<n>` finding can instead show how deletion or reuse satisfies the same obligations.
+A preference for a different design alone belongs in a note.
 Do not restart an unrestricted critique of unchanged material: this replaces repeated full examination with closure checks and examination of the repair and required result.
 From round 3, optional concerns go to `Author fixes` as `Note:` items; concerns outside admissible round-2 scope use the same route.
 Each note names its evidence, why the required result does not depend on it, and the next author stage in the effective flow, or close.
@@ -115,6 +117,8 @@ The Lead runs the selected lifecycle commands in that session and presents requi
 The saved Lead selection survives ordinary stage changes; a stage recommendation does not select a new author.
 This mode removes separate coordinator and stage-author dispatch and completion-report obligations.
 The selected route, stops, spending admission, and merge authority still apply.
+When an external delivery hold is active (`./adlc orca start --hold-delivery` or `./adlc delivery-hold <slug>`), a closed Lead pauses before `./adlc merge <slug>` without opening an operator approval wait and never releases a delivery hold this session did not attach, because the external delivery manager owns the shared-branch merge slot across workstations and releases it when the slot opens.
+Even without an external delivery hold, target-pushing `./adlc merge <slug>` serializes deliveries across workstations per target branch through a fail-open remote Git delivery lease (`refs/adlc/delivery-lease/<branch>-<hash>`) acquired outside local `heavy_run`.
 Before an operator wait, the question hook saves a Lead checkpoint with the revision, pending action, and existing decision references.
 When the operator asks `explain`, repair and present that same pending question in the Lead terminal under `references/commands.md`, "Operator questions".
 An explanation without the question leaves the operator nothing to answer; a background result supplies no answer and does not replace this presentation.
@@ -198,7 +202,7 @@ A completion is refused unless its document says these, so write them as you go:
 - **Finding ids are continuous per feature and carry their kind:** `F<n>` ordinary, `S<n>` security, `K<n>` simplicity, read from the headings, so a gap or a repeat is refused. Every finding carries a proposed decision; a security finding carries its three classification fields instead of a severity word.
 - **A review report carries `## Confirmed finding decisions` before a resolve pass records against it.**
   Write one row per finding with the decision and `default` or `user`; `agent` in the `Decided by` cell is accepted as `default`, with canonical stored values unchanged.
-  `default` means the agent applied its own proposal.
+  `default` means the agent made the decision under the workflow.
   The completion records the simplicity result from the `K` findings and refuses a `Result:` line that contradicts them.
   With no new or unresolved earlier simplicity finding, the result section may be omitted; the `(simplicity: fail)` verdict echo is optional.
   These omissions and the `agent` spelling remove no finding and supply no operator answer.

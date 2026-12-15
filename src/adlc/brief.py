@@ -1525,6 +1525,14 @@ def _critic_context_lines(root: Path, parsed: dict[str, Any], stage: str, *, lea
             f"brought in is excluded; `git log --no-merges {branch}..HEAD` lists "
             "its commits"
         )
+        lines.append(
+            "  Without a reachability map, `--debug --feature` can require every "
+            "eligible unit module. It does not record a map. Outside review, "
+            "the operator can run `./adlc regression run` in a clean default-branch "
+            "checkout to record and publish the map. A commit with a concluded "
+            "run skips testing. Once published, `./adlc reach sync` fetches the "
+            "map into the feature worktree."
+        )
     return lines
 
 
@@ -1768,7 +1776,7 @@ def _finding_decision_lines(
         "Finding decisions (the effective workflow decides who takes each):",
         "  The operator's:",
         *(reserved + answered or ["    none"]),
-        "  Yours, by the proposed decision or a security finding's action:",
+        "  Yours to decide under resolve.md. Evaluate each proposed fix and retain required security actions.",
         *(defaults or ["    none"]),
         "  Preparation: these compact titles are an index, not supporting evidence. "
         "Read each relevant finding and enough supporting material to explain its "

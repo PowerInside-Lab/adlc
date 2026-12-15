@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from adlc import documents, events, state, workflow_rules
@@ -51,7 +52,7 @@ def _field(block: str, key: str) -> str:
 
 
 def _record(source: str, title: str, body: list[str]) -> dict[str, Any]:
-    fields = documents._read_fields(body, 0)
+    fields = documents._read_fields(body)
     block = "\n".join(body).strip()
     for field, choices in documents._FIELD_VALUES.items():
         raw = _field(block, field)
@@ -118,30 +119,15 @@ def _objections(lines: list[str], known: set[str]) -> list[str]:
     return reasons
 
 
-def finding_texts(text: str) -> list[tuple[dict[str, Any], str]]:
-    """Each finding heading of a report as its record and its whole text.
-
-    The record keeps only the first 1,024 characters as `excerpt`; the
-    cross-feature extractor reads the paths of the whole finding.
-    """
-    lines = documents._outside_fences(text)
-    found = []
-    for index, line in enumerate(lines):
-        match = HEADING.match(line)
-        if not match:
-            continue
-        end = index + 1
-        while end < len(lines) and not lines[end].startswith("#"):
-            end += 1
-        body = lines[index + 1 : end]
-        found.append(
-            (_record(match[1].upper(), match[2].strip(), body), "\n".join(body))
-        )
-    return found
+def finding_texts(text: str) -> Iterator[tuple[bool, dict[str, Any], str]]:
+    """The exporter can match older recorded IDs outside the current section."""
+    for inside, match, body in documents.finding_blocks(text, HEADING):
+        record = _record(match[1].upper(), match[2].strip(), body)
+        yield inside, record, "\n".join(body)
 
 
 def findings(text: str) -> list[dict[str, Any]]:
-    return [record for record, _ in finding_texts(text)]
+    return [record for inside, record, _ in finding_texts(text) if inside]
 
 
 def _supplement(item: dict[str, Any], fields: dict[str, Any]) -> None:

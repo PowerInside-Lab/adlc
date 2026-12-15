@@ -115,6 +115,30 @@ def test_exited_groups_are_retired_before_any_later_stop(
         heavy_run.stop(child)
 
 
+@pytest.mark.parametrize("reassigned", [True, False])
+def test_a_stop_never_signals_a_reassigned_group_number(
+    monkeypatch: pytest.MonkeyPatch, reassigned: bool
+) -> None:
+    """Item 5: after its command was reaped and the group ended, the system can
+    give the number to another process that leads a group, and a stop must not
+    signal that group. The control leaves the number absent while its group
+    still runs: that group is the command's own, and the stop reaches it."""
+
+    def probe(pid: int, number: int) -> None:
+        if not reassigned:
+            raise ProcessLookupError
+
+    with heavy_run.owned_processes():
+        child = heavy_run.start([sys.executable, "-c", "pass"])
+        child.wait(timeout=60)
+        signals: list[int] = []
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "kill", probe)
+            patched.setattr(os, "killpg", lambda pid, number: signals.append(number))
+            heavy_run.stop(child)
+        assert signals == ([] if reassigned else [0, signal.SIGTERM])
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_expired_or_cancelled_wrapper_never_starts_or_signals_the_holder(
     tmp_path: Path, cancel: bool
@@ -406,3 +430,89 @@ def test_a_renamed_machine_keeps_holder_progress_visible(
         with heavy_run.lock_path().open("r", encoding="utf-8") as reader:
             description = heavy_run._holder_record(reader)
     assert "progress current: integration/tests" in description
+
+
+def test_nested_child_cleanup_waits_for_grandchild_before_outer_lock_release(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list item 5 (AD-642): stopping an outer lock holder while a
+    nested child runs a separate-session test group waits for that grandchild
+    group to exit before releasing the machine lock."""
+    grandchild_ready = tmp_path / "grandchild-ready"
+    grandchild_exited = tmp_path / "grandchild-exited"
+    grandchild_pid_file = tmp_path / "grandchild-pid"
+    grandchild_script = tmp_path / "grandchild.py"
+    grandchild_script.write_text(
+        "import os, pathlib, signal, sys, time\n"
+        "stopped = False\n"
+        "def on_term(signum, frame):\n"
+        "    global stopped\n"
+        "    stopped = True\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "signal.signal(signal.SIGINT, on_term)\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "pathlib.Path(sys.argv[2]).touch()\n"
+        "deadline = time.time() + 30\n"
+        "while not stopped and time.time() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "time.sleep(0.25)\n"
+        "pathlib.Path(sys.argv[3]).write_text(f'{time.time():.6f}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    child_script = tmp_path / "nested_child.py"
+    child_script.write_text(
+        "import sys, time\n"
+        "from adlc import heavy_run\n"
+        "with heavy_run.held('./adlc merge', 'demo'):\n"
+        "    proc = heavy_run.start(\n"
+        "        [sys.executable, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]],\n"
+        "        owned=True,\n"
+        "    )\n"
+        "    while proc.poll() is None:\n"
+        "        time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    outer_script = tmp_path / "outer_holder.py"
+    outer_script.write_text(
+        "import sys\n"
+        "from adlc import heavy_run\n"
+        "with heavy_run.held('./adlc merge', 'demo'):\n"
+        "    heavy_run.run_holder([sys.executable, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    outer = subprocess.Popen(
+        [
+            sys.executable,
+            str(outer_script),
+            str(child_script),
+            str(grandchild_script),
+            str(grandchild_pid_file),
+            str(grandchild_ready),
+            str(grandchild_exited),
+        ],
+        env=_environment(),
+        cwd=PACKAGE_ROOT,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not grandchild_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert grandchild_ready.exists(), "grandchild never started"
+        grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8"))
+        outer.send_signal(signal.SIGTERM)
+        outer.wait(timeout=30)
+        assert outer.returncode == -signal.SIGTERM
+        assert grandchild_exited.exists(), "grandchild did not exit cleanly"
+        exited_at = float(grandchild_exited.read_text(encoding="utf-8"))
+        _, released_event = _holder_history()
+        from datetime import datetime
+
+        released_at = datetime.fromisoformat(released_event["released"]).timestamp()
+        assert released_at >= exited_at - 0.05
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    finally:
+        if outer.poll() is None:
+            outer.kill()
+            outer.wait(timeout=30)

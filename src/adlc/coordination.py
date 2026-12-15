@@ -50,6 +50,7 @@ from adlc import (
     config,
     control,
     critic_process,
+    delivery_hold,
     documents,
     events,
     execution,
@@ -3353,6 +3354,13 @@ class WorkerCoordinator:
                 details = list(observed.problems)
                 if observed.remaining:
                     details.insert(0, "remaining: " + ", ".join(observed.remaining))
+                if not observed.already_merged:
+                    dhold = delivery_hold.read(self.root, self.slug)
+                    if dhold is not None:
+                        return {
+                            "status": "unfinished",
+                            "remaining": delivery_hold.format_problem(self.slug, dhold),
+                        }
                 if settled:
                     return {"status": "unfinished", "remaining": "; ".join(details)}
                 raise Stop(
@@ -3921,6 +3929,8 @@ def start_feature(
     coordinator: str | None = None,
     coordinator_model: str | None = None,
     coordinator_effort: str | None = None,
+    hold_delivery: bool = False,
+    hold_delivery_reason: str = "",
     out: TextIO | None = None,
     sleep: Callable[[float], None] = time.sleep,
     environment_ready: Callable[[Path], bool] | None = None,
@@ -3953,6 +3963,14 @@ def start_feature(
         raise StateError(
             "spec-harness requires spec-model", "pass --spec-model with --spec-harness"
         )
+    if hold_delivery_reason and not hold_delivery:
+        raise StateError(
+            "--hold-delivery-reason requires --hold-delivery",
+            "pass --hold-delivery with --hold-delivery-reason",
+        )
+    cleaned_hold_reason = observations.one_line(hold_delivery_reason)
+    if cleaned_hold_reason:
+        linear.refuse_secret_shaped(cleaned_hold_reason, "--hold-delivery-reason")
     stops_option = ("--stops", stops_entry) if stops_entry else ()
     reviews_option = ("--route", route) if route else ()
     review_option = ("--critic", ",".join(review)) if review is not None else ()
@@ -3993,7 +4011,25 @@ def start_feature(
         ("--lead", lead_model) if lead_model is not None
         else ("--execution-mode", mode) if mode else ()
     )
-    choice_options = (*reviews_option, *review_option, *coordinator_option, *mode_options)
+    hold_options = (
+        (
+            "--hold-delivery",
+            *(
+                ("--hold-delivery-reason", cleaned_hold_reason)
+                if cleaned_hold_reason
+                else ()
+            ),
+        )
+        if hold_delivery
+        else ()
+    )
+    choice_options = (
+        *reviews_option,
+        *review_option,
+        *coordinator_option,
+        *mode_options,
+        *hold_options,
+    )
     if linear_issue:
         options: tuple[str, ...] = (
             "--linear-issue",
@@ -4403,6 +4439,28 @@ def start_feature(
                             "preserve the pending request and retry",
                         )
                     pending.unlink()
+        if hold_delivery:
+            held, _ = delivery_hold.acquire(
+                target,
+                slug,
+                reason=cleaned_hold_reason,
+                reason_option="--hold-delivery-reason",
+            )
+            say(
+                "delivery hold: active"
+                + (f" ({held['reason']})" if held["reason"] else "")
+            )
+        else:
+            existing_hold = delivery_hold.read(target, slug)
+            if existing_hold is not None:
+                say(
+                    "delivery hold: active"
+                    + (
+                        f" ({existing_hold['reason']})"
+                        if existing_hold["reason"]
+                        else ""
+                    )
+                )
         ready = environment_ready or _environment_ready
         waited = 0.0
         while True:
@@ -7023,6 +7081,13 @@ def next_assignment(
                             "reason": "close settled with post-close code changes awaiting review",
                             "next": f"./adlc orca after-wake {slug}",
                         }
+                    if not merge.observe(ws).already_merged:
+                        dhold = delivery_hold.read(root, slug)
+                        if dhold is not None:
+                            return held(
+                                delivery_hold.format_problem(slug, dhold),
+                                f"./adlc delivery-hold {slug} --status",
+                            )
                     return held(
                         *_closed_delivery_held(
                             slug, assignment.delivery_result["remaining"]
@@ -7327,6 +7392,13 @@ def next_assignment(
                 if delivery is not None:
                     observed = delivery(ws)
                     if not observed.delivered:
+                        if not observed.already_merged:
+                            dhold = delivery_hold.read(root, slug)
+                            if dhold is not None:
+                                return held(
+                                    delivery_hold.format_problem(slug, dhold),
+                                    f"./adlc delivery-hold {slug} --status",
+                                )
                         return held(
                             *_closed_delivery_held(
                                 slug,
@@ -8463,12 +8535,17 @@ def _critic_process_reason(ctx: WorkerCoordinator, assignment: Assignment) -> st
         if processes is None or not assignment.pid or not assignment.pid_started:
             return f"the {assignment.tool} critic liveness is unknown; inspect its saved process identity"
         current = processes.get(assignment.pid)
-        if current and current[1] != assignment.pid_started:
-            return f"the {assignment.tool} critic liveness is unknown; its PID has another start identity"
-        worker_observation.remember_children(assignment, processes)
-        ctx.driver.save(ctx.state_path)
-        if current:
+        same = (
+            worker_observation.start_matches(assignment.pid_started, current[1])
+            if current
+            else False
+        )
+        if same:
+            worker_observation.remember_children(assignment, processes)
+            ctx.driver.save(ctx.state_path)
             return f"the {assignment.tool} critic process is still running"
+        if same is None:
+            return f"the {assignment.tool} critic liveness is unknown; inspect its saved process identity"
     elif (
         assignment.pid_started and _started_at(assignment.pid) == assignment.pid_started
     ):
@@ -9658,10 +9735,18 @@ def _save_delivery(ctx: WorkerCoordinator) -> None:
             "while no stage run is open"
         )
     _refuse_if_review_owed(ws)
-    if merge.observe(ws).delivered:
+    observed = merge.observe(ws)
+    if observed.delivered:
         raise Stop(
             f"the delivery of {ctx.slug} is finished; no delivery worker is needed"
         )
+    if not observed.already_merged:
+        dhold = delivery_hold.read(ctx.root, ctx.slug)
+        if dhold is not None:
+            raise Stop(
+                delivery_hold.format_problem(ctx.slug, dhold),
+                f"./adlc delivery-hold {ctx.slug} --status",
+            )
     close = execution.close_entry(ws.state) or {}
     tool = str(close.get("tool") or "") or policy.effective_build(
         ctx.policy, policy.runners_of(ws.state)
@@ -10453,7 +10538,9 @@ def drop_assignment(root: Path, slug: str, *, orca: Any) -> dict[str, Any]:
         if assignment.log:
             _critic_identity(ctx, assignment)
             if assignment.runner_started:
-                reason = _critic_process_reason(ctx, assignment)
+                reason = _critic_process_reason(ctx, assignment) or _critic_survivor(
+                    assignment
+                )
                 if reason:
                     return {"dropped": False, "reason": reason}
                 proof = _writer_permission(ctx, assignment)
@@ -11010,6 +11097,28 @@ def _terminate_group(pid: int) -> None:
         pass
 
 
+def _critic_survivor(assignment: Assignment) -> str:
+    """Why a headless critic whose client exited can still write, or "".
+
+    A child of the client can run in another process group, and the group of
+    the client can outlive it. The system reassigns the number of the client
+    only after its group ended, so only an absent number needs the group test."""
+    from adlc import worker_observation
+
+    processes = worker_observation._processes()
+    if processes is None:
+        return worker_observation.PROCESS_TABLE_REASON
+    child = worker_observation._live_child(assignment, processes, assignment.started)
+    if child:
+        return f"process {child} of the critic still runs; end it first"
+    if (
+        assignment.pid not in processes
+        and critic_process.group_runs(assignment.pid) is not False
+    ):
+        return "the process group of the critic still runs; no proof that it stopped"
+    return ""
+
+
 def _stop_attempt(
     ctx: WorkerCoordinator, assignment: Assignment
 ) -> tuple[str, dict[str, Any]]:
@@ -11030,8 +11139,17 @@ def _stop_attempt(
             current = processes.get(assignment.pid) if processes is not None else None
             if (
                 processes is None
+                or not assignment.pid
                 or not assignment.pid_started
-                or (current and current[1] != assignment.pid_started)
+                # A start time that proves neither the critic nor another
+                # process authorizes no signal and proves no exit.
+                or (
+                    current
+                    and worker_observation.start_matches(
+                        assignment.pid_started, current[1]
+                    )
+                    is None
+                )
             ):
                 return (
                     "the exact critic child identity is unavailable; no stop authorized",
@@ -11041,11 +11159,16 @@ def _stop_attempt(
         if pid and began and _started_at(pid) == began:
             _terminate_group(pid)
             for _ in range(round(CRITIC_STOP_SECONDS / CRITIC_STOP_PAUSE_SECONDS)):
-                if _started_at(pid) != began:
+                if (
+                    _started_at(pid) != began
+                    and critic_process.group_runs(pid) is not True
+                ):
                     break
                 ctx.sleep(CRITIC_STOP_PAUSE_SECONDS)
         if pid and began and _started_at(pid) == began:
             return "the critic process still runs; no proof that it stopped", {}
+        if assignment.runner_started:
+            return _critic_survivor(assignment), {}
         return "", {}
     hold = _terminal_protection(ctx, assignment)
     if hold:

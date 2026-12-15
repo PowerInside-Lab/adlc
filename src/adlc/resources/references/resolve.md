@@ -27,7 +27,11 @@ Method
 1. **Read the evidence, decide each finding by the workflow, then report.** Read the effective finding-decision rules and structural triggers printed in the brief (`references/stops.yml` remains the command's owner, with workspace `stops` overrides).
    Before presenting a default or asking, read each relevant finding and enough supporting material to explain its behavior, consequences, and any earlier decision that changes the choice.
    Read [question-writing.md](question-writing.md) in full, and apply it and [Operator questions](commands.md#operator-questions) to the question itself; the brief's compact titles point to evidence, but asking from titles alone made the operator reconstruct facts the worker had not read.
-   Apply the proposed decision to every finding the stops entry does not reserve, and record each only in the report's decision table, as `default`.
+   For decisions the workflow assigns to you, judge the defect and the proposed repair separately.
+   Fix a demonstrated failure with the simplest change that meets the requirement, including removing an unnecessary repair.
+   If the example requires an unsupported state and no current obligation covers it, reject the finding with the reason in the existing decision row.
+   Record your decision as `default` only where the workflow permits that decision.
+   Keep the classified security action and any operator decision in force.
    For an `F` or `K` finding titled `What will fail:` after its severity word, record a plan change, a cited decision, or a check with its command and output; if the specification requires the failing behavior, or the author has no repair left and only the operator can decide, use the applicable bound question below or the question of step 1a before, and in place of, any ordinary dialog for the finding.
    Collect the rest — a finding whose severity is in `ask_severity`, one whose stated `Class:` is in `ask_classes`, and any defer or reject at or above `ask_on_defer_or_reject_from` — and decide each separately.
    For each ordinary reserved finding, show one native dialog and record its substantive answer before the next finding; the question hook records each display and answer as its own wait.

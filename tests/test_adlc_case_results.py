@@ -2139,7 +2139,7 @@ def _missing_evidence_resolve(ws: Workspace, original: dict[str, Any]) -> Worksp
     ]
     path = f"{record.prefix}/code-review.md"
     (ws.root / path).write_text(
-        "# Review\n\n### F1 — High — Missing test evidence\n\n"
+        "# Review\n\n## Findings\n\n### F1 — High — Missing test evidence\n\n"
         f"Verification run: {original['seq']}\n\n"
         "Proposed decision: Fix by rerunning the original feature readers.\n\n"
         "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"

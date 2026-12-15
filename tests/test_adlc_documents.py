@@ -141,6 +141,8 @@ Result: fail
 - One-implementation abstractions: K1.
 - Redundancy: none.
 
+## Findings
+
 ### F1 — Blocking — the writer skips its validator
 
 Body.
@@ -167,6 +169,7 @@ Body.
 def _closure_record(root: Path) -> dict[str, Any]:
     """A record whose plan review found F1, and the report that found it."""
     (root / "prior.md").write_text(
+        "## Findings\n\n"
         "### F1 — High — omitted result\n\n- Proposed decision: fix now\n\n"
         "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"
         "| --- | --- | --- |\n| F1 | fix now | default |\n"
@@ -239,6 +242,7 @@ _DECIDED_BY_FORMS = {
 
 def _decisions_review(finding_cell: str = "F1", decider: str = "user") -> str:
     return (
+        "## Findings\n\n"
         "### F1 — High — x\n\n- Scope revision: none.\n- Proposed decision: fix now.\n\n"
         "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"
         f"| --- | --- | --- |\n| {finding_cell} | fix now | {decider} |\n"

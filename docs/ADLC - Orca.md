@@ -377,9 +377,11 @@ Legacy missing-mode coordinator records remain coordinator work; explicit conver
 
 In the original Lead session, run `./adlc lead resume <slug>` before more work.
 After compaction, use the same command to reconstruct the pending action from the record rather than from conversation memory.
-After terminal loss or a quota replacement, run `./adlc orca start <slug>` with the saved slug.
+If the session moved to a new account or terminal, run `./adlc lead resume <slug>` there in the same worktree to continue the open run after the old writer exits.
+If you lost the session, run `./adlc orca start <slug>` with the saved slug.
 Startup preserves the mode and model selection and opens a replacement only after exact evidence proves release of the previous writer and its children.
-An unreadable process inventory, reused PID, missing exit evidence, or lost local runtime file keeps ownership unresolved; preserve the work and reconcile that evidence instead of starting another editor.
+A reused PID with a different start time identifies a different process, so it does not hold the feature.
+A start time that differs only by a time zone offset, an unreadable process inventory, missing child exit evidence, or lost local runtime file still leaves ownership unresolved; preserve the work and reconcile that evidence instead of starting another editor.
 
 Resume returns `child wait` for a running or unresolved child and `child collect` for a completed or failed unaccepted child.
 Use the existing request ID.

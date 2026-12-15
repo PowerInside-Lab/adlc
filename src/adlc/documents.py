@@ -23,7 +23,7 @@ import builtins
 import posixpath
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -210,50 +210,78 @@ class Finding:
         return self.id.startswith("K")
 
 
-def read_findings(text: str) -> list[Finding]:
-    """Every finding the review report defines, in the order it defines them."""
-    findings: list[Finding] = []
-    lines = _outside_fences(text)
-    for index, line in enumerate(lines):
-        match = _FINDING_HEADING.match(line)
-        if match is None:
-            continue
-        fields = _read_fields(lines, index + 1)
-        findings.append(
-            Finding(
-                id=match.group(1),
-                title=match.group(2).strip(),
-                attacker=fields.get("attacker", ""),
-                impact=fields.get("impact", ""),
-                action=fields.get("action", ""),
-                proposed=fields.get("proposed", ""),
-                klass=fields.get("class", ""),
-                scope_revision=fields.get("scope revision", ""),
-                prefilter=fields.get("pre-filter", ""),
-            )
-        )
-    return findings
+def finding_blocks(
+    text: str, heading: re.Pattern[str], end_at: re.Pattern[str] = re.compile(r"^#")
+) -> Iterator[tuple[bool, re.Match[str], list[str]]]:
+    """Yield section membership, heading and body in report order.
 
-
-def finding_bodies(text: str) -> dict[str, str]:
-    """The text under each finding heading, up to the next heading, by id.
-
-    `read_findings` keeps the classified fields only; the cross-feature
-    extractor also needs the paths a finding cites, and those stand in its
-    prose. The first heading of an id wins, as `finding_decision_rows` does.
+    A draft without sections can consist of a single finding.
     """
-    bodies: dict[str, str] = {}
     lines = _outside_fences(text)
+    structured = any(line.startswith("## ") for line in lines)
+    inside = not structured
     for index, line in enumerate(lines):
-        match = _FINDING_HEADING.match(line)
-        if match is None or match.group(1) in bodies:
-            continue
-        body: list[str] = []
-        for following in lines[index + 1 :]:
-            if following.startswith("#"):
-                break
-            body.append(following)
-        bodies[match.group(1)] = "\n".join(body)
+        if structured and line.startswith("# "):
+            inside = False
+        elif line.startswith("## "):
+            inside = line[3:].strip().lower() == "findings"
+        elif match := heading.match(line):
+            end = index + 1
+            while end < len(lines) and not end_at.match(lines[end]):
+                end += 1
+            yield inside, match, lines[index + 1 : end]
+
+
+def selected_blocks(
+    text: str,
+    recorded_ids: Iterable[str] | None = None,
+    *,
+    end_at: re.Pattern[str] = re.compile(r"^#"),
+    validate: bool = False,
+) -> Iterator[tuple[re.Match[str], list[str]]]:
+    """New reports use Findings. A saved ID can predate that convention."""
+    wanted = None if recorded_ids is None else set(recorded_ids)
+    found = set()
+    earlier = []
+    for inside, match, body in finding_blocks(text, _FINDING_HEADING, end_at):
+        if inside:
+            # Validation checks every reported finding, even after a later edit.
+            if validate or wanted is None or match[1] in wanted:
+                found.add(match[1])
+                yield match, body
+        elif wanted and match[1] in wanted:
+            earlier.append((match, body))
+    for match, body in earlier:
+        if match[1] not in found:
+            yield match, body
+
+
+def _finding(match: re.Match[str], body: list[str]) -> Finding:
+    fields = _read_fields(body)
+    return Finding(
+        id=match[1],
+        title=match[2].strip(),
+        attacker=fields.get("attacker", ""),
+        impact=fields.get("impact", ""),
+        action=fields.get("action", ""),
+        proposed=fields.get("proposed", ""),
+        klass=fields.get("class", ""),
+        scope_revision=fields.get("scope revision", ""),
+        prefilter=fields.get("pre-filter", ""),
+    )
+
+
+def read_findings(text: str, recorded_ids: Iterable[str] | None = None) -> list[Finding]:
+    return [_finding(match, body) for match, body in selected_blocks(text, recorded_ids)]
+
+
+def finding_bodies(
+    text: str, recorded_ids: Iterable[str] | None = None
+) -> dict[str, str]:
+    """Keep the first body for each ID, as the decision table does."""
+    bodies: dict[str, str] = {}
+    for match, body in selected_blocks(text, recorded_ids):
+        bodies.setdefault(match[1], "\n".join(body))
     return bodies
 
 
@@ -268,17 +296,10 @@ _FIELD_VALUES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _read_fields(lines: list[str], start: int) -> dict[str, str]:
-    """The fields that follow a heading, up to the next heading.
-
-    A classification or scope field is stored as the listed value it starts
-    with, so every reader of a `Finding` gets the same value; a text that starts
-    with none is stored whole and lower-cased, and `finding_problems` refuses
-    it. The proposed decision is not matched: it is prose the reviewer wrote,
-    and it is reprinted, never compared.
-    """
+def _read_fields(lines: list[str]) -> dict[str, str]:
+    """Keep the proposed decision verbatim and normalize classified values."""
     fields: dict[str, str] = {}
-    for line in lines[start:]:
+    for line in lines:
         if line.startswith("#"):
             break
         match = _FIELD.match(line)
@@ -709,19 +730,19 @@ def closure_findings(text: str) -> list[str]:
 
 
 def entry_findings(entry: dict[str, Any], text: str) -> list[Finding]:
-    if "finding_records" not in entry:
-        return read_findings(text)
-    return [
-        Finding(
-            id=row["id"],
-            title=(f"{row['severity']} — " if row.get("severity") else "") + row["title"],
-            attacker=row.get("attacker", ""), impact=row.get("impact", ""),
-            action=row.get("action", ""), proposed=row.get("proposed", ""),
-            klass=row.get("class", ""), scope_revision=row.get("scope_revision", ""),
-            prefilter=row.get("prefilter", ""),
-        )
-        for row in entry["finding_records"]
-    ]
+    if "finding_records" in entry:
+        return [
+            Finding(
+                id=row["id"],
+                title=(f"{row['severity']} — " if row.get("severity") else "") + row["title"],
+                attacker=row.get("attacker", ""), impact=row.get("impact", ""),
+                action=row.get("action", ""), proposed=row.get("proposed", ""),
+                klass=row.get("class", ""), scope_revision=row.get("scope_revision", ""),
+                prefilter=row.get("prefilter", ""),
+            )
+            for row in entry["finding_records"]
+        ]
+    return read_findings(text, entry.get("findings"))
 
 
 def review_findings(
@@ -729,28 +750,39 @@ def review_findings(
 ) -> list[Finding]:
     """Read original classifications for failed checks without inventing new IDs."""
 
-    def read(path: str) -> list[Finding]:
-        source = entry if entry.get("review") == path and "finding_records" in entry else next(
-            (e for e in record.get("history", []) if e.get("review") == path), {}
-        )
+    def read(path: str, source: dict[str, Any]) -> list[Finding]:
         if "finding_records" in source:
             return entry_findings(source, "")
         try:
-            return read_findings((root / path).read_text()) if path else []
+            text = (root / path).read_text() if path else ""
         except (OSError, UnicodeError):
             return []
+        return entry_findings(source, text)
 
     path = str(entry.get("review") or "")
-    found = read(path)
+    history = [e for e in record.get("history") or [] if isinstance(e, dict)]
+    own_source = (
+        entry
+        if "finding_records" in entry
+        else next((e for e in history if e.get("review") == path), entry)
+    )
+    found = read(path, own_source)
     wanted = set(entry.get("closure_findings") or [])
-    for earlier in record.get("history") or []:
-        if earlier.get("seq", 0) >= entry.get("seq", float("inf")):
+    if not wanted:
+        return found
+    before = entry.get("seq", own_source.get("seq"))
+    for earlier in reversed(history):
+        if before is not None and earlier.get("seq", 0) >= before:
             continue
-        source = str(earlier.get("review") or "")
-        if wanted and source != path:
-            originals = [f for f in read(source) if f.id in wanted]
-            found += originals
-            wanted.difference_update(f.id for f in originals)
+        source_path = earlier.get("review")
+        if not source_path or source_path == path:
+            continue
+        ids = wanted.intersection(earlier.get("findings") or [])
+        if ids:
+            found.extend(f for f in read(source_path, earlier) if f.id in ids)
+            wanted -= ids
+            if not wanted:
+                break
     return found
 
 
@@ -765,6 +797,7 @@ def review_closure_problems(
     before_seq: int | None = None,
     recorded_closures: list[str] | None = None,
     recorded_simplicity: str | None = None,
+    recorded_findings: Iterable[str] | None = None,
 ) -> list[str]:
     """Check stated review relationships, without judging the defect's truth.
 
@@ -869,29 +902,21 @@ def review_closure_problems(
         problems.append(
             "closure_findings differs from the report's blocking closure checks"
         )
-    findings = read_findings(text)
+    findings = []
+    bodies = {}
+    for match, body in selected_blocks(text, recorded_findings, validate=True):
+        findings.append(_finding(match, body))
+        bodies.setdefault(match[1], "\n".join(body))
     if recorded_simplicity is not None:
         expected_simplicity = derived_simplicity(text, findings)
         if recorded_simplicity != expected_simplicity:
             problems.append(
                 f"simplicity {recorded_simplicity!r} differs from derived {expected_simplicity!r}"
             )
-    unmasked = _outside_fences(text)
-    finding_blocks: dict[str, str] = {}
-    for index, line in enumerate(unmasked):
-        match = _FINDING_HEADING.match(line)
-        if match is None:
-            continue
-        body: list[str] = []
-        for tail in unmasked[index + 1 :]:
-            if tail.startswith("#"):
-                break
-            body.append(tail)
-        finding_blocks[match.group(1)] = "\n".join(body)
     for finding in findings:
         # These explicit fields bind repeat findings to a scope and a concrete
         # obligation. The reviewer, not a keyword classifier, judges the proof.
-        block = finding_blocks.get(finding.id, "")
+        block = bodies.get(finding.id, "")
         fields = dict(re.findall(r"^- (Scope|Basis|Evidence): (.+)$", block, re.M))
         # A review of one scope needs no `Scope:` line: the scope is known.
         reviewed = (
@@ -1130,10 +1155,22 @@ def resolution_problems(
         )
         return problems
     rows = finding_decision_rows(text.split(CONFIRMED_HEADING, 1)[1])
+    own_entry = next(
+        (
+            e
+            for e in (record or {}).get("history") or []
+            if isinstance(e, dict) and e.get("review") == path
+        ),
+        None,
+    )
     stated = {
         finding.id: finding
         for finding in review_findings(
-            root, record or {}, {"review": path, "closure_findings": findings}
+            root,
+            record or {},
+            own_entry
+            if own_entry is not None
+            else {"review": path, "findings": list(findings)},
         )
     }
     missing: list[str] = []
@@ -1147,9 +1184,10 @@ def resolution_problems(
         if entry.get("review") == path
         for f in entry.get("closure_findings") or []
     }
-    if closure_ids - set(stated):
+    missing_classifications = sorted((set(findings) | closure_ids) - set(stated))
+    if missing_classifications:
         problems.append(
-            f"{path}: cannot read original classifications for {sorted(closure_ids - set(stated))}"
+            f"{path}: cannot read original classifications for {missing_classifications}"
         )
     for finding in findings:
         row = rows.get(finding)

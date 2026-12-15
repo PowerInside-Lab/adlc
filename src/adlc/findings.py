@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -327,20 +328,28 @@ def _bodies(entry: dict[str, Any], text: str) -> dict[str, str]:
     """
     records = entry.get("finding_records")
     if not records:
-        return documents.finding_bodies(text)
-    blocks: dict[tuple[str, str], list[str]] = {}
-    for record, body in review_import.finding_texts(text):
-        blocks.setdefault((record["source_id"], record["excerpt"]), []).append(body)
-    bodies: dict[str, str] = {}
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        excerpt = str(record.get("excerpt") or "")
-        # Two findings can share their first 1,024 characters. The id that the
-        # critic wrote tells them apart, and each block is taken once, in the
-        # order of the report, which is the order of the record.
-        waiting = blocks.get((str(record.get("source_id") or ""), excerpt))
-        bodies[str(record.get("id"))] = waiting.pop(0) if waiting else excerpt
+        return documents.finding_bodies(text, entry.get("findings"))
+
+    # Prefer in-section matches, then pair the selected blocks in report order.
+    ids: dict[tuple[str, str], list[str]] = defaultdict(list)
+    bodies = {}
+    for row in records:
+        if isinstance(row, dict):
+            identifier = str(row.get("id") or "")
+            excerpt = str(row.get("excerpt") or "")
+            ids[str(row.get("source_id") or ""), excerpt].append(identifier)
+            bodies[identifier] = excerpt
+
+    matches: dict[tuple[str, str], list[tuple[bool, int, str]]] = defaultdict(list)
+    for index, (inside, item, body) in enumerate(review_import.finding_texts(text)):
+        key = (item["source_id"], item["excerpt"])
+        if key in ids:
+            matches[key].append((not inside, index, body))
+    for key, candidates in matches.items():
+        selected = sorted(candidates)[:len(ids[key])]
+        selected.sort(key=lambda block: block[1])
+        for identifier, (_, _, body) in zip(ids[key], selected, strict=False):
+            bodies[identifier] = body
     return bodies
 
 

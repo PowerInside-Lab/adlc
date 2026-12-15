@@ -39,6 +39,13 @@ from adlc import (
     workspace,
 )
 
+#: `ps` start texts: one process, the same process as a session in another time
+#: zone or language reads it, and another process that received the number.
+SAVED_START = "Tue Dec 15 10:00:00 2026"
+SAME_IN_ANOTHER_ZONE = "Tue Dec 15 15:00:00 2026"
+SAME_IN_ANOTHER_LANGUAGE = "mar. 15 déc. 10:00:00 2026"
+ANOTHER_START = "Tue Dec 15 10:07:11 2026"
+
 
 @pytest.fixture
 def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
@@ -97,6 +104,58 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
 
 def pair(ws: state.Workspace) -> tuple[bytes, bytes]:
     return ws.path.read_bytes(), (ws.directory / "timeline.md").read_bytes()
+
+
+def test_lead_plan_updates_the_worktree_card(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AD-530: the card stayed blank throughout a live Lead plan."""
+    cards = []
+    monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, "term_lead")
+    client = SimpleNamespace(worktree_set=lambda **kwargs: cards.append(kwargs))
+    monkeypatch.setattr(orca_cli, "Orca", lambda **kwargs: client)
+    now = state.now()
+    feature.state.update(
+        risk="low",
+        workflow={"route": "plan", "stops": "no-stops"},
+        history=[
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": now,
+                "finished": now,
+                "base_commit": state.head(feature.root),
+                "verdict": "ready",
+                "tool": "codex",
+                "model": "gpt-6.1-sol",
+                "provider": "openai",
+                "effort": "xhigh",
+                "notes": "Write a plan.",
+            }
+        ],
+    )
+    control.start(feature, "plan", "codex", now)
+    state.save(feature)
+    assert cards == [
+        {
+            "worktree": f"path:{feature.root}",
+            "comment": "plan running on codex",
+            "workspace_status": "in-progress",
+        }
+    ]
+    for reason in ("timer", "quota", "tests"):
+        control.open_wait(feature, "system-wait", reason, now)
+        state.save(feature)
+        assert cards[-1]["comment"] == f"plan waiting for {reason}"
+        control.close_wait(feature, "system-wait", now)
+        state.save(feature)
+        assert cards[-1] == cards[0]
+    control.operator_hold(feature, now, release=False, by="author")
+    state.save(feature)
+    assert cards[-1]["comment"] == "plan held by you"
+    control.operator_hold(feature, now, release=True, by="author")
+    state.save(feature)
+    assert cards[-1] == cards[0]
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -207,9 +266,7 @@ def test_only_bound_owner_can_save(
     assert state.load(feature.root, feature.slug).state["title"] == "Changed"
 
 
-@pytest.mark.parametrize(
-    "inventory", [None, {100: (1, "start-a", "codex")}, {100: (1, "reused", "other")}]
-)
+@pytest.mark.parametrize("inventory", [None, {100: (1, "start-a", "codex")}])
 def test_replacement_requires_proved_writer_exit(
     feature: state.Workspace,
     monkeypatch: pytest.MonkeyPatch,
@@ -277,6 +334,145 @@ def test_command_outliving_lead_prevents_replacement(
         lead.resume(feature.root, feature.slug)
     assert pair(feature) == before
     inventory = {200: (1, "start-b", "codex")}
+    lead.resume(feature.root, feature.slug)
+    assert (
+        state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
+        == "b" * 16
+    )
+
+
+@pytest.mark.parametrize("moved,reused", [(True, False), (False, True), (True, True)])
+def test_resume_open_run_after_writer_exit(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch, moved: bool, reused: bool
+) -> None:
+    """Items 2 and 7, AD-683: a moved Lead session could not continue its open
+    run, because a reassigned process number and the earlier terminal each
+    read as a writer that might still run."""
+    control.start(feature, "specification", "codex", state.now())
+    state.save(feature)
+    run = lifecycle.open_run(feature.state)
+    assert run
+    edit = feature.root / "draft.md"
+    edit.write_text("in progress")
+    runtime = lead.local(feature)
+    runtime.update(
+        terminal="term_old",
+        pid_started=SAVED_START,
+        writer_children=[{"pid": 101, "started": SAVED_START}],
+    )
+    lead.save_local(feature, runtime)
+    target = "term_new" if moved else "term_old"
+    monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, target)
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    inventory = {200: (1, "start-b", "codex"), 101: (1, SAVED_START, "python")}
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    before = pair(feature)
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before and lead.local(feature) == runtime
+    # Only the saved child's exit changes; a reassigned number is another process.
+    del inventory[101]
+    if reused:
+        inventory.update(
+            {100: (1, ANOTHER_START, "other"), 101: (1, ANOTHER_START, "other")}
+        )
+    lead.resume(feature.root, feature.slug)
+    current = state.load(feature.root, feature.slug)
+    assert current.state["lead"]["owner"]["session_digest"] == "b" * 16
+    assert lead.local(current)["terminal"] == target
+    assert lifecycle.open_run(current.state) == run
+    assert edit.read_text() == "in progress"
+    lead.checkpoint(current)
+
+
+@pytest.mark.parametrize("seen", [SAME_IN_ANOTHER_ZONE, SAME_IN_ANOTHER_LANGUAGE])
+def test_live_lead_keeps_its_feature_in_another_time_zone(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch, seen: str
+) -> None:
+    """Item 5: `ps` prints a start in the time zone and the language of its
+    caller, so a second session must not take the feature of a Lead that
+    still runs when it reads another text for the same start."""
+    runtime = lead.local(feature)
+    runtime.update(pid_started=SAVED_START)
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    inventory = {200: (1, "start-b", "codex"), 100: (1, seen, "codex")}
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    before = pair(feature)
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before and lead.local(feature) == runtime
+    # Only the start of the process at the saved number changes: no time zone
+    # explains it, so the number belongs to another process.
+    inventory[100] = (1, ANOTHER_START, "other")
+    lead.resume(feature.root, feature.slug)
+    assert (
+        state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
+        == "b" * 16
+    )
+
+
+def test_checkpoint_in_another_time_zone_keeps_a_live_child(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 5: a Lead that still runs keeps writing after its time zone
+    changed, and its checkpoint must not drop a saved child that still runs:
+    after the Lead exits, that child alone holds the feature."""
+    child = {"pid": 101, "started": "Tue Dec 15 10:01:00 2026"}
+    runtime = lead.local(feature)
+    runtime.update(pid_started=SAVED_START, writer_children=[child])
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        lead, "caller", lambda tool: ("a" * 16, 100, SAME_IN_ANOTHER_ZONE)
+    )
+    # The child left the Lead's process tree, so only the saved list names it.
+    inventory = {
+        100: (1, SAME_IN_ANOTHER_ZONE, "codex"),
+        101: (1, "Tue Dec 15 15:01:00 2026", "python"),
+        200: (1, "start-b", "codex"),
+    }
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    lead.checkpoint(feature)
+    assert lead.local(feature)["writer_children"] == [child]
+    del inventory[100]
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    before, runtime = pair(feature), lead.local(feature)
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before and lead.local(feature) == runtime
+    # Only the child's exit changes.
+    del inventory[101]
+    lead.resume(feature.root, feature.slug)
+    assert (
+        state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
+        == "b" * 16
+    )
+
+
+def test_pending_launch_keeps_its_terminal(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 2: a second session must not claim the record of a Lead whose
+    launch is still pending in its reserved terminal."""
+    runtime = lead.local(feature)
+    runtime.update(launch_pending=True, terminal="term_reserved")
+    lead.save_local(feature, runtime)
+    monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, "term_other")
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    monkeypatch.setattr(
+        worker_observation, "_processes", lambda: {200: (1, "start-b", "codex")}
+    )
+    before = pair(feature)
+    with pytest.raises(state.StateError):
+        lead.resume(feature.root, feature.slug)
+    assert pair(feature) == before and lead.local(feature) == runtime
+    # Only the pending launch changes; the caller and its terminal stay fixed.
+    del runtime["launch_pending"]
+    lead.save_local(feature, runtime)
     lead.resume(feature.root, feature.slug)
     assert (
         state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
@@ -436,9 +632,9 @@ def completed_child(
             "run_id": runtime["owner_id"],
             "request_id": request,
             "pid": 456,
-            "pid_started": "child-start",
+            "pid_started": SAVED_START,
             "runner_pid": 455,
-            "runner_started": "runner-start",
+            "runner_started": SAVED_START,
             "notification_request": "notice",
         },
     )
@@ -1003,22 +1199,33 @@ def test_critic_cannot_import_false_pass(
 
 
 @pytest.mark.parametrize(
-    "condition", ["unavailable", "reused", "running", "missing-exit", "surviving-group"]
+    "condition",
+    ["unavailable", "running", "another-time-zone", "missing-exit", "surviving-group"],
 )
 def test_live_or_unresolved_child_is_not_accepted(
     completed_child: tuple[state.Workspace, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
     condition: str,
 ) -> None:
+    """Items 5 and 6: a child that can still write, or that left no exit
+    report, is not accepted. Each control changes only the protected condition;
+    the numbers of the runner and of a saved descendant already belong to other
+    processes, and they hold nothing."""
     ws, _ = completed_child
-    log = ws.root / lead.local(ws)["children"]["child-trial"]["log"]
-    inventory = (
-        None
-        if condition == "unavailable"
-        else {456: (1, "reused" if condition == "reused" else "child-start", "fixture")}
-        if condition not in ("missing-exit", "surviving-group")
-        else {}
-    )
+    runtime = lead.local(ws)
+    log = ws.root / runtime["children"]["child-trial"]["log"]
+    runtime["children"]["child-trial"]["writer_children"] = [
+        {"pid": 457, "started": SAVED_START}
+    ]
+    lead.save_local(ws, runtime)
+    reassigned = {pid: (1, ANOTHER_START, "other") for pid in (455, 457)}
+    inventory: dict[int, Any] | None = {
+        "unavailable": None,
+        "running": {**reassigned, 456: (1, SAVED_START, "fixture")},
+        "another-time-zone": {**reassigned, 456: (1, SAME_IN_ANOTHER_ZONE, "fixture")},
+        "missing-exit": {**reassigned, 456: (1, ANOTHER_START, "other")},
+        "surviving-group": reassigned,
+    }[condition]
     monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
     group = condition == "surviving-group"
     monkeypatch.setattr(critic_process, "group_runs", lambda pid: group)
@@ -1026,10 +1233,16 @@ def test_live_or_unresolved_child_is_not_accepted(
         log.with_suffix(".exit").unlink()
     before = pair(ws)
     answer = lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert answer["state"] == (
+        "running" if condition in ("running", "surviving-group") else "unresolved"
+    )
     assert "accepted" not in answer and pair(ws) == before
-    inventory = {}
-    group = False
-    log.with_suffix(".exit").write_text("0")
+    if condition == "missing-exit":
+        log.with_suffix(".exit").write_text("0")
+    elif condition == "surviving-group":
+        group = False
+    else:
+        inventory = {**reassigned, 456: (1, ANOTHER_START, "other")}
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
     assert state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
 
@@ -1490,7 +1703,7 @@ def test_lead_checkpoint_prunes_already_exited_writer_children(
     owner_started = runtime["pid_started"]
     runtime["writer_children"] = [
         {"pid": 50001, "started": "old-exited"},
-        {"pid": 50002, "started": "old-recycled"},
+        {"pid": 50002, "started": SAVED_START},
         {"pid": 50003, "started": "still-running"},
     ]
     lead.save_local(feature, runtime)
@@ -1501,7 +1714,7 @@ def test_lead_checkpoint_prunes_already_exited_writer_children(
         "_processes",
         lambda: {
             owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
-            50002: (1, "different-start-time", "git fsmonitor--daemon"),
+            50002: (1, ANOTHER_START, "git fsmonitor--daemon"),
             50003: (owner_pid, "still-running", "python helper.py"),
         },
     )
@@ -2297,9 +2510,12 @@ def test_interrupted_critic_cannot_lose_security_objection(
     assert entry["findings"] == ["S1"]
     assert entry["finding_records"][0]["origin_request_id"] == request
     assert entry["verdict"] == "reject"
-    restated = approval + (
-        f"\n### S2 – Anyone can read orders\n- Restates: {request}/S1\n"
-        "- Attacker: anyone\n- Impact: data\n- Action: act\n- Scope revision: none\n"
+    restated = approval.replace(
+        "## Findings\n",
+        "## Findings\n\n"
+        f"### S2 – Anyone can read orders\n- Restates: {request}/S1\n"
+        "- Attacker: anyone\n- Impact: data\n- Action: act\n- Scope revision: none\n",
+        1,
     )
     retry_entry = review_import.review_entry(ws, retry, binding, restated)
     assert retry_entry["findings"] == ["S1"]
@@ -2421,6 +2637,125 @@ def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state
     gap_entry = review_import.review_entry(feature, {**child, "report": "gap.md"}, binding, gap_ship)
     assert len(gap_entry["findings"]) == 2
     assert gap_entry["verdict"] == "do not ship"
+
+
+def test_finding_id_subheadings_outside_findings_are_ignored(
+    feature: state.Workspace,
+) -> None:
+    """AD-682 / LT-1328: prose subheadings like `### S2 repair check` under
+    `## Earlier finding checks` must not be imported as findings, while genuine
+    findings inside `## Findings` still are."""
+    child = dict(
+        stage="code-review",
+        phases=["ph1-guard"],
+        report="code-review-2.md",
+        request_id="req-code-review-2",
+        input_sha=state.head(feature.root),
+    )
+    binding = dict(reviewed_tree="unknown", report_digest="c" * 64)
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "code-review",
+            "review": "code-review-1.md",
+            "verdict": "do not ship",
+            "findings": ["S2"],
+            "phases": ["ph1-guard"],
+            "resolution": [{"seq": 2, "outcome": "revised"}],
+        }
+    ]
+    report = (
+        "# Code review — demo\n\n"
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| S2 | code-review-1.md | fix now | verified-fix | src/guard.py:12 | no | ph1-guard |\n\n"
+        "### S2 repair check\n\n"
+        "Verified that the lock check rejects concurrent runs before collection.\n\n"
+        "## Findings\n\n"
+        "None.\n\n"
+        "## Author fixes\n\n"
+        "### F4 — Low — Optional prose note outside Findings\n\n"
+        "## Simplicity result\n\n"
+        "Result: pass\n\n"
+        "## Verdict\n\n"
+        "ship\n"
+    )
+    for label, text in (
+        ("code-review-2.md", report),
+        ("inline-none.md", report.replace("## Findings\n\nNone.\n", "## Findings: None.\n")),
+    ):
+        entry = review_import.review_entry(
+            feature, {**child, "report": label}, binding, text
+        )
+        assert entry["findings"] == []
+        assert entry["finding_records"] == []
+        assert entry["closure_findings"] == []
+        assert entry["verdict"] == "ship"
+        assert "critic_verdict" not in entry
+        assert documents.read_findings(text) == []
+        assert documents.finding_bodies(text) == {}
+
+    control = report.replace(
+        "## Findings\n\nNone.\n",
+        "## Findings\n\n"
+        "### F1 — High — Unhandled concurrent collection error\n\n"
+        "- Scope: ph1-guard\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n\n"
+        "The collector raises instead of returning a refusal.\n",
+    )
+    control_entry = review_import.review_entry(
+        feature, {**child, "report": "control.md"}, binding, control
+    )
+    assert control_entry["findings"] == ["F1"]
+    assert len(control_entry["finding_records"]) == 1
+    assert control_entry["finding_records"][0]["source_id"] == "F1"
+    assert control_entry["verdict"] == "ship with fixes"
+    doc_findings = documents.read_findings(control)
+    assert [f.id for f in doc_findings] == ["F1"]
+    assert set(documents.finding_bodies(control)) == {"F1"}
+
+    repeated = (
+        "## Findings\n\n"
+        "### F1 — High — First finding\n\n"
+        "- Scope revision: addition\n"
+        "- Proposed decision: fix now.\n\n"
+        "First body.\n\n"
+        "## Findings\n\n"
+        "- Scope revision: none\n\n"
+        "### F2 — Low — Second finding\n\n"
+        "- Scope revision: none\n"
+        "- Proposed decision: fix now.\n"
+    )
+    rep_doc = documents.read_findings(repeated)
+    assert [(f.id, f.scope_revision) for f in rep_doc] == [("F1", "addition"), ("F2", "none")]
+    assert "Scope revision: none" not in documents.finding_bodies(repeated)["F1"]
+    rep_import = review_import.findings(repeated)
+    assert [(f["source_id"], f["scope_revision"]) for f in rep_import] == [
+        ("F1", "addition"),
+        ("F2", "none"),
+    ]
+
+    appendix = report.replace(
+        "## Author fixes\n\n### F4 — Low — Optional prose note outside Findings\n\n",
+        "# Appendix\n\n### S2 — Repair check\n\nConfirmed the repair.\n\n",
+    )
+    appendix_entry = review_import.review_entry(
+        feature, {**child, "report": "appendix.md"}, binding, appendix
+    )
+    assert appendix_entry["findings"] == []
+    assert appendix_entry["verdict"] == "ship"
+    assert documents.read_findings(appendix) == []
+    assert documents.finding_bodies(appendix) == {}
+    appendix_then_finding = appendix.replace(
+        "## Verdict\n\nship\n",
+        "## Findings\n\n### F1 — Low — Genuine after appendix\n\n"
+        "- Scope revision: none\n- Proposed decision: fix now.\n\n"
+        "## Verdict\n\nship\n",
+    )
+    assert [f.id for f in documents.read_findings(appendix_then_finding)] == ["F1"]
+    assert [f["source_id"] for f in review_import.findings(appendix_then_finding)] == ["F1"]
 
 
 def test_private_child_names_do_not_hide_committable_product_files(

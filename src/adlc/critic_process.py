@@ -24,8 +24,22 @@ SEND_DEADLINE = 20.0
 GROUP_OBSERVATION_SECONDS = 2.0
 
 
-def group_runs(pid: int) -> bool | None:
-    """The detached client's process group can outlive the client itself."""
+def group_runs(pid: int, *, reaped: bool = False) -> bool | None:
+    """The detached client's process group can outlive the client itself.
+
+    `reaped` says that the caller collected the exit of process `pid`. A
+    process that then has the number is another one, and the system assigned
+    the number only after the group ended, so that group is no group of the
+    client."""
+    if reaped:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
     try:
         os.killpg(pid, 0)
     except ProcessLookupError:
@@ -159,7 +173,7 @@ def main() -> int:
         os.close(args.ready_fd)
     code = child.wait()
     if args.lead_root:
-        while group_runs(child.pid) is True:
+        while group_runs(child.pid, reaped=True) is True:
             time.sleep(GROUP_OBSERVATION_SECONDS)
     args.log.with_suffix(".exit").write_text(str(code), encoding="utf-8")
     if args.lead_root and args.lead_slug:

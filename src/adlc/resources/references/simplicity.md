@@ -91,11 +91,12 @@ Prefer the first option that satisfies all current obligations:
 
 If an earlier option works, the later option fails the simplicity assessment.
 
-When a repair causes another failure, compare the whole repair with the required outcome.
-Which obligation would fail if you removed the repair?
-A defect in a new recovery path cannot by itself justify keeping that path.
-In review, propose removal when it closes the defect and preserves the required outcome.
-In `resolve`, the author can meet the agreed decision with a simpler repair, even when the reviewer proposed another control.
+Compare the whole repair with the original obligation, including when the repair fixes an earlier finding.
+A counterexample can expose a defect in the proposed mechanism without establishing any need for that mechanism.
+For example, a supported reader that loses a saved decision needs a fix.
+If only a retired format triggers the example, check whether any current reader or compatibility promise still covers it.
+A synthetic test can demonstrate a reachable failure before the first incident.
+If deletion or reuse solves the problem, prefer it to another fallback.
 Keep operator decisions, mandatory security actions and independent integrity guarantees in force.
 
 ## Safeguards
@@ -106,6 +107,13 @@ For each safeguard, validation layer, retry, fallback, confirmation, or recovery
 - why that case is reachable in the current design;
 - the one primary enforcement point;
 - the test or other verification that proves the control, when the control guards a real trust boundary or a requirement the operator asked for; a guard elsewhere needs no test of its own.
+
+Check both the conflict that a safeguard prevents and the ordinary work that it must allow after a handover, a restart, or a reconnect.
+A safeguard that also stops the ordinary continuation holds the work until a person repairs its state by hand, and no test reports it.
+For example, a second writer must wait while the first writer can still edit the draft.
+After the first writer exits, an authorized editor reopens the draft from another terminal.
+A transport identifier is not the durable work: a terminal handle routes messages, and the system can give a process number to another process.
+Neither alone proves that someone can still write.
 
 Keep a second control only when it protects a different boundary or contains an independent failure mode.
 Repeating the same check at every layer is not added safety.
@@ -202,9 +210,13 @@ Check, in this order:
 8. Source comments — when reviewing changed ADLC comments, apply the rule in `.agents/skills/adlc/scripts/adlc/__init__.py`'s docstring.
 9. Cost — rough production and test line counts, cyclomatic-complexity hot spots, and the dominant defect class (for example, triple enforcement: application code, database trigger, and CLI check).
 
-A mechanism the plan's `Simplicity proof` justified is a finding only when the code disproves the necessity.
-On first review, a mechanism without a necessity proof is a finding.
-On repeat review, apply `SKILL.md`, “Repeat reviews”, to decide whether a concern about a repair qualifies as a finding or a note.
+Reopen a mechanism justified in the plan only when the implementation disproves its necessity.
+Compare the combined change with the smallest solution that meets the same obligations, even when the route skips the plan.
+A repair can meet the functional requirement and still duplicate a mechanism.
+For example, when import and export implement the same section boundaries, check whether both can use one reader while retaining their different selection rules.
+Use a `K<n>` finding for an unnecessary mechanism in the reviewed change and name the concrete simplification.
+When a functional finding already covers the same defect, propose the simpler fix there and avoid a duplicate finding.
+Apply `SKILL.md`, “Repeat reviews”, to distinguish a defect introduced by the repair from optional improvements.
 Tests follow the same rule: a test that proves only self-built scaffolding, or an acceptance test that adds a framework the tier does not need, is a finding.
 
 ## Reviewer result

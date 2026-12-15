@@ -935,6 +935,31 @@ def _resolve_pass(repo: Path, *reviews: str) -> int:
 def test_report_agent_cannot_answer_an_operator_scope_question(repo: Path) -> None:
     """Keep-list 2: an alias cannot close a reserved decision or change its record."""
     _through_plan(repo)
+    earlier = "docs/features/demo/spec-review.md"
+    (repo / earlier).write_text(
+        "# spec-review\n\n## Findings\n\nNone.\n\n## Author fixes\n\n"
+        "### F1 — Low — Example prose heading\n\n## Verdict\n\napprove\n",
+        encoding="utf-8",
+    )
+    parsed = read(repo)
+    parsed["history"].append(
+        {
+            "seq": state.next_seq(parsed),
+            "stage": "spec-review",
+            "started": parsed["created"],
+            "finished": parsed["updated"],
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "ultra",
+            "base_commit": "abc1234",
+            "verdict": "approve",
+            "notes": "Clean review.",
+            "review": earlier,
+            "findings": [],
+        }
+    )
+    workspace.state_path(repo, "demo").write_text(state.dumps(parsed), encoding="utf-8")
     review = _with_open_review(repo)
     assert run(repo, "workflow", "demo", "--stops", "no-stops") == 0
     approve_owed(repo)
@@ -955,6 +980,50 @@ def test_report_agent_cannot_answer_an_operator_scope_question(repo: Path) -> No
     closed = next(entry for entry in read(repo)["history"] if entry.get("review") == review)
     assert closed["resolution"][-1]["outcome"] == "all-closed"
     assert documents.finding_decision_rows(path.read_text().split(documents.CONFIRMED_HEADING)[1])["F1"].decided_by == "default"
+
+    # A repeat report with a failed F1 closure and a copied F1 heading under Findings
+    # cannot shadow the original report's `Scope revision: addition`.
+    path.write_text(text)
+    repeat = "docs/features/demo/plan-review-2.md"
+    repeat_path = repo / repeat
+    repeat_path.write_text(
+        "# plan-review\n\n## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        f"| F1 | {review} | fix now | remaining-defect | plan.md:1 still open | yes | plan |\n\n"
+        "## Findings\n\n### F1 — Low — Repair summary\n\n"
+        "- Basis: repair-regression\n- Evidence: Still open.\n\n"
+        "## Verdict\n\nreject\n\n## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| F1 | fix now | default |\n",
+        encoding="utf-8",
+    )
+    parsed = read(repo)
+    parsed["history"].append(
+        {
+            "seq": state.next_seq(parsed),
+            "stage": "plan-review",
+            "started": parsed["created"],
+            "finished": parsed["updated"],
+            "tool": "codex",
+            "model": "gpt-6-astra",
+            "provider": "openai",
+            "effort": "ultra",
+            "base_commit": "abc1234",
+            "verdict": "reject",
+            "notes": "Failed closure.",
+            "review": repeat,
+            "findings": [],
+            "closure_findings": ["F1"],
+        }
+    )
+    record.write_text(state.dumps(parsed), encoding="utf-8")
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    before_repeat = record.read_bytes()
+    assert _resolve_pass(repo, repeat) == 1
+    assert record.read_bytes() == before_repeat
+    path.write_text(text.replace("Scope revision: addition", "Scope revision: none"))
+    assert _resolve_pass(repo, repeat) == 0
 
 
 def _finish(root: Path, verdict: str, *extra: str, **audit: str) -> int:
@@ -2018,11 +2087,20 @@ def test_ad205_risk_correction_records_review_during_open_resolve(
     assert lifecycle.validate(reloaded) == []
 
 
-@pytest.mark.parametrize("verdict", ["failed", "blocked"])
+@pytest.mark.parametrize(
+    "verdict,seen",
+    [
+        ("failed", "Tue Dec 15 10:00:00 2026"),
+        ("blocked", "Tue Dec 15 10:00:00 2026"),
+        ("failed", "Tue Dec 15 15:00:00 2026"),
+    ],
+    ids=["failed", "blocked", "another-time-zone"],
+)
 def test_ad645_interrupted_verifier_preserves_both_wait_and_remaining_phases(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+    repo: Path, monkeypatch: pytest.MonkeyPatch, verdict: str, seen: str
 ) -> None:
-    """An active verifier still owns its wait when a phase stops early."""
+    """An active verifier still owns its wait when a phase stops early, also
+    when the command reads the verifier's start in another time zone."""
     from adlc import worker_observation
 
     _reviewed_plan_two(repo)
@@ -2033,10 +2111,11 @@ def test_ad645_interrupted_verifier_preserves_both_wait_and_remaining_phases(
     active = rows(repo, "run")[-1]
     wait = {"kind": "system-wait", "seq": state.next_seq(ws.state), "started": state.now(),
             "ended": None, "reason": "queue",
-            "queue": {"run_seq": active["seq"], "pid": 123, "process_start": "start"}}
+            "queue": {"run_seq": active["seq"], "pid": 123,
+                      "process_start": "Tue Dec 15 10:00:00 2026"}}
     ws.state["execution"].append(wait)
     state.save(ws)
-    monkeypatch.setattr(worker_observation, "_processes", lambda: {123: (1, "start", "verify")})
+    monkeypatch.setattr(worker_observation, "_processes", lambda: {123: (1, seen, "verify")})
     before = ws.path.read_bytes()
     assert _finish_implement(repo, *phases, verdict=verdict) == 1
     assert ws.path.read_bytes() == before

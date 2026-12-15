@@ -54,6 +54,8 @@ from adlc import (
     clock,
     commit,
     config,
+    delivery_hold,
+    delivery_lease,
     execution,
     heavy_run,
     kpi,
@@ -1255,6 +1257,31 @@ class Executed:
     retryable: bool = False
     attempts: int = 0
     retry_command: str = ""
+    needs_refresh: bool = False
+    pushed_commit: str = ""
+    post_completion_pending: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "merge_commit": self.merge_commit,
+            "lines": list(self.lines),
+            "retryable": self.retryable,
+            "attempts": self.attempts,
+            "retry_command": self.retry_command,
+        }
+        if self.needs_refresh:
+            body["needs_refresh"] = True
+        if self.pushed_commit:
+            body["pushed_commit"] = self.pushed_commit
+        if self.post_completion_pending:
+            body["post_completion_pending"] = True
+        return body
+
+    @classmethod
+    def from_json(cls, text: str) -> Executed:
+        body = json.loads(text)
+        names = {each.name for each in fields(cls)}
+        return cls(**{key: value for key, value in body.items() if key in names})
 
 
 @dataclass(frozen=True)
@@ -1266,20 +1293,67 @@ class _Found:
     source_checkout: str
 
 
-def prepare(
-    ws: Workspace, *, continuation: str = "", operation: str = "prepare"
-) -> Prepared:
-    """Prepare one bounded delivery using candidate code and exact evidence."""
-    rebuilt = _recover_generated_commit(ws)
-    invocation = _invocation(ws, continuation, operation)
-    if rebuilt:
-        found = _resolve(ws)
-        _count_candidate_round(ws, found.prepared, invocation)
-        prepared = _prepare_in_candidate(
-            Path(found.source_checkout), ws.slug, rebuilt, invocation
+def _precheck_without_lock(
+    ws: Workspace,
+) -> tuple[_Found, Prepared, bool]:
+    """Resolve and evaluate delivery readiness without acquiring `heavy_run`.
+
+    Returns `(found, prepared, ready_to_lock)`. Attended proposals without a
+    valid saved `go`, already-merged deliveries, and ineligible deliveries
+    return `ready_to_lock=False` immediately without queueing.
+    """
+    found = _resolve(ws)
+    result = found.prepared
+    if result.already_merged:
+        proposed = _propose(ws, _delivery(ws, replace(result, verification="not needed")))
+        return found, proposed, False
+    if result.problems or result.conflicts:
+        return (
+            found,
+            _delivery(
+                ws, replace(result, verification="not run: the merge is not ready")
+            ),
+            False,
         )
-    else:
-        prepared = _prepare_round(ws, invocation)
+    if not found.source_checkout:
+        return (
+            found,
+            _delivery(
+                ws,
+                replace(
+                    result,
+                    verification="not run: the merge is not ready",
+                    problems=(
+                        f"no checkout has {result.source_ref} checked out; the merge "
+                        "candidate is built and verified there",
+                    ),
+                ),
+            ),
+            False,
+        )
+    # The merge question comes before the check and the lock: without a valid
+    # answer, an attended delivery records its proposal and waits for nothing.
+    asked = approval_status(ws, _delivery(ws, result))
+    if not asked.unattended and asked.approval != "valid for this refresh":
+        return (
+            found,
+            _propose(
+                ws,
+                replace(
+                    asked,
+                    verification=(
+                        "not run: the merge check runs after the answer go"
+                        if asked.eligible
+                        else "not run: the merge is not ready"
+                    ),
+                ),
+            ),
+            False,
+        )
+    return found, asked, True
+
+
+def _finalize_prepared(ws: Workspace, prepared: Prepared, invocation: str) -> Prepared:
     # The candidate already checked approval with its own loaded policy code.
     # The parent can no longer interpret files the target merge changed.
     if not prepared.candidate:
@@ -1289,47 +1363,34 @@ def prepare(
     return replace(prepared, continuation=invocation)
 
 
-def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
-    found = _resolve(ws)
+def _expired_prepared(
+    ws: Workspace, base: Prepared, error: heavy_run.AcquisitionExpired
+) -> Prepared:
+    return approval_status(
+        ws,
+        replace(
+            base,
+            verification=f"INCOMPLETE — {error}",
+            problems=(*base.problems, str(error)),
+            retryable=False,
+        ),
+    )
+
+
+def _prepare_round_locked(
+    ws: Workspace,
+    found: _Found,
+    asked: Prepared,
+    invocation: str,
+    *,
+    rebuilt_before: str = "",
+) -> Prepared:
+    """Build and verify one candidate while `heavy_run` is already held."""
     result = found.prepared
-    if result.already_merged:
-        return _propose(ws, _delivery(ws, replace(result, verification="not needed")))
-    if result.problems or result.conflicts:
-        return _delivery(
-            ws, replace(result, verification="not run: the merge is not ready")
-        )
-    if not found.source_checkout:
-        return _delivery(
-            ws,
-            replace(
-                result,
-                verification="not run: the merge is not ready",
-                problems=(
-                    f"no checkout has {result.source_ref} checked out; the merge "
-                    "candidate is built and verified there",
-                ),
-            ),
-        )
     checkout = Path(found.source_checkout)
-    # The merge question comes before the check: without a valid answer, an
-    # attended delivery records its proposal and builds, validates, and checks
-    # nothing, so no check result waits for an answer while `main` moves.
-    asked = approval_status(ws, _delivery(ws, result))
-    if not asked.unattended and asked.approval != "valid for this refresh":
-        return _propose(
-            ws,
-            replace(
-                asked,
-                verification=(
-                    "not run: the merge check runs after the answer go"
-                    if asked.eligible
-                    else "not run: the merge is not ready"
-                ),
-            ),
-        )
     if not _count_candidate_round(ws, result, invocation):
         return replace(
-            approval_status(ws, _delivery(ws, result)),
+            asked,
             retryable=True,
             retry_command=f"./adlc merge {ws.slug}",
             problems=(
@@ -1351,6 +1412,14 @@ def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
             _prepare_in_candidate(checkout, ws.slug, before, invocation),
             candidate=f"merged {result.target_ref} into {result.source_ref}; "
             f"`git -C {checkout} reset --hard {before} && {checkout}/adlc sync` "
+            "undoes it and restores the pre-candidate runtime when idle "
+            "(or stages it until an active turn ends)",
+        )
+    if rebuilt_before:
+        return replace(
+            _prepare_in_candidate(checkout, ws.slug, rebuilt_before, invocation),
+            candidate=f"recovered candidate in {result.source_ref}; "
+            f"`git -C {checkout} reset --hard {rebuilt_before} && {checkout}/adlc sync` "
             "undoes it and restores the pre-candidate runtime when idle "
             "(or stages it until an active turn ends)",
         )
@@ -1467,6 +1536,286 @@ def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
             ),
         ),
     )
+
+
+def _failure(prepared: Prepared) -> str:
+    return (
+        prepared.acknowledged_failure
+        if prepared.approval == "valid for this refresh"
+        else prepared.open_failure
+    ) or "none"
+
+
+def _complete_locked_step(
+    ws: Workspace,
+    step: Executed,
+    prepared: Prepared,
+    *,
+    invocation: str,
+    summary: str,
+    failure: str,
+    used_candidate: bool,
+    outer_done: list[str],
+    include_tail: bool = True,
+) -> Executed | None:
+    """Finish unlocked post-push work after `heavy_run` releases; return `None` to refresh."""
+    if step.needs_refresh:
+        outer_done.extend(step.lines)
+        return None
+    if step.retryable or not step.post_completion_pending:
+        return Executed(
+            step.merge_commit,
+            [*outer_done, *step.lines],
+            retryable=step.retryable,
+            attempts=step.attempts,
+            retry_command=step.retry_command,
+        )
+    finished_lines = [*outer_done, *step.lines]
+    if (
+        step.pushed_commit
+        and not prepared.unattended
+        and _read_record(ws)[1]["full_run"]
+    ):
+        finished_lines.append(regression.start_full_run(ws.root, step.pushed_commit))
+    if used_candidate:
+        post = _execute_in_candidate(
+            ws,
+            replace(prepared, target=step.pushed_commit or prepared.target),
+            invocation,
+            summary,
+            failure,
+        )
+        post_lines = [
+            line for line in post.lines if line != "delivered: nothing remains"
+        ]
+        tail: list[str] = []
+        if include_tail:
+            if prepared.verification:
+                tail.append(f"verification: {prepared.verification}")
+            if prepared.open_failure and prepared.regression:
+                tail.append(f"regression: {prepared.regression}")
+        return Executed(
+            post.merge_commit or step.merge_commit,
+            [*finished_lines, *post_lines, *tail],
+            attempts=step.attempts or post.attempts,
+        )
+    post_lines = _finish_after_push(ws, prepared, summary=summary, failure=failure)
+    return Executed(
+        verified_merge(ws),
+        [*finished_lines, *post_lines],
+        attempts=step.attempts,
+    )
+
+
+def prepare(
+    ws: Workspace, *, continuation: str = "", operation: str = "prepare"
+) -> Prepared:
+    """Prepare one bounded delivery using candidate code and exact evidence."""
+    rebuilt = _recover_generated_commit(ws)
+    invocation = _invocation(ws, continuation, operation)
+    if rebuilt:
+        found = _resolve(ws)
+        _count_candidate_round(ws, found.prepared, invocation)
+        prepared = _prepare_in_candidate(
+            Path(found.source_checkout), ws.slug, rebuilt, invocation
+        )
+    else:
+        prepared = _prepare_round(ws, invocation)
+    return _finalize_prepared(ws, prepared, invocation)
+
+
+def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
+    found, checked, ready = _precheck_without_lock(ws)
+    if not ready:
+        return checked
+    return _prepare_round_locked(ws, found, checked, invocation)
+
+
+def deliver(ws: Workspace) -> Prepared | Executed:
+    """Propose or deliver a closed feature under remote lease and local heavy-run locks.
+
+    Attended proposals without a saved `go`, active delivery holds, already-merged
+    features, and ineligible deliveries return immediately without acquiring the
+    remote delivery lease or local `heavy_run`. Authorized target-pushing deliveries
+    acquire `delivery_lease` on `origin` first (failing open when `origin` refuses
+    `refs/adlc/delivery-lease/*`), then queue on local `heavy_run`, re-resolve and
+    re-validate after acquisition, verify lease ownership before `push-main`, and
+    release both locks before `post-completion`, `regression.start_full_run`, or an
+    external refresh retry.
+    """
+    rebuilt = _recover_generated_commit(ws)
+    invocation = _invocation(ws, "", "prepare")
+    budget = heavy_run.AdmissionBudget()
+    outer_done: list[str] = []
+    used_candidate = bool(rebuilt)
+
+    def _finish_already_merged(prepared: Prepared) -> Executed:
+        summary, failure = prepared.completion_summary, _failure(prepared)
+        if used_candidate:
+            return _execute_in_candidate(ws, prepared, invocation, summary, failure)
+        return _execute_inner(
+            ws,
+            source=prepared.source,
+            target=prepared.target,
+            open_failure=failure,
+            summary=summary,
+            invocation=invocation,
+            prepared=prepared,
+        )
+
+    while True:
+        _, prechecked, ready = _precheck_without_lock(ws)
+        if not ready:
+            prepared = _finalize_prepared(ws, prechecked, invocation)
+            if prepared.eligible and (
+                prepared.unattended or prepared.approval == "valid for this refresh"
+            ):
+                return _finish_already_merged(prepared)
+            return prepared
+
+        step: Executed | None = None
+        prepared_locked: Prepared | None = None
+        need_unlocked_already_merged = False
+        try:
+            with delivery_lease.held(
+                ws.root, ws.slug, prechecked.target_ref, budget=budget
+            ) as lease:
+                with heavy_run.held("./adlc merge", ws.slug, budget=budget):
+                    found, checked, ready_after = _precheck_without_lock(ws)
+                    if not ready_after:
+                        prepared_locked = _finalize_prepared(ws, checked, invocation)
+                        if (
+                            prepared_locked.already_merged
+                            and prepared_locked.eligible
+                            and (
+                                prepared_locked.unattended
+                                or prepared_locked.approval == "valid for this refresh"
+                            )
+                        ):
+                            need_unlocked_already_merged = True
+                        else:
+                            return prepared_locked
+                    elif checked.target_ref != prechecked.target_ref:
+                        prepared_locked = _finalize_prepared(ws, checked, invocation)
+                        step = Executed(
+                            "",
+                            [
+                                f"delivery target changed to {checked.target_ref} while waiting; re-acquiring remote lease"
+                            ],
+                            needs_refresh=True,
+                        )
+                    else:
+                        raw = _prepare_round_locked(
+                            ws, found, checked, invocation, rebuilt_before=rebuilt
+                        )
+                        rebuilt = ""
+                        prepared_locked = _finalize_prepared(ws, raw, invocation)
+                        if prepared_locked.candidate:
+                            used_candidate = True
+                        if not (
+                            prepared_locked.eligible
+                            and (
+                                prepared_locked.unattended
+                                or prepared_locked.approval == "valid for this refresh"
+                            )
+                        ):
+                            return prepared_locked
+                        summary = prepared_locked.completion_summary
+                        failure = _failure(prepared_locked)
+                        if prepared_locked.candidate or used_candidate:
+                            if not lease.verify_owned():
+                                step = Executed(
+                                    "",
+                                    [
+                                        f"remote delivery lease on {prepared_locked.target_ref} was lost before push; releasing locks to refresh"
+                                    ],
+                                    attempts=prepared_locked.attempts,
+                                    needs_refresh=True,
+                                )
+                            else:
+                                step = _execute_in_candidate(
+                                    ws,
+                                    prepared_locked,
+                                    invocation,
+                                    summary,
+                                    failure,
+                                    stop_after_push=True,
+                                )
+                        else:
+                            step = _execute_inner(
+                                ws,
+                                source=prepared_locked.source,
+                                target=prepared_locked.target,
+                                summary=summary,
+                                open_failure=failure,
+                                invocation=invocation,
+                                prepared=prepared_locked,
+                                stop_after_push=True,
+                                lease=lease,
+                            )
+        except heavy_run.AcquisitionExpired as error:
+            return _finalize_prepared(
+                ws, _expired_prepared(ws, prechecked, error), invocation
+            )
+
+        # Remote lease and local `heavy_run` are now released. Complete non-target writes or loop on refresh.
+        assert prepared_locked is not None
+        if need_unlocked_already_merged:
+            return _finish_already_merged(prepared_locked)
+
+        assert step is not None
+        completed = _complete_locked_step(
+            ws,
+            step,
+            prepared_locked,
+            invocation=invocation,
+            summary=prepared_locked.completion_summary,
+            failure=_failure(prepared_locked),
+            used_candidate=used_candidate,
+            outer_done=outer_done,
+        )
+        if completed is None:
+            continue
+        return completed
+
+
+def _finish_after_push(
+    ws: Workspace, prepared: Prepared, *, summary: str, failure: str
+) -> list[str]:
+    """Run `post-completion` and build trailing verification lines outside `heavy_run`."""
+    lines: list[str] = []
+    current = _delivery(ws, _resolve(ws).prepared)
+    observed_regression = (
+        current.regression
+        if current.open_failure
+        else (prepared.regression if prepared.open_failure else "")
+    )
+    checked = [f"verification: {prepared.verification}"] if prepared.verification else []
+    if observed_regression:
+        checked.append(f"regression: {observed_regression}")
+    if "post-completion" in current.remaining:
+        _require_authority(ws, current, summary, failure, write="post-completion")
+        try:
+            lines += complete(ws, summary=summary)
+        except StateError as error:
+            seen = _delivery(ws, _resolve(ws).prepared)
+            if seen.delivered and not seen.problems:
+                lines.append("completion confirmed by read-back")
+                return [*lines, *checked]
+            raise StateError(
+                "the delivery stopped at post-completion; "
+                f"Git writes already landed\n{error}",
+                error.next_action,
+            ) from None
+    elif not ws.state.get("task"):
+        lines += complete(ws, summary=summary)
+    else:
+        from adlc import retrospective
+
+        lines += [
+            f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
+        ]
+    return [*lines, *checked]
 
 
 def record_attempt(ws: Workspace) -> None:
@@ -1993,6 +2342,9 @@ def _resolve(ws: Workspace) -> _Found:
         problems += _checkout_problems(Path(source_checkout), "the feature checkout")
     already = bool(target) and _is_ancestor(root, source, target)
     if not already:
+        hold = delivery_hold.read(root, ws.slug)
+        if hold is not None:
+            problems.append(delivery_hold.format_problem(ws.slug, hold))
         problems += _post_close_review_problems(ws, source=source)
     prepared = Prepared(
         source_ref=source_ref,
@@ -2126,29 +2478,6 @@ def _unattended_summary(ws: Workspace) -> str:
     )
 
 
-def continue_prepared(ws: Workspace, prepared: Prepared) -> Executed:
-    """Continue with the candidate's summary before interpreting changed policy."""
-    summary = prepared.completion_summary
-    failure = (
-        prepared.acknowledged_failure
-        if prepared.approval == "valid for this refresh"
-        else prepared.open_failure
-    ) or "none"
-    if prepared.candidate:
-        return _execute_in_candidate(
-            ws, prepared, prepared.continuation, summary, failure
-        )
-    return execute(
-        ws,
-        source=prepared.source,
-        target=prepared.target,
-        summary=summary,
-        open_failure=failure,
-        continuation=prepared.continuation,
-        prepared=prepared,
-    )
-
-
 def _prepared_from_evidence(ws: Workspace, found: Prepared) -> Prepared | None:
     """Recover a candidate child's just-committed proof without preparing twice."""
     invocation = _read_record(ws)[1]["invocation"] or {}
@@ -2202,6 +2531,7 @@ def execute(
     continuation: str = "",
     prepared: Prepared | None = None,
     candidate: bool = False,
+    stop_after_push: bool = False,
 ) -> Executed:
     """Deliver the approved feature, refreshing only proved candidates."""
     linear.refuse_secret_shaped(summary, "--summary")
@@ -2212,11 +2542,58 @@ def execute(
         else "execute"
     )
     invocation = _invocation(ws, continuation, operation)
+    if (
+        not stop_after_push
+        and not candidate
+        and not os.environ.get(heavy_run.HOLDER_VARIABLE)
+    ):
+        return _execute_with_outer_lock(
+            ws,
+            source=source,
+            target=target,
+            open_failure=open_failure,
+            summary=summary,
+            invocation=invocation,
+            prepared=prepared,
+            rebuilt=rebuilt,
+        )
+    return _execute_inner(
+        ws,
+        source=source,
+        target=target,
+        open_failure=open_failure,
+        summary=summary,
+        invocation=invocation,
+        prepared=prepared,
+        rebuilt=rebuilt,
+        stop_after_push=stop_after_push,
+    )
+
+
+def _execute_inner(
+    ws: Workspace,
+    *,
+    source: str,
+    target: str,
+    open_failure: str,
+    summary: str,
+    invocation: str,
+    prepared: Prepared | None = None,
+    rebuilt: str = "",
+    stop_after_push: bool = False,
+    lease: delivery_lease.LeaseHandle | None = None,
+) -> Executed:
+    """Execute delivery writes for an already-opened invocation."""
     if rebuilt:
         found = _resolve(ws)
         _count_candidate_round(ws, found.prepared, invocation)
         return _execute_in_candidate(
-            ws, found.prepared, invocation, summary, open_failure
+            ws,
+            found.prepared,
+            invocation,
+            summary,
+            open_failure,
+            stop_after_push=stop_after_push,
         )
     done: list[str] = []
     while True:
@@ -2249,15 +2626,38 @@ def execute(
         if fresh.candidate:
             # The prepare handed control to candidate code. This process may
             # hand execution on, but performs no delivery write afterwards.
-            return _execute_in_candidate(ws, fresh, invocation, summary, open_failure)
+            if lease is not None and not lease.verify_owned():
+                return Executed(
+                    "",
+                    [
+                        *done,
+                        f"remote delivery lease on {fresh.target_ref} was lost before push; releasing locks to refresh",
+                    ],
+                    attempts=fresh.attempts,
+                    needs_refresh=True,
+                )
+            return _execute_in_candidate(
+                ws,
+                fresh,
+                invocation,
+                summary,
+                open_failure,
+                stop_after_push=stop_after_push,
+            )
         _require_authority(ws, fresh, summary, open_failure)
         # The report after the delivery names each suite the passed check
         # deferred and its reason, so no reader takes the merge for a full pass.
         checked = [f"verification: {fresh.verification}"] if fresh.verification else []
         observed_regression = fresh.regression if fresh.open_failure else ""
         head = fresh.target
+        pushed_commit = ""
         refresh = False
-        for write in fresh.remaining:
+        writes = (
+            tuple(w for w in fresh.remaining if w != "post-completion")
+            if stop_after_push
+            else fresh.remaining
+        )
+        for write in writes:
             current = _delivery(ws, _resolve(ws).prepared)
             _require_authority(ws, current, summary, open_failure, write=write)
             if current.open_failure:
@@ -2301,6 +2701,12 @@ def execute(
                         f"merged {fresh.source_ref} into {fresh.target_ref}: {head}"
                     )
                 elif write == "push-main":
+                    if lease is not None and not lease.verify_owned():
+                        done.append(
+                            f"remote delivery lease on {fresh.target_ref} was lost before push; releasing locks to refresh"
+                        )
+                        refresh = True
+                        break
                     done.append(
                         _push(
                             ws.root,
@@ -2309,6 +2715,7 @@ def execute(
                             "retry delivery with the saved approval after repairing the write",
                         )
                     )
+                    pushed_commit = head
                     publication = _read_record(ws)[1].get("publication")
                     if publication:
                         _save_record(
@@ -2319,7 +2726,11 @@ def execute(
                     done.append(_fast_forward_local(ws.root, fresh.target_ref, head))
                     # A `no-stops` delivery asks nobody, so it starts no run:
                     # its record can still hold an earlier attended `go`.
-                    if not fresh.unattended and _read_record(ws)[1]["full_run"]:
+                    if (
+                        not stop_after_push
+                        and not fresh.unattended
+                        and _read_record(ws)[1]["full_run"]
+                    ):
                         done.append(regression.start_full_run(ws.root, head))
                 else:
                     done += complete(ws, summary=summary)
@@ -2355,7 +2766,19 @@ def execute(
                     error.next_action,
                 ) from None
         if refresh:
+            if stop_after_push:
+                return Executed(
+                    "", done, attempts=fresh.attempts, needs_refresh=True
+                )
             continue
+        if stop_after_push:
+            return Executed(
+                head,
+                done,
+                attempts=fresh.attempts,
+                pushed_commit=pushed_commit,
+                post_completion_pending=True,
+            )
         if not ws.state.get("task"):
             done += complete(ws, summary=summary)
         elif "post-completion" not in fresh.remaining:
@@ -2367,6 +2790,182 @@ def execute(
         if observed_regression:
             checked.append(f"regression: {observed_regression}")
         return Executed(verified_merge(ws), [*done, *checked], attempts=fresh.attempts)
+
+
+def _execute_with_outer_lock(
+    ws: Workspace,
+    *,
+    source: str,
+    target: str,
+    open_failure: str,
+    summary: str,
+    invocation: str,
+    prepared: Prepared | None,
+    rebuilt: str,
+) -> Executed:
+    """Acquire `heavy_run` around target-pushing standalone `--execute` attempts."""
+    budget = heavy_run.AdmissionBudget()
+    outer_done: list[str] = []
+    used_candidate = bool(rebuilt)
+    current_prepared = prepared
+    while True:
+        pre = _delivery(ws, _resolve(ws).prepared)
+        if pre.delivered and not pre.problems:
+            if not ws.state.get("task"):
+                outer_done += complete(ws, summary=summary)
+            return Executed(
+                verified_merge(ws), [*outer_done, "delivered: nothing remains"]
+            )
+        _require_authority(ws, pre, summary, open_failure)
+        if pre.already_merged:
+            if used_candidate:
+                return _execute_in_candidate(ws, pre, invocation, summary, open_failure)
+            step = _execute_inner(
+                ws,
+                source=pre.source,
+                target=pre.target,
+                open_failure=open_failure,
+                summary=summary,
+                invocation=invocation,
+                prepared=current_prepared,
+            )
+            return Executed(
+                step.merge_commit,
+                [*outer_done, *step.lines],
+                retryable=step.retryable,
+                attempts=step.attempts,
+                retry_command=step.retry_command,
+            )
+        step_locked: Executed | None = None
+        locked_prepared: Prepared | None = None
+        need_unlocked_already_merged = False
+        try:
+            with delivery_lease.held(
+                ws.root, ws.slug, pre.target_ref, budget=budget
+            ) as lease:
+                with heavy_run.held("./adlc merge", ws.slug, budget=budget):
+                    found = _delivery(ws, _resolve(ws).prepared)
+                    if found.delivered and not found.problems:
+                        need_unlocked_already_merged = True
+                        locked_prepared = found
+                    else:
+                        _require_authority(ws, found, summary, open_failure)
+                        if found.already_merged:
+                            need_unlocked_already_merged = True
+                            locked_prepared = found
+                        elif found.target_ref != pre.target_ref:
+                            locked_prepared = found
+                            step_locked = Executed(
+                                "",
+                                [
+                                    f"delivery target changed to {found.target_ref} while waiting; re-acquiring remote lease"
+                                ],
+                                needs_refresh=True,
+                            )
+                        else:
+                            if rebuilt:
+                                _count_candidate_round(ws, found, invocation)
+                                used_candidate = True
+                                if not lease.verify_owned():
+                                    step_locked = Executed(
+                                        "",
+                                        [
+                                            f"remote delivery lease on {found.target_ref} was lost before push; releasing locks to refresh"
+                                        ],
+                                        attempts=found.attempts,
+                                        needs_refresh=True,
+                                    )
+                                else:
+                                    step_locked = _execute_in_candidate(
+                                        ws,
+                                        found,
+                                        invocation,
+                                        summary,
+                                        open_failure,
+                                        stop_after_push=True,
+                                    )
+                                rebuilt = ""
+                                locked_prepared = found
+                            else:
+                                before_source = found.source
+                                preserved_verification = (
+                                    current_prepared.verification
+                                    if current_prepared is not None
+                                    else ""
+                                )
+                                step_locked = _execute_inner(
+                                    ws,
+                                    source=source,
+                                    target=target,
+                                    open_failure=open_failure,
+                                    summary=summary,
+                                    invocation=invocation,
+                                    prepared=current_prepared,
+                                    stop_after_push=True,
+                                    lease=lease,
+                                )
+                                current_prepared = None
+                                source_now = _rev(ws.root, f"refs/heads/{found.source_ref}")
+                                if source_now != before_source:
+                                    used_candidate = True
+                                # Only the candidate can read a stops file whose
+                                # format changed in the merge. It reads the
+                                # delivery again in _complete_locked_step.
+                                after_push = (
+                                    replace(found, source=source_now)
+                                    if used_candidate
+                                    else _delivery(ws, _resolve(ws).prepared)
+                                )
+                                locked_prepared = replace(
+                                    after_push,
+                                    verification=preserved_verification
+                                    or after_push.verification,
+                                    regression=found.regression or after_push.regression,
+                                    open_failure=found.open_failure
+                                    or after_push.open_failure,
+                                )
+        except heavy_run.AcquisitionExpired as error:
+            raise StateError(
+                str(error),
+                f"inspect the holder and run `./adlc merge {ws.slug}` again; the saved approval remains",
+            ) from None
+
+        if need_unlocked_already_merged:
+            if used_candidate and locked_prepared is not None:
+                return _execute_in_candidate(
+                    ws, locked_prepared, invocation, summary, open_failure
+                )
+            step = _execute_inner(
+                ws,
+                source=source,
+                target=target,
+                open_failure=open_failure,
+                summary=summary,
+                invocation=invocation,
+            )
+            return Executed(
+                step.merge_commit,
+                [*outer_done, *step.lines],
+                retryable=step.retryable,
+                attempts=step.attempts,
+                retry_command=step.retry_command,
+            )
+
+        assert step_locked is not None and locked_prepared is not None
+        completed = _complete_locked_step(
+            ws,
+            step_locked,
+            locked_prepared,
+            invocation=invocation,
+            summary=summary,
+            failure=open_failure,
+            used_candidate=used_candidate,
+            outer_done=outer_done,
+            include_tail=False,
+        )
+        if completed is None:
+            continue
+        return completed
 
 
 def _require_authority(
@@ -2404,7 +3003,13 @@ def _require_authority(
 
 
 def _execute_in_candidate(
-    ws: Workspace, prepared: Prepared, invocation: str, summary: str, failure: str
+    ws: Workspace,
+    prepared: Prepared,
+    invocation: str,
+    summary: str,
+    failure: str,
+    *,
+    stop_after_push: bool = False,
 ) -> Executed:
     checkout = Path(_worktrees(ws.root)[f"refs/heads/{prepared.source_ref}"])
     command = [
@@ -2426,6 +3031,8 @@ def _execute_in_candidate(
         "--summary",
         summary,
     ]
+    if stop_after_push:
+        command.append("--stop-after-push")
     from adlc import runtime
 
     with runtime.suspended(checkout, revalidate=False):
@@ -2434,8 +3041,7 @@ def _execute_in_candidate(
         )
     sys.stderr.write(result.stderr)
     try:
-        body = json.loads(result.stdout.strip().splitlines()[-1])
-        executed = Executed(**body)
+        executed = Executed.from_json(result.stdout.strip().splitlines()[-1])
         if result.returncode != (1 if executed.retryable else 0):
             raise ValueError("candidate execution result and exit status disagree")
         return executed

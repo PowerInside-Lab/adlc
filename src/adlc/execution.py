@@ -224,7 +224,7 @@ REASONS: dict[str, tuple[str, ...]] = {
     ),
     # `precondition` is a phase that waits for its branch or issue
     # precondition before its worker starts: the operator is not its actor.
-    "system-wait": ("tests", "provider", "tool", "queue", "precondition", "other"),
+    "system-wait": ("tests", "provider", "quota", "timer", "tool", "queue", "precondition", "other"),
 }
 #: The tool that ran a stage. On a `run` row it is the way back into that
 #: tool's session history when the run is later abandoned (`p1-start`).

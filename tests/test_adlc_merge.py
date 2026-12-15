@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import types
 from collections.abc import Callable
 from datetime import datetime
@@ -35,6 +39,7 @@ from adlc import (
     affected,
     control,
     coordination,
+    delivery_lease,
     heavy_run,
     merge,
     policy,
@@ -234,7 +239,7 @@ def checkouts(
     monkeypatch.setattr(
         merge,
         "_execute_in_candidate",
-        lambda ws, prepared, invocation, summary, failure: merge.execute(
+        lambda ws, prepared, invocation, summary, failure, *, stop_after_push=False: merge.execute(
             ws,
             source=prepared.source,
             target=prepared.target,
@@ -242,6 +247,7 @@ def checkouts(
             summary=summary,
             continuation=invocation,
             candidate=True,
+            stop_after_push=stop_after_push,
         ),
     )
     return primary, feature
@@ -450,6 +456,8 @@ def _writes(calls: list[list[str]]) -> list[list[str]]:
         and regression.ORIGIN_NOTES_REF not in argv
         and "Record local delivery transition" not in argv
         and not any(a.startswith("refs/adlc/delivery/") for a in argv)
+        and not any(delivery_lease.LEASE_REF_PREFIX in a for a in argv)
+        and not any(a.startswith("adlc: delivery lease ") for a in argv)
     ]
 
 
@@ -4692,3 +4700,447 @@ def test_lead_repair_review_covers_only_its_product_tree(
     prepared = _prepare_after_go(root)
     assert prepared.eligible
     assert _execute(root, prepared).merge_commit == _git(primary, "rev-parse", "origin/main")
+
+
+# --- AD-642: single-host merge queue freshness -----------------------------------------
+
+
+def _lock_is_held() -> bool:
+    """Probe the disposable heavy-run lock via a fresh open file description."""
+    path = heavy_run.lock_path()
+    with path.open("a+", encoding="utf-8") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return False
+
+
+def _start_lock_holder(tmp_path: Path) -> tuple[subprocess.Popen[str], Path]:
+    """Hold the disposable heavy-run lock in a real subprocess until `release` exists."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    script = tmp_path / "hold_lock.py"
+    script.write_text(
+        "import os, sys, time\n"
+        "deadline = time.time() + 60\n"
+        "while not os.path.exists(sys.argv[1]) and time.time() < deadline:\n"
+        "    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    release = tmp_path / "release-lock"
+    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "adlc.heavy_run", "--", sys.executable, str(script), str(release)],
+        env=env,
+        text=True,
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if _lock_is_held():
+            return proc, release
+        time.sleep(0.02)
+    proc.kill()
+    proc.wait(timeout=30)
+    raise AssertionError("lock holder never acquired heavy-run.lock")
+
+
+def _wait_for_ticket(timeout: float = 30.0) -> None:
+    tickets = heavy_run.lock_path().parent / "heavy-run-tickets"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if tickets.is_dir() and any(tickets.glob("*.json")):
+            return
+        time.sleep(0.02)
+    raise AssertionError("waiter never registered a heavy-run queue ticket")
+
+
+def test_ad642_attended_proposal_and_already_merged_skip_heavy_run_lock(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-642): attended proposal generation without
+    a saved go and already-merged deliveries return immediately while heavy_run is
+    held; control confirms that after saving go, delivery waits on heavy_run."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    before_head = _git(feature, "rev-parse", "HEAD")
+
+    holder, release = _start_lock_holder(tmp_path)
+    try:
+        # 1. Attended proposal without go returns immediately with no lock wait and no candidate.
+        assert control.main(["merge", SLUG, "--json"], root=feature) == 0
+        proposed = json.loads(capsys.readouterr().out)
+        assert proposed["approval"] == "pending"
+        assert proposed["eligible"] is True
+        assert _git(feature, "rev-parse", "HEAD") == before_head
+        assert merge_run.calls == []
+
+        # 2. Control: after recording go, delivery queues on heavy_run and builds no candidate while waiting.
+        assert _answer(feature, proposed["proposal"]) == 0
+        capsys.readouterr()
+        outcome: dict[str, Any] = {}
+
+        def run_deliver() -> None:
+            outcome["result"] = merge.deliver(state.load(feature, SLUG))
+
+        worker = threading.Thread(target=run_deliver, daemon=True)
+        worker.start()
+        _wait_for_ticket()
+        assert _git(feature, "rev-parse", "HEAD") == before_head
+        assert merge_run.calls == []
+        release.touch()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        assert isinstance(outcome["result"], merge.Executed)
+        assert outcome["result"].merge_commit == _remote(primary, "main")
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+
+    # 3. Already-merged delivery skips heavy_run even while another holder owns it.
+    holder2, release2 = _start_lock_holder(tmp_path / "second")
+    try:
+        (tmp_path / "second").mkdir(exist_ok=True)
+        already = merge.deliver(state.load(feature, SLUG))
+        assert isinstance(already, merge.Prepared)
+        assert already.already_merged is True
+        assert already.delivered is True
+    finally:
+        release2.touch()
+        holder2.wait(timeout=30)
+
+
+def test_ad642_lock_first_builds_fresh_candidate_after_queue_wait(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (AD-642, Runs 18-19): an authorized merge waits on
+    heavy_run before creating a candidate; if origin/<target> advances during
+    the wait, it builds and verifies against the post-wait tip in one attempt."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _no_stops(feature)
+    before_head = _git(feature, "rev-parse", "HEAD")
+
+    holder, release = _start_lock_holder(tmp_path)
+    outcome: dict[str, Any] = {}
+
+    def run_deliver() -> None:
+        outcome["result"] = merge.deliver(state.load(feature, SLUG))
+
+    worker = threading.Thread(target=run_deliver, daemon=True)
+    worker.start()
+    try:
+        _wait_for_ticket()
+        # No candidate commit or verification starts while queued.
+        assert _git(feature, "rev-parse", "HEAD") == before_head
+        assert merge_run.calls == []
+        post_wait_target = _move_target(primary, {"other.py": "value = 1\n"})
+        release.touch()
+        worker.join(timeout=30)
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+
+    assert not worker.is_alive()
+    delivered = outcome["result"]
+    assert isinstance(delivered, merge.Executed)
+    assert delivered.attempts == 1
+    assert len(merge_run.calls) == 1
+    assert merge_run.calls[0]["target"] == post_wait_target
+    merged = _remote(primary, "main")
+    assert delivered.merge_commit == merged
+    assert merge._is_ancestor(primary, post_wait_target, merged)
+
+
+@pytest.mark.parametrize("cause", ["conflict", "open-failure", "stop"])
+def test_ad642_post_wait_invalidation_releases_lock_without_building_candidate(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+) -> None:
+    """ADLC keep-list items 1 and 7 (AD-642): a conflict, new open regression
+    failure, or concurrent stop appearing during the queue wait releases
+    heavy_run immediately with zero candidate commits and zero tests started."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    proposed = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(proposed, merge.Prepared)
+    assert _answer(feature, proposed.proposal) == 0
+    before_head = _git(feature, "rev-parse", "HEAD")
+    before_main = _remote(primary, "main")
+
+    holder, release = _start_lock_holder(tmp_path)
+    outcome: dict[str, Any] = {}
+
+    def run_deliver() -> None:
+        outcome["result"] = merge.deliver(state.load(feature, SLUG))
+
+    worker = threading.Thread(target=run_deliver, daemon=True)
+    worker.start()
+    try:
+        _wait_for_ticket()
+        new_target = ""
+        if cause == "conflict":
+            new_target = _move_target(primary, {"src/app.py": "print('conflict')\n"})
+        elif cause == "open-failure":
+            new_target = _move_target(primary, {"other.py": "x = 2\n"})
+            _publish_batch(primary, new_target, _batch_attempt(new_target, "failed").line())
+        else:
+            assert _answer(feature, proposed.proposal, "stop") == 0
+        release.touch()
+        worker.join(timeout=30)
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+
+    assert not worker.is_alive()
+    result = outcome["result"]
+    assert isinstance(result, merge.Prepared)
+    assert _git(feature, "rev-parse", "HEAD") == before_head
+    assert merge_run.calls == []
+    assert not _lock_is_held()
+    if cause == "conflict":
+        assert result.conflicts
+        assert not result.eligible
+        assert _remote(primary, "main") == new_target
+    elif cause == "open-failure":
+        assert result.approval == "pending"
+        assert result.open_failure == new_target
+        assert result.proposal != proposed.proposal
+        assert _remote(primary, "main") == new_target
+    else:
+        assert result.approval == "suspended"
+        assert _remote(primary, "main") == before_main
+
+
+def test_ad642_lock_spans_through_push_main_and_releases_before_completion(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (AD-642, Run 17): heavy_run stays held across
+    verification, publish-branch, merge, and push-main, releases before
+    regression.start_full_run and post-completion, and serializes a second
+    concurrent local merge (including lock:none) so both deliver in 1 attempt."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    _move_target(primary, {_BATCH_SCRIPT: _BATCH_SCRIPT_TEXT})
+    proposed = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(proposed, merge.Prepared)
+    assert _answer_full_run(feature, proposed.proposal) == 0
+
+    lock_states: list[tuple[str, bool]] = []
+    real_merge_run = merge._merge_run
+    real_push = merge._push
+    real_complete = merge.complete
+    real_start_full = regression.start_full_run
+
+    def spy_merge_run(checkout: Path, slug: str, target: str) -> verify.Report:
+        lock_states.append(("verify", _lock_is_held()))
+        return real_merge_run(checkout, slug, target)
+
+    def spy_push(root: Path, sha: str, branch: str, recovery: str) -> str:
+        label = "publish-branch" if branch == SLUG else "push-main"
+        lock_states.append((label, _lock_is_held()))
+        return real_push(root, sha, branch, recovery)
+
+    def spy_start_full(root: Path, commit: str) -> str:
+        lock_states.append(("start-full-run", _lock_is_held()))
+        return f"full run: stubbed {commit[:12]}"
+
+    def spy_complete(ws: state.Workspace, *, summary: str) -> list[str]:
+        lock_states.append(("post-completion", _lock_is_held()))
+        return real_complete(ws, summary=summary)
+
+    monkeypatch.setattr(merge, "_merge_run", spy_merge_run)
+    monkeypatch.setattr(merge, "_push", spy_push)
+    monkeypatch.setattr(regression, "start_full_run", spy_start_full)
+    monkeypatch.setattr(merge, "complete", spy_complete)
+    assert real_start_full is not None
+
+    delivered = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(delivered, merge.Executed)
+    assert delivered.merge_commit == _remote(primary, "main")
+    assert not _lock_is_held()
+    by_phase = dict(lock_states)
+    assert by_phase["verify"] is True
+    assert by_phase["publish-branch"] is True
+    assert by_phase["push-main"] is True
+    assert by_phase["start-full-run"] is False
+    assert by_phase["post-completion"] is False
+
+    # Concurrent local serialization: a fast lock:none second feature queues behind
+    # an active heavy merge until push-main lands, then delivers in 1 attempt.
+    second_slug = "fast-merge"
+    second_dir = tmp_path / "feature-second"
+    _git(primary, "worktree", "add", "-b", second_slug, str(second_dir), "origin/main")
+    second_base = _git(second_dir, "rev-parse", "HEAD")
+    _write(second_dir, "docs/note.md", "fast doc change.\n")
+    _git(second_dir, "add", "docs/note.md")
+    _git(second_dir, "commit", "-qm", "doc change")
+    second_close_base = _git(second_dir, "rev-parse", "HEAD")
+    second_ws = second_dir / f"docs/features/{second_slug}"
+    second_ws.mkdir(parents=True)
+    closed_at = "2026-12-15T00:00:00Z"
+    (second_ws / "adlc.yml").write_text(
+        yaml.safe_dump(
+            {
+                **state.load(feature, SLUG).state,
+                "slug": second_slug,
+                "branch": second_slug,
+                "title": "Fast doc",
+                "workflow": {"reviews": "reviewed", "stops": "no-stops"},
+                "base_commit": second_base,
+                "task": "",
+                "documents": {
+                    "feature_spec": "",
+                    "spec": "",
+                    "plan": "",
+                    "operator_note": "",
+                    "threat_model": "",
+                    "retrospective": "",
+                },
+                "history": [
+                    {
+                        **state.load(feature, SLUG).state["history"][-1],
+                        "base_commit": second_close_base,
+                        "finished": closed_at,
+                    }
+                ],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    _git(second_dir, "add", "-A")
+    _git(second_dir, "commit", "-qm", "second feature")
+
+    holder, release = _start_lock_holder(tmp_path / "concurrent")
+    second_script = tmp_path / "run_second_deliver.py"
+    second_script.write_text(
+        "import json, pathlib, sys\n"
+        "from adlc import merge, state, verify\n"
+        "root = pathlib.Path(sys.argv[1])\n"
+        "slug = sys.argv[2]\n"
+        "suites = json.loads(sys.argv[3])\n"
+        "merge._candidate_record_problems = lambda checkout, s: []\n"
+        "merge._merge_run = lambda checkout, s, target: verify.Report(\n"
+        "    [], merge._rev(checkout, 'HEAD'), '2026-12-15T00:00:00Z', [],\n"
+        "    tree_before='t', tree_after='t', test_group='adlc', selection_mode='reach',\n"
+        "    reused_from=7, scope='final', final_result='passed',\n"
+        "    suites=suites,\n"
+        ")\n"
+        "merge._prepare_in_candidate = lambda checkout, s, before, continuation='': merge.prepare(\n"
+        "    state.load(checkout, s), continuation=continuation,\n"
+        "    operation=merge._read_record(state.load(checkout, s))[1]['invocation']['operation'],\n"
+        ")\n"
+        "merge._execute_in_candidate = lambda ws, prep, inv, summ, fail, *, stop_after_push=False: merge.execute(\n"
+        "    ws, source=prep.source, target=prep.target, open_failure=fail, summary=summ,\n"
+        "    continuation=inv, candidate=True, stop_after_push=stop_after_push,\n"
+        ")\n"
+        "out = merge.deliver(state.load(root, slug))\n"
+        "print(json.dumps({'type': type(out).__name__, 'attempts': out.attempts, 'merge_commit': getattr(out, 'merge_commit', ''), 'problems': list(getattr(out, 'problems', ())), 'lines': out.lines() if hasattr(out, 'lines') and callable(out.lines) else getattr(out, 'lines', [])}))\n",
+        encoding="utf-8",
+    )
+    second_env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
+    second_env.pop(heavy_run.HOLDER_VARIABLE, None)
+    second_proc = subprocess.Popen(
+        [sys.executable, str(second_script), str(second_dir), second_slug, json.dumps(_empty_suites())],
+        env=second_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for_ticket()
+        pushed_by_first = _move_target(primary, {"first_pushed.py": "ok = True\n"})
+        release.touch()
+        stdout, stderr = second_proc.communicate(timeout=30)
+        assert second_proc.returncode == 0, stderr
+        payload = json.loads(stdout.strip().splitlines()[-1])
+        assert payload["type"] == "Executed", payload
+        assert payload["attempts"] == 1
+        assert payload["merge_commit"] == _remote(primary, "main")
+        assert merge._is_ancestor(primary, pushed_by_first, payload["merge_commit"])
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+        if second_proc.poll() is None:
+            second_proc.kill()
+            second_proc.wait(timeout=30)
+
+
+def test_ad642_queue_expiry_and_external_non_fast_forward_refresh(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 5 and 7 (AD-642): queue expiry preserves saved
+    approval with zero candidate commits or dirty files; an external
+    non-fast-forward on push-main releases heavy_run and refreshes within
+    MAX_CANDIDATE_ATTEMPTS sharing one AdmissionBudget."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    proposed = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(proposed, merge.Prepared)
+    assert _answer(feature, proposed.proposal) == 0
+    before_head = _git(feature, "rev-parse", "HEAD")
+
+    # 1. Queue expiry leaves checkout clean, builds no candidate, keeps saved go.
+    holder, release = _start_lock_holder(tmp_path)
+    monkeypatch.setattr(heavy_run, "ACQUISITION_SECONDS", 0)
+    try:
+        expired = merge.deliver(state.load(feature, SLUG))
+    finally:
+        release.touch()
+        holder.wait(timeout=30)
+    assert isinstance(expired, merge.Prepared)
+    assert not expired.eligible
+    assert not expired.retryable
+    assert expired.approval == "valid for this refresh"
+    assert _git(feature, "rev-parse", "HEAD") == before_head
+    assert _status(feature) == ""
+    assert merge_run.calls == []
+
+    # 2. External push-main race releases heavy_run and refreshes on a shared AdmissionBudget.
+    monkeypatch.setattr(heavy_run, "ACQUISITION_SECONDS", 4500)
+    real_held = heavy_run.held
+    seen_budgets: list[int] = []
+
+    @contextlib.contextmanager
+    def spy_held(command: str, slug: str = "", *, on_wait=None, budget=None):
+        seen_budgets.append(id(budget))
+        with real_held(command, slug, on_wait=on_wait, budget=budget) as waited:
+            yield waited
+
+    real_push = merge._push
+    raced = {"done": False, "moved": ""}
+
+    def racing_push(root: Path, sha: str, branch: str, recovery: str) -> str:
+        if branch == "main" and not raced["done"]:
+            raced["done"] = True
+            raced["moved"] = _move_target(primary, {"remote_peer.py": "peer = 1\n"})
+        return real_push(root, sha, branch, recovery)
+
+    monkeypatch.setattr(heavy_run, "held", spy_held)
+    monkeypatch.setattr(merge, "_push", racing_push)
+
+    delivered = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(delivered, merge.Executed)
+    assert delivered.attempts == 2
+    assert len(seen_budgets) == 2
+    assert seen_budgets[0] == seen_budgets[1]
+    assert not _lock_is_held()
+    assert delivered.merge_commit == _remote(primary, "main")
+    assert merge._is_ancestor(primary, raced["moved"], delivered.merge_commit)

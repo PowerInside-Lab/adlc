@@ -5409,3 +5409,756 @@ def test_invalidate_on_preserves_selection_request_and_regression_detection(
     found_runtime, _ = regression.history(tmp_path)
     assert found_runtime.covered is False
 
+
+# --- review verification check reuse (AD-650) -----------------------------------
+
+
+def _write_counting_selection_script(
+    root: Path, counter_name: str = "browser", filename: str = "run_browser_sel.py"
+) -> tuple[str, ...]:
+    """Write a `selection: true` check script that counts starts in `report/starts-<name>`."""
+    (root / filename).write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"out_count = Path('report') / 'starts-{counter_name}'\n"
+        "out_count.parent.mkdir(parents=True, exist_ok=True)\n"
+        "with out_count.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('start\\n')\n"
+        "req = json.loads(Path(os.environ['ADLC_CHECK_INPUT']).read_text(encoding='utf-8'))\n"
+        "Path('seen_input.json').write_text(json.dumps(req), encoding='utf-8')\n"
+        "cfg = json.loads(Path('behavior.json').read_text(encoding='utf-8'))\n"
+        "out = Path('report/results.json')\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "if 'payload' in cfg:\n"
+        "    payload = dict(cfg['payload'])\n"
+        "    if payload.get('request_id') == '__MATCH__':\n"
+        "        payload['request_id'] = req['request_id']\n"
+        "    out.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "raise SystemExit(cfg.get('exit_code', 0))\n",
+        encoding="utf-8",
+    )
+    return (sys.executable, filename)
+
+
+def _set_open_stage(ws: Workspace, stage: str, run_seq: int) -> Workspace:
+    """Switch the fixture's single open execution run to `(stage, run_seq)`."""
+    current = state.load(ws.root, ws.slug)
+    current.state["execution"] = [
+        {
+            "seq": run_seq,
+            "kind": "run",
+            "stage": stage,
+            "started": "2026-12-15T00:00:00Z",
+            "ended": None,
+            "tool": "antigravity",
+        }
+    ]
+    state.save(current)
+    return state.load(ws.root, ws.slug)
+
+
+def _spy_heavy_run_held(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Count every `heavy_run.held` lock entry while running the real context manager."""
+    entries: list[str] = []
+    real_held = heavy_run.held
+
+    @contextlib.contextmanager
+    def tracked(command: str, slug: str, **kwargs: Any):
+        entries.append(command)
+        with real_held(command, slug, **kwargs) as waited:
+            yield waited
+
+    monkeypatch.setattr(heavy_run, "held", tracked)
+    return entries
+
+
+def _init_review_reuse_fixture(
+    root: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_python: bool = True,
+    unit_lock: str = "machine",
+    browser_scope: str = "focused",
+) -> tuple[Workspace, dict[str, Any]]:
+    """Build a real Git fixture with `browser-e2e` (`scope: final`, `selection: true`,
+    `lock: machine`) and optional real pytest unit modules."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    clone_repository(git_template, root)
+    _write_start_counter(root)
+    browser_cmd = _write_counting_selection_script(root, "browser")
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (root / ".gitignore").write_text(
+        ".adlc/local/\n.adlc-locks/\n.adlc-cache/\nreport/\nseen_input.json\nbehavior.json\n"
+        "__pycache__/\n.pytest_cache/\n",
+        encoding="utf-8",
+    )
+    (root / "web" / "tests").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (root / "web" / "tests" / "login.spec.ts").write_text(
+        "test('signs in', () => {});\n", encoding="utf-8"
+    )
+    (root / "backend").mkdir(parents=True, exist_ok=True)
+    (root / "backend" / "api.py").write_text("API_V = 1\n", encoding="utf-8")
+    (root / ".python-version").write_text("3.12.8\n", encoding="utf-8")
+    (root / "web" / "docs").mkdir(parents=True, exist_ok=True)
+    (root / "web" / "docs" / "guide.md").write_text("guide\n", encoding="utf-8")
+
+    overrides: dict[str, Any] = {
+        "safe_trees": ["web/"],
+        "safe_root_files": [".python-version"],
+        "reverse_map": {"web/": [], ".python-version": [], "backend/api.py": []},
+    }
+    if with_python:
+        unit_dir = root / "backend" / "tests" / "unit"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        (unit_dir / "test_app.py").write_text(
+            "def test_ok():\n    assert True\n", encoding="utf-8"
+        )
+        (unit_dir / "test_extra.py").write_text(
+            "def test_extra_reader():\n    assert True\n", encoding="utf-8"
+        )
+        overrides.update(
+            {
+                "test_trees": ["backend/tests/"],
+                "source_trees": ["backend/"],
+            }
+        )
+        overrides["reverse_map"]["backend/api.py"] = [
+            "backend/tests/unit/test_app.py"
+        ]
+    write_fixture_test_map(root, batch_features=3, evening_hour=23, overrides=overrides)
+    _write_checks_config(
+        root,
+        commands=[
+            {
+                "name": "browser-e2e",
+                "command": list(browser_cmd),
+                "scope": "final",
+                "paths": ["web/"],
+                "exclude_paths": ["web/docs/"],
+                "invalidate_on": ["backend/api.py", ".python-version"],
+                "prerequisite": _counting("browser-prereq"),
+                "results_json": "report/results.json",
+                "selection": True,
+                "lock": "machine",
+            },
+            {
+                "name": "web-docs",
+                "command": _counting("docs"),
+                "paths": ["web/docs/"],
+            },
+        ],
+        pytest_suites={
+            "unit": {"config_file": "pyproject.toml", "lock": unit_lock}
+        },
+    )
+    subprocess.run(["git", "checkout", "-qB", "main"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture base"], cwd=root, check=True)
+    base_sha = state.head(root)
+    for argv in (
+        ["update-ref", "refs/remotes/origin/main", base_sha],
+        ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+    ):
+        subprocess.run(["git", *argv], cwd=root, check=True)
+    subprocess.run(["git", "checkout", "-qb", "demo"], cwd=root, check=True)
+    ws = state.create(root, "demo", "2026-12-15T00:00:00Z")
+    ws.state["base_commit"] = base_sha
+    ws.state["base_branch"] = "main"
+    ws.state["risk"] = "low"
+    ws.state["workflow"] = {"route": "plan", "stops": "no-stops"}
+    ws.state["history"].append(
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": "2026-12-15T00:00:00Z",
+            "finished": "2026-12-15T00:01:00Z",
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "provider": "google",
+            "effort": "high",
+            "base_commit": base_sha,
+            "verdict": "complete",
+            "notes": "fixture specification",
+        }
+    )
+    ws.state["execution"] = [
+        {
+            "seq": 2,
+            "kind": "run",
+            "stage": "implement",
+            "started": "2026-12-15T00:02:00Z",
+            "ended": None,
+            "tool": "antigravity",
+        }
+    ]
+    state.save(ws)
+    ws = state.load(root, "demo")
+    # Seed a current reach map so missing-map fallback does not expand unrelated modules.
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=base_sha,
+            recorded="2026-12-15T00:00:00Z",
+            modules=(
+                {"backend/tests/unit/test_app.py": frozenset({"backend/api.py"})}
+                if with_python
+                else {}
+            ),
+        ),
+    )
+    case = "web/tests/login.spec.ts::signs in"
+    behavior = {
+        "exit_code": 0,
+        "payload": {
+            "version": 1,
+            "request_id": "__MATCH__",
+            "scope": browser_scope,
+            "reason": "changed-tests" if browser_scope == "focused" else "shared-input",
+            "selected": [case],
+            "cases": [{"id": case, "status": "passed"}],
+        },
+    }
+    (root / "behavior.json").write_text(json.dumps(behavior), encoding="utf-8")
+    _commit_change(root, "web/app.ts", "export const x = 2;\n", "feature web edit")
+    if with_python:
+        _commit_change(
+            root,
+            "backend/tests/unit/test_app.py",
+            "def test_ok():\n    assert 1 + 1 == 2\n",
+            "feature python test edit",
+        )
+    return state.load(root, "demo"), behavior
+
+
+def _write_worker_session_state(root: Path, slug: str, stage: str) -> None:
+    """Materialize `.adlc/local/bin/adlc` and `.adlc/local/state.json` so
+    `adlc_pytest_plugin.py` enforces worker-session direct-pytest checks."""
+    adlc_bin = root / ".adlc" / "local" / "bin" / "adlc"
+    adlc_bin.parent.mkdir(parents=True, exist_ok=True)
+    adlc_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    adlc_bin.chmod(0o755)
+    (root / ".adlc" / "local" / "state.json").write_text(
+        json.dumps(
+            {
+                "slug": slug,
+                "branch": slug,
+                "open_stage": stage,
+                "open_tool": "codex",
+                "features_dir": "docs/features",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_review_retry_reuses_feature_browser_pass_without_queue_or_rerun(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6, 7 (AD-650, LT-1181): retrying critic launch on an
+    unchanged tree inside a worker session after a passing `--feature` run
+    reuses that run without re-queuing, re-collecting, or re-executing
+    `browser-e2e`, and preserves traceable critic evidence."""
+    from adlc import lead
+
+    ws, _ = _init_review_reuse_fixture(tmp_path, git_template, clone_repository, monkeypatch)
+    ws = _set_open_stage(ws, "code-review", 26)
+    _write_worker_session_state(tmp_path, "demo", "code-review")
+    monkeypatch.setenv("CODEX_THREAD_ID", "lt-1181-worker-thread")
+    held_calls = _spy_heavy_run_held(monkeypatch)
+
+    first = verify.run_debug_cases(ws, [], feature=True)
+    assert first is not None and first.passed and first.result == "passed"
+    assert first.required_selection_complete is True
+    assert first.reused_from is None
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+
+    # Simulate retry after failed launch in the same open code-review run.
+    retry = verify.run_debug_cases(state.load(tmp_path, "demo"), [], feature=True)
+    assert retry is not None and retry.passed and retry.result == "passed"
+    assert retry.required_selection_complete is True
+    assert retry.reused_from == first.seq
+    assert retry.waited_seconds is None
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+    retry_browser = next(c for c in retry.checks if c.name == "browser-e2e")
+    assert retry_browser.origin_run == first.seq
+    assert retry_browser.seconds is None
+    assert retry_browser.selection is not None and retry_browser.selection["status"] == "valid"
+
+    # A second critic stage on the same tree also reuses without chaining `reused_from`.
+    sec_ws = _set_open_stage(ws, "code-security-review", 27)
+    _write_worker_session_state(tmp_path, "demo", "code-security-review")
+    sec = verify.run_debug_cases(sec_ws, [], feature=True)
+    assert sec is not None and sec.passed and sec.reused_from == first.seq
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+    sec_browser = next(c for c in sec.checks if c.name == "browser-e2e")
+    assert sec_browser.origin_run == first.seq
+
+    # Bound critic evidence and review-evidence verification accept the reused runs.
+    child_review = {
+        "stage": "code-review",
+        "run_seq": 26,
+        "verification_runs": [retry.seq],
+    }
+    evidence = lead.check_review_evidence(state.load(tmp_path, "demo"), child_review, "ship")
+    assert evidence == [{"seq": retry.seq, "scope": "debug", "result": "passed"}]
+    rendered_brief = "\n".join(brief.critic_evidence(state.load(tmp_path, "demo"), [retry.seq]))
+    assert "browser-e2e" in rendered_brief
+    assert "selected=1" in rendered_brief
+
+
+def test_author_to_critic_transition_reuses_browser_for_implement_resolve_and_differing_python(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6, 7 (AD-650, LT-1342, LT-1307): critic launch after
+    `implement` or `resolve` carries equivalent passing `browser-e2e` evidence
+    with 0 redundant browser starts or queue entries for covered work, while
+    running outstanding Python cases normally and keeping `resolve` unskipped."""
+    from adlc import lead
+
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, unit_lock="none"
+    )
+    held_calls = _spy_heavy_run_held(monkeypatch)
+
+    # 1. Implement runs Python + browser-e2e (browser uses `lock: machine`, so 1 queue entry).
+    impl = verify.run_debug_cases(ws, [], feature=False)
+    assert impl is not None and impl.passed and impl.result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+
+    # 2. First code-review launch on unchanged tree: Python retained, browser carried -> 0 starts, 0 queue.
+    review_ws = _set_open_stage(ws, "code-review", 2)
+    review = verify.run_debug_cases(review_ws, [], feature=True)
+    assert review is not None and review.passed and review.result == "passed"
+    assert review.required_selection_complete is True
+    assert review.reused_from is None
+    assert review.waited_seconds is None
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+    review_browser = next(c for c in review.checks if c.name == "browser-e2e")
+    assert review_browser.origin_run == impl.seq
+    assert review_browser.seconds is None
+    assert review_browser.selection is not None and review_browser.selection["status"] == "valid"
+
+    evidence = lead.check_review_evidence(
+        review_ws, {"stage": "code-review", "run_seq": 2, "verification_runs": [review.seq]}, "ship"
+    )
+    assert evidence == [{"seq": review.seq, "scope": "debug", "result": "passed"}]
+    brief_text = "\n".join(brief.critic_evidence(review_ws, [review.seq]))
+    assert "browser-e2e" in brief_text and "selected=1" in brief_text
+
+    # 3. Differing Python selection: critic adds an unrun reader module; Python executes, browser stays carried.
+    extra = "backend/tests/unit/test_extra.py"
+    review_extra = verify.run_debug_cases(review_ws, [extra], feature=True)
+    assert review_extra is not None and review_extra.passed and review_extra.result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1  # unit has lock: none and browser-e2e was carried
+    extra_case = review_extra.suites["unit"]["cases"][f"{extra}::test_extra_reader"]
+    assert extra_case["outcome"] == "passed" and not extra_case.get("retained")
+    extra_browser = next(c for c in review_extra.checks if c.name == "browser-e2e")
+    assert extra_browser.origin_run == impl.seq
+
+    # 4. Resolve edits web code and executes browser-e2e; resolve never reuses a prior pass.
+    resolve_ws = _set_open_stage(ws, "resolve", 3)
+    _commit_change(tmp_path, "web/app.ts", "export const x = 3;\n", "resolve fix")
+    res_first = verify.run_debug_cases(resolve_ws, [], feature=False)
+    assert res_first is not None and res_first.passed
+    assert _starts(tmp_path, "browser") == 2
+    assert len(held_calls) == 2
+
+    res_second = verify.run_debug_cases(resolve_ws, [], feature=False)
+    assert res_second is not None and res_second.passed
+    assert _starts(tmp_path, "browser") == 3
+    assert len(held_calls) == 3
+
+    # 5. Next code-review after resolve carries resolve's latest browser pass without queuing.
+    review2_ws = _set_open_stage(ws, "code-review", 4)
+    review2 = verify.run_debug_cases(review2_ws, [], feature=True)
+    assert review2 is not None and review2.passed and review2.result == "passed"
+    assert _starts(tmp_path, "browser") == 3
+    assert len(held_calls) == 3
+    review2_browser = next(c for c in review2.checks if c.name == "browser-e2e")
+    assert review2_browser.origin_run == res_second.seq
+
+
+def test_review_check_reuse_for_zero_python_change_without_queue(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6, 7 (AD-650): a python-independent web change
+    reuses `browser-e2e` across author-to-critic and critic retry with 0
+    redundant browser starts and 0 queue entries."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, with_python=False
+    )
+    held_calls = _spy_heavy_run_held(monkeypatch)
+
+    impl = verify.run_debug_cases(ws, [], feature=False)
+    assert impl is not None and impl.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert len(held_calls) == 1
+
+    review_ws = _set_open_stage(ws, "code-review", 2)
+    review = verify.run_debug_cases(review_ws, [], feature=True)
+    assert review is not None and review.passed and review.required_selection_complete is True
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in review.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    retry = verify.run_debug_cases(review_ws, [], feature=True)
+    assert retry is not None and retry.passed and retry.reused_from == review.seq
+    assert _starts(tmp_path, "browser") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in retry.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "missing_fingerprint",
+        "missing_policy",
+        "paths_changed",
+        "invalidate_on_changed",
+        "no_reader_invalidate_on_changed",
+        "config_changed",
+        "test_map_changed",
+        "source_tree_drift",
+        "baseline_changed",
+        "prior_failed",
+        "prior_skipped",
+        "prior_stopped",
+        "selection_invalid",
+        "selection_failed_case",
+        "selection_mismatched_focused",
+        "later_check_failure",
+        "later_final_python_failure",
+        "env_changed",
+        "caller_env_override",
+        "source_env_override",
+        "explicit_rerun",
+    ],
+)
+def test_review_check_reuse_refuses_stale_failed_partial_or_incompatible_evidence(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    condition: str,
+) -> None:
+    """ADLC keep-list item 6 (AD-650 refusal proof): after confirming reuse
+    succeeds on the unchanged control state, every stale, failed, partial,
+    incompatible, environment-changed, or explicit-rerun condition forces
+    re-execution rather than a false pass."""
+    ws, _ = _init_review_reuse_fixture(tmp_path, git_template, clone_repository, monkeypatch)
+    review_ws = _set_open_stage(ws, "code-review", 2)
+
+    first = verify.run_debug_cases(review_ws, [], feature=True)
+    assert first is not None and first.passed
+    assert _starts(tmp_path, "browser") == 1
+
+    # Positive control: unchanged state reuses run 1 with 0 new browser starts.
+    control_run = verify.run_debug_cases(review_ws, [], feature=True)
+    assert control_run is not None and control_run.reused_from == first.seq
+    assert _starts(tmp_path, "browser") == 1
+
+    records_path = verify._records_path(tmp_path, "demo")
+    runs, _ = verify._load_records(records_path)
+    rerun_flag = False
+    call_env: dict[str, str] | None = None
+    expect_browser_rerun = True
+
+    if condition == "missing_fingerprint":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                check.pop("execution_fingerprint", None)
+        verify._save_records(records_path, runs)
+    elif condition == "missing_policy":
+        for entry in runs:
+            entry.pop("policy", None)
+        verify._save_records(records_path, runs)
+        # Whole-run reuse must refuse, while per-check `execution_fingerprint` still holds.
+        expect_browser_rerun = False
+    elif condition == "paths_changed":
+        _commit_change(tmp_path, "web/app.ts", "export const x = 99;\n", "edit web")
+    elif condition == "invalidate_on_changed":
+        _commit_change(tmp_path, "backend/api.py", "API_V = 2\n", "edit api")
+    elif condition == "no_reader_invalidate_on_changed":
+        _commit_change(tmp_path, ".python-version", "3.12.9\n", "edit python version")
+    elif condition == "config_changed":
+        cfg = tmp_path / ".adlc" / "config.yml"
+        _commit_change(
+            tmp_path,
+            ".adlc/config.yml",
+            cfg.read_text(encoding="utf-8") + "# changed\n",
+            "edit config",
+        )
+    elif condition == "test_map_changed":
+        tmap = tmp_path / ".adlc" / "test-map.yml"
+        _commit_change(
+            tmp_path,
+            ".adlc/test-map.yml",
+            tmap.read_text(encoding="utf-8") + "# changed\n",
+            "edit test-map",
+        )
+    elif condition == "source_tree_drift":
+        for entry in runs:
+            entry["tree_before"] = "0" * 40
+        verify._save_records(records_path, runs)
+    elif condition == "baseline_changed":
+        _advance_target_and_merge(tmp_path, "web/docs/guide.md")
+    elif condition == "prior_failed":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["returncode"] = 1
+        verify._save_records(records_path, runs)
+    elif condition == "prior_skipped":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["skipped"] = "deferred"
+        verify._save_records(records_path, runs)
+    elif condition == "prior_stopped":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["stopped"] = "interrupted"
+        verify._save_records(records_path, runs)
+    elif condition == "selection_invalid":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["selection"]["status"] = "incomplete"
+        verify._save_records(records_path, runs)
+    elif condition == "selection_failed_case":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["selection"]["cases"][0]["status"] = "failed"
+        verify._save_records(records_path, runs)
+    elif condition == "selection_mismatched_focused":
+        for entry in runs:
+            for check in entry.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["selection"]["changed_paths_sha256"] = "0" * 64
+        verify._save_records(records_path, runs)
+    elif condition == "later_check_failure":
+        later = json.loads(json.dumps(runs[0]))
+        later["seq"] = runs[-1]["seq"] + 1
+        later["feature_reader_modules"] = None
+        later["passed"] = False
+        later["result"] = "failed"
+        for check in later["checks"]:
+            if check.get("name") == "browser-e2e":
+                check["returncode"] = 1
+        verify._save_records(records_path, [*runs, later])
+    elif condition == "later_final_python_failure":
+        later = json.loads(json.dumps(runs[0]))
+        later["seq"] = runs[-1]["seq"] + 1
+        later["scope"] = "final"
+        later["final_result"] = "failed"
+        later["passed"] = False
+        later["checks"] = []
+        later["suites"]["unit"]["cases"]["backend/tests/unit/test_extra.py::test_extra_reader"] = {
+            "outcome": "failed",
+            "origin_run": later["seq"],
+            "origin_tree": later["tree_after"],
+        }
+        verify._save_records(records_path, [*runs, later])
+        expect_browser_rerun = False
+    elif condition == "env_changed":
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+    elif condition == "caller_env_override":
+        call_env = {"ADLC_REVIEW_TEST": "1"}
+    elif condition == "source_env_override":
+        for entry in runs:
+            entry["environment"] = {"ADLC_REVIEW_TEST": "1"}
+        verify._save_records(records_path, runs)
+    elif condition == "explicit_rerun":
+        rerun_flag = True
+
+    after = verify.run_debug_cases(
+        state.load(tmp_path, "demo"),
+        [],
+        feature=True,
+        rerun=rerun_flag,
+        environment=call_env,
+    )
+    assert after is not None and after.reused_from is None
+    if expect_browser_rerun:
+        assert _starts(tmp_path, "browser") == 2
+        browser_check = next(c for c in after.checks if c.name == "browser-e2e")
+        assert browser_check.origin_run is None
+    else:
+        assert _starts(tmp_path, "browser") == 1
+
+
+def test_review_check_reuse_full_selection_covers_changed_request_and_delivery_stays_isolated(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6 (AD-650): a `full` browser selection covers a
+    changed-mode review request, while `run_for_merge` keeps delivery policy
+    unchanged and never carries a `scope: debug` browser pass."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=False,
+        browser_scope="full",
+    )
+    impl = verify.run_debug_cases(ws, [], feature=False)
+    assert impl is not None and impl.passed
+    assert _starts(tmp_path, "browser") == 1
+
+    # Tamper `changed_paths_sha256` on a `full` selection: full coverage still applies.
+    records_path = verify._records_path(tmp_path, "demo")
+    runs, _ = verify._load_records(records_path)
+    for check in runs[-1]["checks"]:
+        if check.get("name") == "browser-e2e":
+            check["selection"]["changed_paths_sha256"] = "0" * 64
+    verify._save_records(records_path, runs)
+
+    review_ws = _set_open_stage(ws, "code-review", 2)
+    review = verify.run_debug_cases(review_ws, [], feature=True)
+    assert review is not None and review.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert next(c for c in review.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # Delivery check (`run_for_merge`) must NOT carry a `debug` pass; it runs browser-e2e itself.
+    first_merge = verify.run_for_merge(review_ws, target=ws.state["base_commit"])
+    assert first_merge.passed and first_merge.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 2
+    merge_browser = next(c for c in first_merge.checks if c.name == "browser-e2e")
+    assert merge_browser.origin_run is None
+
+    # Control: AD-541 / AD-676 delivery carrying from a `final` run remains intact.
+    new_target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
+    second_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=new_target)
+    assert second_merge.passed and second_merge.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 2
+    carried_merge = next(c for c in second_merge.checks if c.name == "browser-e2e")
+    assert carried_merge.origin_run == first_merge.seq
+
+
+def test_concurrent_record_write_during_wait_keeps_delivery_carry_and_rechecks_review(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 6 (AD-650 F2): a concurrent static verification write
+    during delivery queue wait must not drop delivery's carried `browser-e2e`
+    check, while a concurrent failing `browser-e2e` write during review wait
+    must invalidate review's carried check and execute it."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=True,
+        browser_scope="full",
+    )
+    first_merge = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first_merge.passed and first_merge.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+
+    # Edit only an unrelated Python unit test so delivery carries `browser-e2e`
+    # while still entering `heavy_run.held` to run the changed Python test.
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_app.py",
+        "def test_ok():\n    assert 2 + 2 == 4\n",
+        "edit unrelated python test",
+    )
+    real_held = heavy_run.held
+    delivery_injected = False
+
+    @contextlib.contextmanager
+    def held_with_static_write(command: str, slug: str, **kwargs: Any):
+        nonlocal delivery_injected
+        if not delivery_injected:
+            delivery_injected = True
+            static_report = verify.run_with_wait(state.load(tmp_path, "demo"))
+            assert static_report.passed
+        with real_held(command, slug, **kwargs) as waited:
+            yield waited
+
+    monkeypatch.setattr(heavy_run, "held", held_with_static_write)
+    second_merge = verify.run_for_merge(
+        state.load(tmp_path, "demo"), target=ws.state["base_commit"]
+    )
+    assert delivery_injected
+    assert second_merge.passed and second_merge.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+    carried_merge = next(c for c in second_merge.checks if c.name == "browser-e2e")
+    assert carried_merge.origin_run == first_merge.seq
+
+    # Now verify the review path invalidates its carried check when a concurrent
+    # failing `browser-e2e` record lands during wait.
+    monkeypatch.setattr(heavy_run, "held", real_held)
+    _commit_change(tmp_path, "web/app.ts", "export const x = 5;\n", "edit web for review")
+    author_run = verify.run_debug_cases(state.load(tmp_path, "demo"), [], feature=False)
+    assert author_run is not None and author_run.passed
+    assert _starts(tmp_path, "browser") == 2
+
+    review_ws = _set_open_stage(state.load(tmp_path, "demo"), "code-review", 3)
+    records_path = verify._records_path(tmp_path, "demo")
+    review_injected = False
+
+    @contextlib.contextmanager
+    def held_with_failing_browser_write(command: str, slug: str, **kwargs: Any):
+        nonlocal review_injected
+        if not review_injected:
+            review_injected = True
+            runs, _ = verify._load_records(records_path)
+            failing = json.loads(json.dumps(runs[-1]))
+            failing["seq"] = runs[-1]["seq"] + 1
+            failing["passed"] = False
+            failing["result"] = "failed"
+            for check in failing.get("checks") or []:
+                if check.get("name") == "browser-e2e":
+                    check["returncode"] = 1
+            verify._save_records(records_path, [*runs, failing])
+        with real_held(command, slug, **kwargs) as waited:
+            yield waited
+
+    monkeypatch.setattr(heavy_run, "held", held_with_failing_browser_write)
+    review_run = verify.run_debug_cases(
+        review_ws, ["backend/tests/unit/test_extra.py"], feature=True
+    )
+    assert review_injected
+    assert review_run is not None and review_run.passed
+    assert _starts(tmp_path, "browser") == 3
+    review_browser = next(c for c in review_run.checks if c.name == "browser-e2e")
+    assert review_browser.origin_run is None
+
+

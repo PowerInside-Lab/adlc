@@ -226,12 +226,47 @@ def bind_execution(
     remember_children(assignment, processes)
 
 
-def _ps_instant(started: str) -> datetime | None:
-    """A `ps -o lstart` value in local time, or None when it is not one."""
+def _ps_clock(started: str) -> datetime | None:
+    """A `ps -o lstart` value as its printed clock time, or None when it is not one."""
     try:
-        return datetime.strptime(started, "%a %b %d %H:%M:%S %Y").astimezone()
+        return datetime.strptime(started, "%a %b %d %H:%M:%S %Y")
     except (TypeError, ValueError):
         return None
+
+
+def _ps_instant(started: str) -> datetime | None:
+    """A `ps -o lstart` value in local time, or None when it is not one."""
+    clock = _ps_clock(started)
+    return clock.astimezone() if clock else None
+
+
+#: The widest difference between two time zones, UTC-12 and UTC+14, in seconds.
+ZONE_SPAN_SECONDS = 26 * 3600
+#: Each time zone differs from UTC by a whole number of quarter hours.
+ZONE_STEP_SECONDS = 900
+
+
+def zone_shift(saved: str, observed: str) -> bool:
+    """Whether two start texts can be one instant that `ps` printed in two time zones."""
+    first, second = _ps_clock(saved), _ps_clock(observed)
+    if first is None or second is None:
+        return False
+    apart = abs((first - second).total_seconds())
+    return apart <= ZONE_SPAN_SECONDS and apart % ZONE_STEP_SECONDS == 0
+
+
+def start_matches(saved: str, observed: str) -> bool | None:
+    """Whether the process that now has a number is the one with the saved start.
+
+    True is the same process, and False is another process: the system
+    reassigned the number. None proves neither. `ps` prints a start in the time
+    zone and the language of its caller, so the same process shows another text
+    after the time zone changed, and a text that is not readable here can be one."""
+    if saved == observed:
+        return True
+    if _ps_clock(saved) is None or _ps_clock(observed) is None:
+        return None
+    return None if zone_shift(saved, observed) else False
 
 
 #: Executables that a harness keeps for the whole session to run its tools.
@@ -425,15 +460,38 @@ def bound_process_runs(assignment: coordination.Assignment) -> str:
         {"pid": assignment.pid, "started": assignment.pid_started},
         *assignment.writer_children,
     ]
-    for process in bound:
-        current = processes.get(process["pid"])
-        if (
-            current
-            and current[1] == process["started"]
-            and not _harness_service(current[2])
-        ):
-            return f"process {process['pid']} of the worker still runs; end it first"
+    evidence, pid = writer_evidence(processes, bound)
+    if evidence == "running":
+        return f"process {pid} of the worker still runs; end it first"
+    if evidence == "unresolved":
+        return (
+            f"process {pid} can be a process of the worker in another time zone; "
+            "no proof that the worker stopped"
+        )
     return ""
+
+
+def writer_evidence(
+    processes: dict[int, tuple[int, str, str]], writers: list[dict[str, Any]]
+) -> tuple[str, int]:
+    """Whether saved writers still run, with the number that decides.
+
+    "running" names the first writer whose number shows its saved start time.
+    "unresolved" names one whose number shows a start time that proves neither
+    the same process nor another one (`start_matches`). "exited" has number 0:
+    each number is absent or reassigned, and a reassigned number is no writer.
+    A harness session service writes nothing."""
+    unresolved = 0
+    for writer in writers:
+        current = processes.get(writer["pid"])
+        if not current or _harness_service(current[2]):
+            continue
+        same = start_matches(writer["started"], current[1])
+        if same:
+            return "running", writer["pid"]
+        if same is None:
+            unresolved = unresolved or writer["pid"]
+    return ("unresolved", unresolved) if unresolved else ("exited", 0)
 
 
 def _exit_evidence(
