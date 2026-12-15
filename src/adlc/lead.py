@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Collection, Iterator
 from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
@@ -443,6 +444,27 @@ def release_state(ws: state.Workspace) -> str:
     return "exited"
 
 
+def is_current_writer(ws: state.Workspace) -> bool:
+    """Whether the caller is the current Lead writer of this Lead feature."""
+    if not enabled(ws.state):
+        return False
+    try:
+        require_writer(ws)
+    except state.StateError:
+        return False
+    return True
+
+
+def unsettled_children(ws: state.Workspace) -> list[str]:
+    """The request id of each pending child that runs or whose exit is not proved."""
+    return [
+        str(c.get("request_id") or "")
+        for c in ws.state["lead"]["children"]
+        if c.get("status") == "pending"
+        and child_state(ws, c) in ("running", "unresolved")
+    ]
+
+
 def delivery_self_hold(ws: state.Workspace) -> bool:
     """True when the current caller is the Lead owner itself delivering a closed
     feature with no open stage run and no active or unresolved ADLC children.
@@ -451,21 +473,12 @@ def delivery_self_hold(ws: state.Workspace) -> bool:
     background application processes (such as a worktree dev server kept running
     for browser E2E checks) do not block the Lead's own delivery activation.
     """
-    if not enabled(ws.state) or ws.state.get("status") != "closed":
-        return False
-    if lifecycle.open_run(ws.state) is not None:
-        return False
-    try:
-        require_writer(ws)
-    except state.StateError:
-        return False
-    if any(
-        c.get("status") == "pending"
-        and child_state(ws, c) in ("running", "unresolved")
-        for c in ws.state["lead"]["children"]
-    ):
-        return False
-    return True
+    return (
+        ws.state.get("status") == "closed"
+        and lifecycle.open_run(ws.state) is None
+        and is_current_writer(ws)
+        and not unsettled_children(ws)
+    )
 
 
 def resume(root: Path, slug: str) -> dict[str, Any]:
@@ -1571,67 +1584,71 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
         if line.startswith("worktree ")
     ]
     for checkout in roots or [root]:
-        parent = workspace.features_dir(checkout)
-        parent = checkout / parent
-        if not parent.is_dir():
+        try:
+            parent = checkout / workspace.features_dir(checkout)
+            if not parent.is_dir():
+                continue
+            directories = list(parent.iterdir())
+        except (state.StateError, OSError):
+            if checkout.resolve() == root.resolve():
+                raise
             continue
-        for directory in parent.iterdir():
-            if not directory.is_dir() or directory.name == "archive":
+        for directory in directories:
+            try:
+                if directory.name != "archive" and directory.is_dir():
+                    found.extend(_feature_assignments(checkout, directory, processes))
+            except (state.StateError, OSError, subprocess.CalledProcessError):
+                # Keep reservations already counted. Writers check their own evidence.
                 continue
-            driver = coordination.DriverState.load(
-                directory / coordination.STATE_FILE, directory.name, str(checkout)
-            )
-            assignment = driver.assignment
-            latest = (driver.coordinator.get("sessions") or [{}])[-1]
-            exited = (
-                processes is not None
-                and latest.get("pid")
-                and latest["pid"] not in processes
-            )
-            delivered = (
-                assignment and assignment.delivery_result.get("status") == "delivered"
-            )
-            if (
-                latest.get("tool")
-                and not latest.get("closed")
-                and not exited
-                and not delivered
-            ):
-                found.append((latest["tool"], latest["model"]))
-            if assignment and not assignment.accepted:
-                found.append((assignment.tool, assignment.model))
-            elif not assignment and driver.usage_limit_switch.get(
-                "replacement_selection"
-            ):
-                choice = driver.usage_limit_switch["replacement_selection"]
-                found.append((choice["tool"], choice["model"]))
-            pending_ws = state.Workspace(
-                checkout, directory.name, directory / workspace.STATE_FILE, {}
-            )
-            if not (directory / LOCAL_FILE).is_file() and not control_path(pending_ws).is_file():
-                continue
-            if not (directory / workspace.STATE_FILE).is_file():
-                runtime = local(pending_ws)
-                choice = runtime.get("reservation") or driver.start.get("lead")
-                if choice:
-                    found.append((choice["tool"], choice["model"]))
-                continue
-            ws = state.load(checkout, directory.name)
-            local(ws)
-            if not enabled(ws.state):
-                continue
-            if release_state(ws) != "exited":
-                owner = ws.state["lead"]["owner"]
-                found.append((owner["tool"], owner["model"]))
-            for child in ws.state["lead"]["children"]:
-                if child["status"] == "pending" and child_state(ws, child) in (
-                    "running",
-                    "unresolved",
-                ):
-                    found.append(
-                        (child["selection"]["tool"], child["selection"]["model"])
-                    )
     return found
+
+
+def _feature_assignments(
+    checkout: Path, directory: Path, processes: Collection[int] | None
+) -> Iterator[tuple[str, str]]:
+    driver = coordination.DriverState.load(
+        directory / coordination.STATE_FILE, directory.name, str(checkout)
+    )
+    assignment = driver.assignment
+    latest = (driver.coordinator.get("sessions") or [{}])[-1]
+    exited = (
+        processes is not None and latest.get("pid") and latest["pid"] not in processes
+    )
+    delivered = assignment and assignment.delivery_result.get("status") == "delivered"
+    if latest.get("tool") and not latest.get("closed") and not exited and not delivered:
+        yield latest["tool"], latest["model"]
+    if assignment and not assignment.accepted:
+        yield assignment.tool, assignment.model
+    elif not assignment and driver.usage_limit_switch.get("replacement_selection"):
+        choice = driver.usage_limit_switch["replacement_selection"]
+        yield choice["tool"], choice["model"]
+    pending_ws = state.Workspace(
+        checkout, directory.name, directory / workspace.STATE_FILE, {}
+    )
+    if (
+        not (directory / LOCAL_FILE).is_file()
+        and not control_path(pending_ws).is_file()
+    ):
+        return
+    if not (directory / workspace.STATE_FILE).is_file():
+        runtime = local(pending_ws)
+        choice = runtime.get("reservation") or driver.start.get("lead")
+        if choice:
+            yield choice["tool"], choice["model"]
+        return
+    ws = state.load(checkout, directory.name)
+    local(ws)
+    if not enabled(ws.state):
+        return
+    if release_state(ws) != "exited":
+        owner = ws.state["lead"]["owner"]
+        yield owner["tool"], owner["model"]
+    for child in ws.state["lead"]["children"]:
+        if child["status"] == "pending" and child_state(ws, child) in (
+            "running",
+            "unresolved",
+        ):
+            yield child["selection"]["tool"], child["selection"]["model"]
 
 
 def ensure_children_reconciled(ws: state.Workspace) -> None:

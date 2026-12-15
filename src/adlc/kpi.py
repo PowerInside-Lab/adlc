@@ -447,7 +447,8 @@ def compute(state: dict[str, Any], inputs: Inputs | None = None) -> Kpi:
     policy: Counter[str] = Counter()
     for entry in history:
         policy[_policy_verdict(inputs.candidates, state, entry)] += 1
-    for result, reviews in resolve_passes(history):
+    passes = resolve_passes(history)
+    for result, reviews in passes:
         policy[
             _policy_verdict(
                 inputs.candidates,
@@ -493,7 +494,7 @@ def compute(state: dict[str, Any], inputs: Inputs | None = None) -> Kpi:
         debugging=_debugging(inputs.verification_runs),
         after_close=_after_close(state, executed),
         stages=dict(sorted(Counter(str(e.get("stage")) for e in history).items())),
-        resolve_passes=sum(len(e.get("resolution") or []) for e in history),
+        resolve_passes=len(passes),
         specification_rounds=rounds["specification"].maximum or 0,
         review_rounds=rounds,
         accept_defects=sum(

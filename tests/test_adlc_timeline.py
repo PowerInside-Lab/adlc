@@ -122,6 +122,24 @@ def _accepted_entry(seq: int, findings: list[str], **extra: Any) -> dict[str, An
     )
 
 
+def test_ad662_counts_a_resolve_pass_shared_by_two_reviews_once() -> None:
+    """AD-662 counted the same work twice when the two critics shared a fix."""
+    record = _code_reviewed("high", ["F3"], [_pass(8)])
+    record["history"].append(
+        _entry(
+            7,
+            "code-security-review",
+            phases=["1"],
+            verdict="must-fix",
+            review="docs/features/demo/code-security-review.md",
+            findings=["S1"],
+            resolution=[_pass(8)],
+        )
+    )
+    # The plan had its own pass (4), then both code reviews shared pass 8.
+    assert kpi.compute(record, kpi.Inputs()).resolve_passes == 2
+
+
 def test_resolved_acceptance_defects_require_another_trial_before_close() -> None:
     state = _code_reviewed("low", [])
     state["history"].append(_accepted_entry(7, ["F3"], resolution=[_pass(8)]))

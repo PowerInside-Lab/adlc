@@ -126,6 +126,7 @@ class CheckConfig:
     command: tuple[str, ...]
     paths: tuple[str, ...] = ()
     exclude_paths: tuple[str, ...] = ()
+    invalidate_on: tuple[str, ...] = ()
     scope: str = "static"
     prerequisite: tuple[str, ...] = ()
     requires: CheckRequirements = field(default_factory=CheckRequirements)
@@ -549,6 +550,7 @@ def _parse_check_item(
         "command",
         "paths",
         "exclude_paths",
+        "invalidate_on",
         "scope",
         "prerequisite",
         "prerequisite_env",
@@ -583,6 +585,18 @@ def _parse_check_item(
         if data.get("exclude_paths") is not None
         else ()
     )
+    invalidate_on = (
+        _validate_rel_path_list(
+            data["invalidate_on"], source, f"{field_name}.invalidate_on", root=root
+        )
+        if data.get("invalidate_on") is not None
+        else ()
+    )
+    if invalidate_on and not paths:
+        raise _fail(
+            source,
+            f"`{field_name}.invalidate_on` requires non-empty `{field_name}.paths`",
+        )
     scope = (
         _require_string(data["scope"], source, f"{field_name}.scope")
         if data.get("scope") is not None
@@ -644,6 +658,7 @@ def _parse_check_item(
         command=command,
         paths=paths,
         exclude_paths=exclude_paths,
+        invalidate_on=invalidate_on,
         scope=scope,
         prerequisite=prerequisite,
         requires=CheckRequirements(primary_checkout, urls, required_env),

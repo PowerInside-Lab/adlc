@@ -4,6 +4,49 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.37 — 2026-12-14
+
+### Action needed
+
+- Before using `./adlc spend run` in a repository with an existing `.codex/rules/adlc.rules`, add the two prompt rules as described in “Repair the paid command prompts” in `.adlc/local/share/adlc/references/setup.md`.
+  Restart Codex and verify both command forms.
+- Review the inputs of configured command checks before you upgrade.
+  List extra repository dependencies that invalidate a passing result under `checks.commands[].invalidate_on` in `.adlc/config.yml`.
+  For a check that must always run because it depends on external state, omit `paths`.
+  See [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md).
+
+### New
+
+- `./adlc spend run <slug> <start options> -- <command> [args...]` launches a command once after ADLC saves the reservation and writes any configured stack stop file.
+  It preserves arguments and the exit status.
+  Use `./adlc spend end` to record actual costs.
+  A persona run now accepts optional `--harness` and `--model` details.
+- A Lead can use `./adlc orca browser bind`, `check`, and `release` to keep a trial page across stages and release it without closing an operator-owned page.
+- The active Lead can run `./adlc sync` to activate the release in the branch's `.adlc/lock` during an open feature.
+
+### Changed
+
+- `./adlc merge` reuses a passing configured command check from an eligible final run when its declared inputs still cover the candidate.
+  The verification report identifies the run that executed the command.
+  The optional `invalidate_on` paths invalidate reuse without selecting the check for a new change.
+- Specification authors limit failure checks to the required outcome.
+  Reviewers and authors consider removing a repair that causes a regression when the simpler implementation still satisfies the requirement.
+
+### Fixed
+
+- `./adlc verify` avoids a broad test run when only feature records changed and no reachability map exists.
+- `./adlc kpi` counts a single resolve pass that covers multiple reviews once.
+- Lead selection retains readable quota reservations when another checkout has an unreadable configuration.
+- `./adlc sync` can activate the pinned release in an idle checkout after a busy command releases its lock.
+  The record check in `./adlc verify` and commands with an explicit `ADLC_BIN` use the selected release.
+
+### Known issues
+
+- A failed save or launch can leave an open reservation.
+  Check `./adlc status <slug>` before retrying.
+  Settle the reservation at zero only when you know the command did not run and incurred no charge.
+  Leave uncertain costs open until you can account for them.
+
 ## 0.2.36 — 2026-12-13
 
 ### New

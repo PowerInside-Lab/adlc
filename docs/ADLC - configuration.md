@@ -30,7 +30,7 @@ Without recorded reach data, delivery requires every discovered eligible unit mo
   A missing or empty `test-map.yml` uses the defaults and discovers tracked unit tests.
 - Each path is relative to the repository root: no leading `/`, no `..`, no `\`.
   ADLC does not check that a path exists.
-- In `paths` of a check and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
+- In `paths`, `exclude_paths`, and `invalidate_on` of a check and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
 - In the trees of `test-map.yml`, an entry matches as a string prefix.
   End a directory entry with `/`, so that `backend/` does not also match `backend-tools/`.
 - ADLC counts a change to either file as a change to ADLC code, not to the application.
@@ -188,6 +188,7 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `command` | required | The command as a list of strings. |
 | `paths` | `[]` | The check runs only when a changed path matches. An empty list runs the check for every change. `--full` runs every check. |
 | `exclude_paths` | `[]` | Changed paths that do not start the check. |
+| `invalidate_on` | `[]` | Additional paths that invalidate a passed delivery result without selecting the check on their own. Requires non-empty `paths`. A matching entry still prevents reuse inside `exclude_paths`. |
 | `scope` | `static` | `static`: the check runs at each `./adlc verify`. `final`: the check runs only in the final and delivery checks, after the tests. |
 | `prerequisite` | none | A command that runs once before the checks, for example `[uv, sync, --quiet]`. When it fails, the verification fails. |
 | `requires` | `{}` | Execution conditions: `{primary_checkout: true, urls: [...], env: [...]}`. Missing conditions defer this check. |
@@ -201,6 +202,17 @@ ADLC defers the check when a declared condition is missing, without a separate d
 A failing prerequisite remains a failure.
 Prerequisites receive `VIRTUAL_ENV` for the applicable repository or suite environment without a separate prerequisite environment map.
 `{root}` is not replaced in `command`; use a path relative to the repository root.
+
+A delivery check does not start a check with `paths` again when its latest final run passed that check and the result still covers the current tree.
+ADLC compares the tree that the earlier run tested with the current tree, including deletions and both sides of renames.
+The result covers the current tree when no changed path matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`.
+`exclude_paths` applies to ordinary triggers; an explicit `invalidate_on` match still prevents reuse inside an excluded path.
+`invalidate_on` does not change initial selection, prerequisites, full runs, or `ADLC_CHECK_INPUT`, and keeps no-reader entries in the tested tree snapshot without turning them into triggers for command checks or Python tests.
+For a check with `selection: true`, a `focused` result covers only the same change set, and a `full` result covers each request; when invalidated, the rerun keeps the current feature's selection request.
+The verification block then shows `result of run <n>, inputs unchanged` for a carried check, and the check adds no command time.
+Use `paths` for files that should select the check, and `invalidate_on` for runtime dependencies (such as API code, database schemas, workers, or runtime-version files for a browser suite) that should invalidate reuse without selecting the check on unrelated features.
+ADLC compares only declared repository paths and no external state, such as a running server, database rows, environment values, or remote services.
+A check without `paths` states no inputs and always runs, and cannot declare non-empty `invalidate_on`.
 
 #### Project test selection (`selection: true`)
 

@@ -26,7 +26,8 @@ Method (in order)
    Record each step in the trial log of `accept.md` as you take it.
    The operator's only part is the decision, because a chore handed to them costs their attention and proves nothing about the feature; a lasting setting of the operator's own account that you cannot change is the one exception, named in the trial table with the reason.
    Before the trial, list every paid provider call, evaluation run, and outside account that the main result needs (see `.adlc/rules/accept.md` when present).
-   Start each paid run with `./adlc spend start` before execution and record its cost with `./adlc spend end` afterward, as [Feature spending budget](commands.md#feature-spending-budget) states: the stop is the available dollars, and the measured cost of the same configurations is information.
+   For a paid trial command, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
+   Record the cost with `./adlc spend end` as described in [Feature spending budget](commands.md#feature-spending-budget).
    Only an open `implement`, `accept`, or `resolve` stage may spend.
    Real-money payments, outside-service actions, and remote runs retain their separate authority requirements.
 

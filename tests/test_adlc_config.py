@@ -131,3 +131,58 @@ def test_a_retired_key_is_read_from_an_earlier_commit_and_refused_by_validate(
     ]
     assert "`checks.pytest.unit.paths`" in found[0]
     assert "`smoke.frontend`" in found[1]
+
+
+def test_check_invalidate_on_refuses_malformed_paths(tmp_path: Path) -> None:
+    """ADLC keep-list item 1 (AD-676): malformed `checks.commands[].invalidate_on`
+    paths refuse before a non-matching entry can let a stale pass carry."""
+    adlc_dir = tmp_path / ".adlc"
+    adlc_dir.mkdir()
+    config_file = adlc_dir / "config.yml"
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+
+    bad_values = (
+        '"backend/"',
+        "123",
+        "[/etc/passwd]",
+        "[../outside/]",
+        '[backend\\api.py]',
+        "[C:backend/api.py]",
+        '[" backend/"]',
+        "[.]",
+        "[123]",
+    )
+    for bad in bad_values:
+        config_file.write_text(
+            "version: 1\n"
+            "checks:\n"
+            "  commands:\n"
+            "    - name: browser\n"
+            "      command: [echo, ok]\n"
+            "      paths: [web/]\n"
+            f"      invalidate_on: {bad}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(StateError):
+            config.load_config(tmp_path)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+
+    # Control: valid repo-relative file and directory paths load cleanly on the same root.
+    config_file.write_text(
+        "version: 1\n"
+        "checks:\n"
+        "  commands:\n"
+        "    - name: browser\n"
+        "      command: [echo, ok]\n"
+        "      paths: [web/]\n"
+        "      exclude_paths: [web/generated/]\n"
+        "      invalidate_on: [backend/, .python-version, web/generated/runtime.json]\n",
+        encoding="utf-8",
+    )
+    assert config.load_config(tmp_path).checks[0].invalidate_on == (
+        "backend/",
+        ".python-version",
+        "web/generated/runtime.json",
+    )
+

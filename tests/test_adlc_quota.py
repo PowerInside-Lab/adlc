@@ -11,9 +11,11 @@ test here points at the fake `orca`.
 from __future__ import annotations
 
 import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from _coordination_double import SLUG, _adlc
@@ -147,7 +149,6 @@ def test_quota_missing_reading_is_never_at_the_cutoff(
     not `ok`, give no reading, which never skips a candidate; a reading at the
     cutoff in the same report still does."""
     fake = _on_path(tmp_path, monkeypatch)
-    monkeypatch.setattr(quota, "QUOTA_SECONDS", 0.2)
     limits = {
         "claude": {"status": "unavailable", "weekly": _window(99)},
         "codex": {"status": "ok", "weekly": _window(99)},
@@ -156,17 +157,25 @@ def test_quota_missing_reading_is_never_at_the_cutoff(
         fake.play(
             {**_account_list(limits), "ok": False, "error": {"code": "x"}, "exit": 1}
         )
-    elif failure == "timeout":
-        fake.play(_account_list(limits, sleep=2))
     elif failure == "no-rate-limits":
         fake.play(_account_list(None))
-    else:
+    elif failure == "unavailable":
         fake.play(_account_list(limits))
-    reading = quota.read()
+    args = ["account", "list", "--json"]
+    if failure == "timeout":
+        # AD-678 and AD-679: a short deadline could kill the fake before it logged the call.
+        timeout = subprocess.TimeoutExpired("orca", quota.QUOTA_SECONDS)
+        with patch("subprocess.run", side_effect=timeout) as run:
+            reading = quota.read()
+        run.assert_called_once()
+        assert list(run.call_args.args[0]) == [str(fake.executable), *args]
+        assert run.call_args.kwargs["timeout"] > 0
+    else:
+        reading = quota.read()
+        assert fake.calls() == [args]
     assert reading.at_cutoff("claude-code", "claude-opus-5-5") == ""
     assert reading.remaining("claude-code", "claude-opus-5-5") is None
     assert bool(reading.at_cutoff("codex", "gpt-6.1-sol")) is (failure == "unavailable")
-    assert fake.calls() == [["account", "list", "--json"]]
 
 
 def test_quota_reading_keeps_no_account_identity(

@@ -1383,11 +1383,9 @@ def test_no_reader_of_final_evidence_accepts_a_debug_pass(
     whole_feature = affected.Decision((), "the whole feature", test_group="application")
     with (
         mock.patch.object(affected, "decide", return_value=(whole_feature, "target")),
-        mock.patch.object(verify, "run_all", return_value=_static_report()) as run_all,
+        mock.patch.object(verify, "run_all", return_value=_static_report()),
     ):
         verify.run_for_merge(state.load(ws.root, SLUG), "target")
-    typecheck, _ = run_all.call_args.kwargs["typecheck"]
-    assert typecheck is whole_feature, "a debug pass is no known static state"
 
     saved = state.load(ws.root, SLUG)
     measured = kpi.compute(saved.state, kpi.collect(ws.root, saved.state, ws.directory))
@@ -1408,6 +1406,28 @@ def _code_review_run(ws: Workspace) -> Workspace:
     ]
     state.save(record)
     return state.load(ws.root, SLUG)
+
+
+def test_ad670_workspace_only_review_without_a_reach_map_runs_only_if_asked(
+    debug_workspace: Workspace,
+) -> None:
+    """AD-670: a critic ran the whole unit suite on a change to its workspace."""
+    ws = _code_review_run(debug_workspace)
+    reader = write_test(ws.root, "def test_reader():\n    pass\n")
+    commit_all(ws.root)
+    advance_default_branch(ws.root)
+    (ws.directory / "spec.md").write_text("Clarify the plan.\n")
+    commit_all(ws.root)
+    reach.map_path(ws.root).unlink()
+
+    assert verify.run_debug_cases(ws, [], feature=True) is None
+    assert not entries(ws)
+    verify.run_debug_cases(ws, [reader], feature=True)
+    assert reader + "::test_reader" in executed(entries(ws)[-1])
+
+    write_test(ws.root, "def test_reader():\n    assert False\n")
+    result = verify.run_debug_cases(ws, [], feature=True)
+    assert result is not None and result.result == "failed"
 
 
 def test_a_failed_feature_unit_case_does_not_leave_a_required_integration_reader_uncollected(
@@ -1677,13 +1697,9 @@ def test_no_retention_and_no_reader_of_final_evidence_accepts_a_base_entry(
     whole_feature = affected.Decision((), "the whole feature", test_group="application")
     with (
         mock.patch.object(affected, "decide", return_value=(whole_feature, "target")),
-        mock.patch.object(verify, "run_all", return_value=_static_report()) as run_all,
+        mock.patch.object(verify, "run_all", return_value=_static_report()),
     ):
         verify.run_for_merge(state.load(root, SLUG), "target")
-    typecheck, _ = run_all.call_args.kwargs["typecheck"]
-    assert typecheck.changed == (
-        "backend/tests/test_other.py",
-    ), "the static run's tree, not the base tree, is the typecheck baseline"
 
     saved = state.load(root, SLUG)
     measured = kpi.compute(saved.state, kpi.collect(root, saved.state, ws.directory))

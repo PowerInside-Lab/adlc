@@ -20,7 +20,7 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.2.36`)
+## Prerequisites (`v0.2.37`)
 
 - **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12â€“3.14 (or network access for `uv` to install CPython 3.13).
 - **Orca 1.4.246+:** repository opened as an Orca project so ADLC can open the Lead terminal and show you when a decision is due.
@@ -31,30 +31,32 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 - **Direct push permission on the target branch:** `v0.1` delivers verified merge commits by direct push to the default branch or the feature's `--base-branch` (`protected_branches` always require operator merge approval).
 - **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
 
-## Quick Start (`v0.2.36`)
+## Quick Start (`v0.2.37`)
 
 Give an agent this request in your repository:
 
-> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.36/adlc-0.2.36-py3-none-any.whl and follow the bundled setup procedure.
+> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.37/adlc-0.2.37-py3-none-any.whl and follow the bundled setup procedure.
 > Show the configuration diff and wait for my approval before committing it or starting the first feature.
 
 The agent discovers repository settings and eligible tests, records reach data, and proves setup in an Orca worktree.
 You supply unresolved choices, complete sign-in and the Linear connection, and set the three Orca app settings.
 Initialization installs no Codex allow rule.
 Optional installation requires separate informed consent because allowed ADLC commands can execute repository-modified code outside the sandbox and read or transmit workstation credentials.
-Both heavy-run forms retain prompts, which do not contain other ADLC-executed code; declining keeps existing command approvals.
+The optional rule retains prompts for `heavy-run` and `spend run`, with or without `--use-lock-pin`.
+Other ADLC commands can still execute code.
+Declining keeps existing command approvals.
 
 To upgrade an existing ADLC repository to a later release, read the entries of [CHANGELOG.md](CHANGELOG.md) since the pinned release, then run:
 
 ```sh
-./adlc upgrade --version 0.2.36
+./adlc upgrade --version 0.2.37
 ```
 
 `./adlc upgrade` without `--version` pins the latest release.
-From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.36/adlc-0.2.36-requirements.txt --requirements-sha256 f25af919a4fe16965fc501e4137435230d990d8e23a3d5f364bd95479254a104` without `--update-hooks`, then run the versioned command above.
+From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.37/adlc-0.2.37-requirements.txt --requirements-sha256 eb33e8403deb60cf17a117e69fe3d055347ff72c37ab0c4c17a074fb8b5313aa` without `--update-hooks`, then run the versioned command above.
 Commit the pin, rewritten hooks, project settings, and required YAML migrations together.
 New features fetch the selected remote base branch (`origin/HEAD` or `--base-branch`) at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and an idle open stage can synchronize after a manual base-branch merge without a reset.
-The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.36/adlc-0.2.36-requirements.txt, with SHA-256 `f25af919a4fe16965fc501e4137435230d990d8e23a3d5f364bd95479254a104`.
+The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.37/adlc-0.2.37-requirements.txt, with SHA-256 `eb33e8403deb60cf17a117e69fe3d055347ff72c37ab0c4c17a074fb8b5313aa`.
 
 [ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps (person-only settings, sign-in, the Linear connection, and approval of the configuration) and the upgrade procedure, also for features that already run.
 [ADLC configuration](docs/ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`.

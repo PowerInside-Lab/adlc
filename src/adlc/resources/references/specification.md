@@ -117,7 +117,10 @@ Method (in order)
    Under `no-stops`, omit the value and use the same `question add`, then `./adlc question answer {{feature_slug}} <Q-id> --decision 'do not add' --by default --default-accepted true` to record the applied product default without asking the operator or opening a human wait.
    That default records no operator approval.
    This exception only discards an additional specification value; other product and security questions and scope-adding review findings keep their existing policy.
-   An edge case is a requirement only when the operator asked for it or when it changes the result, because reviews added limits, caps, and guards that no request contained.
+   Require an edge case only when the operator requested it, it changes the required outcome, or an existing repository invariant or applicable classified threat requires it.
+   Limit the check to that obligation, because a check the author adds becomes a requirement for every later repair.
+   For example, if a failed save must prevent a launch, check that the command never starts.
+   Restoring every file to its previous contents is a separate guarantee that needs its own justification.
    Add the template's `### Route answers` section with one line for each of the two route questions; the reviews before the code follow the two answers (`references/workflow.md`, "Route").
    - **Question 1: does the feature change a rule of the product?**
      A rule of the product is what a customer gets, pays, sees, or is permitted to do.

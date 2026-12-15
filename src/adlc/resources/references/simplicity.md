@@ -91,6 +91,13 @@ Prefer the first option that satisfies all current obligations:
 
 If an earlier option works, the later option fails the simplicity assessment.
 
+When a repair causes another failure, compare the whole repair with the required outcome.
+Which obligation would fail if you removed the repair?
+A defect in a new recovery path cannot by itself justify keeping that path.
+In review, propose removal when it closes the defect and preserves the required outcome.
+In `resolve`, the author can meet the agreed decision with a simpler repair, even when the reviewer proposed another control.
+Keep operator decisions, mandatory security actions and independent integrity guarantees in force.
+
 ## Safeguards
 
 For each safeguard, validation layer, retry, fallback, confirmation, or recovery path, state:
@@ -196,7 +203,8 @@ Check, in this order:
 9. Cost — rough production and test line counts, cyclomatic-complexity hot spots, and the dominant defect class (for example, triple enforcement: application code, database trigger, and CLI check).
 
 A mechanism the plan's `Simplicity proof` justified is a finding only when the code disproves the necessity.
-A mechanism the proof does not cover needs the same proof now; without one it is a finding.
+On first review, a mechanism without a necessity proof is a finding.
+On repeat review, apply `SKILL.md`, “Repeat reviews”, to decide whether a concern about a repair qualifies as a finding or a note.
 Tests follow the same rule: a test that proves only self-built scaffolding, or an acceptance test that adds a framework the tier does not need, is a finding.
 
 ## Reviewer result

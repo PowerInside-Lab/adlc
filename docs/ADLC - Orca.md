@@ -578,7 +578,8 @@ Initialization installs no command allow rule.
 The optional repository rule requires a separate informed owner answer, as the [setup guide](ADLC%20-%20setup.md#choose-the-optional-codex-rule) explains.
 It allows repository-modified ADLC runner, configuration, and test code to execute outside the sandbox and potentially read or transmit workstation credentials.
 A committed rule applies to every trusting user.
-Both heavy-run forms retain prompts, which do not contain other ADLC-executed code.
+The optional rule retains prompts for `heavy-run` and `spend run`, with or without `--use-lock-pin`.
+Other ADLC commands can still execute code.
 Declining continues with existing approvals and grants no lifecycle approval.
 
 ## Release changes in running features

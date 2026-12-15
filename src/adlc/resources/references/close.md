@@ -89,9 +89,11 @@ Close-out checklist (verify; fix only the record)
     A row nobody can close is a record defect.
     List every `abandoned` run's stage and `started` in the operator note: interruptions are part of the cost.
     Report the timeline's elapsed, active, human wait, system wait, paused, and unclassified summary as measured cost; identify `unavailable` values.
-    Before successful close, `finish` releases the retained browser through [Retained browser commands](commands.md#retained-browser-commands).
-    Record its ownership outcome in the existing operator note: a worker-owned page is confirmed absent, or an operator-owned page remains with the operator after its reference is removed.
-    If cleanup fails, the close run and reference remain open; record the technical failure and report it through the existing recovery path, because retained authenticated access must end with the feature.
+    At `close`, `finish` tries to release the retained browser page.
+    If Orca cannot confirm cleanup, `finish` warns and continues closing the feature.
+    Follow [Retained browser commands](commands.md#retained-browser-commands) to check the saved page and clear the reference even if the run has ended.
+    During close-out, record the last confirmed state in the operator note and report any unresolved cleanup.
+    Leave operator-owned pages open.
 
 Boundaries
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import json
 import os
+import subprocess
+import sys
 import threading
 from decimal import Decimal
 from pathlib import Path
@@ -25,7 +27,7 @@ from test_adlc_control import (
 from test_adlc_control import measured_git_reads as measured_git_reads
 from test_adlc_control import repo as repo
 
-from adlc import commit, control, coordination, spending, state, workspace
+from adlc import commit, control, coordination, install, spending, state, workspace
 from adlc.state import StateError
 
 LOCAL = "http://127.0.0.1:8100"
@@ -716,3 +718,117 @@ def test_external_paid_run_tracks_https_provider_without_stack_stop(
     assert spending.record_problems(read(repo)) == []
     totals = spending.totals(read(repo))
     assert str(totals["accounted"]) == "1.25" and str(totals["available"]) == "18.75"
+
+
+def _persona_argv(*options: str) -> list[str]:
+    # Record entry before reading the row so even a premature launch is visible.
+    probe = """
+import json, sys, yaml
+from pathlib import Path
+with Path("starts").open("a") as stream:
+    print(json.dumps(sys.argv[1:]), file=stream)
+row = yaml.safe_load(Path("docs/features/demo/adlc.yml").read_text())["paid_runs"][-1]
+stop = json.loads(Path(".dev-cli/spend-stop.json").read_text())
+assert row["ended"] is None and row["id"] == stop["paid_run"]
+assert stop["stop_usd"] == "42" and row["reserved"]["usd"] == "50"
+sys.exit(17)
+"""
+    return [
+        "spend", "run", "demo", "--item", "guide-trial", "--kind", "persona",
+        "--basis", "Local guide trial", "--units", "1", "--calls", "2",
+        "--account", "acme", "--target", LOCAL, "--outside-usd", "8",
+        "--harness", "assistant", "--model", "demo-model", *options,
+        "--", sys.executable, "-c", probe, "a b", "", "--", "$(touch injected)",
+    ]
+
+
+def _persona_command(root: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "adlc", *_persona_argv(*options)],
+        cwd=root, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(control.__file__).parents[1])},
+    )
+
+
+@pytest.fixture
+def persona_repo(repo: Path) -> Path:
+    _config("feature_budget_usd = 50")
+    _configure_stop_file(repo)
+    _begin_implement(repo)
+    return repo
+
+
+def test_persona_launch_requires_saved_admission(persona_repo: Path) -> None:
+    """AD-658: LT-1190 and LT-1286 launched a guide after a refused start."""
+    repo = persona_repo
+    starts = repo / "starts"
+
+    def refused(*options: str) -> None:
+        result = _persona_command(repo, *options)
+        assert result.returncode == 1, result.stderr
+        assert not starts.exists()
+
+    invalid = _persona_command(repo, "private-argument")
+    assert invalid.returncode == 2 and "private-argument" not in invalid.stderr
+    assert not starts.exists()
+    refused("--item", "New-user persona michael/clear")
+    refused("--target", "https://remote.example")
+    refused("--account", "")
+    refused("--model", "lin_api_" + "a" * 48)
+    _config("feature_budget_usd = 0")
+    refused()
+    _config("feature_budget_usd = 50")
+    _stop_file(repo).mkdir(parents=True)
+    refused()
+    _stop_file(repo).rmdir()
+
+    result = _persona_command(repo)
+    assert result.returncode == 17, result.stderr
+    assert json.loads(starts.read_text()) == ["a b", "", "--", "$(touch injected)"]
+    assert not (repo / "injected").exists()
+    assert b"$(touch injected)" not in _record(repo)
+    (row,) = _paid(repo)
+    assert (row["harness"], row["model"]) == ("assistant", "demo-model")
+    assert row["ended"] is None and row["actual"] is None
+
+
+def test_spend_run_requires_both_codex_prompts(persona_repo: Path) -> None:
+    """A broad ADLC allow must not authorize an arbitrary paid command."""
+    repo = persona_repo
+    rules = repo / ".codex/rules/adlc.rules"
+    rules.parent.mkdir()
+    rules.write_bytes(b"\xff")
+    assert _persona_command(repo).returncode == 1
+    rules.unlink()
+    rules.symlink_to(repo / "absent")
+    assert _persona_command(repo).returncode == 1
+    rules.unlink()
+    for incomplete in ("", *install._SPEND_RUN_PROMPTS.splitlines(keepends=True)):
+        rules.write_text(incomplete + install._CODEX_RULE_BUNDLE)
+        assert _persona_command(repo).returncode == 1
+        assert not (repo / "starts").exists()
+    assert not _paid(repo)
+    install.require_spend_run_prompts(repo, repair=True)
+    result = _persona_command(repo)
+    assert result.returncode == 17, result.stderr
+
+
+def test_spend_run_does_not_launch_after_partial_save(
+    persona_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep item 3: even a late save error must prevent paid execution."""
+    from adlc import lead
+
+    repo = persona_repo
+
+    def fail_after_writes(*args: Any) -> None:
+        raise StateError("save failed after the reservation reached disk")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lead, "record_saved", fail_after_writes)
+        patch.setattr(os, "execvpe", lambda *_: pytest.fail("started after save failure"))
+        assert run(repo, *_persona_argv()) == 1
+    assert _paid(repo)[0]["ended"] is None
+    assert run(repo, "spend", "end", "demo", "P1", "--units", "0", "--calls", "0", "--usd", "0") == 0
+    result = _persona_command(repo)
+    assert result.returncode == 17, result.stderr

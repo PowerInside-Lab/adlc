@@ -113,7 +113,8 @@ When no reusable answer exists, explain all of these effects before asking:
 - Allowed `./adlc` commands run outside the Codex sandbox and can execute repository-modified runner, configured checks, and test code.
 - Malicious changes can read or transmit workstation credentials.
 - A committed rule applies to every person who trusts that repository in Codex.
-- The two heavy-run prompts protect those command forms only; they do not contain the other code ADLC runs.
+- The prompts for `heavy-run` and `spend run` protect only those command forms.
+  Other ADLC commands can still run code.
 - Declining keeps existing command approvals and permits setup to continue.
 
 Use a separate checked security question and wait for the owner's actual reply.
@@ -137,14 +138,28 @@ After acceptance, invoke the installer-owned rule writer:
 "$adlc_python" -I -c 'from pathlib import Path; from adlc.install import install_consented_codex_rule; print(install_consented_codex_rule(Path.cwd()))'
 ```
 
-It installs the literal `./adlc` allow rule with prompt rules for both `./adlc heavy-run -- <command>` and `./adlc --use-lock-pin heavy-run -- <command>`.
+It installs the literal `./adlc` allow rule with prompts for `heavy-run` and `spend run`, each with and without a leading `--use-lock-pin`.
+The two additional prompt rules restrict the existing grant and leave its consent digest unchanged.
 A decline returns no installed rule.
 A refusal changes neither authorization nor the rule; report it and retain the dependent action as pending.
 Use these helpers rather than generic file editing because they own destination containment, same-rule answer reuse, and the protected answer location.
 Restart manual Codex sessions after a settings or rule change.
-Check ordinary status, both heavy-run forms, and an unrelated prefix with the supported policy checker.
+Check ordinary status, both forms of `heavy-run` and `spend run`, and an unrelated prefix with the supported policy checker.
 Check automatic loading in a trusted primary checkout and trusted Orca worktree; report ignored configuration in an untrusted directory and obtain the owner's trust decision only when needed.
 Rules and settings grant no lifecycle approval: every required operator question still needs an actual answer.
+
+### Repair the paid command prompts
+
+An older optional allow rule can authorize any command passed to `spend run`.
+If ADLC reports missing prompts, use the installed interpreter from the preceding section in a separate approved shell command.
+
+```sh
+"$adlc_python" -I -c 'from pathlib import Path; from adlc.install import require_spend_run_prompts; require_spend_run_prompts(Path.cwd(), repair=True)'
+```
+
+This repair only prepends the two prompts to an existing `.codex/rules/adlc.rules`.
+It adds no allow rule and records no consent.
+Restart Codex and check both forms before using `spend run` because a running session can retain the old rule.
 
 ## Present the draft, then prove setup
 

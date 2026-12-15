@@ -3224,11 +3224,14 @@ def test_a_child_exit_before_teardown_keeps_the_delivery_check_incomplete(
     assert _git(origin, "show-ref") == remote_refs
 
 
-def test_frontend_tests_never_carry_forward_and_always_rerun(
+def test_a_passed_frontend_check_is_carried_on_an_unchanged_tree(
     checkouts: tuple[Path, Path],
     repo_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """ADLC keep-list items 1, 6 (AD-541): a second delivery check of the same
+    tree does not start the passed final command check again, and its record
+    names the run that executed the command."""
     _, feature = checkouts
     _run_real_cases(feature, repo_root, monkeypatch)
     with (feature / ".gitignore").open("a") as ignored:
@@ -3285,6 +3288,7 @@ def test_frontend_tests_never_carry_forward_and_always_rerun(
     _reclose_at_head(feature)
     monkeypatch.setattr(verify, "run_browser_suites", lambda *a, **k: [])
     assert _prepare_after_go(feature).eligible
+    first = _merge_entry(feature)
 
     calls: list[str] = []
     run_check = verify.run_check
@@ -3296,8 +3300,11 @@ def test_frontend_tests_never_carry_forward_and_always_rerun(
     monkeypatch.setattr(verify, "run_check", monitored)
     second = merge.prepare(state.load(feature, SLUG))
     assert second.eligible, second.lines()
-    assert "frontend-tests" in calls
-    assert "reused_from" not in _merge_entry(feature)
+    assert "frontend-tests" not in calls
+    entry = _merge_entry(feature)
+    assert entry["seq"] != first["seq"] and "reused_from" not in entry
+    [carried] = [c for c in entry["checks"] if c["name"] == "frontend-tests"]
+    assert carried["origin_run"] == first["seq"]
 
 
 def test_changed_file_or_moved_target_does_not_reuse_and_takes_ordinary_path(
@@ -3396,6 +3403,9 @@ def test_later_failed_frontend_check_supersedes_earlier_delivery_pass(
     repo_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """ADLC keep-list item 6 (AD-541): the latest final result of a check
+    decides. After a failure on a changed input, the earlier pass is not
+    carried, also when the input returns to the content that passed."""
     _, feature = checkouts
     _run_real_cases(feature, repo_root, monkeypatch)
     with (feature / ".gitignore").open("a") as ignored:
@@ -3454,16 +3464,30 @@ def test_later_failed_frontend_check_supersedes_earlier_delivery_pass(
     monkeypatch.setenv("FAIL_FRONTEND", "0")
     assert _prepare_after_go(feature).eligible
 
-    real_reuse = verify._reuse_delivery
+    def commit_component(text: str) -> None:
+        _write(feature, "frontend/src/App.vue", text)
+        _git(feature, "add", "frontend/src/App.vue")
+        _git(feature, "commit", "-qm", "frontend component")
+        _reclose_at_head(feature)
+
+    commit_component("<template><main>changed</main></template>\n")
     monkeypatch.setenv("FAIL_FRONTEND", "1")
-    monkeypatch.setattr(verify, "_reuse_delivery", lambda *a, **k: (None, []))
-    failed = merge.prepare(state.load(feature, SLUG))
+    failed = _prepare_after_go(feature)
     assert not failed.eligible
 
-    monkeypatch.setattr(verify, "_reuse_delivery", real_reuse)
+    commit_component("<template><main /></template>\n")
     monkeypatch.setenv("FAIL_FRONTEND", "0")
+    calls: list[str] = []
+    run_check = verify.run_check
+
+    def monitored(name: str, *args: Any, **kwargs: Any) -> verify.Check:
+        calls.append(name)
+        return run_check(name, *args, **kwargs)
+
+    monkeypatch.setattr(verify, "run_check", monitored)
     retried = _prepare_after_go(feature)
     assert retried.eligible
+    assert "frontend-tests" in calls
     assert "reused_from" not in _merge_entry(feature)
 
 

@@ -75,7 +75,9 @@ The agent asks separately whether to install one for manual Codex sessions.
 Allowed `./adlc` commands run outside the Codex sandbox and can execute repository-modified runner, configured checks, or tests.
 Malicious changes can read or transmit workstation credentials.
 A committed rule applies to every person who trusts the repository in Codex.
-The rule retains prompts for both `./adlc heavy-run -- <command>` and `./adlc --use-lock-pin heavy-run -- <command>`; those prompts do not contain the other code ADLC runs.
+The optional rule retains prompts for `heavy-run` and `spend run`, with or without `--use-lock-pin`.
+Other ADLC commands can still execute code.
+For an older rule, use the prompt repair in the installed `references/setup.md` and restart Codex before you use `spend run`.
 
 You can decline and continue setup with existing command approvals.
 Draft approval is separate and grants no rule permission.

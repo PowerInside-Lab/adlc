@@ -1839,3 +1839,127 @@ def test_map_free_decide_keeps_unbounded_paths_and_historical_proofs_unresolved(
         current_profile=profile,
     )
     assert retained is None
+
+
+def test_invalidate_on_no_reader_path_stays_in_working_and_committed_trees(
+    temporary_repository: Path,
+) -> None:
+    """ADLC keep-list items 1, 6, 7 (AD-676): a path declared in `invalidate_on`
+    whose test map declares no readers (such as `.python-version`, or an
+    explicit entry inside `exclude_paths`) stays in both working and committed
+    `tree_hash` snapshots so delivery comparison sees changes to it."""
+    root = temporary_repository
+    write_fixture_test_map(
+        root,
+        overrides={
+            "safe_trees": ["web/"],
+            "safe_root_files": [".python-version", ".unrelated-empty"],
+            "reverse_map": {
+                "web/": [],
+                ".python-version": [],
+                ".unrelated-empty": [],
+            },
+        },
+    )
+    (root / ".adlc" / "config.yml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "checks": {
+                    "commands": [
+                        {
+                            "name": "browser-e2e",
+                            "command": ["echo", "e2e"],
+                            "scope": "final",
+                            "paths": ["web/"],
+                            "exclude_paths": ["web/excluded/"],
+                            "invalidate_on": [
+                                ".python-version",
+                                "web/excluded/runtime.json",
+                            ],
+                        }
+                    ]
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    for rel, body in (
+        (".python-version", "3.12.7\n"),
+        (".unrelated-empty", "v1\n"),
+        ("web/app.ts", "export const v = 1;\n"),
+        ("web/excluded/runtime.json", '{"v": 1}\n'),
+        ("web/excluded/other.json", '{"v": 1}\n'),
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    base_sha = _base(root)
+    _git(root, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(root, "checkout", "-qb", "demo")
+    ws_dir = root / "docs" / "features" / "demo"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "adlc.yml").write_text(
+        yaml.safe_dump(
+            {"slug": "demo", "base_commit": base_sha, "base_branch": "main"},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    checker = affected.inert_checker(root)
+    for observed in (".python-version", "web/excluded/runtime.json", "web/app.ts"):
+        assert not affected.is_inert(observed, root=root), observed
+        assert not checker(observed), observed
+    for ignored in (".unrelated-empty", "web/excluded/other.json"):
+        assert affected.is_inert(ignored, root=root), ignored
+        assert checker(ignored), ignored
+
+    # Clean working and committed snapshots match identically.
+    working_base = affected.tree_hash(root, "demo")
+    committed_base = affected.tree_hash(root, "demo", revision=base_sha)
+    assert working_base != "unknown"
+    assert working_base == committed_base
+
+    # Unrelated no-reader and excluded non-invalidate_on edits leave tree_hash unchanged.
+    (root / ".unrelated-empty").write_text("v2\n", encoding="utf-8")
+    (root / "web/excluded/other.json").write_text('{"v": 2}\n', encoding="utf-8")
+    assert affected.tree_hash(root, "demo") == working_base
+    (root / ".unrelated-empty").write_text("v1\n", encoding="utf-8")
+    (root / "web/excluded/other.json").write_text('{"v": 1}\n', encoding="utf-8")
+
+    # Uncommitted edit to `.python-version` changes working tree_hash immediately.
+    (root / ".python-version").write_text("3.12.8\n", encoding="utf-8")
+    working_dirty = affected.tree_hash(root, "demo")
+    assert working_dirty != working_base
+    assert affected.tree_hash(root, "demo", revision=base_sha) == committed_base
+    assert affected.changed_since(root, committed_base, working_dirty) == [
+        ".python-version"
+    ]
+
+    # Committed edit changes both working and committed snapshots identically.
+    _git(root, "add", ".python-version")
+    _git(root, "commit", "-q", "-m", "bump python version")
+    head_py = _base(root)
+    committed_py = affected.tree_hash(root, "demo", revision=head_py)
+    assert committed_py == working_dirty
+    assert affected.tree_hash(root, "demo") == committed_py
+    assert affected.changed_since(root, committed_base, committed_py) == [
+        ".python-version"
+    ]
+
+    # Excluded-but-explicit no-reader file also changes both working and committed snapshots.
+    (root / "web/excluded/runtime.json").write_text('{"v": 2}\n', encoding="utf-8")
+    working_excl = affected.tree_hash(root, "demo")
+    assert working_excl != committed_py
+    _git(root, "add", "web/excluded/runtime.json")
+    _git(root, "commit", "-q", "-m", "bump excluded runtime dep")
+    committed_excl = affected.tree_hash(root, "demo", revision=_base(root))
+    assert committed_excl == working_excl
+    assert affected.changed_since(root, committed_py, committed_excl) == [
+        "web/excluded/runtime.json"
+    ]
+

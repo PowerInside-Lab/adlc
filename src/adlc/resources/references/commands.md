@@ -63,7 +63,8 @@ The selected harness must have complete specification, plan, and ordinary author
 | `./adlc approve <slug> --answer go\|stop\|explain [--reason R]` | Answers the approval that the latest completion owes; refused inside an open run, where a plan-declared approval stop is a recorded question ([Stop catalog](#stop-catalog)). With `--object merge --prepared <proposal-id>`, answers the local delivery proposal instead, which `./adlc merge <slug>` records before any merge check: `go` also requires `--summary`, `go --full-run` also starts the full test run of the default branch after the push, `stop` requires `--reason`, and `explain` grants nothing; `--full-run` belongs only to `--object merge --answer go`. Merge answers change no lifecycle record and require no branch commit. | [Approvals by object](#stop-catalog) |
 | `./adlc observe <slug> --kind K --note V [--subject S] [--from operator] [--tool T]` | Appends one process note in the recording party's own words to `observations` (the `process-notes` rule): `K` is `blocked`, `unclear`, `repeated`, `tool-failure`, `test-failure`, `feedback`, `assessment`, or `delivery-repair`; the command joins the lines of the note into one line, keeps it at any length, and refuses it before any write when it is empty or secret-shaped. A `delivery-repair` note reads `run <seq>: <repair>[, commit <sha>]: <your words>`, with `<repair>` one of `code repair`, `test repair`, `changed target`, or `retry after transient failure`, in any letter case and spacing; the command stores it in that form with the repair and the commit in lowercase, because the retrospective joins it to its verification run by that form. A note without `run <seq>: ` takes the run of the one failed delivery check (`scope: final`, `passed: false`) that no repair note of the record or `.driver.json` names; with several, the refusal names their runs, and with none, it says so; a note with no repair kind is refused with the four kinds named. With `tool-failure`, state what the failure was about in `--subject`: `adlc` (an `./adlc` command), `orca`, `test` (a test or lint tool), `git`, `environment` (database, network, permission, or sandbox), `search` (you named a file or a path that does not exist), or `other`. A note without `--subject` is saved without a subject; a subject outside the list, or with another kind, is refused before any write. `./adlc orca observe` applies the same rules. `--from operator` marks the operator's words; the stage and the tool are the open run's. After `close`, it saves the note in `.driver.json` and calls the shared Linear publisher, because a record write would dirty the completed source. The result states confirmed publication, pending delivery completion, or the blocker and the mode-appropriate retry for this saved occurrence (`./adlc lead publish-notes <slug>` in Lead mode, or `./adlc orca after-wake <slug> --json` in coordinator mode). | [p6-safe-metadata](#execution-record) |
 | `./adlc decide <slug> --question V --decision V --by user\|default [--class C] [--review PATH] [--promoted PATH]` | Appends one decision. `--class` is required with `--by user`, takes the class the decision has under `question-policy`, any of the four, and defaults to `engineering-local` with `--by default`; `--risk-acceptance <review-stage>` writes the fixed acceptance question instead, as a `security` decision, and takes no other class. A close feedback disposition is recorded as `close.md` shows. | [Decision records](#state-and-decision-protocol); [review skips](#accepted-review-skips) |
-| `./adlc spend start <slug> --item I --kind K --basis V --units N --calls N [--outside-usd X] [--account A] [--target URL] [--harness H --model M]`; `./adlc spend end <slug> P<n> [--units N] [--calls N] [--usd X] [--unknown <meter>] [--evidence V]`; `./adlc spend authorize <slug> --question Q<n> --additional-usd X --decision V --default-accepted false` | Start a paid run at the available dollars, retain its actual and unknown costs, or record an answered budget increase. | [Feature spending budget](#feature-spending-budget) |
+| `./adlc spend run <slug> <start options> -- <command> [args...]` | Save the paid run and launch one command. | [Feature spending budget](#feature-spending-budget) |
+| `./adlc spend start <slug> --item I --kind K --basis V --units N --calls N [--outside-usd X] [--account A] [--target URL] [--harness H] [--model M]`; `./adlc spend end <slug> P<n> [--units N] [--calls N] [--usd X] [--unknown <meter>] [--evidence V]`; `./adlc spend authorize <slug> --question Q<n> --additional-usd X --decision V --default-accepted false` | Start a paid run at the available dollars, retain its actual and unknown costs, or record an answered budget increase. | [Feature spending budget](#feature-spending-budget) |
 | `./adlc question add <slug> <text> --class C [--default V]`, `./adlc question answer <slug> <id> --decision V --by user\|default [--default-accepted true\|false]` | Opens a durable `Q<n>` of an asked class, stating what the agent would take unasked; answers it and records the decision in one transition, carrying the class, the default, and whether the default stood. | [Question policy](../SKILL.md#rules) |
 | `./adlc amend add <slug> … [--effect wording\|behaviour]`, `./adlc amend ship <slug> …` | Declares and ships a supersession entry; `add` refuses a blank `--document`, `--section`, `--current`, or `--intended`, stores the effect (behaviour when omitted) and the declaration position, and prints the critic that judges the entry or the author check when none remains. It never changes or refuses the route choice. | [Spec amendments](../SKILL.md#rules) |
 | `./adlc amend edit <slug> <id> [--section TEXT] [--current TEXT] [--intended TEXT] [--effect wording\|behaviour]` | Corrects supplied text or the effect on one pending amendment and regenerates the timeline through the common validated save boundary. Requires at least one nonblank replacement; omitted fields remain unchanged. Refuses unknown IDs and shipped entries to preserve shipped evidence; declare a new amendment for a later change to shipped text. | [Spec amendments](../SKILL.md#rules) |
@@ -135,11 +136,16 @@ If creation is uncertain, the coordinator recovers the technical failure; do not
 A proved create ID is saved before the confirming inventory, so a failed observation retains the cleanup target.
 Leave a page whose ownership is unproved open and report it.
 
-Only the exact active `stage` or `present` assignment for `implement`, `resolve`, `accept`, or `close` can mutate the reference within its trial or cleanup scope.
+In Lead mode, only the current Lead in the feature worktree can change the reference during an open `implement`, `resolve`, `accept`, or `close` run.
+This protects a live trial page from release by another session in the same checkout.
+The Lead handles recovery when a browser result names `coordinator` as its actor.
+In coordinator mode, an active assignment permits changes only by that exact `stage` or `present` worker during those same stages.
+Without an active assignment in coordinator mode, a manual caller must be in the saved feature worktree.
+A settled worker is still a worker.
 A critic can run `check` only.
-Without an active assignment, a manual caller must be in the saved feature worktree; a settled worker is not a manual caller.
 The existing coordination lock serializes reference access and protects assignment, observation, and settlement fields.
 Browser calls and the mutation's Dispatch observation each have a five-second subprocess bound, with no retry loop under the lock.
+The process lookup that verifies the Lead has a ten-second bound.
 Errors contain closed operation and code values, never raw tool text.
 Each result names the next `actor`: `caller` for a repairable invocation or a usable observation, and `coordinator` for unavailable or uncertain tool state.
 
@@ -172,10 +178,29 @@ Neither `start` nor `clear` navigates a page or claims authentication success.
 `release` removes an operator-owned reference and leaves the page to the operator.
 For worker ownership, it inventories the worktree, closes only the listed saved page, then confirms absence before clearing the reference.
 A readable absence is already-cleaned evidence.
-An uncertain close permits one inventory read and no second close; a failed observation or remaining page preserves the reference and blocks completion.
-Successful `close` performs this same release before removing its run or recording completion; final-delivery cleanup retries it when needed.
+If the inventory read fails or still lists the page, `release` keeps the reference and sends no second close request in that invocation.
+At `close`, `finish` attempts the same cleanup.
+If Orca cannot confirm it, `finish` warns and continues.
+A completed run does not prove that the page closed.
+In coordinator mode, final delivery also tries to release any remaining reference.
 Worker settlement leaves the binding and page available to successors independently of the worker terminal.
-The closing worker records the cleanup or unresolved ownership outcome in the existing operator note.
+
+**Recover after an unconfirmed release.**
+Orca can still list a page just after it closes.
+In the feature worktree, run `./adlc orca browser check <slug> --json` again when the inventory has refreshed.
+Stop if the result is `not-bound`.
+`page-missing` (exit 1) means the page is absent but the reference remains.
+If the inventory is unavailable, report the unresolved cleanup and check again when access returns.
+
+- During an eligible open run, the current Lead can run `./adlc orca browser release <slug>`.
+- Once `finish` ends the close run, the Lead cannot use `release` directly.
+  For a remaining reference, run `./adlc worktree archive` in that feature worktree before removing it.
+  This command performs browser cleanup and leaves the worktree in place.
+
+Both paths clear a missing page's reference without another close request and leave operator-owned pages open.
+If the saved worker page is still present, cleanup targets only that page.
+Check for `not-bound` afterward and report any remaining uncertainty.
+
 Before reverting this implementation, release any binding before an older loader can save and drop its reference.
 
 ### Verification checks
@@ -588,6 +613,8 @@ A case-bearing candidate establishes current pytest configuration through collec
 When every selected case has equivalent valid evidence, no case execution is needed.
 A former full or reach pass without current required-audit proof, or one that left selected cases without a result at a time limit, cannot satisfy a delivery request; historical fields remain unavailable.
 Whole-pass reuse applies only when both the implementation tree hash and the fetched target commit match `delivery_proof` (with matching carried environments, configuration probes, and no superseding failure); a forward target move takes current collection with per-case retention.
+A delivery check also carries one configured check that declares `paths` from the latest final run that holds its result, when that command ran to a pass on one tree and no path that differs between that tree and the current one matches `paths` outside `exclude_paths`, matches `invalidate_on` (including inside `exclude_paths`), or is `.adlc/config.yml`; a check with `selection: true` needs a `full` result or a `focused` result for the same change set.
+The printed block shows `result of run <n>, inputs unchanged` on the line of a carried check, and every other check runs as before.
 The `delivery_proof` in the local verification record binds the current candidate and target to the original requests, execution profiles and corpus fingerprints.
 The configuration-only probe uses the configured recorder at session start, then exits before collection or worker startup; it uses the existing inactivity monitor and owned-child cleanup without acquiring the heavy-run lock.
 A missing completion event, changed profile or tree, nonzero exit, or inactivity stop takes current collection and case retention after cleanup; failed cleanup cannot start overlapping work.
@@ -968,9 +995,21 @@ See the operator [configuration procedure](https://github.com/PowerInside-Lab/ad
 The operator owns increases: an agent asks the over-budget question instead of editing this file or changing `XDG_CONFIG_HOME` for a start.
 Record that decision through the existing question and wait procedure.
 
-Before execution, `spend start` records the available dollars as the run's stop; the worker calculates no maximum.
+Use `./adlc spend run <slug> <start options> -- <command> [args...]` for a paid command.
+Use a lowercase kebab name for `--item`.
+ADLC saves the reservation and writes the configured stack stop before it starts the command.
+A separate launch can spend money even after admission fails.
+Pass the command and each argument separately after `--`.
+ADLC starts the command once, preserves its exit status and leaves the cost open for `spend end`.
+If the optional Codex rule needs an update, follow [the prompt repair](setup.md#repair-the-paid-command-prompts) before launch.
+
+For work that has no single command, use `./adlc spend start` and confirm success before execution.
+Both forms record the available dollars as the stop.
+The worker calculates no maximum.
 All paid kinds require an eligible open `implement`, `accept`, or `resolve` run, an item name, a basis that explains the run, and explicit unit and call ceilings.
 Stack kinds (`acceptance`, `proposal`, `persona`) require Account and loopback target; `instruction` requires harness and model; `external` requires an `https` non-loopback `--target` URL (with no embedded credentials, query parameters, or fragments) for direct paid calls to an external provider and starts no stack work.
+For a persona run, `--harness` and `--model` can each describe the assistant.
+The Account, target and spending rules still apply.
 Relabeling local stack work as `instruction` or `external` grants no authority; repair the identity and follow the separate remote-action decision when applicable.
 A subscription-only instruction turn with no separately metered or application work needs no paid-run record or question.
 Ordinary lifecycle agent usage stays in its existing collector.
@@ -994,6 +1033,14 @@ An answered question cannot grant again.
 A refusal uses ordinary `question answer` with no spending binding, and the stage document records missing evidence when a budget increase is declined; explain or no answer keeps the question open.
 The next start rechecks intervening costs and current configuration.
 Other caller refusals require technical repair, not an operator decision.
+
+If admission fails, the wrapper starts no command.
+A failed save can leave a reservation on disk.
+Run `./adlc status <slug>` and match the item and the `P<n>` marked `open stop` to this attempt.
+If you know that no process ran and no cost accrued, use `./adlc spend end <slug> P<n> --units 0 --calls 0 --usd 0 --evidence "Confirmed no launch"`.
+If the command might have run, keep the reservation open and check the execution and provider records.
+A nonzero exit can still incur charges.
+Do not launch the command again to determine the cost.
 
 `spend end` may settle any unended paid row of this feature from an eligible open stage.
 Retain cost evidence with `--evidence`; omit an unobserved meter or repeat `--unknown <meter>` to record a known lower bound that remains incomplete.
@@ -1202,8 +1249,7 @@ Do not create that page with `orca tab create` first: `bind` must prove creation
 For an explicitly selected existing operator page, use `bind --page <browserPageId> --origin <origin>`; release leaves that page to the operator.
 An uncertain creation is a technical blocker: preserve the proved reference, leave any page with unproved ownership open, and report the failed operation to the coordinator instead of creating again or inferring ownership.
 
-At close, if Orca cannot confirm release, ADLC records a warning and completes the stage.
-Check the retained page when its workspace is available.
+If `finish` reports unconfirmed cleanup, follow [Retained browser commands](#retained-browser-commands) even if the close run has ended.
 
 On continuation, run `./adlc orca browser check <slug> --json`.
 For `available`, obtain a fresh snapshot with `orca snapshot --worktree path:<saved-worktree> --page <saved-page-id> --json` and inspect that page's current application state.
@@ -1333,9 +1379,10 @@ Actual child launch refreshes quota and prefers an eligible independent provider
 
 The record save checks the current disk owner under the record lock, so a superseded session cannot write even after its earlier command lock is released.
 Verification records, completion commits, question checkpoints, timeline refresh, and archive preparation retain this ownership requirement.
-A live or unresolved Lead retains the runtime lease between stages.
+A live or unresolved Lead retains the runtime lease between stages; only its own `./adlc sync` switches the release during the feature ([Release activation](#release-activation)).
 Missing process evidence or a reused PID requires reconciliation; it supplies no permission to replace the writer.
 The Lead uses `begin`, `finish`, `resolve-pass`, `verify`, `approve`, `confirm`, `commit`, and the existing close and merge procedure.
+For a browser trial, the Lead uses [the retained browser commands](#retained-browser-commands).
 The lifecycle validators retain authority over stage prerequisites, approvals, spending, and delivery.
 
 The Lead keeps its selected author through ordinary stage changes; completion creates no coordinator or model-switch wait for a stage recommendation.
@@ -1677,7 +1724,8 @@ When an existing substantive phase answer lacks action metadata, read its words 
 This form preserves the original answer, accepts an identical repeat, and refuses an action replacement; cite the decision ID, words, and interpretation in the operator note.
 An unclear answer grants no execution permission.
 Changed scope still needs a real phase interval, even when only documentation remains; restore scope documentation lost by reset and retain unrelated checks.
-Paid work within the feature budget needs no separate spending approval; `spend start` records its stop, and only an exhausted budget asks ([Feature spending budget](#feature-spending-budget)).
+Paid work within the feature budget needs no separate spending approval.
+Use [Feature spending budget](#feature-spending-budget) to launch and settle paid work.
 `phase start` permits only `proceed` or `complete-changed` after the pending questions are answered; a resumed phase reuses that answer.
 A committed blocked report ends the worker assignment, including an ordered done prefix followed by its blocked target; later phases remain pending.
 The coordinator holds dispatch on the latest blocking decision and presents one existing `stop-or-resume` question after settlement.
@@ -1966,6 +2014,14 @@ For an open stage, `./adlc sync` can activate a new pin after positive evidence 
 It preserves the run and uncommitted work.
 Active turns or unavailable evidence keep the target staged; a stage reset is not an update procedure.
 A running harness keeps its loaded hooks until its next session.
+
+In Lead mode, the current Lead writer activates the release of `.adlc/lock` with `./adlc sync` between its own commands, with a stage run open or between stages.
+Its own live session, open run, and question entries do not hold that switch, because a Lead that could not switch kept a release that refused its valid records for the rest of the feature.
+The switch keeps the run, the questions, the Lead ownership, and uncommitted work, and it replaces an `ADLC_BIN` override that the checkout saved for that Lead session.
+A child of the Lead that runs or whose exit is not proved, another ADLC command in the checkout, and a question entry of another session keep the target staged: a child or a command loaded the old release, and its result belongs to that release.
+A staged `./adlc sync` prints each reason, the release that the checkout keeps, and the next action; collect the child or wait for the command, then run `./adlc sync` again.
+Only `./adlc sync` gives the Lead this switch; `begin`, `finish`, `upgrade`, and `merge` keep their existing activation rules, and a staged `./adlc upgrade` names `./adlc sync` as the next action.
+After the switch, the hook launcher `.adlc/local/bin/adlc`, the wrapper `./adlc`, and the materialized references name the same release.
 
 ## Feature base and delivery branch
 

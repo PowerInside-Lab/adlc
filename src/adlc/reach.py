@@ -1458,7 +1458,7 @@ def map_inputs_unchanged(root: Path, revision: str) -> bool:
             text=True,
             check=True,
         )
-        inert = affected.inert_checker(root)
+        inert = affected.inert_checker(root, include_invalidate_on=False)
         return not any(
             (path.endswith(".py") and not inert(path))
             or path == "Makefile"

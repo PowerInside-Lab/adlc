@@ -101,6 +101,33 @@ def test_waiting_old_executable_cannot_dispatch_after_activation(tmp_path: Path,
     assert wrote.read_text() == "authorized assignment override"
 
 
+def test_explicit_adlc_bin_cached_release_dispatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC item 7, AD-637 comment 9ae8e182: an explicit `ADLC_BIN` that named
+    a cached release other than `active_pin` was discarded, and the command
+    ran the release of the checkout with no message."""
+    (tmp_path / ".adlc/local/bin").mkdir(parents=True)
+    (tmp_path / ".adlc/lock").write_text("version=0.1.1\n")
+    install.write_local_state(tmp_path, {"active_pin": "pin-a"})
+    monkeypatch.setattr(sys, "prefix", "/state/adlc/envs/pin-b")
+    launchers = {}
+    for pin in ("pin-b", "pin-c"):
+        launchers[pin] = tmp_path / f"{pin}-adlc"
+        launchers[pin].write_text(f"#!/state/adlc/envs/{pin}/bin/python\n")
+    wrote = tmp_path / "dispatched"
+    # Control: a process that `ADLC_BIN` does not name still cannot dispatch.
+    monkeypatch.setenv("ADLC_BIN", str(launchers["pin-c"]))
+    with pytest.raises(runtime.RuntimeChanged):
+        with runtime.command(tmp_path):
+            wrote.write_text("another release")
+    assert not wrote.exists()
+    monkeypatch.setenv("ADLC_BIN", str(launchers["pin-b"]))
+    with runtime.command(tmp_path):
+        wrote.write_text("explicit release")
+    assert wrote.read_text() == "explicit release"
+
+
 @pytest.mark.parametrize("staged", [False, True])
 def test_bootstrap_can_sync_a_checkout_before_its_launcher_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged: bool,
@@ -288,6 +315,43 @@ def _run_adlc(repo: Path, env: dict[str, str], *args: str) -> dict[str, Any]:
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout.strip())
+
+
+def test_detached_sync_recovers_after_a_busy_command(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-675: a temporary lock conflict must not invent a permanent worker lease."""
+    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
+    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
+        repo, _, tree_b = _setup_two_pin_repo(
+            tmp_path, git_template, clone_repository, index_url, wheelhouse
+        )
+        boot_fixtures._git(repo, "checkout", "--detach", "-q")
+        env = boot_fixtures._offline_uv_env(
+            tmp_path / "state", index_url=index_url, uv_cache=tmp_path / "cache"
+        )
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        pin_a = install.sync_checkout(repo)["pin"]
+        boot_fixtures._write_source_lock(repo, tree_b)
+        with runtime.command(repo):
+            staged = install.sync_checkout(repo, requested=True)
+            assert staged["status"] == "staged"
+            assert install._current_materialized_pin(repo) == pin_a
+
+        # An assigned terminal without a feature still has an unknown owner.
+        install.update_local_state(repo, assigned_terminal="term-worker")
+        assert install.sync_checkout(repo, requested=True)["status"] == "staged"
+        assert install._current_materialized_pin(repo) == pin_a
+        install.update_local_state(repo, assigned_terminal=None)
+        retry = install.sync_checkout(repo, requested=True)
+        assert retry["status"] == "synced"
+        assert install._current_materialized_pin(repo) == staged["staged_pin"] != pin_a
+        local = install.read_local_state(repo)
+        assert not local.get("active_pin") and not local.get("staged_pin")
 
 
 def test_idle_manual_run_adopts_pin_b_without_losing_work(

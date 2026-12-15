@@ -166,7 +166,9 @@ execution: []
 # `./adlc timeline` renders <workspace>/timeline.md from this file after
 # every write to it.
 paid_runs: []
-# One entry per paid run of an `implement`, `accept`, or `resolve` stage run, written only by `./adlc spend start` and `spend end`.
+# One entry per paid run of an `implement`, `accept`, or `resolve` stage run, opened with `spend run` or `spend start` and settled with `spend end`.
+# A persona row can include the assistant harness and model independently.
+# Historical rows used the following authorization format.
 # The run names the operator's spending authorization: a `paid-run:` decision whose `spending` binding holds
 # `run` (the stage-run row), an optional `extends` (the authorization it raises), `total` {units, calls, usd},
 # and `items`, each {id, account, target, units, calls, usd}. Amounts compare in whole units, calls, and cents.

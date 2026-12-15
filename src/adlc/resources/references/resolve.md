@@ -126,7 +126,8 @@ Method
    If the action confirms sufficient current evidence, close the covered evidence finding and cite the matched base proof; the failed result remains failed, and final delivery needs its own successful evidence.
    Otherwise, if the action names a cause because evidence failed, stalled, or is uncertain, keep the finding open, cite the latest attempt, and record one `partial` pass with its reason.
    Do not reset the stage or repeat other review criteria; a defect follows the existing repair procedure.
-   When a covered finding requires paid work, start it with `./adlc spend start` against the retained feature budget and record its cost with `./adlc spend end` ([Feature spending budget](commands.md#feature-spending-budget)).
+   For a paid command to fix a finding, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
+   Record the cost with `./adlc spend end` as described in [Feature spending budget](commands.md#feature-spending-budget).
    Ask a `paid-run:` product question only for a needed increase; a refusal or postponement records `--blocked <finding>=<operator decision ID>` for each stopped finding, so the coordinator derives one disposition decision instead of repeating unchanged passes.
    Ask no spending question for a finding that the brief lists under "Standing stops" with a decision: the operator already answered it, and a repeated question costs another wait.
    A standing stop that names a pending question instead (step 1a) has no answer yet, and its disposition run asks that question.

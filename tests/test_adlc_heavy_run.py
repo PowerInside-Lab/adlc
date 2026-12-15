@@ -57,20 +57,21 @@ def _holder_history() -> list[dict]:
     return [json.loads(line) for line in text.splitlines()]
 
 
+def _poll_holder_record() -> dict[str, object]:
+    """AD-673: the holder can be between truncating the file and writing its JSON."""
+    try:
+        return json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
 def _wait_for_the_holder_record() -> dict[str, object]:
     """The holder record of a wrapper that has taken the lock; the wrapper writes
     it before it starts its command."""
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
-        try:
-            text = heavy_run.lock_path().read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            text = ""
-        if text:
-            try:
-                return json.loads(text)
-            except json.JSONDecodeError:
-                pass
+        if record := _poll_holder_record():
+            return record
         time.sleep(0.05)
     raise AssertionError("no process took the lock")
 
@@ -347,7 +348,7 @@ def test_command_check_after_pytest_never_reports_stale_prior_suite(
             while time.monotonic() < deadline and not started_flag.exists():
                 time.sleep(0.02)
             while time.monotonic() < deadline:
-                record = json.loads(heavy_run.lock_path().read_text(encoding="utf-8"))
+                record = _poll_holder_record()
                 prog = record.get("progress")
                 if isinstance(prog, dict) and prog.get("operation") == "browser-e2e":
                     observed.append(record)

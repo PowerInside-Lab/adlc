@@ -387,6 +387,12 @@ _CODEX_RULE_BUNDLE = (
     'prefix_rule(pattern=["./adlc", "--use-lock-pin", "heavy-run"], decision="prompt")\n'
 )
 
+# These restrictions add no permission to the grant covered by the consent digest.
+_SPEND_RUN_PROMPTS = (
+    'prefix_rule(pattern=["./adlc", "spend", "run"], decision="prompt")\n'
+    'prefix_rule(pattern=["./adlc", "--use-lock-pin", "spend", "run"], decision="prompt")\n'
+)
+
 
 def _codex_rule_decision_path(root: Path) -> tuple[Path, Path]:
     """Keep the answer in Codex's protected user directory, shared by worktrees."""
@@ -450,19 +456,45 @@ def record_codex_rule_decision(
     )
 
 
+def _codex_rule_file(root: Path) -> tuple[Path, str | None]:
+    path = _validate_destination(root, root / ".codex" / "rules" / "adlc.rules")
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise StateError("the optional Codex rule must be a regular file")
+        return path, path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return path, None
+    except (OSError, UnicodeError):
+        raise StateError("cannot read the optional Codex rule", "check .codex/rules/adlc.rules") from None
+
+
+def require_spend_run_prompts(root: Path, *, repair: bool = False) -> None:
+    """An older ADLC allow rule would also allow the arbitrary command."""
+    path, existing = _codex_rule_file(root)
+    if existing is None or existing.startswith(_SPEND_RUN_PROMPTS):
+        return
+    if not repair:
+        raise StateError(
+            "the optional Codex rule lacks the spend run prompts at its start",
+            "follow the prompt repair in references/setup.md and restart Codex",
+        )
+    _atomic_write_text(path, _SPEND_RUN_PROMPTS + existing)
+
+
 def install_consented_codex_rule(root: Path) -> bool:
-    """Install the three rules together only from this repository's eligible answer."""
+    """Install the grant and its prompt restrictions in one write after consent."""
     decision = read_codex_rule_decision(root)
     if decision.get("decision") != "accepted":
         return False
-    path = _validate_destination(root, root / ".codex" / "rules" / "adlc.rules")
-    existing = path.read_text() if path.exists() else ""
+    path, existing = _codex_rule_file(root)
+    existing = existing or ""
+    if not existing.startswith(_SPEND_RUN_PROMPTS):
+        existing = _SPEND_RUN_PROMPTS + existing
     present = {line.strip() for line in existing.splitlines()}
     missing = [line for line in _CODEX_RULE_BUNDLE.splitlines() if line not in present]
     if missing:
-        _atomic_write_text(
-            path, existing.rstrip() + ("\n" if existing else "") + "\n".join(missing) + "\n"
-        )
+        existing = existing.rstrip() + "\n" + "\n".join(missing) + "\n"
+    _atomic_write_text(path, existing)
     return True
 
 
@@ -1721,6 +1753,17 @@ def remember_manual_run(root: Path, ws: Any, tool: str) -> None:
 
 def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[str]:
     """Prove worker idleness independently of whether its assignment is settled."""
+    return _activation_hold(root, slug=slug, orca=orca)[0]
+
+
+def _activation_hold(
+    root: Path, *, slug: str = "", orca: Any = None, requested: bool = False
+) -> tuple[list[str], bool]:
+    """The hold reasons, and whether the current Lead writer requested the switch.
+
+    `requested` is true only for `./adlc sync`: a switch inside another
+    command would change the release in a sequence that the Lead did not end.
+    """
     from types import SimpleNamespace
 
     from adlc import coordination, lifecycle, state, worker_observation
@@ -1728,7 +1771,13 @@ def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> 
     local = read_local_state(root)
     slug = slug or str(local.get("slug") or "")
     if not slug and local.get("active_pin"):
-        return ["worker identity is unavailable"]
+        # A busy command also records the current launcher pin (AD-675).
+        # Once the lock is free, that pin alone does not identify a worker.
+        if local["active_pin"] != _current_materialized_pin(root) or any(
+            key == "adlc_bin" or key.startswith(("assigned_", "manual_", "open_"))
+            for key in local
+        ):
+            return ["worker identity is unavailable"], False
     try:
         if not slug:
             branch = (
@@ -1737,26 +1786,30 @@ def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> 
             if branch:
                 slug = workspace.slug_for_branch(root, branch)
         if not slug:
-            return []
+            return [], False
         path = workspace.workspace_dir(root, slug)
         record = state.load(root, slug) if (path / workspace.STATE_FILE).is_file() else None
+        if requested and record is not None:
+            own = _lead_writer_hold_reasons(root, slug, record, orca=orca)
+            if own is not None:
+                return own, True
         driver = coordination.DriverState.load(path / coordination.STATE_FILE, slug, str(root.resolve()))
         assignment = driver.assignment
         run = lifecycle.open_run(record.state) if record is not None else None
         if assignment is None or assignment.accepted:
             if run is None:
-                return lease_hold_reasons(root, slug=slug, orca=orca)
+                return lease_hold_reasons(root, slug=slug, orca=orca), False
             if local.get("manual_run_seq") != run["seq"] or local.get("manual_run_started") != run["started"]:
-                return ["manual run identity is unavailable"]
+                return ["manual run identity is unavailable"], False
             assignment = coordination.Assignment(stage=run["stage"], kind="manual", tool=run["tool"],
                 terminal=str(local.get("manual_terminal") or ""), native_session=str(local.get("manual_session") or ""),
                 started=run["started"], pid=int(local.get("manual_pid") or 0),
                 pid_started=str(local.get("manual_pid_started") or ""))
         client = orca if orca is not None else _optional_orca_client()
         observation = worker_observation.activation_assessment(SimpleNamespace(root=root, orca=client), assignment)
-        return [] if observation.status == "completed" else [observation.reason]
+        return ([] if observation.status == "completed" else [observation.reason]), False
     except Exception:
-        return ["worker or open-run observations are unavailable"]
+        return ["worker or open-run observations are unavailable"], False
 
 
 def _pin_stamp_matches(root: Path, lock_bytes: bytes) -> bool:
@@ -1792,16 +1845,33 @@ def _apply_activated_pin(
     return {"status": "synced", "pin": env_dir.name, "env": str(env_dir)}
 
 
-def activate_pin_if_idle(root: Path, env_dir: Path, *, slug: str = "", orca: Any = None) -> dict[str, Any]:
-    """Switch only the runtime; retain the open run, questions, and worker ownership."""
+def activate_pin_if_idle(
+    root: Path, env_dir: Path, *, slug: str = "", orca: Any = None, requested: bool = False
+) -> dict[str, Any]:
+    """Switch only the runtime; retain the open run, questions, and worker ownership.
+
+    `requested` marks the explicit request of `./adlc sync`, which the current
+    Lead writer can make during its own open feature.
+    """
     from adlc import runtime
 
     with runtime.activation(root) as acquired:
-        reasons = activation_hold_reasons(root, slug=slug, orca=orca) if acquired else ["another command is executing"]
+        reasons, lead_writer = (
+            _activation_hold(root, slug=slug, orca=orca, requested=requested)
+            if acquired
+            else (["another command is executing"], False)
+        )
         previous = read_local_state(root)
         override = str(previous.get("adlc_bin") or "")
         override_pin = _launcher_pin(Path(override)) if override else ""
-        if override and not override_pin and lease_hold_reasons(root, slug=slug, orca=orca):
+        # The Lead writer's own switch replaces the override of its own session:
+        # no command ends that hold while the Lead lives (AD-637).
+        if (
+            override
+            and not override_pin
+            and not lead_writer
+            and lease_hold_reasons(root, slug=slug, orca=orca)
+        ):
             reasons.append("the active assignment override cannot be identified")
         if reasons:
             update_local_state(root, staged_pin=env_dir.name,
@@ -1830,8 +1900,14 @@ def lock_differs_from_local(root: Path) -> bool:
     return bool(active_pin and current_pin and active_pin != current_pin)
 
 
-def _lead_owns_all_answering_turns(root: Path, slug: str, ws: Any) -> bool:
-    """Whether every answered, unended turn for `slug` belongs to `ws`'s Lead owner."""
+def _lead_owns_question_entries(
+    root: Path, slug: str, ws: Any, *, answered: bool
+) -> bool:
+    """Whether every question entry of one kind for `slug` belongs to `ws`'s Lead owner.
+
+    `answered` selects the answered entries whose turn has not ended; otherwise
+    the entries that the operator has not answered.
+    """
     from adlc import collector, lead, operator_record, orca_cli
 
     owner = (ws.state.get("lead") or {}).get("owner") or {}
@@ -1843,9 +1919,13 @@ def _lead_owns_all_answering_turns(root: Path, slug: str, ws: Any) -> bool:
     active = [
         entry
         for entry in operator_record._read_entries(root, slug)
-        if entry.get("answered")
-        and not entry.get("exited")
-        and not operator_record._turn_ended(root, entry)
+        if (
+            entry.get("answered")
+            and not entry.get("exited")
+            and not operator_record._turn_ended(root, entry)
+            if answered
+            else operator_record._is_open(entry)
+        )
     ]
     if not active:
         return True
@@ -1861,6 +1941,70 @@ def _lead_owns_all_answering_turns(root: Path, slug: str, ws: Any) -> bool:
         if entry_terminal != lead_terminal:
             return False
     return True
+
+
+def _lead_writer_exemptions(
+    root: Path, slug: str, ws: Any, assignment: Any
+) -> set[str]:
+    """The hold reasons that the calling Lead writer's own session causes.
+
+    The caller has proved that it is the current Lead writer of `ws` and that
+    no child of that Lead runs or is unresolved.
+    """
+    exempt = {"Lead writer or child remains active or unresolved"}
+    if assignment is not None and not assignment.accepted:
+        from types import SimpleNamespace
+
+        from adlc import worker_observation
+
+        # Only exact process or dispatch exit exempts an obsolete assignment.
+        ctx = SimpleNamespace(root=root, orca=_optional_orca_client())
+        if worker_observation._exit_evidence(ctx, assignment).status == "completed":
+            exempt.add("open driven assignment")
+            assignment = None
+    if assignment is None:
+        if _lead_owns_question_entries(root, slug, ws, answered=True):
+            exempt.add("answering turn in progress")
+        owner = (ws.state.get("lead") or {}).get("owner") or {}
+        if owner.get("tool") == "antigravity":
+            exempt |= {
+                "antigravity agentWait active",
+                "antigravity agentWait unknown",
+            }
+    return exempt
+
+
+def _lead_writer_hold_reasons(
+    root: Path, slug: str, ws: Any, *, orca: Any = None
+) -> list[str] | None:
+    """What holds a release switch that the current Lead writer requests itself.
+
+    `None` when the caller is not the current Lead writer of `ws`. The writer's
+    own live session, open stage run, and questions do not hold its switch
+    (AD-637): the writer runs `./adlc sync` between its own commands, and the
+    runtime lock already excludes every other command. A child loaded the old
+    release, so its result belongs to that release and it holds the switch.
+    """
+    from adlc import coordination, lead
+
+    if not lead.is_current_writer(ws):
+        return None
+    assignment = coordination.DriverState.load(
+        ws.directory / coordination.STATE_FILE, slug, str(root.resolve())
+    ).assignment
+    # Each child is named below, in place of the reason that covers them all.
+    exempt = _lead_writer_exemptions(root, slug, ws, assignment)
+    exempt.add("open stage run")
+    if _lead_owns_question_entries(root, slug, ws, answered=False):
+        exempt.add("unanswered operator question")
+    return [
+        f"child {request_id} runs or its exit is not proved"
+        for request_id in lead.unsettled_children(ws)
+    ] + [
+        reason
+        for reason in lease_hold_reasons(root, slug=slug, orca=orca)
+        if reason not in exempt
+    ]
 
 
 def _candidate_merge_hold_reasons(
@@ -1902,8 +2046,6 @@ def _candidate_merge_hold_reasons(
             )
         except Exception:
             exempt_close = False
-    exempt_lead = False
-    lead_tool = ""
     lead_ws = None
     state_file = workspace.workspace_dir(root, feature_slug) / workspace.STATE_FILE
     if not exempt_close and state_file.is_file():
@@ -1912,13 +2054,11 @@ def _candidate_merge_hold_reasons(
             from adlc import state as adlc_state
 
             ws = adlc_state.load(root, feature_slug)
-            exempt_lead = lead.delivery_self_hold(ws)
-            if exempt_lead:
+            if lead.delivery_self_hold(ws):
                 lead_ws = ws
-                lead_tool = str((ws.state.get("lead") or {}).get("owner", {}).get("tool") or "")
         except Exception:
-            exempt_lead = False
-    if not (exempt_close or exempt_lead):
+            lead_ws = None
+    if not exempt_close and lead_ws is None:
         return reasons
     exempt: set[str] = set()
     if exempt_close:
@@ -1928,28 +2068,8 @@ def _candidate_merge_hold_reasons(
             "antigravity agentWait active",
             "antigravity agentWait unknown",
         }
-    if exempt_lead:
-        exempt.add("Lead writer or child remains active or unresolved")
-        if assignment is not None and not assignment.accepted:
-            from types import SimpleNamespace
-
-            from adlc import worker_observation
-
-            # Only exact process or dispatch exit exempts an obsolete assignment.
-            ctx = SimpleNamespace(root=root, orca=_optional_orca_client())
-            if worker_observation._exit_evidence(ctx, assignment).status == "completed":
-                exempt.add("open driven assignment")
-                assignment = None
-        if assignment is None:
-            if lead_ws is not None and _lead_owns_all_answering_turns(
-                root, feature_slug, lead_ws
-            ):
-                exempt.add("answering turn in progress")
-            if lead_tool == "antigravity":
-                exempt |= {
-                    "antigravity agentWait active",
-                    "antigravity agentWait unknown",
-                }
+    if lead_ws is not None:
+        exempt |= _lead_writer_exemptions(root, feature_slug, lead_ws, assignment)
     return [reason for reason in reasons if reason not in exempt]
 
 
@@ -2117,8 +2237,45 @@ def install_pin(root: Path, lock_path: Path | None = None) -> Path:
         ) from None
 
 
-def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
-    """Synchronize `.adlc/local/` to `.adlc/lock`, or stage Pin B when leased."""
+def _staged_next_action(root: Path, requested: bool) -> str:
+    """What the caller of a staged synchronization does next."""
+    try:
+        from adlc import lead
+        from adlc import state as adlc_state
+
+        slug = str(read_local_state(root).get("slug") or "")
+        if not slug:
+            branch = (
+                workspace._git(root, "symbolic-ref", "--quiet", "--short", "HEAD") or ""
+            )
+            slug = workspace.slug_for_branch(root, branch) if branch else ""
+        ws = adlc_state.load(root, slug) if slug else None
+        if ws is not None and not requested and lead.is_current_writer(ws):
+            return "run `./adlc sync`: only that command switches the release for the Lead"
+        if (
+            ws is not None
+            and lead.enabled(ws.state)
+            and not lead.is_current_writer(ws)
+            and lead.release_state(ws) != "exited"
+        ):
+            return (
+                f"run `./adlc sync` in the Lead session of {slug}: "
+                "only its Lead switches the release while that session lives"
+            )
+    except Exception:
+        pass
+    return "wait for or collect what the reasons name, then run `./adlc sync` again"
+
+
+def sync_checkout(
+    root: Path, *, orca: Any = None, requested: bool = False
+) -> dict[str, Any]:
+    """Synchronize `.adlc/local/` to `.adlc/lock`, or stage Pin B when leased.
+
+    `requested` is true only for `./adlc sync` itself. `init`, `upgrade`, and
+    `worktree setup` also call this function; a switch inside `upgrade` would
+    start that command again under the new release before it completed.
+    """
     _validate_install_targets(root)
     lock_file = root / ".adlc" / "lock"
     if not lock_file.is_file():
@@ -2134,9 +2291,14 @@ def sync_checkout(root: Path, *, orca: Any = None) -> dict[str, Any]:
         and _pin_stamp_matches(root, lock_bytes)
     )
     if not already_materialized:
-        activated = activate_pin_if_idle(root, env_dir, orca=orca)
+        activated = activate_pin_if_idle(root, env_dir, orca=orca, requested=requested)
         if activated["status"] == "staged":
-            return {**activated, "active_pin": local_state.get("active_pin", "")}
+            return {
+                **activated,
+                "active_pin": local_state.get("active_pin", ""),
+                "kept_pin": _current_materialized_pin(root),
+                "next": _staged_next_action(root, requested),
+            }
     plugin_dir = local_share_dir(root) / "pytest_plugin"
     if (plugin_dir / "adlc_pytest_plugin.py").is_file():
         _write_venv_pth(root, plugin_dir)

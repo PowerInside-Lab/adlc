@@ -199,8 +199,10 @@ The boolean acknowledgements retain missing evidence and defects without resolvi
 The report keeps readable results and quotes, while the brief and timeline show each part's status.
 
 Spending metadata is prospective: records without `paid_runs` stay valid.
-`./adlc spend start` writes a paid row with `id` (`P<n>`), stage `run`, `item`, `kind`, applicable identity, `basis`, `budget_at_start`, `reserved`, `started`, `ended`, `actual`, and `unknown`; an end can add `evidence`.
-Stack identities contain `account` and loopback `target`; instruction identities contain `harness` and `model`.
+`./adlc spend run` and `./adlc spend start` write a paid row with `id` (`P<n>`), stage `run`, `item`, `kind`, applicable identity, `basis`, `budget_at_start`, `reserved`, `started`, `ended`, `actual`, and `unknown`; an end can add `evidence`.
+Stack identities contain `account` and loopback `target`.
+A persona row can also describe the assistant with `harness`, `model` or both.
+Instruction identities require both `harness` and `model`.
 Meters contain integer `units` and `calls` and an exact decimal-string `usd`.
 The start authority contains `configured_usd`, counted `increases` decision IDs, and precise `accounted_usd`.
 The validator checks this captured authority without reading current user configuration.

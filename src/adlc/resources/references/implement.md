@@ -146,7 +146,8 @@ Verification (run and report exact counts for each)
   When the label names no valid proof, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once; `finish` then reads the new proof without another derived run.
   Without the recorded proof, one feature reproduced one base failure in four stages, by four methods, and none was a recorded run.
 - Migrations: verify reversibility against the local development database and test migrations on a database holding rows when required by project rules.
-- Paid evaluation or acceptance suites: start each paid run with `./adlc spend start` before execution and record its cost with `./adlc spend end` afterward, as [Feature spending budget](commands.md#feature-spending-budget) states: the stop is the available dollars, and the measured cost of the same configurations is information.
+- For a paid evaluation or acceptance command, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
+  Record the cost with `./adlc spend end` as described in [Feature spending budget](commands.md#feature-spending-budget).
   Only an open `implement`, `accept`, or `resolve` stage may spend.
   Record exact pass/fail counts and spent amounts in the operator note; a failing suite is a finding for the next `resolve` cycle, never a silent skip.
 

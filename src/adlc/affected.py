@@ -339,7 +339,7 @@ def is_declared_reader_file(path: str, *, root: Path | None = None) -> bool:
     return entry is not None and entry.declared_only
 
 
-def _names(path: str, inputs: tuple[str, ...]) -> bool:
+def _names(path: str, inputs: Sequence[str]) -> bool:
     normalized = path.removeprefix("./")
     return any(
         normalized.startswith(entry) if entry.endswith("/") else normalized == entry
@@ -347,19 +347,41 @@ def _names(path: str, inputs: tuple[str, ...]) -> bool:
     )
 
 
+def path_matches_check_inputs(
+    path: str,
+    cfg_check: config.CheckConfig,
+    *,
+    include_invalidate_on: bool = True,
+) -> bool:
+    """True when `path` matches `cfg_check`'s triggers (`paths` outside
+    `exclude_paths`), or its `invalidate_on` paths when `include_invalidate_on`
+    is True.
+
+    An explicit `invalidate_on` match still holds inside `exclude_paths`.
+    """
+    normalized = path.removeprefix("./")
+    if (
+        (not cfg_check.paths or _names(normalized, cfg_check.paths))
+        and not _names(normalized, cfg_check.exclude_paths)
+    ):
+        return True
+    return include_invalidate_on and _names(normalized, cfg_check.invalidate_on)
+
+
 def is_static_check_input(path: str, *, root: Path | None = None) -> bool:
     """True when a configured static check reads this path."""
     cfg = config.load_config(root if root is not None else resolve_repo_root())
     return any(
-        (not check.paths or _names(path, check.paths))
-        and not _names(path, check.exclude_paths)
+        path_matches_check_inputs(path, check, include_invalidate_on=False)
         for check in cfg.checks
     )
 
 
-def inert_checker(root: Path | None = None) -> Callable[[str], bool]:
-    """Return a predicate matching `is_inert(path, root=root)` with config and
-    test-map lookups hoisted once for loops over large path lists."""
+def inert_checker(
+    root: Path | None = None, *, include_invalidate_on: bool = True
+) -> Callable[[str], bool]:
+    """Return a predicate matching `is_inert(path, root=root, include_invalidate_on=...)`
+    with config and test-map lookups hoisted once for loops over large path lists."""
     resolved = root if root is not None else resolve_repo_root()
     cfg = config.load_config(resolved)
     tm = config.load_test_map(resolved)
@@ -394,8 +416,9 @@ def inert_checker(root: Path | None = None) -> Callable[[str], bool]:
         ):
             return False
         if any(
-            (not check.paths or _names(normalized, check.paths))
-            and not _names(normalized, check.exclude_paths)
+            path_matches_check_inputs(
+                normalized, check, include_invalidate_on=include_invalidate_on
+            )
             for check in checks
         ):
             return False
@@ -410,19 +433,25 @@ def inert_checker(root: Path | None = None) -> Callable[[str], bool]:
     return _is_inert
 
 
-def is_inert(path: str, *, root: Path | None = None) -> bool:
+def is_inert(
+    path: str, *, root: Path | None = None, include_invalidate_on: bool = True
+) -> bool:
     """True when no check can observe a change to `path`: it is no suite's
-    subject, it has no reader, and no static check reads it.
+    subject, it has no reader, no static check reads it, and (when
+    `include_invalidate_on` is True) no check declares it in `invalidate_on`.
 
     The configured rules decide: ADLC code is the ADLC suite's subject; the
     reverse map's empty answer is proved by the absence of any application
-    module that names the path; and the static-check inputs are listed. A path
-    the reverse map does not name is never inert, because its readers are
-    found only by a search. A lifecycle record is inert although
-    `./adlc validate` reads it: validation runs at every commit, which no
-    selected test run adds to.
+    module that names the path; and configured check triggers stay observable.
+    Tree-identity readers keep `include_invalidate_on=True` so delivery reuse
+    dependencies remain in tested snapshots; Python-test readers pass
+    `include_invalidate_on=False` so no-reader `invalidate_on` paths do not
+    end Python test retention or test-edit refinement. A path the reverse map
+    does not name is never inert, because its readers are found only by a
+    search. A lifecycle record is inert although `./adlc validate` reads it:
+    validation runs at every commit, which no selected test run adds to.
     """
-    return inert_checker(root)(path)
+    return inert_checker(root, include_invalidate_on=include_invalidate_on)(path)
 
 
 def _declared_readers_decision(
@@ -877,11 +906,13 @@ def tree_hash(root: Path, slug: str, *, revision: str = "", tracked_only: bool =
     feature's own selected workspace and the inert paths, committed and
     uncommitted alike.
 
-    An inert path (`is_inert`) is read by no test and no static check, so an
+    An inert path (`is_inert`) is read by no test and no configured check, so an
     edit to it changes nothing a passing result proved; one plan or record
     edit used to make a result stale and cost a repeated full run. A path
-    with a declared reader, ADLC code, and a static-check input stay in the
-    tree, so an edit to one of them still makes a result stale.
+    with a declared reader, ADLC code, a configured check input, and a check's
+    `invalidate_on` dependency stay in the tree, so an edit to one of them
+    still makes a result stale without turning `invalidate_on` paths into
+    check or Python-test triggers.
 
     Computed against a throwaway index (`GIT_INDEX_FILE`), so the real index
     is never touched. `unknown` on any failure — outside a checkout, a
@@ -1170,7 +1201,7 @@ def qualified_readers(
         return index
 
     candidates: dict[str, set[str]] = {}
-    inert = inert_checker(root)
+    inert = inert_checker(root, include_invalidate_on=False)
     application = [
         p
         for p in changed

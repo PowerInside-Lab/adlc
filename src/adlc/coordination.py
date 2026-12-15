@@ -698,12 +698,20 @@ def browser_brief(root: Path, slug: str) -> list[str]:
 
 
 def _browser_authority(saved: DriverState, client: Any) -> None:
-    """An active assignment requires its exact caller, even for a foreign shell."""
+    """Check the current writer under the lock that serializes Lead replacement."""
+    from adlc import lead
+
+    ws = state.load(Path(saved.worktree), saved.slug)
+    stages = ("implement", "accept", "resolve", "close")
     assignment = saved.assignment
-    if assignment is not None and not assignment.accepted:
+    if lead.enabled(ws.state):
+        run = lifecycle.open_run(ws.state)
+        if not run or run["stage"] not in stages or not lead.is_current_writer(ws):
+            raise orca_cli.BrowserError("authority", "forbidden")
+    elif assignment is not None and not assignment.accepted:
         if (
             assignment.kind not in ("stage", "present")
-            or assignment.stage not in ("implement", "accept", "resolve", "close")
+            or assignment.stage not in stages
             or not assignment.terminal
             or orca_cli.in_orca_terminal() != assignment.terminal
         ):

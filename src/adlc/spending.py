@@ -236,19 +236,17 @@ def _identity_problems(entry: dict[str, Any]) -> list[str]:
                     or "unexpected Account, harness, or model"
                 )
             ]
-    elif (
-        entry.get("harness")
-        or entry.get("model")
-        or _account_problem(entry.get("account"))
-        or _target_problem(entry.get("target"))
-    ):
-        return [
-            "a stack run requires an Account and a loopback target, with no harness/model identity: "
-            + (
-                _target_problem(entry.get("target"))
-                or _account_problem(entry.get("account"))
-            )
-        ]
+    else:
+        problem = _account_problem(entry.get("account")) or _target_problem(entry.get("target"))
+        if problem:
+            return [problem]
+        for key in ("harness", "model"):
+            if key not in entry:
+                continue
+            if entry["kind"] != "persona":
+                return ["only a persona stack run can name an assistant harness or model"]
+            if not isinstance(entry[key], str) or not entry[key].strip():
+                return [f"a supplied persona {key} must be a nonblank string"]
     return []
 
 
@@ -478,39 +476,24 @@ def start(
     outside_usd: str = "0",
     account: str = "",
     target: str = "",
-    harness: str = "",
-    model: str = "",
+    harness: str | None = None,
+    model: str | None = None,
 ) -> list[str]:
     from adlc import linear
 
     run = _stage_run(ws)
-    for value, argument in (
-        (basis, "--basis"),
-        (account, "--account"),
-        (target, "--target"),
-        (harness, "--harness"),
-        (model, "--model"),
+    linear.refuse_secret_shaped(basis, "--basis")
+    identity = {"kind": kind}
+    for key, value in (
+        ("account", account),
+        ("target", target),
+        ("harness", harness),
+        ("model", model),
     ):
-        linear.refuse_secret_shaped(value, argument)
-    identity = {
-        "kind": kind,
-        **(
-            {"harness": harness, "model": model}
-            if kind == "instruction"
-            else {"target": target}
-            if kind == "external"
-            else {"account": account, "target": target}
-        ),
-    }
-    problems = _identity_problems(
-        {
-            "kind": kind,
-            "account": account,
-            "target": target,
-            "harness": harness,
-            "model": model,
-        }
-    )
+        if value or (kind == "persona" and value is not None):
+            linear.refuse_secret_shaped(value, f"--{key}")
+            identity[key] = value
+    problems = _identity_problems(identity)
     if problems:
         _caller("; ".join(problems))
     if not ITEM_ID.fullmatch(item_id) or not basis.strip():
@@ -1013,7 +996,10 @@ def _paid_run_problems(
         if entry.get("kind") == "external"
         else {"account", "target"}
     )
-    if set(entry) - {"evidence"} != required:
+    optional = {"evidence"}
+    if entry.get("kind") == "persona":
+        optional.update(("harness", "model"))
+    if set(entry) - optional != required:
         return [f"{where} has incomplete or mixed paid-run fields"]
     if not isinstance(entry["id"], str) or not PAID_RUN_ID.fullmatch(entry["id"]):
         return [f"{where}.id must be P<n>"]

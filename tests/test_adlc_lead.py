@@ -28,6 +28,7 @@ from adlc import (
     install,
     lead,
     lifecycle,
+    orca_cli,
     policy,
     review_import,
     runtime_identity,
@@ -96,6 +97,91 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
 
 def pair(ws: state.Workspace) -> tuple[bytes, bytes]:
     return ws.path.read_bytes(), (ws.directory / "timeline.md").read_bytes()
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_lead_retains_browser_until_authorized_release(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    automatic: bool,
+) -> None:
+    """AD-657: bind and check must work, and a refused release must keep live work."""
+    monkeypatch.chdir(feature.root)
+    monkeypatch.setattr(orca_cli, "caller_worktree", lambda: str(feature.root))
+    config = feature.root / ".adlc/config.yml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("version: 1\nbrowser: true\n")
+    driver = feature.directory / coordination.STATE_FILE
+    target = f"path:{feature.root}"
+    origin = "http://localhost:5277"
+    page = orca_cli.BrowserPage("ef6986f6-cc1c-434a-8200-4db36bf4259e", origin)
+    pages: list[orca_cli.BrowserPage] = []
+
+    def create(worktree: str, url: str) -> str:
+        assert (worktree, url) == (target, origin)
+        assert not pages
+        pages.append(page)
+        return page.page_id
+
+    def close(worktree: str, page_id: str) -> None:
+        assert (worktree, page_id) == (target, page.page_id)
+        pages.remove(page)
+
+    client = SimpleNamespace(
+        browser_pages=lambda worktree: tuple(pages) if worktree == target else (),
+        browser_create=create,
+        browser_close=close,
+    )
+    monkeypatch.setattr(orca_cli, "Orca", lambda **kw: client)
+    feature.state["workflow"] = {"route": "direct", "stops": "no-stops"}
+    run = {
+        "seq": 1, "kind": "run", "stage": "implement", "tool": "codex",
+        "started": state.now(), "ended": None,
+    }
+    feature.state["execution"].append(run)
+    _write_record(feature)
+
+    def browser(action: str, *args: str, status: int = 0) -> dict:
+        argv = ["orca", "browser", action, feature.slug, "--json", *args]
+        assert control.main(argv, root=feature.root) == status
+        return json.loads(capsys.readouterr().out)
+
+    reference = browser("bind", "--origin", origin)["reference"]
+    assert reference == {"page_id": page.page_id, "origin": origin, "owner": "worker"}
+    assert browser("bind", "--origin", origin)["reference"] == reference
+    before = driver.read_bytes()
+    run["stage"] = "plan"
+    _write_record(feature)
+    assert browser("release", status=1)["code"] == "forbidden"
+    assert driver.read_bytes() == before
+    assert pages == [page]
+    run["stage"] = "close"
+    _write_record(feature)
+    assert browser("check")["reference"] == reference
+
+    def finish() -> None:
+        control.finish(
+            state.load(feature.root, feature.slug), state.now(), tool="codex",
+            model="gpt-6.1-sol", provider="openai", effort="xhigh",
+            verdict="closed", notes="Close the trial.",
+        )
+
+    with monkeypatch.context() as other:
+        other.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+        if automatic:
+            with pytest.raises(state.StateError):
+                finish()
+        else:
+            assert browser("release", status=1)["code"] == "forbidden"
+    assert driver.read_bytes() == before
+    assert pages == [page]
+    if automatic:
+        finish()
+    else:
+        assert browser("release")["status"] == "released"
+    assert not pages
+    assert browser("check")["status"] == "not-bound"
 
 
 @pytest.mark.parametrize("foreign", ["stale-owner", "child"])
@@ -979,6 +1065,34 @@ def test_unknown_producer_keeps_contribution_unless_removed(
     assert bool(accepted["removed_input_fingerprint"]) == removed
 
 
+def test_quota_keeps_readable_assignments_across_worktrees(
+    feature: state.Workspace,
+) -> None:
+    """AD-674: sibling control or config errors blocked an unrelated Lead start."""
+    peer = feature.root / "peer"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "--detach", str(peer)],
+        cwd=feature.root,
+        check=True,
+    )
+    for slug, model in (("broken", "sonnet"), ("pending", "opus")):
+        path = workspace.workspace_dir(peer, slug) / workspace.STATE_FILE
+        pending = state.Workspace(peer, slug, path, {})
+        lead.save_local(
+            pending, {"reservation": {"tool": "claude-code", "model": model}}
+        )
+    (workspace.workspace_dir(peer, "broken") / lead.LOCAL_FILE).write_text("{}")
+    owner = feature.state["lead"]["owner"]
+    current = (owner["tool"], owner["model"])
+    assert sorted(lead.active_assignments(feature.root)) == sorted(
+        [current, ("claude-code", "opus")]
+    )
+
+    (peer / ".adlc").mkdir(exist_ok=True)
+    (peer / ".adlc/config.yml").write_text("version: 1\nfuture_option: true\n")
+    assert lead.active_assignments(feature.root) == [current]
+
+
 def test_antigravity_lead_start_passes_prompt_interactive(
     feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1214,6 +1328,156 @@ def test_closed_lead_self_delivery_exempts_merged_lock_activation(
     )
     assert "Lead writer or child remains active or unresolved" in reasons_foreign
     assert "answering turn in progress" in reasons_foreign
+
+
+def _sync_trial(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """A leased checkout on `pin-a` whose materialization is replaced by a marker."""
+    root = feature.root
+    (root / ".adlc").mkdir()
+    (root / ".adlc/lock").write_text("version=0.1.1\n")
+    install.write_local_state(root, {"active_pin": "pin-a", "slug": feature.slug})
+    monkeypatch.setattr(install, "materialize_for_env", lambda *args, **kwargs: None)
+    return root / "pin-b"
+
+
+def _write_record(feature: state.Workspace) -> None:
+    import yaml
+
+    feature.path.write_text(
+        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
+    )
+
+
+def test_lead_writer_sync_switches_release_during_open_feature(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 7, AD-637: the live Lead could not activate the release of its
+    branch lock, with a run open or between stages. Its own requested switch
+    activates and keeps the record and the Lead control file."""
+    from adlc import operator_record
+
+    root = feature.root
+    pin_b = _sync_trial(feature, monkeypatch)
+
+    def switch_from_pin_a() -> dict[str, Any]:
+        install.update_local_state(root, active_pin="pin-a", staged_pin=None)
+        record = feature.path.read_bytes()
+        control = (feature.directory / ".lead.json").read_bytes()
+        result = install.activate_pin_if_idle(root, pin_b, requested=True)
+        assert feature.path.read_bytes() == record
+        assert (feature.directory / ".lead.json").read_bytes() == control
+        return result
+
+    # Control: another command of the same Lead does not switch the release,
+    # and neither does a caller of `sync_checkout` other than `./adlc sync`.
+    install.update_local_state(root, active_pin="pin-a")
+    assert install.activate_pin_if_idle(root, pin_b)["status"] == "staged"
+    assert install.read_local_state(root)["active_pin"] == "pin-a"
+    monkeypatch.setattr(install, "install_pin", lambda _root: pin_b)
+    monkeypatch.setattr(install, "_validate_install_targets", lambda _root: None)
+    assert install.sync_checkout(root)["status"] == "staged"
+    assert install.read_local_state(root)["active_pin"] == "pin-a"
+
+    # Between stages.
+    assert switch_from_pin_a()["status"] == "synced"
+    local_state = install.read_local_state(root)
+    assert local_state["active_pin"] == "pin-b"
+    assert not local_state.get("staged_pin")
+
+    # With a stage run open, and an override that names no cached release.
+    feature.state["execution"].append(
+        {
+            "seq": 1,
+            "kind": "run",
+            "stage": "specification",
+            "tool": "codex",
+            "started": "2026-12-14T03:00:00Z",
+            "ended": None,
+        }
+    )
+    _write_record(feature)
+    install.update_local_state(root, adlc_bin=str(root / "separate-install"))
+    assert switch_from_pin_a()["status"] == "synced"
+    local_state = install.read_local_state(root)
+    assert local_state["active_pin"] == "pin-b"
+    assert not local_state.get("adlc_bin")
+
+    # The Lead's own question entries, answered or not, do not hold its switch.
+    runtime = lead.local(feature)
+    runtime["terminal"] = "term-lead"
+    lead.save_local(feature, runtime)
+    feature.state["lead"]["owner"]["session_digest"] = collector.session_digest(
+        "codex", "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31"
+    )
+    _write_record(feature)
+    monkeypatch.setattr(
+        lead,
+        "caller",
+        lambda tool: (collector.session_digest("codex", "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31"), 100, "start-a"),
+    )
+    own = {
+        "terminal": "term-lead",
+        "session": "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31",
+        "harness": "codex",
+        "role": "worker",
+        "reason": "question",
+        "shown": "2026-12-14T03:05:00Z",
+        "answered": "2026-12-14T03:06:00Z",
+        "turn_ended": "",
+        "exited": "",
+    }
+    monkeypatch.setattr(operator_record, "_turn_ended", lambda _root, _entry: False)
+    for entries in ([own], [{**own, "answered": ""}]):
+        monkeypatch.setattr(
+            operator_record, "_read_entries", lambda _root, _slug, e=entries: e
+        )
+        result = switch_from_pin_a()
+        assert result["status"] == "synced", result
+
+    # A question entry of another session holds it.
+    for foreign in (
+        {**own, "session": "0d9b6c2e-51a7-4e3f-8a40-7c1e5f2b9d63"},
+        {**own, "session": "0d9b6c2e-51a7-4e3f-8a40-7c1e5f2b9d63", "answered": ""},
+    ):
+        monkeypatch.setattr(
+            operator_record, "_read_entries", lambda _root, _slug, e=foreign: [own, e]
+        )
+        assert switch_from_pin_a()["status"] == "staged"
+        assert install.read_local_state(root)["active_pin"] == "pin-a"
+
+
+def test_lead_writer_sync_waits_for_child_and_foreign_caller(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 5: a child that still runs loaded the old release, and a caller
+    that is not the Lead writer cannot replace the runtime of a live Lead."""
+    root = feature.root
+    pin_b = _sync_trial(feature, monkeypatch)
+
+    feature.state["lead"]["children"] = [
+        {"request_id": "child-1", "status": "pending", "role": "critic"}
+    ]
+    _write_record(feature)
+    monkeypatch.setattr(lead, "child_state", lambda _ws, _c: "running")
+    held = install.activate_pin_if_idle(root, pin_b, requested=True)
+    assert held["status"] == "staged"
+    assert any("child-1" in reason for reason in held["reasons"])
+    assert install.read_local_state(root)["active_pin"] == "pin-a"
+
+    # Control: the same request switches after the child exited.
+    monkeypatch.setattr(lead, "child_state", lambda _ws, _c: "exited")
+    install.update_local_state(root, staged_pin=None)
+    assert install.activate_pin_if_idle(root, pin_b, requested=True)["status"] == "synced"
+    assert install.read_local_state(root)["active_pin"] == "pin-b"
+
+    # A caller that is not the Lead writer keeps the release of the live Lead.
+    install.update_local_state(root, active_pin="pin-a", staged_pin=None)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
+    foreign = install.activate_pin_if_idle(root, pin_b, requested=True)
+    assert foreign["status"] == "staged"
+    assert install.read_local_state(root)["active_pin"] == "pin-a"
 
 
 def test_lead_checkpoint_prunes_already_exited_writer_children(

@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 import yaml
@@ -85,6 +86,22 @@ REQUIRED_SELECTION_STAGES = ("implement", "code-review", "resolve")
 #: Built-in record-validation check, always executed and exempt from
 #: `records_only` skipping.
 RECORDS_CHECK: tuple[str, tuple[str, ...]] = ("records", ("./adlc", "validate"))
+
+
+def _records_command(root: Path, slug: str) -> tuple[str, ...]:
+    """The record check, run by the release that runs this command.
+
+    A parent that entered with `--use-lock-pin` passes the option on: without
+    it the wrapper starts the release of the checkout, which refused records
+    that the release of the lock accepts (AD-637). Call this in the thread
+    that entered the command, because the entry marker belongs to that thread.
+    """
+    from adlc import runtime as command_runtime
+
+    launcher, *arguments = RECORDS_CHECK[1]
+    pin = ("--use-lock-pin",) if command_runtime.entered_with_lock_pin(root) else ()
+    return (launcher, *pin, *arguments, slug, "--all")
+
 
 #: Label used on synthetic skipped/blocked test-runner checks.
 _TESTS_COMMAND = "pytest"
@@ -652,6 +669,12 @@ _DeliveryRequest = Callable[[Path, str, str, str, bool], tuple[affected.Decision
 _delivery_request: ContextVar[_DeliveryRequest | None] = ContextVar(
     "delivery_request", default=None
 )
+#: The configured checks that one delivery check carries from an earlier final
+#: run (`_covered_checks`), by name. Every selection of that delivery check
+#: reads it, so the prerequisites, the lock decision, and the starts agree.
+_carried_checks: ContextVar[Mapping[str, Check]] = ContextVar(
+    "carried_checks", default=MappingProxyType({})
+)
 
 
 @contextlib.contextmanager
@@ -738,18 +761,8 @@ def _expand_env(root: Path, overrides: Mapping[str, str]) -> dict[str, str]:
 
 def _path_matches_check(path: str, cfg_check: config.CheckConfig) -> bool:
     """True when `path` falls under `cfg_check.paths` and outside `exclude_paths`."""
-    normalized = path.removeprefix("./")
-    for excluded in cfg_check.exclude_paths:
-        if excluded.endswith("/"):
-            if normalized.startswith(excluded):
-                return False
-        elif normalized == excluded:
-            return False
-    if not cfg_check.paths:
-        return True
-    return any(
-        normalized.startswith(pattern) if pattern.endswith("/") else normalized == pattern
-        for pattern in cfg_check.paths
+    return affected.path_matches_check_inputs(
+        path, cfg_check, include_invalidate_on=False
     )
 
 
@@ -761,6 +774,8 @@ def _check_selected(
     selection_base: str = "",
 ) -> bool:
     """True when `cfg_check` must run for `decision` under `selection_mode`."""
+    if cfg_check.name in _carried_checks.get():
+        return False
     if (
         selection_mode == "full"
         or selection_base == "unresolved"
@@ -1864,7 +1879,6 @@ def run_all(
     tree_before: str | None = None,
     selection_base: str = "unresolved",
     decision: affected.Decision | None = None,
-    typecheck: tuple[affected.Decision, str] | None = None,
     target: str | None = None,
     holder_command: str = "./adlc verify",
     scope: str = "static",
@@ -1882,8 +1896,7 @@ def run_all(
 
     `target` is the merge target commit the tests measure the change set
     against (`run_for_merge`); without one, the selector uses the default
-    branch. `typecheck` is the decision and selection base whose change set
-    the type check covers, when it is not `decision`'s (`run_for_merge`).
+    branch.
 
     `records_only` runs the `records` check and records every application
     check as skipped: a document stage changes no path they read.
@@ -1953,7 +1966,7 @@ def run_all(
             prereq_specs.append((cfg_check.prerequisite, _prerequisite_env(root)))
         static_plan.append((cfg_check.name, cfg_check.command, None, cfg_check))
     # Built-in `records` check is always included and exempt from `records_only`.
-    static_plan.append((RECORDS_CHECK[0], (*RECORDS_CHECK[1], slug, "--all"), None, None))
+    static_plan.append((RECORDS_CHECK[0], _records_command(root, slug), None, None))
 
     prereq_results = _run_prerequisites(root, prereq_specs)
     checks: list[Check] = [
@@ -2151,6 +2164,8 @@ def run_all(
                 waited = None
                 suites, final_result, test_checks = scopes, "incomplete", [error.check]
             except StalePreparation:
+                # A carried result was proved for the tree before the change.
+                _carried_checks.set({})
                 return run_all(
                     root,
                     slug,
@@ -2464,8 +2479,14 @@ def render(report: Report) -> str:
             for summary in check.summaries
         )
         took = f" in {check.seconds} s" if check.seconds is not None else ""
+        origin = (
+            f"result of run {check.origin_run}, inputs unchanged"
+            if check.passed and check.origin_run is not None
+            else ""
+        )
+        details = "; ".join(part for part in (counted, origin) if part)
         lines.append(
-            f"  {check.command}: {verdict}{f' — {counted}' if counted else ''}"
+            f"  {check.command}: {verdict}{f' — {details}' if details else ''}"
             + (took if check.summaries else "")
         )
         if check.selection is not None:
@@ -3359,6 +3380,119 @@ def _configuration_probe(
     return check, None
 
 
+def _carried(check: Check, origin_seq: int) -> Check:
+    """`check` as a later run carries it: the stored result without measured
+    time or failures of its own, and the run that executed the command."""
+    check.seconds = None
+    check.cleanup_seconds = 0.0
+    check.failed_tests = []
+    check.failed_tests_more = 0
+    if check.origin_run is None:
+        check.origin_run = origin_seq
+    return check
+
+
+def _selection_covers(recorded: Any, context: _CheckSelectionContext) -> bool:
+    """True when the recorded selection of a passed check proves `context`.
+
+    A result that covered every test proves each request. A focused result
+    proves only the request it answered: the same change set. A narrower
+    selection cannot prove a broader one.
+    """
+    if not isinstance(recorded, dict) or recorded.get("status") != "valid":
+        return False
+    if recorded.get("scope") == "full":
+        return True
+    return (
+        recorded.get("scope") == "focused"
+        and context.mode == "changed"
+        and recorded.get("changed_paths_sha256") == context.changed_paths_sha256
+    )
+
+
+def _covered_checks(
+    root: Path,
+    runs: list[dict[str, Any]],
+    tree: str,
+    decision: affected.Decision,
+) -> dict[str, Check]:
+    """The configured checks whose latest final result still covers `tree`.
+
+    A delivery check after an unrelated change of the target used to start
+    each configured check again, although no file that the check reads had
+    changed: 17 repeats of the frontend checks and two of the browser suite
+    in eleven days of one consumer repository (AD-541).
+
+    The latest final run that holds a result of the check decides. Its result
+    covers `tree` when the command ran to a pass on one tree, and no path that
+    differs between that tree and `tree` matches a normal trigger (`paths`
+    outside `exclude_paths`), `invalidate_on` (including inside
+    `exclude_paths`), or `.adlc/config.yml`, which holds the check's own entry.
+    A check with `selection: true` also needs `_selection_covers`. A check
+    without `paths` states no inputs and is never covered. Every other doubt
+    leaves the check out, so it runs as before.
+
+    A check that the change set of `decision` does not select is left out too:
+    the delivery check does not start it, and a passed record of it would put
+    an unselected final check into the run, which no later run then reuses.
+    """
+    if tree == "unknown" or decision.baseline == "unresolved":
+        return {}
+    context = _build_check_selection_context(
+        decision, selection_mode="reach", selection_base=decision.baseline, tree=tree
+    )
+    config_path = config.CONFIG_PATH.as_posix()
+    changed_since: dict[str, list[str] | None] = {}
+    covered: dict[str, Check] = {}
+    for cfg_check in config.load_config(root).checks:
+        if not cfg_check.paths or not any(
+            _path_matches_check(path, cfg_check) for path in decision.changed
+        ):
+            continue
+        source, record = next(
+            (
+                (run, check)
+                for run in reversed(runs)
+                if run.get("scope") == "final"
+                for check in run.get("checks") or []
+                if isinstance(check, dict) and check.get("name") == cfg_check.name
+            ),
+            (None, None),
+        )
+        if source is None or record is None:
+            continue
+        result = _check_from_dict(record)
+        source_tree = source.get("tree_after")
+        if (
+            result.skipped is not None
+            or not result.passed
+            or not isinstance(source_tree, str)
+            or source_tree == "unknown"
+            or source.get("tree_before") != source_tree
+        ):
+            continue
+        if source_tree not in changed_since:
+            changed_since[source_tree] = (
+                affected.changed_since(root, source_tree, tree)
+                if affected.is_tree(root, source_tree)
+                else None
+            )
+        changed = changed_since[source_tree]
+        if (
+            changed is None
+            or config_path in changed
+            or any(
+                affected.path_matches_check_inputs(path, cfg_check)
+                for path in changed
+            )
+        ):
+            continue
+        if cfg_check.selection and not _selection_covers(result.selection, context):
+            continue
+        covered[cfg_check.name] = _carried(result, int(source["seq"]))
+    return covered
+
+
 def _reuse_delivery(
     ws: Workspace,
     target: str,
@@ -3453,13 +3587,7 @@ def _reuse_delivery(
             ):
                 valid_carried = False
                 break
-            carried.seconds = None
-            carried.cleanup_seconds = 0.0
-            carried.failed_tests = []
-            carried.failed_tests_more = 0
-            if carried.origin_run is None:
-                carried.origin_run = origin_seq
-            carried_checks.append(carried)
+            carried_checks.append(_carried(carried, origin_seq))
         if not valid_carried or not set(expected_carried) <= {
             check.name for check in carried_checks
         }:
@@ -3612,54 +3740,41 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
         report.reused_from = int(match["seq"])
         report.record_warning = warning
         return report
-    typecheck_decision = decision
-    for prior in reversed(runs):
-        if prior.get("scope") in ("debug", "base"):
-            # A debug or base run ran no static check, so its `passed` proves
-            # no static state; a base run passes with a failed case, and its
-            # clean copy hashes a real tree.
-            continue
-        previous_tree = prior.get("tree_after", "unknown")
-        static_checks = [
-            check
-            for check in prior.get("checks", [])
-            if check.get("name") not in {"tests", "collection"}
-        ]
-        static_passed = prior.get("passed") is True or (
-            bool(static_checks)
-            and all(check.get("returncode") == 0 for check in static_checks)
+    try:
+        carried = _covered_checks(root, runs, tree, decision)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ):
+        carried = {}
+    token = _carried_checks.set(carried)
+    try:
+        report = run_all(
+            root,
+            slug,
+            selection_mode="reach",
+            tree_before=tree,
+            selection_base=base,
+            decision=_request(slug, "reach", root, target)[0],
+            target=target,
+            holder_command="./adlc merge",
+            scope="final",
+            runs=runs,
         )
-        if (
-            static_passed
-            and prior.get("tree_before") == previous_tree
-            and previous_tree != "unknown"
-            and affected.is_tree(root, previous_tree)
-            and tree != "unknown"
-        ):
-            paths = sorted(
-                set(decision.changed)
-                | set(affected.changed_since(root, previous_tree, tree))
-            )
-            typecheck_decision = affected.Decision(
-                (),
-                "candidate changes since prior known static state",
-                changed=tuple(paths),
-                test_group=affected.test_group_for(paths, root=ws.root),
-            )
-            break
-    report = run_all(
-        root,
-        slug,
-        selection_mode="reach",
-        tree_before=tree,
-        selection_base=base,
-        decision=_request(slug, "reach", root, target)[0],
-        typecheck=(typecheck_decision, base),
-        target=target,
-        holder_command="./adlc merge",
-        scope="final",
-        runs=runs,
-    )
+        # Empty when a stale preparation started the run again on a new tree.
+        carried = _carried_checks.get()
+    finally:
+        _carried_checks.reset(token)
+    # The static plan records a check that it does not select as skipped; the
+    # carried result replaces only that placeholder, never an executed result.
+    executed = {check.name for check in report.checks if check.skipped is None}
+    carried = {name: check for name, check in carried.items() if name not in executed}
+    report.checks = [
+        check for check in report.checks if check.name not in carried
+    ] + list(carried.values())
     report.record_warning = warning
     if report.one_tree and report.final_result == "passed":
         report.delivery_proof = _delivery_proof(root, slug, target, report, runs)
@@ -3883,8 +3998,9 @@ def run_debug_cases(
     With `feature`, a code critic runs the selection that the delivery check
     will run for the feature's own change since its last merge of the default
     branch, plus the whole test `ids` modules its search found reading the
-    changed values (`_select_cases_of_feature`). A critic that ran no test
-    passed changes whose own new tests failed at delivery.
+    changed values (`_select_cases_of_feature`). An automatic review with no
+    reader or observable change outside the workspace skips the missing-map
+    fallback. Explicit reruns and resolve runs keep their required selection.
 
     A code critic's repeat of that run on the same tree, reader modules, and
     filters reuses an earlier `passed` run whose required selection was
@@ -3943,6 +4059,20 @@ def run_debug_cases(
     forced = rerun and not feature
     retain_from = "none" if forced else "debug"
     if feature and not rerun and run.get("stage") in FEATURE_TEST_STAGES:
+        # A missing reach map expands even an empty selection to the whole
+        # unit suite. The feature tree omits its own workspace, so files the
+        # base already held there can still appear as deletions in the diff.
+        if (
+            not readers
+            and all(path.startswith(ws.prefix + "/") for path in decision.changed)
+            and reach.missing_map_unit_modules(root)
+        ):
+            events.warn(
+                "tests-before-review",
+                f"no change since {decision.baseline} outside inert paths and the feature workspace",
+                f"Name additional checks with ./adlc verify {slug} --debug <node-id>.",
+            )
+            return None
         match = _reusable_feature_run(
             root, slug, runs, tree_before, decision, readers, keyword, marker
         )
@@ -6933,7 +7063,8 @@ def select_changed_test_cases(
     end: str | None = None,
 ) -> list[str]:
     """Refine isolated test edits; shared inputs keep their module reader bound."""
-    relevant = [path for path in changed if not affected.is_inert(path, root=root)]
+    inert = affected.inert_checker(root, include_invalidate_on=False)
+    relevant = [path for path in changed if not inert(path)]
     if not relevant or not all(
         reach.is_test_module(path, root=root)
         for path in relevant
@@ -7405,10 +7536,11 @@ def is_valid_node_id(node: Any) -> bool:
 
 
 def _observable_changes(root: Path, start: str, tree: str) -> list[str]:
+    inert = affected.inert_checker(root, include_invalidate_on=False)
     return [
         path
         for path in affected.changed_since(root, start, tree)
-        if not affected.is_inert(path, root=root)
+        if not inert(path)
     ]
 
 
@@ -9339,11 +9471,12 @@ def _deferring_paths(
             for path in decision.changed
             if affected.reaches_adlc_suite(path, root=root)
         ]
+    inert = affected.inert_checker(root, include_invalidate_on=False)
     return [
         path
         for path in decision.changed
         if not affected.is_adlc_only(path, root=root)
-        and not affected.is_inert(path, root=root)
+        and not inert(path)
     ]
 
 

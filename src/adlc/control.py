@@ -625,6 +625,9 @@ def finish(
     from adlc import coordination
 
     if stage == "close":
+        # Cleanup can close a live page before the later record save checks ownership.
+        if lead.enabled(ws.state):
+            lead.require_writer(ws)
         try:
             cleanup = coordination.browser_command(ws.root, ws.slug, "release", cleanup=True)
         except orca_cli.BrowserError:
@@ -5292,7 +5295,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     spend = commands.add_parser(
         "spend",
-        help="start a paid run at the available dollars, record its cost, or record a budget increase",
+        help="admit or launch a paid command, record its cost, or record a budget increase",
+        epilog="Use spend run <slug> <start options> -- <command> [args...] to launch after admission.",
     )
     spend_actions = spend.add_subparsers(dest="action", required=True)
     authorize = spend_actions.add_parser("authorize")
@@ -5305,7 +5309,10 @@ def build_parser() -> argparse.ArgumentParser:
     authorize.add_argument(
         "--default-accepted", required=True, choices=("true", "false")
     )
-    start = spend_actions.add_parser("start")
+    start = spend_actions.add_parser(
+        "start",
+        description="Use start for admission alone or run with -- <command> [args...] to launch it.",
+    )
     start.add_argument("slug")
     start.add_argument("--item", required=True)
     start.add_argument("--kind", required=True, choices=spending.KINDS)
@@ -5316,8 +5323,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="0",
         help="dollar ceilings of the models that the stack does not record",
     )
-    for name in ("account", "target", "harness", "model"):
+    for name in ("account", "target"):
         start.add_argument(f"--{name}", default="")
+    start.add_argument("--harness")
+    start.add_argument("--model")
     end = spend_actions.add_parser("end")
     end.add_argument("slug")
     end.add_argument("paid_run", metavar="P<n>")
@@ -6163,6 +6172,10 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
 
         return heavy_run.main(raw_argv[1:])
 
+    # Only this literal prefix and the pinned wrapper form have Codex prompt rules.
+    if raw_argv[:2] == ["spend", "run"]:
+        return _spend_run(raw_argv[2:], root)
+
     parser = _parser_for_commands()
     try:
         args = parser.parse_args(argv)
@@ -6191,6 +6204,45 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
         return status
     finally:
         events.operation.reset(token)
+
+
+def _spend_run(argv: list[str], root: Path | None) -> int:
+    from adlc import install
+
+    split = argv.index("--") if "--" in argv else len(argv)
+    child = argv[split + 1:]
+    try:
+        args = _parser_for_commands().parse_args(["spend", "start", *argv[:split]])
+        if not child or not child[0]:
+            raise StateError("missing paid command")
+    except StateError:
+        # A parser error can quote child arguments when the separator is missing.
+        error = StateError(
+            "invalid spend run arguments",
+            "use `./adlc spend run <slug> <start options> -- <command> [args...]`",
+        )
+        print(state.refusal(error), file=sys.stderr)
+        return 2
+
+    if root is None:
+        root = state.repo_root()
+    try:
+        install.require_spend_run_prompts(root)
+        # Dispatch releases the coordination lock after saving the admission.
+        status = _dispatch(args, root)
+        if status:
+            return status
+        sys.stdout.flush()
+        os.execvpe(child[0], child, os.environ)
+    except StateError as refusal:
+        print(state.refusal(refusal), file=sys.stderr)
+    except (OSError, ValueError):
+        error = StateError(
+            "the admission write or command launch failed",
+            f"check `./adlc status {args.slug}` for an open reservation before another start",
+        )
+        print(state.refusal(error), file=sys.stderr)
+    return 1
 
 
 def _dispatch(args: argparse.Namespace, root: Path) -> int:
@@ -6331,7 +6383,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command in ("verify", "merge", "approve", "commit", "begin"):
         if workspace.state_path(root, args.slug).is_file():
             lead.register_command(state.load(root, args.slug))
-    if args.command == "orca" and args.action not in ("start", "assignment"):
+    if args.command == "orca" and args.action not in ("start", "assignment", "browser"):
         if hasattr(args, "slug") and workspace.state_path(root, args.slug).is_file():
             if lead.enabled(state.load(root, args.slug).state):
                 raise StateError(
@@ -6374,11 +6426,18 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command == "sync":
         from adlc import install
 
-        result = install.sync_checkout(root, orca=orca_cli.Orca())
+        result = install.sync_checkout(root, orca=orca_cli.Orca(), requested=True)
         print(
             f"adlc: {result['status']} ({result.get('pin') or result.get('staged_pin')})",
             file=sys.stderr,
         )
+        if result["status"] == "staged":
+            print(
+                f"adlc: the checkout keeps {result.get('kept_pin') or 'its release'}; "
+                f"the switch waits: {'; '.join(result['reasons'])}",
+                file=sys.stderr,
+            )
+            print(f"adlc: next (caller): {result['next']}", file=sys.stderr)
         return 0
 
     if args.command == "upgrade":

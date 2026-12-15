@@ -1482,8 +1482,6 @@ def test_the_merge_run_selects_by_reach_and_reuses_a_selected_pass(
     assert call.kwargs["selection_mode"] == "reach"
     assert call.kwargs["target"] == "target"
     assert {request["target"] for request in requests} == {"target"}
-    typecheck, typecheck_base = call.kwargs["typecheck"]
-    assert (typecheck.test_group, typecheck_base) == ("application", "target")
     [entry] = _verification_runs(tmp_path)
     assert (entry["selection_mode"], entry["test_group"]) == ("reach", "application")
     assert first.seq == entry["seq"]
@@ -4671,3 +4669,743 @@ def test_project_selection_end_to_end_redaction_to_record_render_and_brief(
             "extra-raw-log-secret",
         ):
             assert leak not in sink
+
+
+# --- a delivery check carries a covered configured check (AD-541) ----------------
+
+_COVERED_INPUTS = [
+    "web/src/",
+    "web/generated/schema.d.ts",
+    "web/server/",
+    "web/seed/data.json",
+]
+
+
+def _write_start_counter(root: Path) -> None:
+    """Write a tracked command that adds one line to the ignored file
+    `report/starts-<argument>` at each start."""
+    (root / "count_start.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "out = Path('report') / ('starts-' + sys.argv[1])\n"
+        "out.parent.mkdir(exist_ok=True)\n"
+        "with out.open('a', encoding='utf-8') as lines:\n"
+        "    lines.write('start\\n')\n",
+        encoding="utf-8",
+    )
+    _write(
+        root,
+        {
+            "web/src/app.ts": "export const app = 1;\n",
+            "web/generated/schema.d.ts": "export type Schema = 1;\n",
+            "web/server/routes.txt": "GET /\n",
+            "web/server/tests/note.txt": "note\n",
+            "web/seed/data.json": "{}\n",
+        },
+    )
+
+
+def _counting(name: str) -> list[str]:
+    return [sys.executable, "count_start.py", name]
+
+
+def _starts(root: Path, name: str) -> int:
+    path = root / "report" / f"starts-{name}"
+    return len(path.read_text(encoding="utf-8").splitlines()) if path.is_file() else 0
+
+
+def _commit_change(root: Path, path: str, text: str, message: str) -> None:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "add", path], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", message], cwd=root, check=True)
+
+
+def _advance_target_and_merge(root: Path, path: str) -> str:
+    """Commit a change of `path` on `main`, merge it into `demo`, and return
+    the new target commit."""
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+    _commit_change(root, path, "changed on the target\n", "target advance")
+    target = state.head(root)
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=root, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+    return target
+
+
+def test_delivery_check_carries_covered_command_checks_after_unrelated_target_advance(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6 (AD-541): after the target advances on a path
+    that no configured check declares, the next delivery check starts neither
+    the commands nor their prerequisites, and each record names the run that
+    executed its command."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/src/"],
+                "prerequisite": _counting("lint-prerequisite"),
+            },
+            {
+                "name": "web-e2e",
+                "command": _counting("e2e"),
+                "scope": "final",
+                "paths": list(_COVERED_INPUTS),
+                "prerequisite": _counting("e2e-prerequisite"),
+            },
+            # A declared path is part of the tested tree, so the target's
+            # change of it gives the second delivery check another tree.
+            {"name": "web-docs", "command": _counting("docs"), "paths": ["web/docs/"]},
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature")
+    names = ("lint", "lint-prerequisite", "e2e", "e2e-prerequisite")
+
+    first = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first.passed
+    assert [_starts(tmp_path, name) for name in names] == [1, 1, 1, 1]
+
+    target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
+    second = verify.run_for_merge(ws, target=target)
+
+    assert second.passed and second.final_result == "passed"
+    assert second.tree_after != first.tree_after
+    assert [_starts(tmp_path, name) for name in names] == [1, 1, 1, 1]
+    assert _starts(tmp_path, "docs") == 0
+    carried = {c.name: c for c in second.checks if c.name in ("web-lint", "web-e2e")}
+    assert {name: c.origin_run for name, c in carried.items()} == {
+        "web-lint": first.seq,
+        "web-e2e": first.seq,
+    }
+    assert all(c.passed and c.skipped is None for c in carried.values())
+    stored = _verification_runs(tmp_path)[-1]
+    assert stored["seq"] == second.seq
+    assert {
+        c["name"]: (c["origin_run"], "seconds" in c)
+        for c in stored["checks"]
+        if c["name"] in carried
+    } == {"web-lint": (first.seq, False), "web-e2e": (first.seq, False)}
+
+
+@pytest.mark.parametrize(
+    ("changed_on_target", "starts"),
+    [
+        ("web/src/other.ts", 2),
+        ("web/generated/schema.d.ts", 2),
+        ("web/server/routes.txt", 2),
+        ("web/seed/data.json", 2),
+        ("web/server/tests/note.txt", 1),
+    ],
+    ids=["declared-directory", "generated-api-types", "backend", "seed-data", "excluded"],
+)
+def test_delivery_check_starts_a_command_check_again_for_each_changed_input(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    changed_on_target: str,
+    starts: int,
+) -> None:
+    """ADLC keep-list items 1, 6 (AD-541): a change of each kind of declared
+    input between the two tested trees starts the command again; a change under
+    `exclude_paths` does not."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-e2e",
+                "command": _counting("e2e"),
+                "scope": "final",
+                "paths": list(_COVERED_INPUTS),
+                "exclude_paths": ["web/server/tests/"],
+            },
+            # Its declared path keeps the excluded file in the tested tree.
+            {
+                "name": "server-tests",
+                "command": _counting("server-tests"),
+                "paths": ["web/server/tests/"],
+            },
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature")
+    first = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first.passed and _starts(tmp_path, "e2e") == 1
+
+    target = _advance_target_and_merge(tmp_path, changed_on_target)
+    second = verify.run_for_merge(ws, target=target)
+
+    assert second.passed
+    assert second.tree_after != first.tree_after
+    assert _starts(tmp_path, "e2e") == starts
+    check = next(c for c in second.checks if c.name == "web-e2e")
+    assert check.origin_run == (first.seq if starts == 1 else None)
+
+
+def test_delivery_check_carries_no_check_that_the_change_set_does_not_select(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 2, 6 (AD-541): a check that only `--full` started
+    stays unselected in the delivery check. A carried pass of it would report
+    a check that this delivery does not owe, and would put a final check into
+    the run, so the next delivery check of the same tree could not reuse it."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {"name": "web-lint", "command": _counting("lint"), "paths": ["web/src/"]},
+            {"name": "web-docs", "command": _counting("docs"), "paths": ["web/docs/"]},
+            {
+                "name": "server-e2e",
+                "command": _counting("e2e"),
+                "scope": "final",
+                "paths": ["web/server/"],
+            },
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature")
+    names = ("lint", "docs", "e2e")
+
+    full = verify.run_with_wait(ws, full=True)
+    assert full.passed
+    assert [_starts(tmp_path, name) for name in names] == [1, 1, 1]
+
+    first = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first.passed and first.reused_from is None
+    assert [_starts(tmp_path, name) for name in names] == [1, 1, 1]
+    by_name = {check.name: check for check in first.checks}
+    # Control: the selected check takes the result of the full run.
+    assert by_name["web-lint"].origin_run == full.seq
+    assert by_name["web-docs"].skipped is not None
+    assert "server-e2e" not in by_name
+
+    second = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert second.reused_from == first.seq
+    assert [_starts(tmp_path, name) for name in names] == [1, 1, 1]
+
+
+def _delivery_facts(root: Path, target: str) -> tuple[list[dict[str, Any]], str, affected.Decision]:
+    runs, _ = verify._load_records(verify._records_path(root, "demo"))
+    decision, _base = affected.decide("demo", root=root, target=target, predict=False)
+    return runs, affected.tree_hash(root, "demo"), decision
+
+
+@pytest.mark.parametrize(("scope", "covered"), [("focused", False), ("full", True)])
+def test_delivery_check_compares_the_entry_and_the_selection(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    covered: bool,
+) -> None:
+    """ADLC keep-list item 6 (AD-541): a focused result proves only its own
+    change set, a result that covered every test proves each request, and a
+    changed `.adlc/config.yml` proves no entry."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    command = _write_selection_script(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-e2e",
+                "command": list(command),
+                "scope": "final",
+                "paths": ["web/tests/"],
+                "results_json": "report/results.json",
+                "selection": True,
+            }
+        ],
+    )
+    _commit_change(
+        tmp_path, "web/tests/login.spec.ts", "test('signs in', () => 1);\n", "feature"
+    )
+    case = "web/tests/login.spec.ts::signs in"
+    (tmp_path / "behavior.json").write_text(
+        json.dumps(
+            {
+                "exit_code": 0,
+                "payload": {
+                    "version": 1,
+                    "request_id": "__MATCH__",
+                    "scope": scope,
+                    "reason": "changed-tests" if scope == "focused" else "shared-input",
+                    "selected": [case],
+                    "cases": [{"id": case, "status": "passed"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    target = ws.state["base_commit"]
+    assert verify.run_for_merge(ws, target=target).passed
+    # The first run writes the feature's timeline, which joins the change set.
+    assert verify.run_for_merge(ws, target=target).passed
+
+    same_request = verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target))
+    assert "web-e2e" in same_request, "the same tree and change set are covered"
+
+    _commit_change(tmp_path, "web/other.ts", "export const y = 2;\n", "second change")
+    runs, tree, decision = _delivery_facts(tmp_path, target)
+    assert ("web-e2e" in verify._covered_checks(tmp_path, runs, tree, decision)) is covered
+
+    recorded = next(
+        c["selection"] for c in runs[-1]["checks"] if c["name"] == "web-e2e"
+    )
+    every_test = verify._CheckSelectionContext("full", target, tree, None)
+    assert verify._selection_covers(recorded, every_test) is covered
+
+    config_path = tmp_path / ".adlc" / "config.yml"
+    _commit_change(
+        tmp_path,
+        ".adlc/config.yml",
+        config_path.read_text(encoding="utf-8") + "# another entry changed\n",
+        "configuration change",
+    )
+    assert verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target)) == {}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda run, check: check.update(returncode=1),
+        lambda run, check: check.update(skipped="no answer from the server"),
+        lambda run, check: check.update(stopped="interrupted"),
+        lambda run, check: run.update(tree_before="0" * 40),
+        lambda run, check: run.update(tree_before="f" * 40, tree_after="f" * 40),
+        lambda run, check: run.update(tree_before="unknown", tree_after="unknown"),
+        lambda run, check: run.pop("tree_after"),
+    ],
+    ids=[
+        "failed",
+        "skipped-or-deferred",
+        "stopped",
+        "tree-changed-during-run",
+        "tree-is-no-object",
+        "tree-unknown",
+        "record-lacks-the-tree",
+    ],
+)
+def test_only_an_executed_pass_on_one_tree_is_carried(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    damage: Callable[[dict[str, Any], dict[str, Any]], Any],
+) -> None:
+    """ADLC keep-list item 6 (AD-541): the latest final result of a check is
+    carried only when its command ran to a pass on one known tree; every other
+    record leaves the check to run, without an error."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-e2e",
+                "command": _counting("e2e"),
+                "scope": "final",
+                "paths": list(_COVERED_INPUTS),
+            }
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature")
+    target = ws.state["base_commit"]
+    assert verify.run_for_merge(ws, target=target).passed
+    runs, tree, decision = _delivery_facts(tmp_path, target)
+    assert "web-e2e" in verify._covered_checks(tmp_path, runs, tree, decision)
+
+    damaged = json.loads(json.dumps(runs))
+    latest = damaged[-1]
+    damage(latest, next(c for c in latest["checks"] if c["name"] == "web-e2e"))
+
+    assert verify._covered_checks(tmp_path, damaged, tree, decision) == {}
+
+
+def test_record_check_keeps_lock_pin_of_its_parent(tmp_path: Path) -> None:
+    """Items 6 and 7, AD-637: `./adlc --use-lock-pin verify` started its record
+    check without the option, so the release of the checkout judged records
+    that the release of the lock accepts."""
+    from adlc import runtime
+
+    (tmp_path / ".adlc/local").mkdir(parents=True)
+    lock = tmp_path / ".adlc/lock"
+    lock.write_text("version=0.1.1\n")
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+    with runtime.command(tmp_path, lock_digest=digest):
+        assert verify._records_command(tmp_path, "demo") == (
+            "./adlc", "--use-lock-pin", "validate", "demo", "--all",
+        )
+    # Control: a parent that entered without the option keeps the plain command.
+    with runtime.command(tmp_path):
+        assert verify._records_command(tmp_path, "demo") == (
+            "./adlc", "validate", "demo", "--all",
+        )
+
+
+def _init_invalidate_on_fixture(
+    root: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    *,
+    commands: list[dict[str, Any]],
+) -> Workspace:
+    """Create a real Git fixture with `web/`, `backend/`, and `.python-version`
+    declared python-independent so delivery command checks run end-to-end."""
+    ws = _init_selection_git_fixture(
+        root,
+        git_template,
+        clone_repository,
+        commands=commands,
+    )
+    write_fixture_test_map(
+        root,
+        batch_features=3,
+        evening_hour=23,
+        overrides={
+            "safe_trees": ["web/", "backend/"],
+            "safe_root_files": [".python-version", ".unrelated-empty"],
+            "reverse_map": {
+                "web/": [],
+                "backend/": [],
+                ".python-version": [],
+                ".unrelated-empty": [],
+            },
+        },
+    )
+    _write(
+        root,
+        {
+            "web/src/app.ts": "export const app = 1;\n",
+            "web/excluded/runtime.json": '{"v": 1}\n',
+            "web/excluded/other.json": '{"v": 1}\n',
+            "web/docs/guide.md": "guide v1\n",
+            "backend/api.py": "API = 1\n",
+            "backend/runtime.py": "RUNTIME = 1\n",
+            ".python-version": "3.12.7\n",
+            ".unrelated-empty": "v1\n",
+        },
+    )
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "invalidate_on fixture"], cwd=root, check=True)
+    base_sha = state.head(root)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", base_sha],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=root, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+    ws.state["base_commit"] = base_sha
+    ws.state["history"][0]["base_commit"] = base_sha
+    state.save(ws)
+    return ws
+
+
+def test_delivery_reuse_invalidate_on_real_git_fixture(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7 (AD-676): delivery reuses unaffected checks
+    and invalidates checks on changed `invalidate_on` paths — including inside
+    `exclude_paths`, no-reader files, moves out of declared directories, and
+    deletions — while preserving command/prerequisite start counts, `origin_run`,
+    and independent check reuse."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_invalidate_on_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/src/"],
+                "prerequisite": _counting("lint-prereq"),
+            },
+            {
+                "name": "web-e2e",
+                "command": _counting("e2e"),
+                "scope": "final",
+                "paths": ["web/"],
+                "exclude_paths": ["web/excluded/", "web/docs/"],
+                "invalidate_on": [
+                    "backend/",
+                    "web/excluded/runtime.json",
+                    ".python-version",
+                ],
+                "prerequisite": _counting("e2e-prereq"),
+            },
+            {"name": "web-docs", "command": _counting("docs"), "paths": ["web/docs/"]},
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature edit")
+    names = ("lint", "lint-prereq", "e2e", "e2e-prereq")
+
+    # 1. Initial delivery run executes both checks and their prerequisites once.
+    first = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first.passed
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 1, 1]
+
+    # 2. Unrelated target advance carries both checks with origin_run == first.seq.
+    target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
+    second = verify.run_for_merge(ws, target=target)
+    assert second.passed and second.tree_after != first.tree_after
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 1, 1]
+    assert _starts(tmp_path, "docs") == 0
+    assert {
+        c.name: c.origin_run
+        for c in second.checks
+        if c.name in ("web-lint", "web-e2e")
+    } == {"web-lint": first.seq, "web-e2e": first.seq}
+
+    # 3. Excluded path NOT in `invalidate_on` still reuses and preserves first.seq.
+    target = _advance_target_and_merge(tmp_path, "web/excluded/other.json")
+    third = verify.run_for_merge(ws, target=target)
+    assert third.passed
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 1, 1]
+    assert {
+        c.name: c.origin_run
+        for c in third.checks
+        if c.name in ("web-lint", "web-e2e")
+    } == {"web-lint": first.seq, "web-e2e": first.seq}
+
+    # 4. Changed runtime dependency invalidates web-e2e while keeping web-lint carried.
+    target = _advance_target_and_merge(tmp_path, "backend/api.py")
+    fourth = verify.run_for_merge(ws, target=target)
+    assert fourth.passed
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 2, 2]
+    by_name = {c.name: c for c in fourth.checks}
+    assert by_name["web-lint"].origin_run == first.seq
+    assert by_name["web-e2e"].origin_run is None
+
+    # 5. Excluded-but-explicit `invalidate_on` path still prevents reuse.
+    target = _advance_target_and_merge(tmp_path, "web/excluded/runtime.json")
+    fifth = verify.run_for_merge(ws, target=target)
+    assert fifth.passed and fifth.tree_after != fourth.tree_after
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 3, 3]
+    by_name = {c.name: c for c in fifth.checks}
+    assert by_name["web-lint"].origin_run == first.seq
+    assert by_name["web-e2e"].origin_run is None
+
+    # 6. Changed no-reader dependency (`.python-version`) invalidates web-e2e.
+    target = _advance_target_and_merge(tmp_path, ".python-version")
+    sixth = verify.run_for_merge(ws, target=target)
+    assert sixth.passed and sixth.tree_after != fifth.tree_after
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 4, 4]
+    by_name = {c.name: c for c in sixth.checks}
+    assert by_name["web-lint"].origin_run == first.seq
+    assert by_name["web-e2e"].origin_run is None
+
+    # 7. Move out of declared `invalidate_on` directory invalidates web-e2e (both sides).
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "mv", "backend/runtime.py", "web/docs/runtime.py"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-qm", "move out of backend"], cwd=tmp_path, check=True)
+    target = state.head(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True)
+    seventh = verify.run_for_merge(ws, target=target)
+    assert seventh.passed
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 5, 5]
+    by_name = {c.name: c for c in seventh.checks}
+    assert by_name["web-lint"].origin_run == first.seq
+    assert by_name["web-e2e"].origin_run is None
+
+    # 8. Deletion inside `invalidate_on` directory invalidates web-e2e.
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "rm", "-q", "backend/api.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "delete backend file"], cwd=tmp_path, check=True)
+    target = state.head(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True)
+    eighth = verify.run_for_merge(ws, target=target)
+    assert eighth.passed
+    assert [_starts(tmp_path, n) for n in names] == [1, 1, 6, 6]
+    by_name = {c.name: c for c in eighth.checks}
+    assert by_name["web-lint"].origin_run == first.seq
+    assert by_name["web-e2e"].origin_run is None
+
+
+def test_invalidate_on_preserves_selection_request_and_regression_detection(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7 (AD-676): invalidating a `selection: true`
+    check preserves the feature's `ADLC_CHECK_INPUT` request on rerun, refuses
+    reuse after a no-reader `invalidate_on` change, and prevents
+    `regression.history` from marking `main` covered after that change."""
+    from adlc import regression
+
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    monkeypatch.setenv("SEL_READY", "1")
+    script_cmd = _write_selection_script(tmp_path)
+    ws = _init_invalidate_on_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "browser-e2e",
+                "command": list(script_cmd),
+                "scope": "final",
+                "paths": ["web/tests/"],
+                "invalidate_on": ["backend/", ".python-version"],
+                "requires": {"env": ["SEL_READY"]},
+                "results_json": "report/results.json",
+                "selection": True,
+            },
+            {"name": "web-docs", "command": ["echo", "docs"], "paths": ["web/docs/"]},
+        ],
+    )
+    _commit_change(
+        tmp_path,
+        "web/tests/login.spec.ts",
+        "test('signs in', () => 2);\n",
+        "feature spec",
+    )
+    case = "web/tests/login.spec.ts::signs in"
+    focused_payload = {
+        "version": 1,
+        "request_id": "__MATCH__",
+        "scope": "focused",
+        "reason": "changed-tests",
+        "selected": [case],
+        "cases": [{"id": case, "status": "passed"}],
+    }
+    (tmp_path / "behavior.json").write_text(
+        json.dumps({"exit_code": 0, "payload": focused_payload}), encoding="utf-8"
+    )
+
+    # The first run writes the workspace timeline and lock; run twice so the
+    # baseline change set is already settled before comparing rerun inputs.
+    assert verify.run_for_merge(ws, target=ws.state["base_commit"]).passed
+    first = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert first.passed
+    first_input = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert first_input["mode"] == "changed"
+    assert "web/tests/login.spec.ts" in first_input["changed_paths"]
+
+    # Target change to `invalidate_on` reruns with the feature's preserved request.
+    target = _advance_target_and_merge(tmp_path, "backend/api.py")
+    second = verify.run_for_merge(ws, target=target)
+    assert second.passed
+    second_check = next(c for c in second.checks if c.name == "browser-e2e")
+    assert second_check.origin_run is None
+    second_input = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert second_input["mode"] == "changed"
+    assert second_input["baseline"] == target
+    assert second_input["changed_paths"] == first_input["changed_paths"]
+    assert "backend/api.py" not in second_input["changed_paths"]
+
+    # Unrelated target advance carries second.seq (control for `.python-version` refusal).
+    target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
+    third = verify.run_for_merge(ws, target=target)
+    assert third.passed
+    third_check = next(c for c in third.checks if c.name == "browser-e2e")
+    assert third_check.origin_run == second.seq
+
+    target = _advance_target_and_merge(tmp_path, ".python-version")
+    assert verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target)) == {}
+
+    # `regression.history` treats an unrelated no-reader file on main as covered,
+    # and a no-reader `invalidate_on` file (`.python-version`) as not covered.
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    tested_main = state.head(tmp_path)
+    note_line = regression.Attempt(
+        commit=tested_main,
+        result="passed",
+        started="2026-12-14T00:00:00Z",
+        finished="2026-12-14T00:01:00Z",
+        address="test-machine",
+        suites={
+            suite: regression.SuiteResult("finished", {"passed": 1}, ())
+            for suite in verify.SUITES
+        },
+        not_run=(),
+    ).line()
+    subprocess.run(
+        [
+            "git",
+            "notes",
+            f"--ref={regression.ORIGIN_NOTES_REF}",
+            "add",
+            "-f",
+            "-m",
+            note_line,
+            tested_main,
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    monkeypatch.setattr(regression, "_fetch_from_origin", lambda *_a, **_kw: None)
+    _commit_change(tmp_path, ".unrelated-empty", "v2\n", "inert main")
+    inert_main = state.head(tmp_path)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", inert_main],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        cwd=tmp_path,
+        check=True,
+    )
+    found_inert, _ = regression.history(tmp_path)
+    assert found_inert.covered is True
+
+    _commit_change(tmp_path, ".python-version", "3.12.9\n", "runtime main")
+    runtime_main = state.head(tmp_path)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", runtime_main],
+        cwd=tmp_path,
+        check=True,
+    )
+    found_runtime, _ = regression.history(tmp_path)
+    assert found_runtime.covered is False
+
