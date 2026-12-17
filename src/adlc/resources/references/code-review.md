@@ -36,6 +36,9 @@ Review criteria (address each explicitly)
 
 1. Plan and request alignment — map plan item → code (`file:line`). Flag implemented-but-not-in-plan and in-plan-but-not-implemented.
    Then map the specification's `## Feature outcome` and each of its `## Done when` items to the code (`file:line`), in addition to the plan: an item that the code does not deliver is a finding with `Scope revision` `none`.
+   Apply recorded operator decisions before inferring a conflict.
+   Omit a proposed precaution that has no current justification.
+   If approved sources still conflict, name the incompatible outcomes.
    `wrong-requirement` applies when the plan contradicts the specification, or the specification contradicts an authoritative specification, an `AGENTS.md` invariant, or a recorded operator decision, and the code follows that form.
    A difference between the code and the Linear issue that the specification resolved is no finding.
    For a linked feature with no completed `spec-review` covering the latest specification in the current cycle, run `./adlc task read {{feature_slug}}` and compare the delivered result and specification completion checks with the request and comments.
@@ -77,7 +80,8 @@ Review criteria (address each explicitly)
    keep public tool and field names, accepted values, permissions, costs, evidence limits, and recovery instructions.
 
 6. Performance — N+1 queries, unbounded collections, missing pagination on list endpoints, synchronous blocking on external calls, eager loading that fetches unused data.
-7. Simplicity — apply the simplicity code-evidence criteria to the reviewed scope: one-implementation abstractions, duplicate enforcement, over-protection of human operations, redundancy, speculative machinery, cost. State what must be removed and what necessary complexity must remain.
+7. Simplicity — apply the code evidence criteria to the reviewed change and your proposed repairs on every round.
+   State what can be removed and what complexity must remain.
 8. 🔴 Security correctness — authZ enforced on every externally reachable entry point, not only the happy path; no injection vectors; no sensitive data in logs, errors, or responses; no mass assignment; prevent existence leaks on inaccessible private resources; for a new entry point whose class relies on unchanged mechanisms (`references/specification.md`, step 9), verify that it uses the existing authentication, authorization, and tenant scoping unchanged, because a specification classified it below high on that reuse. Classify any gap here with the security severity standard (`references/security-severity.md`, the `security-classification` rule); for high risk, `code-security-review` examines it in depth.
 9. Docs — does the operator note accurately describe what shipped, including anything it claims that is not there? Are all project-required impact lines (`.adlc/config.yml` `operator_note.required_lines`) present and supported by recorded evidence?
 10. UI ownership rules — only for a change with a UI input: check changed UI code against the project's frontend rules (`.adlc/rules/code-review.md` when present).
@@ -103,7 +107,7 @@ Output
 - Request check: answer the three questions in the report's `## Request check` section (`templates/review.md`): does the shipped result meet `spec.md` and `plan.md`, which real defects exist, and what can be removed. No limit applies to the number of findings, and every finding states its `Scope revision` (`templates/review.md`, "Findings").
 - Findings, proposed decisions, security fields, pre-filter routing, and the `Simplicity result` section follow `templates/review.md` and `references/security-severity.md`; resolve nothing in this stage.
 - Verdict: ship / ship with fixes / do not ship.
-- Findings with `file:line` evidence and a concrete fix each.
+- Give `file:line` evidence and a proposed decision for each finding using `templates/review.md`.
   After identifying a code or security defect, inspect the rest of the reviewed diff (`git diff origin/<selected>...HEAD` or the assigned target phases) and list every matching `file:line` location in the same `F<n>` or `S<n>` finding.
   A report that cites only the first location can leave identical defects for a later review or repair.
 - Reproduce Blocking findings yourself, or mark them explicitly as not reproduced.

@@ -2634,26 +2634,33 @@ class WorkerCoordinator:
                 "Finish the delivery as `.adlc/local/share/adlc/references/close.md`, "
                 '"The end of the run", steps 2 and 3, states: commit the close-out '
                 "files and publish the feature branch where step 2 is not done yet, "
-                f"then run `./adlc merge {self.slug}`, which proposes the delivery "
-                "before any merge check.",
-                "Ask the merge question in this terminal as step 3 states, before "
-                "any merge check: only the operator answers "
-                "it, so take its answer from nobody else and record none yourself. "
-                "Never use `orca orchestration ask`.",
+                f"then run `./adlc merge {self.slug}`.",
+                "If a valid `go` is already saved, `./adlc merge` runs the merge "
+                "check and delivers without another merge question; if an explicit "
+                "`stop` is saved, wait for the operator and report failure with "
+                "their reason.",
+                "Ask the merge question in this terminal only when `./adlc merge` "
+                "prints an outstanding proposal waiting for an answer (as step 3 "
+                "states, before any merge check): only the operator answers it, so "
+                "take its answer from nobody else and record none yourself. Never "
+                "use `orca orchestration ask`.",
                 question_channel(selection.tool),
                 "On `go`, record the printed `approve --object merge --prepared` "
-                f"answer and summary, then run `./adlc merge {self.slug}` again: it "
-                "runs the merge check and delivers when the check passes, with no "
-                "other question.",
-                "A failed case or a failed check of the merge check ends the saved "
-                "answer: when it is the feature's own defect, repair it on the "
-                f"feature branch as step 3 states, run `./adlc merge {self.slug}` "
-                "again, and ask the merge question again before the next check; ask "
-                "the operator in this terminal for a product or security question "
-                "the repair needs, and continue after the answer.",
-                "Reuse valid saved approval after proved target advances, an "
-                "interruption with no failed case, or technical retries; a "
-                "three-candidate bound is shared across subprocesses.",
+                "answer and summary (even if delivery is temporarily ineligible), "
+                f"then run `./adlc merge {self.slug}` again: it runs the merge "
+                "check and delivers when the check passes, with no other question.",
+                "A failed check, conflict, target move, or technical repair stops "
+                "writes while keeping the saved `go`: repair technical defects on "
+                "the feature branch as step 3 states, complete independent "
+                "post-close review when non-inert product code changed, and run "
+                f"`./adlc merge {self.slug}` again without re-asking the merge "
+                "question; ask the operator in this terminal only for a genuinely "
+                "new decision (such as a product or security question when agreed "
+                "behavior must change), and continue after the answer.",
+                "Reuse valid saved approval across target advances, ADLC upgrades, "
+                "config or regression changes, repairs, interruptions, and "
+                "technical retries; a three-candidate bound is shared across "
+                "subprocesses.",
                 "Report with `worker_done --outcome succeeded` only after the "
                 "delivery executed, with `commit: <the merge commit>` and each "
                 "deferred suite that the command printed in "
@@ -11983,11 +11990,11 @@ def _closed_delivery_held(slug: str, details: str) -> tuple[str, str]:
     unfinished. `plan` and `reset` print this one text, so the two commands
     cannot name each other when no worker remains."""
     return (
-        f"delivery is not finished; {details}; prepare again with "
-        f"`./adlc merge {slug}`, or start a delivery worker with "
-        f"`./adlc orca launch {slug} --deliver`, which repairs a failed merge "
-        "verification and presents the merge question; after the operator's "
-        "`stop`, neither until the operator says so",
+        f"delivery is not finished; {details}; run `./adlc merge {slug}`, or "
+        f"start a delivery worker with `./adlc orca launch {slug} --deliver`, "
+        "which repairs a failed merge verification, reuses a valid saved `go`, "
+        "and asks the merge question only when no valid approval exists; after "
+        "the operator's `stop`, neither until the operator says so",
         f"./adlc merge {slug}",
     )
 

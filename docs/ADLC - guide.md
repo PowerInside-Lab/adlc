@@ -406,7 +406,7 @@ Separating Production from your integration trunk lets everyday low- and medium-
   In attended runs, the close worker asks for your `Merge` confirmation **before** it runs the final merge check.
   The question shows the remote branch state, the batch regression status, and the follow-up tickets.
   Once you confirm `Merge`, ADLC asks no second question: it builds the merge candidate against the feature's remote target branch (`origin/HEAD` or `--base-branch`) without touching your primary checkout, runs all required delivery tests to completion with no time cutoffs, merges, pushes the target branch, and moves the Linear issue to its completed state.
-  If any test or check fails, nothing merges and your approval clears automatically; the agent fixes the issue, runs fresh code review when non-inert repository code changed after `close`, and asks again.
+  If a test fails, a conflict appears, or ADLC upgrades during delivery, nothing merges while your `Merge` approval stays saved: the agent fixes the technical defect, runs fresh independent code review when non-inert repository code changed after `close`, verifies the final candidate, and finishes delivery without asking again (asking only for a genuinely new operator decision, such as a changed destination or product behavior).
 - **Full repository regression.**
   Feature checks run only the tests that the change can affect.
   The full repository regression, the slow tests included, runs locally in batches, after a group of merged features.

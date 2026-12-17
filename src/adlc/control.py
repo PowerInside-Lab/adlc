@@ -5966,8 +5966,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_command.add_argument(
         "--open-failure",
         default="",
-        help="the regression failure the approval acknowledged: the commit the "
-        "prepare printed, or none; required with --execute",
+        help="optional batch regression commit for compatibility with --execute",
     )
     merge_command.add_argument(
         "--summary",
@@ -6953,11 +6952,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         if not args.attempt_counted:
             merge_operation.record_attempt(ws)
         if args.execute:
-            if not (args.source and args.target and args.open_failure and args.summary):
+            if not (args.source and args.target and args.summary):
                 raise StateError(
                     "--execute delivers one approved prepare result: pass --source, "
-                    "--target, and --open-failure from it, and --summary for the "
-                    "completion",
+                    "--target, and --summary for the completion",
                     f"run `./adlc merge {args.slug}`: after a saved go it checks "
                     "and delivers without --execute",
                 )
@@ -6965,7 +6963,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 ws,
                 source=args.source,
                 target=args.target,
-                open_failure=args.open_failure,
+                open_failure=args.open_failure or "none",
                 summary=args.summary,
                 continuation=args.continuation,
                 candidate=args.attempt_counted,

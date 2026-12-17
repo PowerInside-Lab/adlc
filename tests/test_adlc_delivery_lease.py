@@ -418,13 +418,14 @@ def _stub_fast_merge_checks(monkeypatch: pytest.MonkeyPatch, on_verify=None) -> 
         calls.append(f"{slug}:{target}")
         if on_verify is not None:
             on_verify(checkout, slug, target)
+        tree = affected.tree_hash(checkout, slug)
         return verify.Report(
             [],
             merge._rev(checkout, "HEAD"),
             "2026-12-15T10:20:00Z",
             [],
-            tree_before="tree",
-            tree_after="tree",
+            tree_before=tree,
+            tree_after=tree,
             test_group="adlc",
             selection_mode="reach",
             reused_from=1,
@@ -514,18 +515,21 @@ def test_two_host_concurrent_merge_deliver_serializes_without_starvation(
     host_b_script = tmp_path / "run_host_b.py"
     host_b_script.write_text(
         "import json, pathlib, sys\n"
-        "from adlc import delivery_lease, merge, state, verify\n"
+        "from adlc import affected, delivery_lease, merge, state, verify\n"
         "root = pathlib.Path(sys.argv[1])\n"
         "slug = sys.argv[2]\n"
         "suites = json.loads(sys.argv[3])\n"
         "delivery_lease.POLL_INTERVAL_SECONDS = 0.05\n"
         "merge._candidate_record_problems = lambda checkout, s: []\n"
         "verify.has_delivery_policy = lambda *a, **kw: True\n"
-        "merge._merge_run = lambda checkout, s, target: verify.Report(\n"
-        "    [], merge._rev(checkout, 'HEAD'), '2026-12-15T10:20:00Z', [],\n"
-        "    tree_before='t', tree_after='t', test_group='adlc', selection_mode='reach',\n"
-        "    reused_from=1, scope='final', final_result='passed', suites=suites,\n"
-        ")\n"
+        "def _run(checkout, s, target):\n"
+        "    t = affected.tree_hash(checkout, s)\n"
+        "    return verify.Report(\n"
+        "        [], merge._rev(checkout, 'HEAD'), '2026-12-15T10:20:00Z', [],\n"
+        "        tree_before=t, tree_after=t, test_group='adlc', selection_mode='reach',\n"
+        "        reused_from=1, scope='final', final_result='passed', suites=suites,\n"
+        "    )\n"
+        "merge._merge_run = _run\n"
         "merge._prepare_in_candidate = lambda checkout, s, before, continuation='': merge.prepare(\n"
         "    state.load(checkout, s), continuation=continuation,\n"
         "    operation=merge._read_record(state.load(checkout, s))[1]['invocation']['operation'],\n"

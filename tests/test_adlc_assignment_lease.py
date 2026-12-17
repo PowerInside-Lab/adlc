@@ -1237,33 +1237,29 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
             text=True,
             check=True,
         ).stdout.strip()
-        target_sha = subprocess.run(
-            ["git", "-C", str(repo), "commit-tree", f"{before_sha}^{{tree}}", "-m", "target"],
+        # Commit Pin B's `.adlc/lock` into a real merge commit (`candidate_sha`)
+        # so its `.adlc/lock` differs from `before_sha` just like `_merge_target`.
+        subprocess.run(["git", "-C", str(repo), "add", ".adlc/lock"], check=True)
+        pin_b_tree = subprocess.run(
+            ["git", "-C", str(repo), "write-tree"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip()
-        tree_sha = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+        target_sha = subprocess.run(
+            ["git", "-C", str(repo), "commit-tree", pin_b_tree, "-m", "target pin-B"],
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip()
         ws_stub = Workspace(root=repo, slug=slug, path=repo, state={})
-        merge_operation._record_generated_intent(
-            ws_stub,
-            kind="target",
-            parent=before_sha,
-            target=target_sha,
-            tree=tree_sha,
-        )
         candidate_sha = subprocess.run(
             [
                 "git",
                 "-C",
                 str(repo),
                 "commit-tree",
-                tree_sha,
+                pin_b_tree,
                 "-p",
                 before_sha,
                 "-p",
@@ -1279,11 +1275,20 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
             ["git", "-C", str(repo), "update-ref", "HEAD", candidate_sha],
             check=True,
         )
-        merge_operation._prove_generated_commit(ws_stub, candidate_sha)
+        subprocess.run(
+            ["git", "-C", str(repo), "reset", "--quiet", "HEAD"],
+            check=True,
+        )
+        # F6: interruption immediately after Git merges the new pin (an outer
+        # delivery invocation exists, but `_record_candidate` has not run yet)
+        # still detects the built candidate while blocking foreign slugs.
+        merge_operation._invocation(ws_stub, "", "prepare")
         assert merge_operation.has_built_candidate(repo, slug) is True
+        assert merge_operation.has_built_candidate(repo, "foreign-slug") is False
 
         # Entering `merge` on Pin A without `--use-lock-pin` raises
-        # `RuntimeChanged(use_lock_pin=True)` before loading a Pin B `.adlc/config.yml`.
+        # `RuntimeChanged(use_lock_pin=True)` before loading a Pin B `.adlc/config.yml`,
+        # even when no `candidate` marker was written yet.
         config_path = repo / ".adlc" / "config.yml"
         original_config = (
             config_path.read_text(encoding="utf-8") if config_path.is_file() else None
@@ -1293,6 +1298,55 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
             with pytest.raises(runtime.RuntimeChanged) as reenter_exc:
                 control.main(["merge", slug], root=repo)
         assert reenter_exc.value.use_lock_pin is True
+
+        # Legacy 0.2.38/0.2.39 record control: a saved `proofs` target entry (with
+        # no `candidate` key) also reports `has_built_candidate == True`.
+        legacy_slug = "legacy-upgrade"
+        legacy_ws = Workspace(root=repo, slug=legacy_slug, path=repo, state={})
+        start_legacy = {
+            "version": 1,
+            "slug": legacy_slug,
+            "event": "start",
+            "proposal": None,
+            "answer": "pending",
+            "answered": "",
+            "reason": "",
+            "summary": "",
+            "full_run": False,
+            "proofs": [],
+            "intent": None,
+            "invocation": None,
+        }
+        h_legacy = merge_operation._write_record(legacy_ws, "", start_legacy)
+        intent_legacy = {
+            "kind": "target",
+            "parent": before_sha,
+            "target": target_sha,
+            "tree": pin_b_tree,
+        }
+        h_legacy = merge_operation._write_record(
+            legacy_ws, h_legacy, {**start_legacy, "event": "intent", "intent": intent_legacy}
+        )
+        merge_operation._write_record(
+            legacy_ws,
+            h_legacy,
+            {
+                **start_legacy,
+                "event": "seal",
+                "intent": None,
+                "proofs": [{**intent_legacy, "commit": candidate_sha}],
+            },
+        )
+        # Foreign lease still blocks `legacy_slug` while `slug`'s lease is active.
+        assert merge_operation.has_built_candidate(repo, legacy_slug) is False
+        saved_local = install.read_local_state(repo)
+        install.write_local_state(repo, {**saved_local, "slug": legacy_slug})
+        assert merge_operation.has_built_candidate(repo, legacy_slug) is True
+        install.write_local_state(repo, saved_local)
+
+        # Also verify explicit `_record_candidate` marker works as expected.
+        merge_operation._record_candidate(ws_stub, candidate_sha)
+        assert merge_operation.has_built_candidate(repo, slug) is True
         if original_config is None:
             config_path.unlink()
         else:

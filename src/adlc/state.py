@@ -28,7 +28,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -149,6 +149,7 @@ class Workspace:
     slug: str
     path: Path
     state: dict[str, Any]
+    loaded_bytes: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def directory(self) -> Path:
@@ -207,13 +208,21 @@ def load(root: Path, slug: str) -> Workspace:
             f"open the feature with `./adlc begin specification {slug} --tool <tool>`",
         )
     try:
-        state = workspace.read_yaml(path)
+        raw = path.read_bytes()
+        state = workspace.parse_yaml(raw.decode("utf-8"))
         if isinstance(state, dict) and execution.is_live(state):
             # Parse the nested record at the read boundary. Ordinary validation
             # problems remain reportable by status; an unreadable structure
             # must fail here before a command starts work with it.
             lifecycle.validate(state, root=root)
-    except (yaml.YAMLError, AttributeError, TypeError, KeyError, ValueError) as error:
+    except (
+        yaml.YAMLError,
+        UnicodeError,
+        AttributeError,
+        TypeError,
+        KeyError,
+        ValueError,
+    ) as error:
         raise StateError(unreadable_record(error), VALIDATE_NEXT_ACTION) from error
     if not isinstance(state, dict):
         raise StateError(
@@ -235,7 +244,7 @@ def load(root: Path, slug: str) -> Workspace:
         op.stage = run.get("stage") or state.get("stage", "")
         checkpoint = (state.get("lead") or {}).get("checkpoint") or {}
         op.revision = checkpoint.get("input_fingerprint") or state.get("base_commit", "")
-    return Workspace(root=root, slug=slug, path=path, state=state)
+    return Workspace(root=root, slug=slug, path=path, state=state, loaded_bytes=raw)
 
 
 def create(root: Path, slug: str, instant: str) -> Workspace:
@@ -491,6 +500,7 @@ def _save_pair(ws: Workspace) -> None:
     text = dumps(ws.state, header(ws.root))
     ws.path.parent.mkdir(parents=True, exist_ok=True)
     workspace.write_text_atomically(ws.path, text)
+    ws.loaded_bytes = text.encode("utf-8")
     workspace.write_text_atomically(destination, rendered)
     from adlc import lead
 

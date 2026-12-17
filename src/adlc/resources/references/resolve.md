@@ -27,9 +27,11 @@ Method
 1. **Read the evidence, decide each finding by the workflow, then report.** Read the effective finding-decision rules and structural triggers printed in the brief (`references/stops.yml` remains the command's owner, with workspace `stops` overrides).
    Before presenting a default or asking, read each relevant finding and enough supporting material to explain its behavior, consequences, and any earlier decision that changes the choice.
    Read [question-writing.md](question-writing.md) in full, and apply it and [Operator questions](commands.md#operator-questions) to the question itself; the brief's compact titles point to evidence, but asking from titles alone made the operator reconstruct facts the worker had not read.
-   For decisions the workflow assigns to you, judge the defect and the proposed repair separately.
-   Fix a demonstrated failure with the simplest change that meets the requirement, including removing an unnecessary repair.
-   If the example requires an unsupported state and no current obligation covers it, reject the finding with the reason in the existing decision row.
+   For decisions the workflow assigns to you, apply [Simplicity](simplicity.md#necessity-proof) to the whole proposal or the combined change since implementation began.
+   You can accept the defect and decline the proposed mechanism.
+   Choose the smallest correction that meets the obligation, including removing an earlier repair or reusing the implementation that already owns the behavior.
+   If the obligation already holds and no simplification is needed, reject the finding with the reason in its decision row.
+   If a defect remains, fix it directly or defer it where the workflow permits.
    Record your decision as `default` only where the workflow permits that decision.
    Keep the classified security action and any operator decision in force.
    For an `F` or `K` finding titled `What will fail:` after its severity word, record a plan change, a cited decision, or a check with its command and output; if the specification requires the failing behavior, or the author has no repair left and only the operator can decide, use the applicable bound question below or the question of step 1a before, and in place of, any ordinary dialog for the finding.

@@ -259,22 +259,23 @@ An implement `run` or `abandoned` row's optional `context_check` is the decision
 
 ## Local delivery approval
 
-`merge.py` alone owns `refs/adlc/delivery/<slug>` in the repository's local Git common directory.
+`merge.py` alone owns the feature's local delivery ref in the repository's local Git common directory: `refs/adlc/delivery/<slug>` by default, or `refs/adlc/delivery/<slug>.<hash>` when that branch already has a suffixed ref or the plain ref already belongs to another branch.
 This ref is not pushed and is separate from `adlc.yml`, `.driver.json`, and local verification storage.
 Each version-1 record commit has one regular `delivery.json` file and only its previous record commit as a parent.
-The reader validates the object hashes, closed record shape, proposal/answer transitions, and parent chain; an exported JSON file or standalone `go` is no authority.
+The reader validates the object hashes, record transitions, proposal payload digest, and parent chain while remaining backward-compatible with existing `0.2.38`/`0.2.39` saved records (including historical `proofs`, `intent`, `end`, `scope.policy`, and `presentation` fields); an exported JSON file or standalone `go` is no authority.
 The validated answer writer is `./adlc approve <slug> --object merge --prepared <proposal-id> --answer go|stop|explain`.
-`go` requires the final completion summary and follow-up decisions; `stop` requires the operator's reason; `explain` keeps the decision pending and grants nothing.
-In an attended delivery, `./adlc merge <slug>` records the proposal before any merge check, so the operator answers before the check, and with a saved `go` the same command checks and delivers.
-A newly recorded merge check with a failed case that it executed, not one that it retained, or with a failed check, writes the event `end`: it removes the saved proposal and its answer, `approve` then refuses the old proposal id, and the next `./adlc merge <slug>` records a new proposal.
-An interruption with no failed case writes no `end` and keeps the answer.
+`go` requires the completion summary; `stop` requires the operator's reason; `explain` keeps the decision pending and grants nothing.
+Saving an explicit answer is separate from readiness to write: `approve --object merge` records `go` or `stop` for the presented proposal even while delivery is temporarily ineligible (such as a conflict after the target moved), provided the closed feature and its local destination still match.
+In an attended delivery, `./adlc merge <slug>` records the proposal before any merge check, so the operator answers once before the check, and with a saved `go` the same command checks and delivers.
 
-The proposal binds the reviewed feature and close, original full source tree and target, local repository identity, fingerprints of origin's effective fetch and push destinations, destination branch, authorized writes, linked issue, acknowledged failing tested commit, and material delivery policy.
-Generated target merges and evidence commits require exact full-tree and parent proof, recorded before and after the commit.
+The proposal binds the feature slug, source branch (`source_ref`), feature creation identity (`created`, or recovered from the legacy source commit), local repository identity, push destination digest, destination branch (`target_ref`), respecification floor (`lifecycle.respecify_floor`, or recovered from the legacy source commit), and authorized writes.
+Saved `go` stays valid across moving target branches, ADLC version and policy-format changes (including existing legacy records), configuration changes, regenerated verification evidence, conflict resolution, post-close review and resolve commits, test and code repairs, failed or retried checks, batch regression status changes, lock or lease contention, restarts, partial writes, and routine metadata updates.
+Explicit `stop` suspends delivery across restarts, repairs, upgrades, and switches to unattended (`no-stops`) mode until explicitly replaced by the operator.
+An optional `candidate` commit SHA marks a built merge candidate so lock-pin activation works before reading config.
 Invocation identity and consumed rounds are local records too: a child cannot reset the three-candidate bound.
 No saved step counter decides completion; Git and Linear remain its owners.
-A stopped, absent, malformed, pending, or inapplicable record permits no attended delivery.
-For a damaged record or an abandoned generated-commit intent, discard the saved grant with `git update-ref -d refs/adlc/delivery/<slug>`, then prepare and answer again; read-only observation treats an invalid record as absent, and a `no-stops` delivery discards it because it needs no grant.
+A stopped, absent, malformed, pending, or inapplicable record permits no attended delivery, and an explicit `stop` blocks unattended delivery too.
+For a damaged record, preserve the exact ref named in the refusal message so unconfirmed publication proof or an explicit `stop` is not lost; inspect that ref's commits and repair its invalid transition before retrying without touching another branch's ref (read-only observation treats an invalid record as absent).
 Git object integrity detects altered history; it does not authenticate a hostile workstation shell user who can manufacture an entirely valid command history.
 A clone at another location needs its own explicit delivery answer.
 

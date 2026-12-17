@@ -68,7 +68,7 @@ A complexity-bearing mechanism needs at least one of these current necessity sou
 - an authoritative requirement or an accepted decision;
 - a mandatory repository invariant or architecture boundary;
 - a verified current call site or implementation constraint;
-- a reachable correctness failure with a concrete counterexample;
+- a concrete example of a current obligation that fails on a supported path;
 - a measured, specified, or derived resource bound;
 - a classified threat at an actual trust boundary.
 
@@ -91,22 +91,25 @@ Prefer the first option that satisfies all current obligations:
 
 If an earlier option works, the later option fails the simplicity assessment.
 
-Compare the whole repair with the original obligation, including when the repair fixes an earlier finding.
-A counterexample can expose a defect in the proposed mechanism without establishing any need for that mechanism.
-For example, a supported reader that loses a saved decision needs a fix.
-If only a retired format triggers the example, check whether any current reader or compatibility promise still covers it.
-A synthetic test can demonstrate a reachable failure before the first incident.
-If deletion or reuse solves the problem, prefer it to another fallback.
-Keep operator decisions, mandatory security actions and independent integrity guarantees in force.
+A counterexample can prove a defect without justifying the proposed repair.
+Trace the failure to an action a caller can take today and the result someone can lose.
+A test can show a supported path before the first incident.
+For a state constructed by editing internals, check whether a caller can produce it at a real boundary or a current reader must handle it.
+
+Weigh the likelihood and severity of the loss and the ease of recovery against the whole repair, including routine interruptions, complexity, maintenance and tests.
+Correct even a minor error at its source when possible.
+If an earlier repair caused the failure, first try removing it or reusing the existing implementation.
 
 ## Safeguards
 
-For each safeguard, validation layer, retry, fallback, confirmation, or recovery path, state:
+A new restriction needs an explicit obligation or a credible risk of serious harm that a simpler correction cannot prevent.
+Even a rare failure can justify stopping a write that would discard another person's work.
+Stop only the action that can cause the loss.
+Preserve unrelated progress, valid operator decisions and required security controls.
 
-- the exact invariant, failure, or threat it handles;
-- why that case is reachable in the current design;
-- the one primary enforcement point;
-- the test or other verification that proves the control, when the control guards a real trust boundary or a requirement the operator asked for; a guard elsewhere needs no test of its own.
+For each safeguard, state what it protects, how the failure can occur and where the primary check belongs.
+For a real trust boundary or an operator requirement, name the test or other verification that proves the control.
+Other safeguards need no test of their own.
 
 Check both the conflict that a safeguard prevents and the ordinary work that it must allow after a handover, a restart, or a reconnect.
 A safeguard that also stops the ordinary continuation holds the work until a person repairs its state by hand, and no test reports it.

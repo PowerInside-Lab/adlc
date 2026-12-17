@@ -4,6 +4,27 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.40 — 2026-12-17
+
+### Changed
+
+- `./adlc merge <slug> --execute` accepts `--open-failure` as an optional argument.
+  A change in batch regression status no longer cancels a saved merge approval.
+- In `code-review` and `resolve`, reviewers and authors weigh the likelihood and consequences of a failure against the cost of the proposed repair.
+  Authors can correct the defect directly or remove an unnecessary mechanism while preserving required security controls and operator decisions.
+
+### Fixed
+
+- `./adlc approve --object merge` saves your answer even when a conflict or a pending check delays delivery.
+  `./adlc merge` keeps your approval through technical repairs, retries, target updates and ADLC upgrades, and verifies the final candidate before delivery.
+  A different feature, changed requirements, a new destination or additional write permission still requires a new decision.
+  An explicit `stop` stays in effect until you change it.
+
+### Known issues
+
+- If the target branch advances twice during a merge that upgrades ADLC from 0.2.39, the older process can report an error after the push succeeds.
+  Run `./adlc merge <slug>` again with the upgraded version to finish delivery.
+
 ## 0.2.39 — 2026-12-16
 
 ### New

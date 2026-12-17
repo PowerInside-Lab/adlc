@@ -126,7 +126,7 @@ The same decision:
 > I recommend merging, because every review finding is fixed.
 > Details: <features_dir>/archive/feedback-reports-per-author/retrospective.md
 
-- **Merge (Recommended):** I run the tests that every merge needs, and when they pass I publish the branch, merge it into main, push main, and close LT-640 without asking again. If a test fails, main conflicts with the branch, or the feature must change, nothing is merged and I ask you again.
+- **Merge (Recommended):** I run the tests that every merge needs, and when they pass I publish the branch, merge it into main, push main, and close LT-640 without asking again. If a test fails or main conflicts with the branch, I repair it and verify the final candidate before merging; I ask you again only if the product behavior or destination must change.
 - **Do not merge yet:** No test runs, and nothing is merged or pushed. The branch waits until you tell me to continue.
 - **Explain:** Tell me what is unclear. Nothing is merged until you answer.
 
