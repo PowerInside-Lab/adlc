@@ -1,6 +1,6 @@
 # ADLC configuration
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-16*
 
 This document states how to configure ADLC for a repository: `.adlc/config.yml`, `.adlc/test-map.yml`, the stage rules in `.adlc/rules/`, and the templates in `.adlc/templates/`.
 [ADLC setup](ADLC%20-%20setup.md) states how to install ADLC and how to upgrade it.
@@ -30,7 +30,8 @@ Without recorded reach data, delivery requires every discovered eligible unit mo
   A missing or empty `test-map.yml` uses the defaults and discovers tracked unit tests.
 - Each path is relative to the repository root: no leading `/`, no `..`, no `\`.
   ADLC does not check that a path exists.
-- In `paths`, `exclude_paths`, and `invalidate_on` of a check and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
+- In `paths` and `invalidate_on` of a check and in `brief.conditional_reads`, an entry that ends with `/` matches a directory and everything below it; any other entry matches one file.
+- In `exclude_paths` of a check, literal file paths and trailing-slash directory entries match the same way, and repository-relative path patterns also support `*`, `?`, and full-segment `**` (for example, `frontend/src/**/*.test.ts`).
 - In the trees of `test-map.yml`, an entry matches as a string prefix.
   End a directory entry with `/`, so that `backend/` does not also match `backend-tools/`.
 - ADLC counts a change to either file as a change to ADLC code, not to the application.
@@ -187,7 +188,7 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `name` | required | A unique name, which the verification record shows. |
 | `command` | required | The command as a list of strings. |
 | `paths` | `[]` | The check runs only when a changed path matches. An empty list runs the check for every change. `--full` runs every check. |
-| `exclude_paths` | `[]` | Changed paths that do not start the check. |
+| `exclude_paths` | `[]` | Changed repository-relative paths, trailing-slash directories, or glob patterns (`*`, `?`, and full-segment `**`) that do not start the check or invalidate carried delivery results unless matched by `invalidate_on`. |
 | `invalidate_on` | `[]` | Additional paths that invalidate a passed delivery result without selecting the check on their own. Requires non-empty `paths`. A matching entry still prevents reuse inside `exclude_paths`. |
 | `scope` | `static` | `static`: the check runs at each `./adlc verify`. `final`: the check runs only in the final and delivery checks, after the tests. |
 | `prerequisite` | none | A command that runs once before the checks, for example `[uv, sync, --quiet]`. When it fails, the verification fails. |
@@ -207,6 +208,9 @@ A delivery check does not start a check with `paths` again when its latest final
 ADLC compares the tree that the earlier run tested with the current tree, including deletions and both sides of renames.
 The result covers the current tree when no changed path matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`.
 `exclude_paths` applies to ordinary triggers; an explicit `invalidate_on` match still prevents reuse inside an excluded path.
+In `exclude_paths`, `*` and `?` match within one path segment without crossing `/`; `**` as a complete path segment matches zero or more directories when leading or intermediate and any file beneath the preceding path when trailing (just like a trailing `/`).
+Non-wildcard characters such as `[` and `]` match literally so framework route paths (for example, `frontend/src/routes/[id]/page.tsx`) keep exact matching.
+Configuration loading refuses absolute paths, backslashes, drive prefixes, `.` or `..` segments, empty segments (`//`), non-standalone `**` (such as `**.test.ts`), leading `!` negation, and `{` / `}` brace expansion before verification runs.
 `invalidate_on` does not change initial selection, prerequisites, full runs, or `ADLC_CHECK_INPUT`, and keeps no-reader entries in the tested tree snapshot without turning them into triggers for command checks or Python tests.
 For a check with `selection: true`, a `focused` result covers only the same change set, and a `full` result covers each request; when invalidated, the rerun keeps the current feature's selection request.
 The verification block then shows `result of run <n>, inputs unchanged` for a carried check, and the check adds no command time.
@@ -506,7 +510,7 @@ Without reach data, delivery runs the whole discovered eligible unit suite; paid
 | Key | What it does |
 | --- | --- |
 | `always_full` | Additional whole-suite inputs. ADLC derives pytest configuration, dependency locks, root conftests, and pytest plugins. A change to such an input can require the whole tier. |
-| `reverse_map` | Readers of a path that imports cannot establish. Values are a reader list or `{readers: [...], declared_only: true}`; the mark makes that entry authoritative. The most specific entry owns both readers and mark. `[]` declares no readers. |
+| `reverse_map` | Readers of a path that imports cannot establish. Values are a reader list or a mapping with `readers`, optional `declared_only: true` and optional `audit_cases`. The mark makes the entry authoritative. The most specific entry owns all fields. `[]` declares no readers. |
 | `mention_only_root_file_references` | `[module, path]` pairs: the module names the path but does not read it. |
 | `schema_trees` | For an ORM project: `migrations`, `models`, and `repositories` let a changed migration or model select the tests that read its tables; `migration_check` names an integration module that runs at each migration change. |
 
@@ -526,8 +530,8 @@ Without reach data, delivery runs the whole discovered eligible unit suite; paid
 
 | Key | What it does |
 | --- | --- |
-| `smoke.application` | Unit test modules added to application delivery checks, except the Python-independent path class below. Each must be a unit test module of the repository. |
-| `source_audits.all` | Test cases (`module::test`) added to delivery checks, without their whole modules, except the Python-independent path class below. |
+| `smoke.application` | Unit test modules added to application delivery checks, subject to the safe input exceptions below. Each must be a unit test module of the repository. |
+| `source_audits.all` | Test cases (`module::test`) added to delivery checks, without their whole modules, subject to the safe input exceptions below. |
 
 A resolved change confined to configured safe trees or safe root files, outside Python source/test trees and `always_full`, can keep an empty Python selection.
 An empty reverse-map declaration and a complete source search with no Python readers establish this exception; an unknown reader result does not.
@@ -536,6 +540,32 @@ Explicit cases, supplied or qualified readers, and required prior failures still
 With no prepared pytest work and no applicable final command check, the run skips the shared test lock.
 Matching static commands still run without that lock; final commands retain admission, and failed required commands still fail verification.
 Delivery evidence recomputes the exception from current selection facts and accepts no fabricated passing cases.
+
+When only registered source audits read a safe input, list their exact case names on its reverse-map entry in `.adlc/test-map.yml`.
+Keep each module in `readers` and each case in `source_audits.all`.
+For example, a test that scans a directory can read each file without naming it.
+
+```yaml
+safe_trees: [web/]
+reverse_map:
+  web/pages/:
+    readers: [tests/test_sources.py]
+    declared_only: true
+    audit_cases:
+      - tests/test_sources.py::test_page_imports
+source_audits:
+  all:
+    - tests/test_sources.py::test_page_imports
+    - tests/test_sources.py::test_other_inputs
+```
+
+For a change confined to `web/pages/home.ts`, derived debug and final verification require only `test_page_imports` from this example.
+For multiple eligible inputs, ADLC selects each associated case once.
+The same base, safe path and source search conditions apply.
+ADLC keeps ordinary coverage if any reader module lacks a case, the search finds a conflicting reference, or runtime files also change.
+Only declare `audit_cases` when the listed cases account for every read, including directory scans by other tests in the same module.
+If an ordinary test also scans the directory, omit `audit_cases` and keep its reader module.
+The declaration leaves explicit selections, required previous failures, command checks and full runs unchanged.
 
 ADLC recognizes its own repository by `src/adlc/` and derives its internal unit tests and package scans.
 Consumer configuration contains no separate ADLC suite or package-scan declaration.

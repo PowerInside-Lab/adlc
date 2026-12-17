@@ -24,6 +24,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -79,6 +80,14 @@ FAILURE_LABELS = {"crash", "case-frame", "test-definition"}
 CHUNK_BYTES = 8192
 INACTIVITY_SECONDS = 600
 MONITOR_SECONDS = 1.0
+#: Minimum failed or erroring cases in one delivery suite execution sharing one
+#: failure before ADLC skips the optional retry pass.
+SHARED_FAILURE_THRESHOLD = 5
+#: Maximum failed or erroring cases in one delivery suite execution eligible for
+#: the optional flaky-case retry pass.
+MAX_RETRY_CASES = 20
+#: Wall-clock limit in seconds for one delivery retry invocation.
+RETRY_WALL_SECONDS = 300
 #: The stages whose unfiltered derived run takes the delivery check's required
 #: selection: changed tests, smoke cases, and source audits.
 REQUIRED_SELECTION_STAGES = ("implement", "code-review", "resolve")
@@ -222,6 +231,8 @@ class Check:
     execution_fingerprint: str | None = None
     # Invocation-local boundary; not part of the check record.
     signal_events_limit: int | None = None
+    # Invocation-local wall-clock stop marker; not part of the check record.
+    wall_timed_out: bool = False
 
     @property
     def selection_valid(self) -> bool:
@@ -462,6 +473,9 @@ def run_check(
     expected: list[str] | None = None,
     owned: bool = False,
     env: Mapping[str, str] | None = None,
+    wall_seconds: float | None = None,
+    operation: str | None = None,
+    progress_stream: TextIO | None = None,
 ) -> Check:
     """Monitor output, recorded progress, process exit, and owned-child cleanup.
 
@@ -473,15 +487,38 @@ def run_check(
     began = last_progress = time.monotonic()
     cleanup_began = None
     events = PytestCaseEvents(expected) if events_path is not None else None
+    retry_total = (
+        len(expected) if operation == "retry" and expected is not None else None
+    )
+    last_reported_done = 0
 
-    def capture_stop() -> None:
-        nonlocal cleanup_began
-        cleanup_began = time.monotonic()
-        if events_path is not None:
+    def capture_events_limit() -> None:
+        if events_path is not None and check.signal_events_limit is None:
             try:
                 check.signal_events_limit = events_path.stat().st_size
             except OSError:
                 check.signal_events_limit = 0
+
+    def capture_stop() -> None:
+        nonlocal cleanup_began
+        cleanup_began = time.monotonic()
+        capture_events_limit()
+
+    def emit_retry_progress() -> tuple[int, int, int]:
+        nonlocal last_reported_done
+        if retry_total is None or events is None:
+            return 0, 0, 0
+        done, passed, failed = events.completed_summary()
+        if done != last_reported_done:
+            last_reported_done = done
+            remaining = max(0, retry_total - done)
+            if progress_stream is not None:
+                progress_stream.write(
+                    f"adlc: retry progress ({suite}): {done}/{retry_total} done, "
+                    f"{remaining} remaining ({passed} passed, {failed} failed)\n"
+                )
+                progress_stream.flush()
+        return done, passed, failed
 
     process = heavy_run.start(
         list(command),
@@ -493,6 +530,12 @@ def run_check(
         stderr=subprocess.STDOUT,
         bufsize=0,
     )
+    if retry_total is not None and progress_stream is not None:
+        progress_stream.write(
+            f"adlc: retrying {retry_total} failed {suite} case(s) "
+            f"(0/{retry_total} done, {retry_total} remaining)\n"
+        )
+        progress_stream.flush()
     pending = ""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
@@ -507,12 +550,30 @@ def run_check(
                     events.read(events_path)
                     if events.progress_count != before:
                         last_progress = time.monotonic()
+                done, _, _ = emit_retry_progress()
                 now = time.monotonic()
                 exited = heavy_run.poll_cleanup(process)
                 if not output_open and exited:
                     break
                 if heavy_run.stopping() and check.stopped is None:
                     check.stopped = "a termination signal stopped the recorded command"
+                elif (
+                    wall_seconds is not None
+                    and check.stopped is None
+                    and now - began >= wall_seconds
+                ):
+                    counts = (
+                        f"; {done}/{retry_total} done, "
+                        f"{max(0, retry_total - done)} remaining"
+                        if retry_total is not None
+                        else ""
+                    )
+                    check.stopped = (
+                        f"{suite} {operation or name} stopped after {now - began:.0f} s "
+                        f"(limit {wall_seconds:.0f} s){counts}"
+                    )
+                    check.wall_timed_out = True
+                    capture_events_limit()
                 elif (
                     events is not None
                     and check.stopped is None
@@ -525,9 +586,19 @@ def run_check(
                 if check.stopped is not None:
                     heavy_run.stop(process)
                     exited = heavy_run.poll_cleanup(process)
+                progress_op = (
+                    "cleanup"
+                    if check.stopped
+                    else (
+                        f"retry ({done}/{retry_total} done, "
+                        f"{max(0, retry_total - done)} remaining)"
+                        if retry_total is not None
+                        else (operation or name)
+                    )
+                )
                 heavy_run.update_progress(
                     suite,
-                    "cleanup" if check.stopped else name,
+                    progress_op,
                     now - last_progress,
                     events.last_event if events is not None else "",
                     now,
@@ -540,6 +611,8 @@ def run_check(
                     timeout = min(
                         timeout, max(0, INACTIVITY_SECONDS - (now - last_progress))
                     )
+                if wall_seconds is not None and check.stopped is None:
+                    timeout = min(timeout, max(0, wall_seconds - (now - began)))
                 for key, _ in selector.select(timeout):
                     try:
                         chunk = os.read(key.fd, CHUNK_BYTES)
@@ -562,12 +635,19 @@ def run_check(
     finally:
         if heavy_run.stopping():
             check.stopped = "a termination signal stopped the recorded command"
+            check.wall_timed_out = False
         heavy_run.stop(process)
         while not heavy_run.poll_cleanup(process):
             time.sleep(heavy_run.POLL_SECONDS)
         if process.stdout is not None:
             process.stdout.close()
         check.returncode = process.wait()
+        if events is not None and events_path is not None and check.stopped is None:
+            events.read(events_path)
+            emit_retry_progress()
+        if retry_total is not None and progress_stream is not None and check.wall_timed_out:
+            progress_stream.write(f"adlc: {check.stopped}\n")
+            progress_stream.flush()
         ended = time.monotonic()
         check.cleanup_seconds = (
             max(0, ended - cleanup_began) if cleanup_began is not None else 0.0
@@ -1814,11 +1894,11 @@ def _prepared_lock(
             final_checks += _selected_final_checks(root, decision, mode, deferred=True)
     if (
         decision.baseline != "unresolved"
-        and affected.python_independent_paths(decision.changed, root=root)
         and not any(required.values())
         and not any((cases or {}).values())
         and not any((readers or {}).values())
         and not final_checks
+        and affected.python_independent_paths(decision.changed, root=root)
     ):
         if not unchanged():
             raise StalePreparation
@@ -2454,9 +2534,14 @@ def render(report: Report) -> str:
             and report.stage == "resolve"
             and report.feature_reader_modules is not None
         )
+        retry_stops = (
+            _retry_stop_lines(report.suites) if report.scope == "final" else []
+        )
+        if retry_stops:
+            lines += [f"  {line}" for line in retry_stops]
         if incomplete:
             lines += [f"  {line}" for line in unfinished_delivery_work(report.suites)]
-        if incomplete or (covered_resolve and report.result == "failed"):
+        if incomplete or retry_stops or (covered_resolve and report.result == "failed"):
             lines.append(
                 "  next action: "
                 + delivery_next_action(
@@ -2607,43 +2692,132 @@ def failed_cases(suites: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]
     ]
 
 
+def _retry_stop_lines(
+    suites: Mapping[str, Any], *, include_shared_detail: bool = False
+) -> list[str]:
+    """One summary line for each suite whose delivery retry pass was skipped or stopped."""
+    lines: list[str] = []
+    for suite, value in suites.items():
+        stop = value.get("retry_stop") if isinstance(value, Mapping) else None
+        if not isinstance(stop, Mapping):
+            continue
+        verb = "stopped" if stop.get("kind") == "time-limit" else "skipped"
+        reason = str(stop.get("reason") or stop.get("kind") or "")
+        if not reason:
+            continue
+        line = f"{suite} retry {verb}: {reason}"
+        groups = stop.get("groups")
+        if (
+            include_shared_detail
+            and stop.get("kind") == "shared-failure"
+            and isinstance(groups, list)
+            and groups
+            and isinstance(groups[0], Mapping)
+        ):
+            first = groups[0]
+            line += (
+                f" — shared {first.get('phase', '')} failure across "
+                f"{first.get('count', 0)} case(s) "
+                f"(e.g. {first.get('sample', '')}): {first.get('first_line', '')}"
+            )
+        lines.append(line)
+    return lines
+
+
+def _append_phase_failure(
+    lines: list[str], phase: str, failure: Mapping[str, Any]
+) -> None:
+    for label in _LOCATION_WORDS:
+        for location in failure["locations"]:
+            if location["label"] == label:
+                lines.append(
+                    f"    {_LOCATION_WORDS[label]}: "
+                    f"{location['file']}:{location['line']}"
+                )
+    lines.append(f"    {phase} message:")
+    lines += [f"      {line}" for line in failure["message"].splitlines()]
+    if failure["truncated"]:
+        lines.append("      (message cut at the recorder's bound)")
+
+
 def _failure_section(report: Report) -> list[str]:
     """The failure report of each failed or erroring case, above the tail."""
     failed = failed_cases(report.suites)
     if not failed:
         return []
-    lines = ["", "  failed cases:"]
-    for suite, node, result in failed[:MAX_PRINTED_FAILURES]:
-        partial = (
-            " (unfinished phase evidence)"
-            if node not in report.suites[suite].get("cases", {})
-            else ""
-        )
-        lines.append(f"  {node} ({suite}): {result['outcome']}{partial}")
-        reported = False
-        for phase in ("setup", "call", "teardown"):
-            failure = result.get("phases", {}).get(phase, {}).get("failure")
-            if failure is None:
-                continue
-            reported = True
-            for label in _LOCATION_WORDS:
-                for location in failure["locations"]:
-                    if location["label"] == label:
-                        lines.append(
-                            f"    {_LOCATION_WORDS[label]}: "
-                            f"{location['file']}:{location['line']}"
-                        )
-            lines.append(f"    {phase} message:")
-            lines += [f"      {line}" for line in failure["message"].splitlines()]
-            if failure["truncated"]:
-                lines.append("      (message cut at the recorder's bound)")
-        if not reported:
-            lines.append("    no failure report was recorded")
-    if len(failed) > MAX_PRINTED_FAILURES:
-        lines.append(
-            f"  {len(failed) - MAX_PRINTED_FAILURES} more failed case(s) "
-            "in the local verification record"
-        )
+    shared_lines: list[str] = []
+    covered_phases: set[tuple[str, str, str]] = set()
+    if report.scope == "final":
+        for suite, evidence in report.suites.items():
+            suite_cases = {
+                **evidence.get("failures", {}),
+                **evidence.get("cases", {}),
+            }
+            suite_nodes = [
+                node
+                for node, res in suite_cases.items()
+                if res.get("outcome") in ("failed", "error")
+            ]
+            for group in _shared_failure_groups(suite_cases, suite_nodes):
+                phase = group["phase"]
+                sample = group["sample"]
+                shared_lines.append(
+                    f"  shared failure ({suite}, {phase}, {group['count']} cases, e.g. {sample}):"
+                )
+                sample_failure = (
+                    suite_cases.get(sample, {})
+                    .get("phases", {})
+                    .get(phase, {})
+                    .get("failure")
+                )
+                if isinstance(sample_failure, Mapping):
+                    _append_phase_failure(shared_lines, phase, sample_failure)
+                else:
+                    shared_lines.append(f"    {group['first_line']}")
+                for node in group["nodes"]:
+                    covered_phases.add((suite, node, phase))
+    remaining_failed: list[tuple[str, str, dict[str, Any]]] = []
+    for suite, node, result in failed:
+        phases = result.get("phases") or {}
+        failed_phases = [
+            phase
+            for phase in ("setup", "call", "teardown")
+            if phases.get(phase, {}).get("outcome") == "failed"
+            and not phases.get(phase, {}).get("xfail")
+        ]
+        if failed_phases and all(
+            (suite, node, phase) in covered_phases for phase in failed_phases
+        ):
+            continue
+        remaining_failed.append((suite, node, result))
+    lines: list[str] = []
+    if shared_lines:
+        lines += ["", *shared_lines]
+    if remaining_failed:
+        lines += ["", "  failed cases:"]
+        for suite, node, result in remaining_failed[:MAX_PRINTED_FAILURES]:
+            partial = (
+                " (unfinished phase evidence)"
+                if node not in report.suites[suite].get("cases", {})
+                else ""
+            )
+            lines.append(f"  {node} ({suite}): {result['outcome']}{partial}")
+            reported = False
+            for phase in ("setup", "call", "teardown"):
+                if (suite, node, phase) in covered_phases:
+                    continue
+                failure = result.get("phases", {}).get(phase, {}).get("failure")
+                if failure is None:
+                    continue
+                reported = True
+                _append_phase_failure(lines, phase, failure)
+            if not reported:
+                lines.append("    no failure report was recorded")
+        if len(remaining_failed) > MAX_PRINTED_FAILURES:
+            lines.append(
+                f"  {len(remaining_failed) - MAX_PRINTED_FAILURES} more failed case(s) "
+                "in the local verification record"
+            )
     return lines
 
 
@@ -4702,8 +4876,10 @@ def _reusable_feature_run(
     )
     if previous is None:
         return None
-    independent = affected.python_independent_paths(decision.changed, root=root)
-    missing_map_units = () if independent else reach.missing_map_unit_modules(root)
+    safe_audits = _safe_input_audits(root, decision)
+    if safe_audits and not _audit_cases_present(previous["suites"], safe_audits, root):
+        return None
+    missing_map_units = () if safe_audits is not None else reach.missing_map_unit_modules(root)
     if missing_map_units:
         unit_subjects = (
             (previous.get("suites") or {}).get("unit", {}).get("required_subjects")
@@ -5173,6 +5349,86 @@ _PRE_COMMIT_PATCH = re.compile(r"\bpatch\d+-\d+\b")
 _HOOK_PADDING = re.compile(r"\.{3,}(?=(?:Passed|Failed|Skipped)\b)")
 
 
+_PHASE_ORDER: Mapping[str, int] = MappingProxyType(
+    {"setup": 0, "call": 1, "teardown": 2}
+)
+
+
+def _normalized_failure_line(failure: Mapping[str, Any]) -> str | None:
+    """First normalized line of a recorded phase failure, or `None` when empty."""
+    lines = str(failure.get("message") or "").splitlines()
+    first = lines[0].strip() if lines else ""
+    if not first:
+        return None
+    # A bare exception name, as `AssertionError:` before pytest's
+    # `assert 2 == 0` when the assertion message is empty, identifies no
+    # failure, so the next line is compared with it.
+    if _BARE_EXCEPTION.fullmatch(first) and len(lines) > 1:
+        first = f"{first} {lines[1].strip()}"
+    first = _PYTEST_TMP_COUNTER.sub(r"\1", _PYTEST_TMP.sub("<pytest-tmp>", first))
+    first = _REQUEST_ID.sub("<request-id>", first)
+    first = _COMMIT_HASH.sub(r"\1<commit>]", first)
+    first = _PRE_COMMIT_PATCH.sub("<patch>", first)
+    return _HOOK_PADDING.sub("...", first)
+
+
+def _shared_failure_groups(
+    cases: Mapping[str, Mapping[str, Any]],
+    nodes: Sequence[str],
+    *,
+    threshold: int = SHARED_FAILURE_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Failed phase groups shared by at least `threshold` cases, ignoring per-test locations."""
+    grouped: dict[tuple[str, str, str], list[str]] = {}
+    for node in nodes:
+        case = cases.get(node)
+        if not isinstance(case, Mapping) or case.get("outcome") not in (
+            "failed",
+            "error",
+        ):
+            continue
+        phases = case.get("phases")
+        if not isinstance(phases, Mapping):
+            continue
+        for phase in ("setup", "call", "teardown"):
+            report = phases.get(phase)
+            if (
+                not isinstance(report, Mapping)
+                or report.get("outcome") != "failed"
+                or report.get("xfail")
+            ):
+                continue
+            failure = report.get("failure")
+            if not isinstance(failure, Mapping):
+                continue
+            first = _normalized_failure_line(failure)
+            if not first:
+                continue
+            exc_type = str(failure.get("exception_type") or "")
+            grouped.setdefault((phase, exc_type, first), []).append(node)
+    shared = [
+        {
+            "phase": phase,
+            "exception_type": exc_type,
+            "first_line": first,
+            "count": len(members),
+            "sample": members[0],
+            "nodes": members,
+        }
+        for (phase, exc_type, first), members in grouped.items()
+        if len(members) >= threshold
+    ]
+    shared.sort(
+        key=lambda item: (
+            -item["count"],
+            _PHASE_ORDER[item["phase"]],
+            item["exception_type"],
+            item["first_line"],
+        )
+    )
+    return shared
+
+
 def failure_signature(case: dict[str, Any]) -> tuple[PhaseFailure, ...] | None:
     """What identifies the failure of one case: each test phase that failed
     and was not an expected failure, in setup, call, teardown order, with the
@@ -5200,20 +5456,9 @@ def failure_signature(case: dict[str, Any]) -> tuple[PhaseFailure, ...] | None:
         if report.get("outcome") != "failed" or report.get("xfail"):
             continue
         failure = report.get("failure") or {}
-        lines = str(failure.get("message") or "").splitlines()
-        first = lines[0].strip() if lines else ""
+        first = _normalized_failure_line(failure)
         if not first:
             return None
-        # A bare exception name, as `AssertionError:` before pytest's
-        # `assert 2 == 0` when the assertion message is empty, identifies no
-        # failure, so the next line is compared with it.
-        if _BARE_EXCEPTION.fullmatch(first) and len(lines) > 1:
-            first = f"{first} {lines[1].strip()}"
-        first = _PYTEST_TMP_COUNTER.sub(r"\1", _PYTEST_TMP.sub("<pytest-tmp>", first))
-        first = _REQUEST_ID.sub("<request-id>", first)
-        first = _COMMIT_HASH.sub(r"\1<commit>]", first)
-        first = _PRE_COMMIT_PATCH.sub("<patch>", first)
-        first = _HOOK_PADDING.sub("...", first)
         locations = tuple(
             (str(location["label"]), str(location["file"]), int(location["line"]))
             for location in failure.get("locations") or []
@@ -6598,6 +6843,9 @@ def phase_test_problems(
         expected_final_checks=required_final_checks,
         root=root,
     )
+    safe_audits = _safe_input_audits(root, selection.decision)
+    if safe_audits and not _audit_cases_present(entry.get("suites") or {}, safe_audits, root):
+        coverage.append(f"derived debug run {entry['seq']} omitted required source audits")
     if coverage:
         return PhaseTestCheck(
             coverage, f"run `{derive}`, then run this completion again"
@@ -6993,7 +7241,12 @@ def case_outcome(
     if "attempts" not in case:
         return str(case.get("outcome", "incomplete"))
     if not retry_passed(node, case, root=root):
-        return "failed" if case.get("retry_complete") else "incomplete"
+        if case.get("retry_complete"):
+            return "failed"
+        if case.get("retry_stopped") == "time-limit":
+            outcome = case.get("outcome")
+            return str(outcome) if outcome in ("failed", "error") else "failed"
+        return "incomplete"
     from adlc import config, linear
 
     owner = case.get("owner") or {}
@@ -7157,6 +7410,24 @@ def _uncollected_modules(value: dict[str, Any]) -> list[str]:
     return list(uncollected)
 
 
+def _safe_input_audits(
+    root: Path, decision: affected.Decision | None
+) -> tuple[str, ...] | None:
+    if decision is None or decision.baseline == "unresolved":
+        return None
+    return affected.safe_input_audits(decision.changed, root=root)
+
+
+def _audit_cases_present(suites: dict, expected: Sequence[str], root: Path) -> bool:
+    for named in expected:
+        suite = suites.get(_module_suite(named.partition("::")[0], root), {})
+        if named not in (suite.get("required_subjects") or ()) or not any(
+            _is_case_of(node, named) for node in suite.get("required_ids") or ()
+        ):
+            return False
+    return True
+
+
 def _audits_hold(
     run: dict[str, Any], root: Path | None = None,
     *, decision: affected.Decision | None = None,
@@ -7173,11 +7444,8 @@ def _audits_hold(
         settings = regression.load(resolved_root)
     except StateError:
         return False
-    independent = (
-        decision is not None and decision.baseline != "unresolved"
-        and affected.python_independent_paths(decision.changed, root=resolved_root)
-    )
-    expected = [] if independent else [*settings.source_audits["all"]]
+    safe_audits = _safe_input_audits(resolved_root, decision)
+    expected = list(settings.source_audits["all"] if safe_audits is None else safe_audits)
     if run.get("test_group") in ("adlc", "mixed"):
         expected += list(settings.source_audits["adlc"])
     suites = run.get("suites") or {}
@@ -7188,14 +7456,7 @@ def _audits_hold(
             isinstance(value, dict) and "required_subjects" in value
             for value in suites.values()
         )
-        and all(
-            named in suites[suite_name]["required_subjects"]
-            and any(
-                _is_case_of(node, named) for node in suites[suite_name]["required_ids"]
-            )
-            for named in expected
-            for suite_name in [_module_suite(named.split("::", 1)[0], resolved_root)]
-        )
+        and _audit_cases_present(suites, expected, resolved_root)
     )
 
 
@@ -7226,11 +7487,8 @@ def has_delivery_policy(
         ):
             return False
     resolved_root = root or affected.repository_root()
-    independent = (
-        decision is not None and decision.baseline != "unresolved"
-        and affected.python_independent_paths(decision.changed, root=resolved_root)
-    )
-    missing_map_units = () if independent else reach.missing_map_unit_modules(resolved_root)
+    safe_audits = _safe_input_audits(resolved_root, decision)
+    missing_map_units = () if safe_audits is not None else reach.missing_map_unit_modules(resolved_root)
     if missing_map_units:
         proof_selection = (run.get("delivery_proof") or {}).get("selection") or {}
         if run.get("delivery_proof") and proof_selection.get("missing_map_units") != list(missing_map_units):
@@ -7297,6 +7555,21 @@ def delivery_next_action(
         for node, case in value.get("cases", {}).items()
     ):
         return f"flaky-test owner publication is unconfirmed; retry `./adlc merge {slug}` to confirm the saved occurrence without repeating its completed retry"
+    retry_stops = [
+        value["retry_stop"]
+        for value in suites.values()
+        if isinstance(value, Mapping) and isinstance(value.get("retry_stop"), Mapping)
+    ]
+    if retry_stops and (report is None or report.scope == "final"):
+        subject = (
+            "the shared failure"
+            if any(stop.get("kind") == "shared-failure" for stop in retry_stops)
+            else "the failing tests"
+        )
+        return (
+            f"repair {subject} on the feature branch (or on the target branch if proved at base), "
+            f"then run `./adlc merge {slug}` again"
+        )
     if (
         report is not None and report.stage == "resolve"
         and report.scope == "debug" and report.feature_reader_modules is not None
@@ -7620,6 +7893,45 @@ class PytestCaseEvents:
         if kind != "phase" and self.last_case_phase:
             self.last_event += f"; last case phase: {self.last_case_phase}"
 
+    @staticmethod
+    def _case_outcome_from_phases(
+        reports: Mapping[str, Mapping[str, Any]],
+    ) -> str | None:
+        setup, call, teardown = (
+            reports.get(phase) for phase in ("setup", "call", "teardown")
+        )
+        if not setup or not teardown or (setup["outcome"] == "passed" and not call):
+            return None
+        if setup["outcome"] == "failed" or teardown["outcome"] == "failed":
+            return "error"
+        if setup["outcome"] == "skipped":
+            return "xfailed" if setup["xfail"] else "skipped"
+        if teardown["outcome"] == "skipped":
+            return "xfailed" if teardown["xfail"] else "skipped"
+        if call:
+            return (
+                ("xfailed" if call["outcome"] == "skipped" else "xpassed")
+                if call["xfail"]
+                else str(call["outcome"])
+            )
+        return None
+
+    def completed_summary(self) -> tuple[int, int, int]:
+        """Count completed, passed, and non-passing cases from accepted phase events."""
+        done = passed = failed = 0
+        for node, reports in self.phases.items():
+            if node in self.invalid_nodes:
+                continue
+            outcome = self._case_outcome_from_phases(reports)
+            if outcome is None:
+                continue
+            done += 1
+            if outcome == "passed":
+                passed += 1
+            else:
+                failed += 1
+        return done, passed, failed
+
     def result(self, *, allow_empty: bool = False) -> dict[str, Any]:
         result = {**self.data, "cases": {}, "failures": {}}
         for node, reports in self.phases.items():
@@ -7642,24 +7954,8 @@ class PytestCaseEvents:
         for node, reports in self.phases.items():
             if node in self.invalid_nodes:
                 continue
-            setup, call, teardown = (
-                reports.get(phase) for phase in ("setup", "call", "teardown")
-            )
-            if not setup or not teardown or (setup["outcome"] == "passed" and not call):
-                continue
-            if setup["outcome"] == "failed" or teardown["outcome"] == "failed":
-                outcome = "error"
-            elif setup["outcome"] == "skipped":
-                outcome = "xfailed" if setup["xfail"] else "skipped"
-            elif teardown["outcome"] == "skipped":
-                outcome = "xfailed" if teardown["xfail"] else "skipped"
-            elif call:
-                outcome = (
-                    ("xfailed" if call["outcome"] == "skipped" else "xpassed")
-                    if call["xfail"]
-                    else call["outcome"]
-                )
-            else:
+            outcome = self._case_outcome_from_phases(reports)
+            if outcome is None:
                 continue
             result["cases"][node] = {
                 "outcome": outcome,
@@ -8434,10 +8730,6 @@ def prepare_selected_cases(
     cases = cases or {}
     readers = readers or {}
     scopes = resolve_suite_scopes(root, decision, mode)
-    independent = (
-        decision.baseline != "unresolved"
-        and affected.python_independent_paths(decision.changed, root=root)
-    )
     if decision.baseline == "unresolved":
         for scope in scopes.values():
             scope.update(
@@ -8447,6 +8739,7 @@ def prepare_selected_cases(
     # The required modules of each suite in a delivery-shaped run.
     additions: dict[str, list[str]] = {}
     settings = None
+    facts = GitChangeFacts(root)
     if (
         mode == "reach"
         and (retain_from == "final" or delivery_shape)
@@ -8457,12 +8750,18 @@ def prepare_selected_cases(
         from adlc import regression
 
         settings = regression.load(root)
+        safe_audits = _safe_input_audits(root, decision)
+        # Retention must recognize every registered audit, including an
+        # unrelated one that a previous failure makes mandatory again.
+        facts.audit_cache.update(settings.source_audits)
+        if safe_audits is not None:
+            settings = replace(settings, source_audits={**settings.source_audits, "all": safe_audits})
         fixed = affected.delivery_additions(decision.changed, root=root)
         for suite, scope in scopes.items():
             members = set(affected.suite_test_modules(root, suite))
             smoke = (
                 settings.smoke.get(suite, ())
-                if not independent and suite in SMOKE_SUITES[decision.test_group]
+                if safe_audits is None and suite in SMOKE_SUITES[decision.test_group]
                 else ()
             )
             additions[suite] = list(
@@ -8472,7 +8771,7 @@ def prepare_selected_cases(
                         *readers.get(suite, ()),
                         *fixed.get(suite, ()),
                         *smoke,
-                        *(reach.missing_map_unit_modules(root) if suite == "unit" and not independent else ()),
+                        *(reach.missing_map_unit_modules(root) if suite == "unit" and safe_audits is None else ()),
                     ]
                 )
             )
@@ -8504,14 +8803,10 @@ def prepare_selected_cases(
                         ]
                     )
                 )
-    if not independent and mode == "reach" and (retain_from == "final" or delivery_shape):
-        for module in reach.missing_map_unit_modules(root):
-            if module not in scopes["unit"]["modules"]:
-                scopes["unit"]["modules"].append(module)
     tree = affected.tree_hash(root, slug)
     # Share immutable-tree and module comparisons across cases, only for this run.
     prepared = PreparedCases(
-        decision, scopes, additions, settings, tree, GitChangeFacts(root)
+        decision, scopes, additions, settings, tree, facts
     )
     prepared.selection = {
         "keyword": keyword or "",
@@ -8997,6 +9292,10 @@ def run_selected_cases(
             ids: list[str] | None,
             collect: bool,
             modules: list[str] | None = None,
+            *,
+            wall_seconds: float | None = None,
+            operation: str | None = None,
+            progress_stream: TextIO | None = None,
         ) -> tuple[Check, dict[str, Any]]:
             nonlocal invocation_number
             if not collect and not execute:
@@ -9051,6 +9350,9 @@ def run_selected_cases(
                     suite=suite,
                     expected=ids,
                     env=child_env,
+                    wall_seconds=wall_seconds,
+                    operation=operation,
+                    progress_stream=progress_stream,
                 )
             except KeyboardInterrupt:
                 if not heavy_run.stopping():
@@ -9108,9 +9410,7 @@ def run_selected_cases(
                 runs,
                 tree,
                 retain_from,
-                refinements,
-                facts.invalidations,
-                facts.known_trees,
+                facts,
                 decision if delivery_shape and retain_from == "debug" else None,
                 invoke,
                 checks,
@@ -9323,17 +9623,10 @@ def _required_delivery_subjects(
     retain_from: str = "final",
 ) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     required = {suite: list(additions[suite]) for suite in SUITES}
-    independent = (
-        decision.baseline != "unresolved"
-        and affected.python_independent_paths(decision.changed, root=root)
-    )
-    for module in (() if independent else reach.missing_map_unit_modules(root)):
-        if module not in required["unit"]:
-            required["unit"].append(module)
     if retain_from == "final":
         for module in decision.qualified_readers:
             required[_module_suite(module, root)].append(module)
-    for node in (() if independent else audits["all"]):
+    for node in audits["all"]:
         required[_module_suite(node.split("::", 1)[0], root)].append(node)
     if decision.test_group in ("adlc", "mixed"):
         for node in audits["adlc"]:
@@ -9408,11 +9701,7 @@ def _run_delivery_cases(
     runs: list[dict[str, Any]],
     tree: str,
     retain_from: str,
-    refinements: dict[tuple[str, str], set[str] | None],
-    invalidations: dict[
-        str | tuple[str, str], tuple[affected.Decision, list[str], int]
-    ],
-    known_trees: dict[str, bool],
+    facts: GitChangeFacts,
     feature_change: affected.Decision | None,
     invoke: Callable[..., tuple[Check, dict[str, Any]]],
     checks: list[Check],
@@ -9428,7 +9717,7 @@ def _run_delivery_cases(
     all failures from an execution together. An unfinished case means an
     interruption or an execution error.
     """
-    facts = GitChangeFacts(root, invalidations, known_trees, refinements, audits)
+    refinements = facts.refinements
     required, prior_failures = _required_delivery_subjects(
         root, decision, scopes, additions, audits, runs, retain_from
     )
@@ -9565,6 +9854,49 @@ def _run_delivery_cases(
             and affected.tree_hash(root, slug) == tree
             and valid_execution_profile(events.get("profile"))
         ):
+            shared = _shared_failure_groups(events["cases"], failed_nodes)
+            if shared:
+                top = shared[0]
+                reason = (
+                    f"{top['count']} failed cases share one {top['phase']} failure "
+                    f"(threshold {SHARED_FAILURE_THRESHOLD})"
+                )
+                scope["retry_stop"] = {
+                    "kind": "shared-failure",
+                    "reason": reason,
+                    "failed_count": len(failed_nodes),
+                    "threshold": SHARED_FAILURE_THRESHOLD,
+                    "groups": [
+                        {
+                            key: group[key]
+                            for key in (
+                                "phase",
+                                "exception_type",
+                                "first_line",
+                                "count",
+                                "sample",
+                            )
+                        }
+                        for group in shared
+                    ],
+                }
+                sys.stderr.write(f"adlc: {suite} retry skipped: {reason}\n")
+                sys.stderr.flush()
+                return False, discarded
+            if len(failed_nodes) > MAX_RETRY_CASES:
+                reason = (
+                    f"{len(failed_nodes)} failed cases exceed the delivery retry "
+                    f"limit of {MAX_RETRY_CASES}"
+                )
+                scope["retry_stop"] = {
+                    "kind": "case-limit",
+                    "reason": reason,
+                    "failed_count": len(failed_nodes),
+                    "limit": MAX_RETRY_CASES,
+                }
+                sys.stderr.write(f"adlc: {suite} retry skipped: {reason}\n")
+                sys.stderr.flush()
+                return False, discarded
             scope.setdefault("retry_commands", []).append(
                 {
                     "command": check.command,
@@ -9574,7 +9906,15 @@ def _run_delivery_cases(
             )
             retry_ids = set(failed_nodes)
             retry_modules = sorted({node.split("::", 1)[0] for node in failed_nodes})
-            retry_check, retried = invoke(suite, failed_nodes, False, retry_modules)
+            retry_check, retried = invoke(
+                suite,
+                failed_nodes,
+                False,
+                retry_modules,
+                wall_seconds=RETRY_WALL_SECONDS,
+                operation="retry",
+                progress_stream=sys.stderr,
+            )
             checks.append(retry_check)
             retry_failed = sorted(
                 set(retried["failures"])
@@ -9590,8 +9930,37 @@ def _run_delivery_cases(
             )
             retry_tree = affected.tree_hash(root, slug)
             retry_profile = retried.get("profile")
+            bounded_timeout = (
+                retry_check.wall_timed_out
+                and not heavy_run.stopping()
+                and retry_tree == tree
+            )
+            if bounded_timeout:
+                done_nodes = [node for node in failed_nodes if node in retried["cases"]]
+                done = len(done_nodes)
+                remaining_retry = len(failed_nodes) - done
+                retry_passed_count = sum(
+                    1
+                    for node in done_nodes
+                    if retried["cases"][node].get("outcome") == "passed"
+                )
+                retry_failed_count = done - retry_passed_count
+                scope["retry_stop"] = {
+                    "kind": "time-limit",
+                    "reason": (
+                        f"retry pass reached the {RETRY_WALL_SECONDS} s limit "
+                        f"({done}/{len(failed_nodes)} done, {remaining_retry} remaining)"
+                    ),
+                    "failed_count": len(failed_nodes),
+                    "limit_seconds": RETRY_WALL_SECONDS,
+                    "done": done,
+                    "remaining": remaining_retry,
+                    "passed": retry_passed_count,
+                    "failed": retry_failed_count,
+                }
             complete_retry = (
-                retry_check.stopped is None
+                not bounded_timeout
+                and retry_check.stopped is None
                 and retry_check.returncode is not None
                 and retried["valid"]
                 and retried["collected"]
@@ -9613,6 +9982,11 @@ def _run_delivery_cases(
                     case["attempts"].append(
                         {**retry_case, "tree": retry_tree, "profile": retry_profile}
                     )
+                if bounded_timeout:
+                    case["retry_complete"] = False
+                    case["retry_stopped"] = "time-limit"
+                    case["classification"] = "failed"
+                    continue
                 case["retry_complete"] = (
                     complete_retry
                     and equivalent_execution_profiles(
@@ -9630,6 +10004,8 @@ def _run_delivery_cases(
                         stopped=retry_check.stopped
                         or "incomplete failed-case retry evidence",
                     )
+            if bounded_timeout:
+                return False, discarded
             # Publication follows the durable local report, before delivery.
             return (
                 all(

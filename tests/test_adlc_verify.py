@@ -529,6 +529,56 @@ def test_independent_selection_keeps_required_reader_and_failure_obligations(
     assert admissions
 
 
+def test_audit_cases_require_all_readers_to_be_accounted_for(
+    tmp_path: Path, git_template: Path, clone_repository,
+) -> None:
+    """Keep-list 6: a second reader must not lose coverage in an audit module."""
+    from dataclasses import replace
+
+    decision, smoke, audit = _python_independent_request(tmp_path, git_template, clone_repository)
+    module = audit.partition("::")[0]
+    second = module + "::test_second"
+    unrelated = module + "::test_other"
+    source = (
+        "from pathlib import Path\n"
+        "def test_audit():\n    Path('web/app.js').read_text()\n"
+        "def test_second():\n    Path('client.json').read_text()\n"
+        "def test_other():\n    pass\n"
+    )
+    (tmp_path / module).write_text(source)
+    mapping = {
+        "web/": {"readers": [module], "audit_cases": [audit]},
+        "client.json": {"readers": [module], "audit_cases": [second, audit]},
+    }
+    write_fixture_test_map(
+        tmp_path, smoke={"application": [smoke]}, source_audits={"all": [audit, second, unrelated]},
+        overrides={"safe_trees": ["web/"], "safe_root_files": ["client.json", "unknown.json"], "reverse_map": mapping},
+    )
+
+    def required(*paths, readers=(), runs=()):
+        current = replace(
+            decision, changed=paths, unit_selection=(module,),
+            qualified_readers=affected.qualified_readers(tmp_path, paths),
+        )
+        prepared = verify.prepare_selected_cases(
+            tmp_path, "fixture", current, list(runs), "reach", readers={"unit": list(readers)}
+        )
+        subjects, _ = verify._required_delivery_subjects(
+            tmp_path, current, prepared.scopes, prepared.additions, prepared.settings.source_audits,
+            list(runs),
+        )
+        return subjects["unit"]
+
+    assert required("web/app.js") == [audit]
+    assert required(*decision.changed) == [audit, second]
+    failed = {"scope": "final", "suites": {"unit": {"cases": {unrelated: {"outcome": "failed"}}}}}
+    assert set(required("web/app.js", readers=[smoke], runs=[failed])) == {smoke, audit, unrelated}
+    for path in ("backend/app.py", "unknown.json"):
+        assert {smoke, audit, second, unrelated} <= set(required("web/app.js", path))
+    (tmp_path / module).write_text(source + "def test_regular():\n    Path('web/app.js').read_text()\n")
+    assert {module, smoke, audit, second, unrelated} <= set(required("web/app.js"))
+
+
 @pytest.mark.parametrize("scope", ["static", "final"])
 def test_independent_paths_execute_required_commands_and_preserve_failure(
     tmp_path: Path, git_template: Path, clone_repository,
@@ -6160,5 +6210,173 @@ def test_concurrent_record_write_during_wait_keeps_delivery_carry_and_rechecks_r
     assert _starts(tmp_path, "browser") == 3
     review_browser = next(c for c in review_run.checks if c.name == "browser-e2e")
     assert review_browser.origin_run is None
+
+
+def test_exclude_paths_pattern_skips_check_and_preserves_invalidate_on_precedence(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7 (AD-689): configuring an exclusion pattern
+    such as `frontend/src/**/*.test.ts` skips the check when only matching test
+    files change, selects it when any non-excluded file changes, preserves
+    `invalidate_on` and rename invalidation across carried delivery results, and
+    refuses invalid exclusion patterns before starting any command."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    commands = [
+        {
+            "name": "frontend-tests",
+            "command": _counting("unit"),
+            "paths": ["frontend/src/"],
+        },
+        {
+            "name": "browser-e2e",
+            "command": _counting("e2e"),
+            "scope": "final",
+            "paths": ["frontend/src/"],
+            "exclude_paths": ["frontend/src/**/*.test.ts"],
+            "invalidate_on": ["frontend/src/smoke.test.ts"],
+        },
+    ]
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=commands,
+    )
+    write_fixture_test_map(
+        tmp_path,
+        batch_features=3,
+        evening_hour=23,
+        overrides={
+            "safe_trees": ["frontend/"],
+            "reverse_map": {"frontend/": []},
+        },
+    )
+    _write(
+        tmp_path,
+        {
+            "frontend/src/App.tsx": "export const app = 1;\n",
+            "frontend/src/App.test.ts": "test('app', () => {});\n",
+            "frontend/src/smoke.test.ts": "test('smoke', () => {});\n",
+            "frontend/src/components/Button.test.ts": "test('button', () => {});\n",
+            "frontend/src/components/Card.test.ts": "test('card', () => {});\n",
+            "frontend/src/components/Other.test.ts": "test('other', () => {});\n",
+            "frontend/src/features/chat/Panel.test.ts": "test('panel', () => {});\n",
+            "frontend/src/features/chat/List.test.ts": "test('list', () => {});\n",
+            "frontend/src/features/nav/Menu.test.ts": "test('menu', () => {});\n",
+            "frontend/src/helper.test.ts": "test('helper', () => {});\n",
+        },
+    )
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", ".adlc/test-map.yml", "frontend"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "commit", "-qm", "frontend pattern fixture"], cwd=tmp_path, check=True
+    )
+    base_sha = state.head(tmp_path)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", base_sha],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True)
+    ws.state["base_commit"] = base_sha
+    ws.state["history"][0]["base_commit"] = base_sha
+    state.save(ws)
+
+    # 1. Editing six colocated `frontend/src/**/*.test.ts` files (including
+    #    zero-depth `App.test.ts`) skips `browser-e2e` while running `frontend-tests`.
+    edited_tests = (
+        "frontend/src/App.test.ts",
+        "frontend/src/components/Button.test.ts",
+        "frontend/src/components/Card.test.ts",
+        "frontend/src/features/chat/Panel.test.ts",
+        "frontend/src/features/chat/List.test.ts",
+        "frontend/src/features/nav/Menu.test.ts",
+    )
+    for rel in edited_tests:
+        (tmp_path / rel).write_text(f"// updated {rel}\n", encoding="utf-8")
+    subprocess.run(["git", "add", *edited_tests], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "colocated test edits"], cwd=tmp_path, check=True)
+
+    first = verify.run_for_merge(ws, target=base_sha)
+    assert first.passed
+    assert _starts(tmp_path, "unit") == 1
+    assert _starts(tmp_path, "e2e") == 0
+    assert all(c.name != "browser-e2e" for c in first.checks)
+
+    # 2. Editing a non-excluded file under `frontend/src/` alongside the excluded
+    #    test files selects and runs `browser-e2e`.
+    _commit_change(tmp_path, "frontend/src/App.tsx", "export const app = 2;\n", "app edit")
+    second = verify.run_for_merge(ws, target=base_sha)
+    assert second.passed
+    assert _starts(tmp_path, "unit") == 2
+    assert _starts(tmp_path, "e2e") == 1
+    e2e_second = next(c for c in second.checks if c.name == "browser-e2e")
+    assert e2e_second.origin_run is None
+
+    # 3. Target advance editing only an excluded `*.test.ts` file preserves the
+    #    carried `browser-e2e` pass (`origin_run == second.seq`) while rerunning
+    #    `frontend-tests` (which does not exclude `*.test.ts`).
+    target = _advance_target_and_merge(tmp_path, "frontend/src/components/Other.test.ts")
+    third = verify.run_for_merge(ws, target=target)
+    assert third.passed and third.tree_after != second.tree_after
+    assert _starts(tmp_path, "unit") == 3
+    assert _starts(tmp_path, "e2e") == 1
+    e2e_third = next(c for c in third.checks if c.name == "browser-e2e")
+    assert e2e_third.origin_run == second.seq
+
+    # 4. Target advance editing `frontend/src/smoke.test.ts` (matched by both
+    #    `exclude_paths` pattern and `invalidate_on`) invalidates reuse and reruns.
+    target = _advance_target_and_merge(tmp_path, "frontend/src/smoke.test.ts")
+    fourth = verify.run_for_merge(ws, target=target)
+    assert fourth.passed and fourth.tree_after != third.tree_after
+    assert _starts(tmp_path, "e2e") == 2
+    e2e_fourth = next(c for c in fourth.checks if c.name == "browser-e2e")
+    assert e2e_fourth.origin_run is None
+
+    # 5. Target advance renaming an excluded `*.test.ts` file to a non-excluded
+    #    `*.ts` file invalidates reuse and reruns `browser-e2e`.
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "mv", "frontend/src/helper.test.ts", "frontend/src/helper.ts"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-qm", "rename excluded to source"], cwd=tmp_path, check=True)
+    target = state.head(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True)
+    fifth = verify.run_for_merge(ws, target=target)
+    assert fifth.passed
+    assert _starts(tmp_path, "e2e") == 3
+    e2e_fifth = next(c for c in fifth.checks if c.name == "browser-e2e")
+    assert e2e_fifth.origin_run is None
+
+    # 6. Invalid or escaping exclusion pattern refuses before starting any check;
+    #    restoring the valid config runs cleanly (refusal proof).
+    config_path = tmp_path / ".adlc" / "config.yml"
+    valid_config_text = config_path.read_text(encoding="utf-8")
+    unit_before = _starts(tmp_path, "unit")
+    e2e_before = _starts(tmp_path, "e2e")
+    for bad_pattern in ("frontend/src/**.test.ts", "../**/*.test.ts"):
+        config_path.write_text(
+            valid_config_text.replace("frontend/src/**/*.test.ts", bad_pattern),
+            encoding="utf-8",
+        )
+        with pytest.raises(StateError):
+            verify.run_for_merge(ws, target=target)
+    assert _starts(tmp_path, "unit") == unit_before
+    assert _starts(tmp_path, "e2e") == e2e_before
+
+    config_path.write_text(valid_config_text, encoding="utf-8")
+    control = verify.run_for_merge(ws, target=target)
+    assert control.passed
+
 
 

@@ -901,7 +901,9 @@ def is_mention_only(
     )
 
 
-def naming_modules(index: SourceIndex, path: str) -> set[str]:
+def naming_modules(
+    index: SourceIndex, path: str, *, audit_cases: tuple[str, ...] = ()
+) -> set[str]:
     """The source modules that name `path`, the non-Python analogue of
     `direct_importers`.
 
@@ -917,11 +919,36 @@ def naming_modules(index: SourceIndex, path: str) -> set[str]:
     dotted = _module_name(normalized)
     if dotted:
         wanted.add(dotted)
-    return {
+    matches = {
         module
         for module, names in index.names.items()
         if names & wanted and not is_mention_only(module, normalized, root=index.root)
     }
+    # Ignore only the named cases' bodies. Other tests, shared inputs and
+    # expressions evaluated at import time can still require ordinary coverage.
+    for module in {case.partition("::")[0] for case in audit_cases} & matches:
+        tree = index.trees[module]
+        if tree is None:
+            continue
+        words, chains = _named_paths(list(_outside_audits(tree, module, audit_cases)))
+        if not wanted & (words | chains):
+            matches.remove(module)
+    return matches
+
+
+def _outside_audits(
+    scope: ast.Module | ast.ClassDef, owner: str, cases: tuple[str, ...]
+) -> Iterable[ast.AST]:
+    yield scope
+    for node in ast.iter_child_nodes(scope):
+        if isinstance(node, ast.ClassDef):
+            yield from _outside_audits(node, f"{owner}::{node.name}", cases)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and f"{owner}::{node.name}" in cases:
+            for child in ast.iter_child_nodes(node):
+                if child not in node.body:
+                    yield from ast.walk(child)
+        else:
+            yield from ast.walk(node)
 
 
 def importing_modules(index: SourceIndex, seeds: Iterable[str]) -> set[str]:

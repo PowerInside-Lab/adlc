@@ -1963,3 +1963,157 @@ def test_invalidate_on_no_reader_path_stays_in_working_and_committed_trees(
         "web/excluded/runtime.json"
     ]
 
+
+def test_exclude_paths_patterns_match_selection_invalidation_and_inertness(
+    temporary_repository: Path,
+) -> None:
+    """ADLC keep-list items 1, 6, 7 (AD-689): glob patterns in `exclude_paths`
+    exclude matching files at zero and nested depth without breaking single-segment
+    `*`/`?`, literal paths with brackets or spaces, non-excluded source files, or
+    `invalidate_on` precedence in selection, invalidation, and `tree_hash`."""
+    check = config.CheckConfig(
+        name="browser-e2e",
+        command=("echo", "e2e"),
+        scope="final",
+        paths=("frontend/src/", "scripts/"),
+        exclude_paths=(
+            "frontend/src/**/*.test.ts",
+            "frontend/src/*.spec.ts",
+            "frontend/src/file?.mock.ts",
+            "frontend/**/__tests__/",
+            "frontend/src/generated/**",
+            "frontend/src/routes/[id]/page.tsx",
+            "scripts/db-reset.sh",
+        ),
+        invalidate_on=(
+            "frontend/src/smoke.test.ts",
+            "frontend/src/critical/",
+        ),
+    )
+
+    # Zero-depth and nested `**` matches, single-segment `*`/`?`, directory globs,
+    # trailing `**`, literal brackets/spaces, and literal files are excluded.
+    for excluded in (
+        "frontend/src/App.test.ts",
+        "./frontend/src/App.test.ts",
+        "frontend/src/components/Button.test.ts",
+        "frontend/src/a/b/c/my flow.test.ts",
+        "frontend/src/App.spec.ts",
+        "frontend/src/file1.mock.ts",
+        "frontend/src/__tests__/helper.ts",
+        "frontend/src/deep/__tests__/sub/fixture.ts",
+        "frontend/src/generated/client.ts",
+        "frontend/src/generated/v2/types.ts",
+        "frontend/src/routes/[id]/page.tsx",
+        "scripts/db-reset.sh",
+    ):
+        assert not affected.path_matches_check_inputs(
+            excluded, check, include_invalidate_on=False
+        ), excluded
+        assert not affected.path_matches_check_inputs(
+            excluded, check, include_invalidate_on=True
+        ), excluded
+
+    # Non-excluded paths under `paths` still select and invalidate, including
+    # nested files that single-segment `*` must not match and files at a
+    # trailing `**` or trailing `/` directory name itself.
+    for matched in (
+        "frontend/src/App.tsx",
+        "frontend/src/components/Button.tsx",
+        "frontend/src/components/Button.spec.ts",
+        "frontend/src/file12.mock.ts",
+        "frontend/src/__tests__",
+        "frontend/src/generated",
+        "frontend/src/routes/i/page.tsx",
+        "scripts/deploy.sh",
+    ):
+        assert affected.path_matches_check_inputs(
+            matched, check, include_invalidate_on=False
+        ), matched
+        assert affected.path_matches_check_inputs(
+            matched, check, include_invalidate_on=True
+        ), matched
+
+    # `invalidate_on` paths matching an exclusion pattern do not select on their
+    # own (`include_invalidate_on=False`) but still invalidate (`True`).
+    for inv_path in (
+        "frontend/src/smoke.test.ts",
+        "frontend/src/critical/checkout.test.ts",
+    ):
+        assert not affected.path_matches_check_inputs(
+            inv_path, check, include_invalidate_on=False
+        ), inv_path
+        assert affected.path_matches_check_inputs(
+            inv_path, check, include_invalidate_on=True
+        ), inv_path
+
+    # Tree hashing keeps `invalidate_on` paths matched by an exclusion pattern
+    # observable while leaving non-`invalidate_on` excluded no-reader paths inert.
+    root = temporary_repository
+    write_fixture_test_map(
+        root,
+        overrides={
+            "safe_trees": ["frontend/"],
+            "reverse_map": {"frontend/": []},
+        },
+    )
+    (root / ".adlc" / "config.yml").write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "checks": {
+                    "commands": [
+                        {
+                            "name": "browser-e2e",
+                            "command": ["echo", "e2e"],
+                            "scope": "final",
+                            "paths": ["frontend/src/"],
+                            "exclude_paths": ["frontend/src/**/*.test.ts"],
+                            "invalidate_on": ["frontend/src/smoke.test.ts"],
+                        }
+                    ]
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    for rel, body in (
+        ("frontend/src/App.tsx", "export const v = 1;\n"),
+        ("frontend/src/App.test.ts", "test('app', () => {});\n"),
+        ("frontend/src/smoke.test.ts", "test('smoke', () => {});\n"),
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "pattern base")
+    base_sha = _base(root)
+    _git(root, "update-ref", "refs/remotes/origin/main", base_sha)
+    _git(root, "checkout", "-qb", "demo")
+    ws_dir = root / "docs" / "features" / "demo"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "adlc.yml").write_text(
+        yaml.safe_dump(
+            {"slug": "demo", "base_commit": base_sha, "base_branch": "main"},
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    checker = affected.inert_checker(root)
+    assert not checker("frontend/src/App.tsx")
+    assert not checker("frontend/src/smoke.test.ts")
+    assert checker("frontend/src/App.test.ts")
+
+    base_tree = affected.tree_hash(root, "demo")
+    (root / "frontend/src/App.test.ts").write_text("test('app2', () => {});\n", encoding="utf-8")
+    assert affected.tree_hash(root, "demo") == base_tree
+    (root / "frontend/src/smoke.test.ts").write_text("test('smoke2', () => {});\n", encoding="utf-8")
+    dirty_tree = affected.tree_hash(root, "demo")
+    assert dirty_tree != base_tree
+    assert affected.changed_since(root, base_tree, dirty_tree) == [
+        "frontend/src/smoke.test.ts"
+    ]
+
+

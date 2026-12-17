@@ -147,7 +147,7 @@ def test_heartbeat_renewal_sustains_hold_past_ttl_while_waiter_queues(
 ) -> None:
     """ADLC keep-list item 7 (`AD-643`): background heartbeat renews the remote
     lease via atomic CAS past one TTL while keeping a second host queued."""
-    _, clone_a, clone_b = _make_bare_and_two_clones(tmp_path)
+    bare, clone_a, clone_b = _make_bare_and_two_clones(tmp_path)
     monkeypatch.setattr(delivery_lease, "LEASE_TTL_SECONDS", 1.5)
     monkeypatch.setattr(delivery_lease, "HEARTBEAT_INTERVAL_SECONDS", 0.35)
     monkeypatch.setattr(delivery_lease, "POLL_INTERVAL_SECONDS", 0.08)
@@ -165,11 +165,12 @@ def test_heartbeat_renewal_sustains_hold_past_ttl_while_waiter_queues(
             time.sleep(2.2)
             assert waiter.poll() is None
             assert ha.renewals >= 2
-            assert ha.held_oid != initial_oid
+            # A heartbeat can advance the ref between reads. Inspect one
+            # published renewal in the bare repository that received it.
             remote_oid = _remote_oid(clone_a, ref)
-            assert remote_oid == ha.held_oid
+            assert remote_oid != initial_oid
             status, record, _ = delivery_lease._read_remote_lease(
-                clone_b, ref, remote_oid
+                bare, ref, remote_oid
             )
             assert status == "valid" and record is not None
             assert record.lease_id == initial_lease_id

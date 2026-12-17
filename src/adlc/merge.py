@@ -569,6 +569,8 @@ def _scope(ws: Workspace, prepared: Prepared) -> dict[str, Any]:
         push=_digest(push.stdout),
         target_ref=prepared.target_ref,
         task=ws.state.get("task"),
+        # The candidate applies its current regression settings independently
+        # of the operator's approval to publish the feature.
         policy=_digest(
             [
                 asdict(
@@ -579,7 +581,6 @@ def _scope(ws: Workspace, prepared: Prepared) -> dict[str, Any]:
                         source=prepared.source_ref,
                     )
                 ),
-                asdict(regression.load(ws.root)),
                 list(config.load_config(ws.root).protected_branches),
             ]
         ),
@@ -3416,13 +3417,12 @@ def _prepare_in_candidate(
                 command,
                 cwd=checkout,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=None,
                 text=True,
             )
     except OSError as error:
         stopped = f"its own `./adlc` did not start: {error}"
     else:
-        sys.stderr.write(result.stderr)
         try:
             prepared = Prepared.from_json(result.stdout.strip().splitlines()[-1])
             if result.returncode != (
@@ -3433,8 +3433,7 @@ def _prepare_in_candidate(
         except (IndexError, ValueError, TypeError, AttributeError):
             stopped = (
                 f"its own `./adlc merge {slug}` stopped (exit {result.returncode}) "
-                "without a prepare result"
-                + ("; its output is above" if result.stderr.strip() else "")
+                "without a prepare result; any output it wrote to stderr is above"
             )
     records = workspace.relative_workspace_dir(checkout, slug).as_posix()
     continuation = (
@@ -3522,7 +3521,7 @@ def _failed_delivery_problems(
         unproved = True
         if verdict.kind == "stale" and proof is not None:
             stale.append(f"{node} (base run {proof.seq} at {proof.commit[:12]})")
-    problems: list[str] = []
+    problems = verify._retry_stop_lines(report.suites, include_shared_detail=True)
     if proved:
         problems.append(
             "the reach verification of the merge candidate failed on case(s) that "

@@ -2588,6 +2588,30 @@ def _run_real_cases(
     )
 
 
+def test_saved_go_runs_the_audit_added_on_main_without_asking_again(
+    checkouts: tuple[Path, Path], repo_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, feature = checkouts
+    _run_real_cases(feature, repo_root, monkeypatch)
+    write_fixture_test_map(feature)  # Keep the original map until the merge.
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "enable delivery checks")
+    _reclose_at_head(feature)
+
+    module = "backend/tests/test_new_audit.py"
+    audit = module + "::test_audit"
+    write_fixture_test_map(primary, source_audits={"all": [audit]})
+    _move_target(primary, {module: "def test_audit():\n    pass\n"})
+    proposed = merge.prepare(state.load(feature, SLUG))
+    _approve(feature, proposed)
+    checked = merge.prepare(state.load(feature, SLUG))
+
+    assert checked.proposal == proposed.proposal, checked.lines()
+    assert checked.approval == "valid for this refresh", checked.lines()
+    assert checked.eligible, checked.lines()
+    assert _merge_entry(feature)["suites"]["unit"]["cases"][audit]["outcome"] == "passed"
+
+
 def test_real_delivery_requires_a_reader_omitted_by_prediction_and_retains_repairs(
     checkouts: tuple[Path, Path], repo_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5144,3 +5168,115 @@ def test_ad642_queue_expiry_and_external_non_fast_forward_refresh(
     assert not _lock_is_held()
     assert delivered.merge_commit == _remote(primary, "main")
     assert merge._is_ancestor(primary, raced["moved"], delivered.merge_commit)
+
+
+def test_merge_reports_retry_stop_and_streams_candidate_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 7 (AD-590): failed delivery problems include shared-failure
+    retry stops beside the next actor, and candidate preparation inherits stderr."""
+    sample = "tests/integration/test_accounts.py::test_create"
+    failure = {
+        "message": "alembic.util.exc.CommandError: Multiple head revisions",
+        "truncated": False,
+        "locations": [{"label": "test-definition", "file": "tests/integration/test_accounts.py", "line": 10}],
+        "exception_type": "alembic.util.exc.CommandError",
+    }
+    case = {
+        "outcome": "error",
+        "phases": {
+            "setup": {"outcome": "failed", "xfail": False, "seconds": 0.1, "failure": failure},
+            "teardown": {"outcome": "passed", "xfail": False, "seconds": 0.01},
+        },
+        "retained": False,
+    }
+    suites = {
+        "adlc": {"cases": {}, "failures": {}},
+        "unit": {"cases": {}, "failures": {}},
+        "integration": {
+            "cases": {sample: case},
+            "failures": {sample: case},
+            "retry_stop": {
+                "kind": "shared-failure",
+                "reason": "12 failed cases share one setup failure (threshold 5)",
+                "failed_count": 12,
+                "threshold": 5,
+                "groups": [
+                    {
+                        "phase": "setup",
+                        "exception_type": "alembic.util.exc.CommandError",
+                        "first_line": "alembic.util.exc.CommandError: Multiple head revisions",
+                        "count": 12,
+                        "sample": sample,
+                    }
+                ],
+            },
+        },
+    }
+    report = verify.Report(
+        checks=[],
+        slug="demo",
+        head="a" * 40,
+        started="2026-12-16T00:00:00Z",
+        finished="2026-12-16T00:00:01Z",
+        dirty=[],
+        tree_before="t" * 40,
+        tree_after="t" * 40,
+        selection_base="b" * 40,
+        selection_baseline="b" * 40,
+        selector="committed rule",
+        selector_detail="",
+        test_group="application",
+        selection_mode="reach",
+        scope="final",
+        final_result="failed",
+        suites=suites,
+        root=tmp_path,
+    )
+    problems = merge._failed_delivery_problems(tmp_path, [], report)
+    assert any(
+        sample in line and "Multiple head revisions" in line for line in problems
+    )
+    assert any("feature branch" in line for line in problems)
+
+    base_run = {
+        "seq": 1,
+        "scope": "base",
+        "commit": "b" * 40,
+        "head": "b" * 40,
+        "tree_before": "b" * 40,
+        "tree_after": "b" * 40,
+        "suites": {"integration": {"cases": {sample: case}, "failures": {}}},
+    }
+    monkeypatch.setattr(
+        verify, "tested_lines", lambda _root, _tree: (lambda _c, _f, line: line)
+    )
+    proved_problems = merge._failed_delivery_problems(tmp_path, [base_run], report)
+    assert any(
+        sample in line and "Multiple head revisions" in line for line in proved_problems
+    )
+    assert any("selected target branch" in line for line in proved_problems)
+
+    # Candidate preparation inherits stderr (`stderr=None`) for live progress streaming.
+    seen_stderr: list[Any] = []
+    payload = merge.Prepared(
+        source_ref="demo",
+        source="b" * 40,
+        target_ref="main",
+        target="c" * 40,
+        verification="passed",
+        remaining=("merge",),
+        proposal="prop-1",
+    ).as_json()
+
+    def run_holder_none(
+        command: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_stderr.append(kwargs.get("stderr"))
+        return subprocess.CompletedProcess(command, 0, stdout=payload + "\n", stderr=None)
+
+    monkeypatch.setattr(merge.heavy_run, "run_holder", run_holder_none)
+    prepared = merge._prepare_in_candidate(tmp_path, "demo", "0" * 40)
+    assert prepared.eligible is True
+    assert seen_stderr == [None]

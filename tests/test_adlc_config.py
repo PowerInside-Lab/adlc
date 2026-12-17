@@ -186,3 +186,84 @@ def test_check_invalidate_on_refuses_malformed_paths(tmp_path: Path) -> None:
         "web/generated/runtime.json",
     )
 
+
+def test_check_exclude_paths_refuses_invalid_and_escaping_patterns(
+    tmp_path: Path,
+) -> None:
+    """ADLC keep-list items 1, 2, 6, 7 (AD-689): malformed or repository-escaping
+    `checks.commands[].exclude_paths` entries refuse with StateError before
+    verification runs and write no files; valid patterns load on the same root."""
+    adlc_dir = tmp_path / ".adlc"
+    adlc_dir.mkdir()
+    config_file = adlc_dir / "config.yml"
+    before_entries = sorted(p.name for p in tmp_path.iterdir())
+
+    bad_values = (
+        '"frontend/src/**/*.test.ts"',
+        "123",
+        '[""]',
+        '["   "]',
+        '[" frontend/src/*.test.ts"]',
+        '["frontend/src/*.test.ts "]',
+        '["frontend/src/\\0.test.ts"]',
+        "[123]",
+        "[/frontend/**/*.test.ts]",
+        "[../**/*.test.ts]",
+        "[frontend/../**/*.test.ts]",
+        '["frontend\\\\**\\\\*.test.ts"]',
+        "[C:frontend/*.test.ts]",
+        "[.]",
+        "[..]",
+        "[./frontend/*.test.ts]",
+        "[frontend/./*.test.ts]",
+        "[frontend//*.test.ts]",
+        "[frontend/src//]",
+        "[frontend/src/**.test.ts]",
+        "[frontend/src/a**b.test.ts]",
+        "[frontend/src/***/a.test.ts]",
+        '["!frontend/src/keep.test.ts"]',
+        '["frontend/src/**/*.{test,spec}.ts"]',
+    )
+    for bad in bad_values:
+        config_file.write_text(
+            "version: 1\n"
+            "checks:\n"
+            "  commands:\n"
+            "    - name: browser-e2e\n"
+            "      command: [echo, ok]\n"
+            "      paths: [frontend/src/]\n"
+            f"      exclude_paths: {bad}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(StateError):
+            config.load_config(tmp_path)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_entries
+
+    # Control: valid glob patterns, directory prefixes, and literal paths load cleanly.
+    valid = (
+        "frontend/src/**/*.test.ts",
+        "frontend/src/*.test.ts",
+        "frontend/src/file?.test.ts",
+        "frontend/**/__tests__/",
+        "frontend/src/**",
+        "**/*.spec.tsx",
+        "web/generated/",
+        "scripts/db-reset.sh",
+        "frontend/src/routes/[id]/page.tsx",
+    )
+    entries_yaml = "\n".join(f'        - "{entry}"' for entry in valid)
+    config_file.write_text(
+        "version: 1\n"
+        "checks:\n"
+        "  commands:\n"
+        "    - name: browser-e2e\n"
+        "      command: [echo, ok]\n"
+        "      paths: [frontend/src/]\n"
+        "      exclude_paths:\n"
+        f"{entries_yaml}\n",
+        encoding="utf-8",
+    )
+    assert config.load_config(tmp_path).checks[0].exclude_paths == valid
+
+

@@ -236,6 +236,7 @@ class SchemaTreesConfig:
 class ReverseMapEntry:
     readers: tuple[str, ...] = ()
     declared_only: bool = False
+    audit_cases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -400,6 +401,67 @@ def _validate_rel_path_list(
             strip_trailing_slash=strip_trailing_slash,
             allow_trailing_space=allow_trailing_space,
         )
+        for index, entry in enumerate(value)
+    )
+
+
+def _validate_exclude_pattern(value: Any, source: str, field_name: str) -> str:
+    """Validate one `checks.commands[].exclude_paths` entry.
+
+    Entries support literal repository-relative paths, trailing-slash directory
+    prefixes, and glob patterns using `*`, `?`, and full-segment `**`. Raw
+    slash-split segments are checked before normalization so empty (`//`) and
+    dot (`.`, `..`) segments cannot slip through, and unsupported negation
+    (`!`) or brace syntax (`{...}`) refuses instead of silently mis-matching.
+    """
+    text = _require_string(value, source, field_name)
+    if text != text.strip() or "\x00" in text or "\\" in text:
+        raise _fail(
+            source,
+            f"`{field_name}` must be a clean repository-relative path pattern: {text!r}",
+        )
+    if text.startswith("/") or Path(text).is_absolute():
+        raise _fail(
+            source,
+            f"`{field_name}` must be repository-relative, not absolute: {text!r}",
+        )
+    if text.startswith("!"):
+        raise _fail(
+            source,
+            f"`{field_name}` does not support `!` negation patterns: {text!r}",
+        )
+    if "{" in text or "}" in text:
+        raise _fail(
+            source,
+            f"`{field_name}` does not support `{{...}}` brace expansion: {text!r}",
+        )
+    body = text[:-1] if text.endswith("/") else text
+    segments = body.split("/")
+    if not body or any(segment in ("", ".", "..") for segment in segments):
+        raise _fail(
+            source,
+            f"`{field_name}` escapes or is invalid relative to repository root: {text!r}",
+        )
+    if ":" in segments[0]:
+        raise _fail(
+            source,
+            f"`{field_name}` must be a relative path pattern without a drive: {text!r}",
+        )
+    if any("**" in segment and segment != "**" for segment in segments):
+        raise _fail(
+            source,
+            f"`{field_name}` may use `**` only as a complete path segment: {text!r}",
+        )
+    return text
+
+
+def _validate_exclude_pattern_list(
+    value: Any, source: str, field_name: str
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _fail(source, f"`{field_name}` must be a list of relative path patterns")
+    return tuple(
+        _validate_exclude_pattern(entry, source, f"{field_name}[{index}]")
         for index, entry in enumerate(value)
     )
 
@@ -579,8 +641,8 @@ def _parse_check_item(
         else ()
     )
     exclude_paths = (
-        _validate_rel_path_list(
-            data["exclude_paths"], source, f"{field_name}.exclude_paths", root=root
+        _validate_exclude_pattern_list(
+            data["exclude_paths"], source, f"{field_name}.exclude_paths"
         )
         if data.get("exclude_paths") is not None
         else ()
@@ -1336,13 +1398,17 @@ def _parse_reverse_map(raw: Any, source: str, root: Path | None) -> dict[str, Re
     for key, value in _require_mapping(raw, source, "reverse_map").items():
         path = _validate_rel_path(key, source, "reverse_map key", root=root)
         marked = False
+        cases = ()
         if isinstance(value, dict):
-            if set(value) - {"readers", "declared_only"}:
+            if set(value) - {"readers", "declared_only", "audit_cases"}:
                 raise _fail(source, f"unknown reverse_map entry key for {path}")
+            cases = _require_string_list(value.get("audit_cases", []), source, f"reverse_map.{path}.audit_cases")
             marked = _require_bool(value.get("declared_only", False), source, f"reverse_map.{path}.declared_only")
             value = value.get("readers", [])
         readers = _validate_rel_path_list(value, source, f"reverse_map.{path}", root=root)
-        result[path] = ReverseMapEntry(readers, marked)
+        if any(case.split("::", 1)[0] not in readers for case in cases):
+            raise _fail(source, f"reverse_map.{path}.audit_cases must name declared readers")
+        result[path] = ReverseMapEntry(readers, marked, cases)
     return result
 
 
@@ -1354,7 +1420,7 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
     audits = data.get("source_audits")
     if isinstance(audits, dict):
         audits = {key: value for key, value in audits.items() if key != "adlc"}
-    return TestMapConfig(
+    parsed = TestMapConfig(
         source_trees=(
             _validate_rel_path_list(
                 data["source_trees"], source, "source_trees", root=root
@@ -1448,6 +1514,10 @@ def _parse_test_map_text(text: str, root_str: str) -> TestMapConfig:
             validate_values_as_paths=False,
         ),
     )
+    for path, entry in parsed.reverse_map.items():
+        if not set(entry.audit_cases).issubset(parsed.source_audits.get("all", ())):
+            raise _fail(source, f"reverse_map.{path}.audit_cases must name cases in source_audits.all")
+    return parsed
 
 
 def retired_keys(root: Path) -> list[str]:

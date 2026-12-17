@@ -576,12 +576,15 @@ The recorder includes a validated exception type and integer errno when availabl
 The block prints these reports above the tail for a bounded number of cases and counts the rest.
 A failing case that printed more output than the tail held cost three debug runs to find one assertion, so the report is recorded and printed on the first run.
 
-Final ordinary delivery retries the identified failed or erroring cases from one pytest execution in a single request before running the next group.
+Final ordinary delivery retries the identified failed or erroring cases from one pytest execution in a single request before running the next group, unless a shared-failure or retry bound stops retries.
+When 5 or more failed or erroring cases in one suite execution share one failure (same failed non-xfail phase, exception type when recorded, and normalized first failure line, ignoring per-test locations), or when more than 20 cases fail in that execution, delivery skips the retry pass, leaves the run `failed` with the original failure outcomes standing, prints each shared failure once with its affected count and one sample case, and names the next actor and `./adlc merge <slug>`.
+When a retry pass starts, it prints live retried-case progress (done and remaining counts) to stderr (streamed live during merge-candidate execution) and updates the heavy-run lock progress description with the same counts.
+A retry pass stops after 300 seconds wall-clock time under existing owned-process cleanup, preserves the first execution's failure outcomes and any completed retry attempts, grants no flaky pass, and leaves the run `failed` with done and remaining counts reported; the required first execution keeps no wall-clock time limit and retains its 600-second inactivity stop.
 The retry uses the exact collected case IDs, the same tree, equivalent execution settings, and the same worker mode.
 ADLC requires completed results for every requested case and verifies the execution profile for each case.
 Both attempts retain their phases, invocation profiles and measured durations; the original failed command exit and failure list remain recorded.
 Only a complete ordinary retry pass with a confirmed Linear repair owner and occurrence supplies the `flaky` result for delivery.
-A repeated failure, skip, expected failure or unexpected pass remains failed; missing identity or phases, changed tree or configuration, uncertain cleanup and an unfinished retry remain incomplete.
+A repeated failure, skip, expected failure or unexpected pass remains failed; missing identity or phases, changed tree or configuration, uncertain cleanup and an unfinished retry without a retry time-limit stop remain incomplete.
 Static, collection, runner, queue and frontend-command failures receive no case retry; debug, base and batch commands retain their existing behavior.
 The original failure and retry are written to the local verification record (`<git common dir>/adlc/verification/<slug>.yml`) before owner publication, so an unavailable Linear destination cannot erase the local evidence or require repeating a completed retry.
 The incomplete owner result names `./adlc merge <slug>` to resume publication; existing tree and execution proof must still permit retention.

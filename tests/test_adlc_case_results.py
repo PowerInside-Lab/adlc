@@ -3034,6 +3034,79 @@ def test_named_audit_membership_is_required_without_promoting_its_module(
     assert suites["unit"]["missing_required"] == ([node] if missing else [])
 
 
+def test_directory_audit_is_required_on_each_changed_input(debug_workspace: Workspace) -> None:
+    """Keep-list 6: a changed dependency must invalidate the directory audit's pass."""
+    ws = debug_workspace
+    root = ws.root
+    module = write_test(
+        root,
+        "from pathlib import Path\n"
+        "def test_scan():\n"
+        "    for source in Path('web').rglob('*.ts'):\n"
+        "        assert 'missing_helper' not in source.read_text()\n"
+        "def test_unrelated():\n    assert False\n",
+    )
+    scan = module + "::test_scan"
+    other = module + "::test_unrelated"
+    smoke = write_test(root, "def test_smoke():\n    assert False\n", "test_smoke.py")
+    source = root / "web/page.ts"
+    source.parent.mkdir()
+    source.write_text("initial\n")
+    write_fixture_test_map(
+        root, smoke={"application": [smoke]}, source_audits={"all": [scan, other]},
+        overrides={
+            "safe_trees": ["web/"],
+            "reverse_map": {"web/": {
+                "readers": [module], "declared_only": True, "audit_cases": [scan],
+            }},
+        },
+    )
+    commit_all(root)
+    advance_default_branch(root)
+    source.write_text("first edit\n")
+    assert debug(ws) == 0
+    [entry] = entries(ws)
+    assert executed(entry) == [scan]
+    run = lifecycle.open_run(ws.state)
+    assert not verify.phase_test_problems(ws, run).problems
+    decision = selection(root, [module], changed=("web/page.ts",))
+    assert verify.has_delivery_policy(entry, root, decision=decision)
+    missing = copy.deepcopy(entry)
+    unit = missing["suites"]["unit"]
+    unit.update(required_subjects=[], required_ids=[], ids=[], cases={}, started=[])
+    assert verify.has_complete_suite_results(missing["suites"], root=root)
+    assert not verify.has_delivery_policy(missing, root, decision=decision)
+    rewrite_last_entry(ws, suites=missing["suites"])
+    assert verify.phase_test_problems(ws, run).problems
+    rewrite_last_entry(ws, suites=entry["suites"])
+
+    # The fixture tracks local stage changes. Include the review stage in
+    # its baseline so the same input is the only change on each retry.
+    source.write_text("initial\n")
+    review = _code_review_run(ws)
+    commit_all(root)
+    advance_default_branch(root)
+    source.write_text("first edit\n")
+    first = verify.run_debug_cases(review, [], feature=True)
+    retry = verify.run_debug_cases(review, [], feature=True)
+    assert first and first.passed and retry and retry.reused_from == first.seq
+    rewrite_last_entry(ws, suites=missing["suites"])
+    repaired = verify.run_debug_cases(review, [], feature=True)
+    assert repaired and repaired.reused_from is None
+    assert repaired.suites["unit"]["required_ids"] == [scan]
+
+    passing_runs = entries(ws)
+    source.write_text("import missing_helper\n")
+    changed = verify.run_debug_cases(review, [], feature=True)
+    assert changed and changed.result == "failed"
+    assert executed(entries(ws)[-1]) == [scan]
+    decision = selection(root, [module], changed=("web/page.ts",))
+    suites, result, _ = verify.run_selected_cases(root, SLUG, decision, passing_runs, "reach")
+    assert result == "failed"
+    assert suites["unit"]["required_ids"] == [scan]
+    assert suites["unit"]["cases"][scan]["outcome"] == "failed"
+
+
 def test_source_corpus_changes_invalidate_audits_but_retain_other_valid_cases(
     case_repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4470,3 +4543,276 @@ def test_ad645_stack_lost_in_queue_cannot_produce_pass(
     monkeypatch.setattr(verify, "_suite_readiness_problem", lambda *args: None)
     assert debug(ws, module) == 0
     assert _executed(ws) == [module + "::test_price"]
+
+
+def test_delivery_skips_retry_and_reports_shared_failure_once(
+    case_repository: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-590): 5+ shared failures across modules
+    skip delivery retry, stay failed, and report the shared error once; 4 still retry."""
+    root = case_repository
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    fixture_code = (
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def broken_db():\n"
+        "    exec(\"raise RuntimeError(\\\"Multiple head revisions for 'example@head'\\\")\")\n"
+    )
+    mod_a = write_test(
+        root,
+        fixture_code
+        + "def test_s1(broken_db): pass\n"
+        + "def test_s2(broken_db): pass\n"
+        + "def test_s3(broken_db): pass\n",
+        "test_shared_a.py",
+    )
+    mod_b = write_test(
+        root,
+        fixture_code
+        + "def test_s4(broken_db): pass\n"
+        + "def test_s5(broken_db): pass\n"
+        + "def test_other_call():\n"
+        + "    assert False, 'distinct failure'\n",
+        "test_shared_b.py",
+    )
+    suites, outcome, checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod_a, mod_b]), [], "reach"
+    )
+    assert outcome == "failed"
+    assert len([c for c in checks if c.name == "tests"]) == 1
+    assert not verify.has_complete_suite_results(suites, root=root)
+    stop = suites["unit"]["retry_stop"]
+    assert stop["kind"] == "shared-failure"
+    assert stop["failed_count"] == 6
+    assert stop["groups"][0]["phase"] == "setup"
+    assert stop["groups"][0]["count"] == 5
+    report = verify.Report(
+        checks=checks,
+        slug="fixture",
+        head="a" * 40,
+        started="2026-12-16T00:00:00Z",
+        finished="2026-12-16T00:00:01Z",
+        dirty=[],
+        tree_before="t" * 40,
+        tree_after="t" * 40,
+        selection_base="b" * 40,
+        selection_baseline="b" * 40,
+        selector="committed rule",
+        selector_detail="",
+        test_group="application",
+        selection_mode="reach",
+        scope="final",
+        final_result=outcome,
+        suites=suites,
+        root=root,
+    )
+    failure_block = "\n".join(verify._failure_section(report))
+    assert failure_block.count("Multiple head revisions for 'example@head'") == 1
+    assert f"{mod_b}::test_other_call" in failure_block
+    rendered = verify.render(report)
+    assert "./adlc merge fixture" in rendered
+
+    # Control: 4 shared failures stay below threshold 5 and run the retry pass.
+    mod_four = write_test(
+        root,
+        fixture_code
+        + "def test_c1(broken_db): pass\n"
+        + "def test_c2(broken_db): pass\n"
+        + "def test_c3(broken_db): pass\n"
+        + "def test_c4(broken_db): pass\n",
+        "test_four_shared.py",
+    )
+    four_suites, four_outcome, four_checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod_four]), [], "reach"
+    )
+    assert four_outcome == "failed"
+    assert len([c for c in four_checks if c.name == "tests"]) == 2
+    assert "retry_stop" not in four_suites["unit"]
+
+    # Shared call and teardown failures (>= 5) also skip retry.
+    mod_call = write_test(
+        root,
+        "\n".join(
+            f"def test_call_{i}():\n    raise ValueError('same call error')"
+            for i in range(5)
+        )
+        + "\n",
+        "test_shared_call.py",
+    )
+    call_suites, call_outcome, call_checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod_call]), [], "reach"
+    )
+    assert call_outcome == "failed"
+    assert len([c for c in call_checks if c.name == "tests"]) == 1
+    assert call_suites["unit"]["retry_stop"]["groups"][0]["phase"] == "call"
+
+    mod_td = write_test(
+        root,
+        "import pytest\n"
+        "@pytest.fixture\n"
+        "def bad_td():\n"
+        "    yield\n"
+        "    raise RuntimeError('same teardown error')\n"
+        + "\n".join(f"def test_td_{i}(bad_td): pass" for i in range(5))
+        + "\n",
+        "test_shared_td.py",
+    )
+    td_suites, td_outcome, td_checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod_td]), [], "reach"
+    )
+    assert td_outcome == "failed"
+    assert len([c for c in td_checks if c.name == "tests"]) == 1
+    assert td_suites["unit"]["retry_stop"]["groups"][0]["phase"] == "teardown"
+
+
+def test_delivery_skips_retry_above_case_limit(
+    case_repository: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-590): more than 20 distinct failures
+    skip delivery retry and leave the run failed."""
+    root = case_repository
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    mod = write_test(
+        root,
+        "\n".join(
+            f"def test_unique_{i}():\n    assert False, 'unique failure {i}'"
+            for i in range(verify.MAX_RETRY_CASES + 1)
+        )
+        + "\n",
+        "test_many_distinct.py",
+    )
+    suites, outcome, checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod]), [], "reach"
+    )
+    assert outcome == "failed"
+    assert len([c for c in checks if c.name == "tests"]) == 1
+    assert not verify.has_complete_suite_results(suites, root=root)
+    stop = suites["unit"]["retry_stop"]
+    assert stop["kind"] == "case-limit"
+    assert stop["failed_count"] == verify.MAX_RETRY_CASES + 1
+
+
+def test_delivery_stops_slow_retry_at_wall_limit_and_stays_failed(
+    case_repository: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-590): a slow delivery retry stops
+    at the wall-clock bound, stays failed (not incomplete), and grants no flaky
+    pass even to a case that passed on retry before the limit."""
+    root = case_repository
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    monkeypatch.setattr(verify, "RETRY_WALL_SECONDS", 5)
+    marker_fast = root.parent / (root.name + "-fast")
+    marker_slow = root.parent / (root.name + "-slow")
+    monkeypatch.setenv("FAST_MARKER", str(marker_fast))
+    monkeypatch.setenv("SLOW_MARKER", str(marker_slow))
+    mod = write_test(
+        root,
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "def test_a_fast_flaky():\n"
+        "    p = Path(os.environ['FAST_MARKER'])\n"
+        "    if not p.exists():\n"
+        "        p.touch()\n"
+        "        assert False, 'fast first fail'\n"
+        "def test_b_slow_retry():\n"
+        "    p = Path(os.environ['SLOW_MARKER'])\n"
+        "    if not p.exists():\n"
+        "        p.touch()\n"
+        "        assert False, 'slow first fail'\n"
+        "    time.sleep(20)\n"
+        "    assert False, 'slow second fail'\n",
+        "test_wall_limit.py",
+    )
+    fast_id = f"{mod}::test_a_fast_flaky"
+    slow_id = f"{mod}::test_b_slow_retry"
+    suites, outcome, checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod]), [], "reach"
+    )
+    scope = suites["unit"]
+    assert outcome == "failed"
+    assert len([c for c in checks if c.name == "tests"]) == 2
+    assert scope["execution"] == "complete"
+    assert scope.get("stopped") is None
+    assert not verify.has_complete_suite_results(suites, root=root)
+    stop = scope["retry_stop"]
+    assert stop["kind"] == "time-limit"
+    assert stop["failed_count"] == 2
+    assert stop["done"] == 1
+    assert stop["remaining"] == 1
+    fast_case = scope["cases"][fast_id]
+    assert len(fast_case["attempts"]) == 2
+    assert fast_case["attempts"][1]["outcome"] == "passed"
+    for node in (fast_id, slow_id):
+        case = scope["cases"][node]
+        assert case["retry_stopped"] == "time-limit"
+        assert not verify.retry_passed(node, case, root=root)
+        assert verify.case_outcome(node, case, root=root) == "failed"
+
+
+def test_delivery_retry_streams_progress_to_stderr_and_lock_status(
+    case_repository: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ADLC keep-list item 7 (AD-590): active delivery retries stream done and
+    remaining progress to stderr and heavy_run while the retry process is still running."""
+    root = case_repository
+    monkeypatch.setenv("CASE_WORKERS", "0")
+    live_marker = root.parent / (root.name + "-live")
+    timeout_marker = root.parent / (root.name + "-timeout")
+    p1_marker = root.parent / (root.name + "-p1")
+    p3_marker = root.parent / (root.name + "-p3")
+    monkeypatch.setenv("LIVE_MARKER", str(live_marker))
+    monkeypatch.setenv("TIMEOUT_MARKER", str(timeout_marker))
+    monkeypatch.setenv("P1_MARKER", str(p1_marker))
+    monkeypatch.setenv("P3_MARKER", str(p3_marker))
+    seen_err: list[str] = []
+    real_update = heavy_run.update_progress
+
+    def spy_update(suite: str, operation: str, *args: Any, **kwargs: Any) -> None:
+        if suite == "unit" and (
+            operation.startswith("retry (1/") or operation.startswith("retry (2/")
+        ):
+            seen_err.append(capsys.readouterr().err)
+            combined = "".join(seen_err)
+            if "1/3" in combined or "2/3" in combined:
+                live_marker.touch()
+        real_update(suite, operation, *args, **kwargs)
+
+    monkeypatch.setattr(heavy_run, "update_progress", spy_update)
+    mod = write_test(
+        root,
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "def test_p1():\n"
+        "    p = Path(os.environ['P1_MARKER'])\n"
+        "    if not p.exists():\n"
+        "        p.touch()\n"
+        "        assert False, 'flaky 1'\n"
+        "def test_p2():\n"
+        "    assert False, 'fail 2'\n"
+        "def test_p3():\n"
+        "    p = Path(os.environ['P3_MARKER'])\n"
+        "    if not p.exists():\n"
+        "        p.touch()\n"
+        "        assert False, 'fail 3 first'\n"
+        "    live = Path(os.environ['LIVE_MARKER'])\n"
+        "    deadline = time.monotonic() + 10\n"
+        "    while not live.exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.05)\n"
+        "    if not live.exists():\n"
+        "        Path(os.environ['TIMEOUT_MARKER']).touch()\n"
+        "    assert False, 'fail 3 retry'\n",
+        "test_retry_progress.py",
+    )
+    capsys.readouterr()
+    _, outcome, checks = verify.run_selected_cases(
+        root, "fixture", selection(root, [mod]), [], "reach"
+    )
+    assert outcome == "failed"
+    assert len([c for c in checks if c.name == "tests"]) == 2
+    assert live_marker.exists()
+    assert not timeout_marker.exists()

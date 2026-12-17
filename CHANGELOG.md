@@ -4,6 +4,28 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.39 — 2026-12-16
+
+### New
+
+- Use `*`, `?` and whole path segments of `**` in `checks.commands[].exclude_paths` to exclude files such as `frontend/src/**/*.test.ts`.
+  A matching `invalidate_on` entry still invalidates a saved result.
+- When only registered source audits read a safe input, list their case names in `reverse_map.<path>.audit_cases` in `.adlc/test-map.yml`.
+  Keep each module in `readers` and each case in `source_audits.all`.
+  For changes confined to that input, ADLC can run just those cases and skip unrelated audits and application smoke tests.
+  See the [configuration guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#delivery-extras).
+
+### Changed
+
+- Delivery checks skip retries when at least five cases in one suite share a failure or more than 20 cases fail in that suite.
+  ADLC reports a shared failure once and identifies who can fix it.
+  When a retry runs, ADLC reports progress and stops the retry after 300 seconds.
+
+### Fixed
+
+- `./adlc merge` keeps your approval when the target branch updates regression settings, including the list of source audits.
+  The merge candidate uses the updated checks.
+
 ## 0.2.38 — 2026-12-15
 
 ### New

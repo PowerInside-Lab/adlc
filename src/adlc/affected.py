@@ -169,43 +169,57 @@ def is_safe(path: str, *, root: Path | None = None) -> bool:
     return any(normalized.startswith(tree) for tree in tm.safe_trees)
 
 
-def python_independent_paths(
+def safe_input_audits(
     paths: Iterable[str],
     *,
     root: Path | None,
-) -> bool:
-    """Configured safe paths with declared and verified absence of Python readers.
+    index: reach.SourceIndex | None = None,
+) -> tuple[str, ...] | None:
+    """Return the only Python cases needed for safe inputs, or None for ordinary coverage.
 
-    An empty reverse-map entry establishes absence; an unknown reader result
-    does not. Check the source index too, because a newly added reader can
-    contradict that declaration before the map's audit runs.
+    A directory scan can read a file without naming it. Start from the declared
+    cases, then check for evidence that contradicts the declaration.
     """
     changed = tuple(path.removeprefix("./") for path in paths if path)
     if root is None or not changed:
-        return False
+        return None
     changed = tuple(
         path for path in changed
         if not (is_adlc_only(path, root=root) and not is_adlc_code(path, root=root))
     )
     if not changed:
-        return False
+        return None
     tm = _test_map(root)
+    cases_by_path = {}
     for path in changed:
+        entry = reach.reverse_entry(path, root=root)
         if (
             not is_safe(path, root=root)
             or any(
                 path == tree.rstrip("/") or path.startswith(tree.rstrip("/") + "/")
                 for tree in (*tm.source_trees, *tm.test_trees, *tm.always_full)
             )
-            or reach.reverse_readers(path, root=root) != ()
+            or entry is None
+            or set(entry.readers) != {node.partition("::")[0] for node in entry.audit_cases}
         ):
-            return False
-    index = reach.source_index(root)
-    return (
-        index.complete
-        and all(tree is not None for tree in index.trees.values())
-        and not any(reach.naming_modules(index, path) for path in changed)
-    )
+            return None
+        cases_by_path[path] = entry.audit_cases
+    index = index or reach.source_index(root)
+    if not index.complete or any(tree is None for tree in index.trees.values()):
+        return None
+    selected = set()
+    for path, cases in cases_by_path.items():
+        if any(case.partition("::")[0] not in index.names for case in cases):
+            return None
+        if reach.naming_modules(index, path, audit_cases=cases):
+            return None
+        selected.update(cases)
+    return tuple(node for node in tm.source_audits.get("all", ()) if node in selected)
+
+
+def python_independent_paths(paths: Iterable[str], *, root: Path | None) -> bool:
+    """Only the proven absence of Python work permits skipping test admission."""
+    return safe_input_audits(paths, root=root) == ()
 
 
 def is_adlc_only(path: str, *, root: Path | None = None) -> bool:
@@ -347,6 +361,94 @@ def _names(path: str, inputs: Sequence[str]) -> bool:
     )
 
 
+def _match_segment(segment: str, pattern: str) -> bool:
+    """Match one POSIX path segment against `*` and `?` wildcards without regex
+    backtracking; other characters (such as `[` and `]`) match literally."""
+    s_idx = 0
+    p_idx = 0
+    star_idx = -1
+    match_idx = 0
+    s_len = len(segment)
+    p_len = len(pattern)
+    while s_idx < s_len:
+        if p_idx < p_len and pattern[p_idx] == "*":
+            star_idx = p_idx
+            match_idx = s_idx
+            p_idx += 1
+        elif p_idx < p_len and (
+            pattern[p_idx] == "?" or pattern[p_idx] == segment[s_idx]
+        ):
+            s_idx += 1
+            p_idx += 1
+        elif star_idx != -1:
+            p_idx = star_idx + 1
+            match_idx += 1
+            s_idx = match_idx
+        else:
+            return False
+    while p_idx < p_len and pattern[p_idx] == "*":
+        p_idx += 1
+    return p_idx == p_len
+
+
+def _match_segments(
+    path_parts: tuple[str, ...], pattern_parts: tuple[str, ...]
+) -> bool:
+    """Match repository-relative path segments against pattern segments with
+    full-segment `**` wildcards in polynomial time."""
+    s_idx = 0
+    p_idx = 0
+    star_idx = -1
+    match_idx = 0
+    s_len = len(path_parts)
+    p_len = len(pattern_parts)
+    while s_idx < s_len:
+        if p_idx < p_len and pattern_parts[p_idx] == "**":
+            star_idx = p_idx
+            match_idx = s_idx
+            p_idx += 1
+        elif p_idx < p_len and _match_segment(path_parts[s_idx], pattern_parts[p_idx]):
+            s_idx += 1
+            p_idx += 1
+        elif star_idx != -1:
+            p_idx = star_idx + 1
+            match_idx += 1
+            s_idx = match_idx
+        else:
+            return False
+    while p_idx < p_len and pattern_parts[p_idx] == "**":
+        p_idx += 1
+    return p_idx == p_len
+
+
+def _match_exclude_entry(normalized: str, entry: str) -> bool:
+    """Match a normalized repository-relative path against one `exclude_paths`
+    entry (literal file, trailing-slash directory, or `*`/`?`/`**` pattern)."""
+    if "*" not in entry and "?" not in entry:
+        return (
+            normalized.startswith(entry) if entry.endswith("/") else normalized == entry
+        )
+    if not normalized:
+        return False
+    path_parts = tuple(normalized.split("/"))
+    if any(not part for part in path_parts):
+        return False
+    dir_pattern = entry.endswith("/")
+    body = entry[:-1] if dir_pattern else entry
+    pattern_parts = tuple(body.split("/"))
+    if dir_pattern:
+        # A trailing `/` matches files strictly beneath a matching directory.
+        pattern_parts = (*pattern_parts, "**", "*")
+    elif pattern_parts[-1] == "**":
+        # A trailing `**` matches at least one segment beneath the prefix.
+        pattern_parts = (*pattern_parts, "*")
+    return _match_segments(path_parts, pattern_parts)
+
+
+def _matches_exclude(normalized: str, exclude_paths: Sequence[str]) -> bool:
+    return any(_match_exclude_entry(normalized, entry) for entry in exclude_paths)
+
+
 def path_matches_check_inputs(
     path: str,
     cfg_check: config.CheckConfig,
@@ -362,7 +464,7 @@ def path_matches_check_inputs(
     normalized = path.removeprefix("./")
     if (
         (not cfg_check.paths or _names(normalized, cfg_check.paths))
-        and not _names(normalized, cfg_check.exclude_paths)
+        and not _matches_exclude(normalized, cfg_check.exclude_paths)
     ):
         return True
     return include_invalidate_on and _names(normalized, cfg_check.invalidate_on)
@@ -1225,6 +1327,10 @@ def qualified_readers(
     if not any(candidates.values()):
         return ()
     index = facts(False)
+    if safe_input_audits(changed, root=root, index=index):
+        # The named cases already cover the reads. Qualifying their modules
+        # here would also require every unrelated test in those modules.
+        return ()
     return tuple(
         module
         for module in reach.content_readers(index, candidates)
