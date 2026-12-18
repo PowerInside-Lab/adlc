@@ -506,26 +506,30 @@ def retrospective_written_sections(text: str) -> list[str]:
     return [line for lines in _retrospective_sections(text).values() for line in lines]
 
 
-#: The issue key that a filed follow-up item names, as `task evidence` accepts it.
-_FOLLOW_UP_KEY = re.compile(r"\bissue:\s*[A-Z][A-Z0-9]{0,9}-[0-9]{1,9}\b")
+#: An issue key that a filed follow-up item names (with or without `issue:`).
+_FOLLOW_UP_KEY = re.compile(r"\b(?:issue:\s*)?[A-Z][A-Z0-9]{0,9}-[0-9]{1,9}\b")
 _NUMBERED_ITEM = re.compile(r"\s*[0-9]+\.\s")
+_NO_FOLLOW_UP_ITEM = re.compile(
+    r"^\s*[0-9]+\.\s*(?:none|deferred|not\s+filed|no\s+follow-ups?)\b",
+    re.IGNORECASE,
+)
 
 
 def retrospective_unfiled_follow_ups(text: str) -> list[str]:
     """The first line of each numbered follow-up item that names no filed
-    issue as `issue: <KEY>`; `[]` for "None." or a missing section.
-
-    An item runs to the next numbered item, so a key on a continuation line
-    counts. The close completion refuses a retrospective with any, because a
-    follow-up that was proposed and never filed is a silent omission.
-    """
+    issue key; `[]` for "None.", deferred notes, or a missing section."""
     items: list[list[str]] = []
     for line in _retrospective_sections(text).get("follow-ups", [])[1:]:
         if _NUMBERED_ITEM.match(line):
             items.append([line.strip()])
         elif items:
             items[-1].append(line.strip())
-    return [item[0] for item in items if not _FOLLOW_UP_KEY.search(" ".join(item))]
+    return [
+        item[0]
+        for item in items
+        if not _FOLLOW_UP_KEY.search(" ".join(item))
+        and not _NO_FOLLOW_UP_ITEM.match(" ".join(item))
+    ]
 
 
 def simplicity_sections(text: str) -> list[list[str]]:

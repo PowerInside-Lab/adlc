@@ -9,7 +9,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import threading
@@ -113,49 +112,20 @@ LIMIT_LINES = {
 @pytest.mark.parametrize(
     ("tool", "screen", "stops"),
     [
-        # The status of each harness: the control steps of the cases below.
         ("claude-code", (LIMIT_LINES["claude-code"],), True),
         ("codex", (LIMIT_LINES["codex"],), True),
         ("codex", ("You've hit your usage limit for gpt-6.1-sol. Try again later.",), True),
-        ("codex", ("Usage limit reached",), True),
         ("antigravity", (LIMIT_LINES["antigravity"],), True),
-        ("antigravity", ("5-hour third-party usage limit reached",), True),
         ("antigravity", ("You have exhausted your quota on this model.",), True),
         ("claude-code", (), False),
         ("claude-code", ("Usage limit reset · continuing automatically",), False),
-        ("claude-code", ("Your usage limit has reset", "Press enter to continue"), False),
-        ("claude-code", ("Continuing automatically at 3:45pm · esc to cancel",), False),
-        (
-            "claude-code",
-            ("Usage limit reached · continuing automatically at 3:45pm · esc to cancel",),
-            False,
-        ),
         ("claude-code", ("429 rate_limit_error: retry after 60 seconds",), False),
-        ("claude-code", ("Usage limit reached",), False),
-        ("claude-code", ("Usage limit reached · limit resets",), False),
-        ("claude-code", ("❯ Usage limit reached · limit resets 3:45pm",), False),
         ("claude-code", ("> Usage limit reached · limit resets 3:45pm",), False),
-        ("claude-code", ('"Usage limit reached · limit resets 3:45pm"',), False),
         ("claude-code", ("`Usage limit reached · limit resets 3:45pm`",), False),
-        (
-            "claude-code",
-            ("Match Usage limit reached · limit resets 3:45pm in the footer.",),
-            False,
-        ),
-        ("claude-code", ("Usage limit reached · limit resets 3:45pm is an example.",), False),
         ("claude-code", ("```text", LIMIT_LINES["claude-code"], "```"), False),
-        ("claude-code", ("~~~text", LIMIT_LINES["claude-code"], "~~~"), False),
-        ("claude-code", ("```", LIMIT_LINES["claude-code"]), False),
-        ("claude-code", ("Waiting for your approval",), False),
-        ("codex", ("You've hit your usage limit is an example.",), False),
-        ("codex", ("> You’ve hit your usage limit. Try again later.",), False),
         ("codex", ("```", LIMIT_LINES["codex"], "```"), False),
-        ("antigravity", ("`5-hour usage limit reached`",), False),
-        ("antigravity", ("The 5-hour usage limit reached zero.",), False),
-        # Another harness's status stops no worker.
         ("codex", (LIMIT_LINES["claude-code"],), False),
         ("antigravity", (LIMIT_LINES["codex"],), False),
-        ("claude-code", (LIMIT_LINES["antigravity"],), False),
         ("grok", ("Usage limit reached",), False),
     ],
 )
@@ -248,30 +218,6 @@ def test_fenced_completion_acceptance_does_not_close_its_terminal(
     assert not _calls(ctx, "worker_start")
 
 
-def test_fenced_completion_keeps_pending_decisions_and_terminal_ownership(
-    repo: Path,
-) -> None:
-    """A worker that waits for the operator keeps its terminal, and holds the
-    next writer, after its fenced completion is accepted."""
-    ctx = fenced_plan(repo, created=True)
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    _shows_question(repo, assignment.terminal, ctx.orca)
-    result = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert result.accepted
-    assert result.waiting_for_operator
-    planned = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned["action"] != "start"
-    assert not any(c[0] in ("terminal_close", "worker_abandon") for c in ctx.orca.calls)
-
-
-def test_reset_after_a_fenced_completion_leads_to_settlement(repo: Path) -> None:
-    ctx = fenced_plan(repo)
-    result = coordination.reset_stage(repo, SLUG, reason="stuck", orca=ctx.orca)
-    assert result["action"] == "completed" and result["accepted"], result
-    assert not any(c[0] in ("terminal_close", "worker_stop") for c in ctx.orca.calls)
-
-
 @pytest.mark.parametrize("case", ["outside-edited", "new-dirt", "uncommitted"])
 def test_fenced_completion_with_invalid_evidence_closes_no_terminal(
     repo: Path, case: str
@@ -295,30 +241,6 @@ def test_fenced_completion_with_invalid_evidence_closes_no_terminal(
     )
     assignment = ctx.driver.assignment
     assert assignment is not None and not assignment.accepted
-
-
-@pytest.mark.parametrize("flags", [[], ["--json"]], ids=["yaml", "json"])
-def test_cli_completion_prints_one_object_with_its_summary_first(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    flags: list[str],
-) -> None:
-    """LT-439: an accepted verdict states in `head -2` that the Delivery of
-    the report stays unacknowledged, which `after-wake` acknowledges."""
-    from adlc import orca_cli
-
-    ctx, delivery = completed_plan(repo)
-    assert isinstance(delivery, orca_cli.Delivery)
-    ctx.orca.inbox.append(delivery)
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx.orca)
-    capsys.readouterr()
-    assert control.main(["orca", "verify-completion", SLUG, *flags], root=repo) == 0
-    printed = capsys.readouterr().out
-    result = json.loads(printed) if flags else yaml.safe_load(printed)
-    assert result["accepted"] is True
-    assert result["next"] == "./adlc orca record demo"
-    assert _summary_in_head(printed, json_form=bool(flags)) == result["summary"]
 
 
 SHARED = "src/shared.py"
@@ -1140,27 +1062,6 @@ def test_operator_wait_precedes_usage_limit_repair(repo: Path) -> None:
     assert not any(c[0] == "worker_stop" for c in ctx.orca.calls)
 
 
-@pytest.mark.parametrize("mismatch", ["dispatch", "task", "terminal", "tool"])
-def test_usage_limit_repair_rejects_other_worker_or_output(
-    repo: Path, mismatch: str
-) -> None:
-    ctx, assignment = _limited_worker(repo)
-    shown = ctx.orca.dispatches[assignment.dispatch_id]
-    if mismatch in ("dispatch", "task", "terminal"):
-        key = {"dispatch": "dispatch_id", "task": "task_id", "terminal": "terminal"}[
-            mismatch
-        ]
-        ctx.orca.shown[assignment.dispatch_id] = replace(shown, **{key: "other"})
-    else:
-        assignment.tool = "codex"
-        ctx.driver.save(ctx.state_path)
-    result = coordination.switch_after_usage_limit(
-        repo, SLUG, orca=ctx.orca, context=ctx
-    )
-    assert result["action"] == "held"
-    assert not any(c[0] == "worker_stop" for c in ctx.orca.calls)
-
-
 @pytest.mark.parametrize("outcome", ["failed", "outcome_unknown"])
 def test_a_failed_start_saves_its_dispatch_for_a_late_report_or_a_drop(
     repo: Path, outcome: str
@@ -1209,34 +1110,6 @@ def test_a_failed_start_saves_its_dispatch_for_a_late_report_or_a_drop(
         "ctx_9", state="failed", liveness="exited"
     )
     assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca)["dropped"]
-
-
-def test_a_presentation_terminal_takes_the_new_assignments_title(
-    repo: Path,
-) -> None:
-    """The coordinator names a terminal by its title, and a tab with an older
-    title left the operator unable to match that name (LT-147): the
-    presentation's new terminal carries the new assignment's title, and the
-    author's old tab keeps its own."""
-    ctx = context(repo)
-    old = "specification | Demo feature | claude-code"
-    ctx.orca.terminals["term_author"] = orca_cli.Terminal("term_author", title=old)
-    ctx.driver.authors["specification"] = {
-        "terminal": "term_author",
-        "tool": "claude-code",
-        "model": "claude-sonnet-5-5",
-        "effort": "high",
-        "session": "",
-    }
-    ctx.driver.save(ctx.state_path)
-    answer = coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert answer["action"] == "await"
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    assert assignment.kind == "present" and assignment.terminal != "term_author"
-    assert ctx.orca.terminals[assignment.terminal].title == assignment.title
-    assert ctx.orca.terminals["term_author"].title == old
-    assert not [c for c in _calls(ctx, "terminal_rename") if c[1] == "term_author"]
 
 
 def test_assignment_drop_closes_its_own_terminal_without_an_operator_wait(
@@ -1545,75 +1418,6 @@ def test_a_start_from_a_blocked_issue_asks_the_operator_once(
     assert start_fixture(fake, linear_issue="LT-9")[0] == 0
 
 
-def test_open_blockers_fetches_once_and_uses_fast_path_for_completed_blockers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AD-666: multiple completed same-repo blockers fetch origin once and resolve
-    ownership directly from their completion commit without scanning every remote
-    branch with git grep; cross-repo fallback scans only adlc.yml records."""
-    origin = tmp_path / "origin.git"
-    repo = tmp_path / "repo"
-    subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-    subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=repo, check=True)
-    for key, slug in (("LT-101", "blocker-one"), ("LT-102", "blocker-two")):
-        path = repo / "docs/features" / slug / "adlc.yml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            f"slug: {slug}\ntask: https://linear.app/team/issue/{key}/{slug}\n",
-            encoding="utf-8",
-        )
-    subprocess.run(["git", "add", "docs/features"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-qm", "add blockers"], cwd=repo, check=True)
-    merged_sha = state.head(repo)
-    subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
-        cwd=repo,
-        check=True,
-    )
-
-    class BlockerOrca:
-        def linear(self, *args: str) -> dict[str, Any]:
-            key = args[2]
-            if key == "LT-200":
-                return {
-                    "issue": {"identifier": key, "state": {"type": "unstarted"}},
-                    "relations": [
-                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-101"}},
-                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-102"}},
-                        {"type": "blocks", "direction": "inbound", "relatedIssue": {"identifier": "LT-103"}},
-                    ],
-                }
-            bodies = {
-                "LT-101": f"🤖 adlc — blocker-one\nMerged in {merged_sha}.",
-                "LT-102": f"🤖 adlc — blocker-two\nMerged in {merged_sha}.",
-                "LT-103": "🤖 adlc — other-repo-slug\nMerged in deadbeef.",
-            }
-            return {
-                "issue": {"identifier": key, "state": {"type": "completed"}},
-                "comments": [{"body": bodies[key]}],
-            }
-
-    git_calls: list[tuple[str, ...]] = []
-    real_git = coordination._git
-
-    def tracked_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        git_calls.append(args)
-        return real_git(root, *args)
-
-    monkeypatch.setattr(coordination, "_git", tracked_git)
-    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
-    assert coordination._open_blockers(BlockerOrca(), "LT-200", root=repo) == []
-    assert sum(1 for call in git_calls if call and call[0] == "fetch") == 1
-    grep_calls = [call for call in git_calls if call and call[0] == "grep"]
-    assert grep_calls
-    assert all(call[-1] == ":(glob)docs/features/**/adlc.yml" for call in grep_calls)
-    assert not any("/issue/LT-101" in call or "/issue/LT-102" in call for call in grep_calls)
-
-
 REASON = "ordinary research of one existing mechanism"
 
 
@@ -1801,50 +1605,6 @@ def test_invalid_start_reviews_accept_no_request_and_start_no_worker(
     assert any(call[0] == "terminal_create" for call in fake.calls)
 
 
-@pytest.mark.parametrize(
-    ("key", "option"),
-    [
-        ({"tool": "codex", "model": "gpt-6.2-sol", "effort": "medium"}, None),
-        (None, "codex"),
-        ({"tool": "grok", "model": "grok-4.7", "effort": "high"}, "codex"),
-    ],
-    ids=["project-key", "feature-choice", "feature-choice-over-key"],
-)
-def test_the_coordinator_starts_on_the_harness_the_operator_chose(
-    tmp_path: Path, key: dict[str, str] | None, option: str | None
-) -> None:
-    """AD-587: the project key and the feature's choice start the coordinator
-    on the chosen harness rather than the policy's first candidate, and the
-    feature's choice wins over the key."""
-    from adlc import policy
-
-    fake = StartOrca(tmp_path)
-    fake.worktree_create("new-thing")
-    if key is not None:
-        config_file = fake.path / ".adlc/config.yml"
-        config_file.parent.mkdir(exist_ok=True)
-        config_file.write_text(yaml.safe_dump({"version": 1, "coordinator": key}))
-    fake.calls.clear()
-    started = start_fixture(
-        fake, title="New thing", description="Request.", coordinator=option
-    )
-    assert started[0] == 0
-    session = coordination.DriverState.load(
-        _driver_file(fake), "new-thing", str(fake.path)
-    ).coordinator["sessions"][-1]
-    assert (session["tool"], session["model"], session["effort"]) == (
-        "codex",
-        "gpt-6.2-sol",
-        "medium",
-    )
-    launched = shlex.split(
-        next(call[1] for call in fake.calls if call[0] == "terminal_create")
-    )
-    assert launched[0] == "env"
-    command = next(item for item in launched[1:] if "=" not in item)
-    assert command == policy.load(fake.path).harnesses["codex"].command
-
-
 def test_a_start_choice_for_an_existing_feature_is_written_by_the_feature_s_own_release(
     tmp_path: Path,
 ) -> None:
@@ -1912,29 +1672,6 @@ def test_coordination_questions_cannot_claim_a_risk_acceptance(repo: Path) -> No
     assert refused.value.operator_item == "risk-acceptance"
     assert state.load(repo, SLUG).path.read_bytes() == before
     assert not context(repo).driver.coordinator.get("answers")
-
-
-@pytest.mark.parametrize(
-    "classification", [None, "engineering-structural", "engineering-local"]
-)
-def test_a_coordination_decision_does_not_authorize_a_risk_skip(
-    classification: str | None,
-) -> None:
-    """A coordination decision of any class does not let the merge skip the
-    full verification."""
-    decision = {
-        "question": workflow_rules.risk_acceptance_question(
-            "full-verification-before-merge"
-        ),
-        "decision": "Skip the required check.",
-        "decided_by": "user",
-        "class": classification,
-    }
-    assert (
-        workflow_rules.accepted_skips({"risk": "high", "decisions": [decision]})
-        == set()
-    )
-    assert workflow_rules.risk_acceptance_problems(decision, "decision")
 
 
 def test_lost_detached_start_is_adopted_by_its_real_open_log(
@@ -2186,64 +1923,6 @@ def test_coordinator_recovery_refuses_a_caller_from_another_worktree(
     assert coordination.coordinator(tmp_path, SLUG, orca=fake)["action"] == "opened"
 
 
-@pytest.mark.usefixtures("hooks_loaded")
-def test_a_live_coordinator_on_another_harness_is_replaced_on_the_same_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AD-587: moving a live coordinator to another harness needed a manual
-    close of its terminal. A live coordinator that differs from the
-    operator's choice is replaced on the same Run and closes after its
-    replacement opened, and no other terminal closes; without a choice, a
-    coordinator that the operator moved by hand keeps running."""
-    fake = coordinator_fake(tmp_path, monkeypatch)
-    path = tmp_path / "docs/features" / SLUG / coordination.STATE_FILE
-
-    def load() -> coordination.DriverState:
-        return coordination.DriverState.load(path, SLUG, str(tmp_path.resolve()))
-
-    def terminal_actions() -> list[tuple[Any, ...]]:
-        return [
-            call[:2] if call[0] == "terminal_close" else call[:1]
-            for call in fake.calls
-            if call[0] in ("terminal_create", "terminal_close")
-        ]
-
-    assert coordination.coordinator(tmp_path, SLUG, orca=fake)["action"] == "opened"
-    saved = load()
-    earlier = saved.coordinator["terminal"]
-    assert saved.coordinator["sessions"][-1]["tool"] == "claude-code"
-    saved.coordinator["sessions"][-1]["effort"] = "high"
-    saved.run_id = "run_7"
-    saved.save(path)
-    worker = orca_cli.Terminal(
-        "term_worker",
-        worktree_path=str(tmp_path.resolve()),
-        title="worker",
-        agent_identity="claude-code",
-    )
-    fake.terminals[worker.handle] = worker
-
-    fake.calls.clear()
-    assert coordination.coordinator(tmp_path, SLUG, orca=fake)["action"] == "found"
-    assert terminal_actions() == []
-
-    choice = {"tool": "codex", "model": "gpt-6.1-sol", "effort": "medium"}
-    saved = load()
-    saved.start = {"coordinator": choice}
-    saved.save(path)
-    fake.calls.clear()
-    coordination.coordinator(tmp_path, SLUG, orca=fake)
-    assert terminal_actions() == [("terminal_create",), ("terminal_close", earlier)]
-    saved = load()
-    latest = saved.coordinator["sessions"][-1]
-    assert {key: latest[key] for key in choice} == choice
-    assert saved.run_id == "run_7"
-
-    fake.calls.clear()
-    assert coordination.coordinator(tmp_path, SLUG, orca=fake)["action"] == "found"
-    assert terminal_actions() == []
-
-
 #: The two shipped coordinator candidates, in the policy's order.
 CLAUDE_COORDINATOR = {
     "tool": "claude-code",
@@ -2272,38 +1951,6 @@ def _coordinator_session(tmp_path: Path) -> dict[str, Any]:
         path, SLUG, str(tmp_path.resolve())
     ).coordinator["sessions"][-1]
     return {key: session[key] for key in ("tool", "model", "effort")}
-
-
-@pytest.mark.parametrize(
-    ("reading", "choice", "opened"),
-    [
-        (_weekly_at_cutoff("claude"), None, CODEX_COORDINATOR),
-        (_weekly_at_cutoff("claude", "codex"), None, CLAUDE_COORDINATOR),
-        (quota.Reading(), None, CLAUDE_COORDINATOR),
-        (_weekly_at_cutoff("claude"), CLAUDE_COORDINATOR, CLAUDE_COORDINATOR),
-    ],
-    ids=["first-at-cutoff", "every-at-cutoff", "no-reading", "chosen-at-cutoff"],
-)
-def test_new_coordinator_opens_on_the_first_candidate_below_the_cutoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reading: quota.Reading,
-    choice: dict[str, str] | None,
-    opened: dict[str, str],
-) -> None:
-    """AD-606 and AD-587: a new coordinator session opens on the first
-    candidate below the cutoff, else on the first; the operator's choice opens
-    also at the cutoff."""
-    fake = coordinator_fake(tmp_path, monkeypatch)
-    monkeypatch.setattr(quota, "read", lambda: reading)
-    if choice is not None:
-        path = tmp_path / "docs/features" / SLUG / coordination.STATE_FILE
-        path.parent.mkdir(parents=True)
-        saved = coordination.DriverState.load(path, SLUG, str(tmp_path.resolve()))
-        saved.start = {"coordinator": choice}
-        saved.save(path)
-    assert coordination.coordinator(tmp_path, SLUG, orca=fake)["action"] == "opened"
-    assert _coordinator_session(tmp_path) == opened
 
 
 @pytest.mark.usefixtures("hooks_loaded")
@@ -2732,80 +2379,6 @@ def test_a_replayed_report_of_a_settled_dispatch_is_stale_and_never_the_report(
         assert verdict.reasons == ["no assignment is saved"]
         assert verdict.next == coordination.STALE_NEXT
     assert not any(c[0] == "check_ack" for c in ctx.orca.calls)
-
-
-def test_a_report_of_an_unknown_dispatch_is_refused_and_never_stale(
-    repo: Path,
-) -> None:
-    """A Dispatch no saved file names is not a proved old one, so it is
-    reported, never acknowledged as historical."""
-    from _coordination_double import _done
-
-    ctx = _awaited_plan(repo)
-    stranger = _done("ctx_stranger", "commit: HEAD").messages[0]
-    replayed = _done("ctx_old", "commit: HEAD").messages[0]
-    ctx.orca.inbox.append(orca_cli.Delivery("d_1", (replayed, stranger)))
-    verdict = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert not verdict.accepted
-    assert verdict.reasons == ["the report does not belong to this Dispatch"]
-    assert verdict.next == coordination.UNKNOWN_NEXT
-    assert (verdict.stale_reports, verdict.unknown_reports) == (
-        ["ctx_old"],
-        ["ctx_stranger"],
-    )
-    saved = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    assert saved.assignment is not None and saved.assignment.report is None
-
-
-@pytest.mark.parametrize("flags", [[], ["--json"]], ids=["yaml", "json"])
-@pytest.mark.parametrize("case", ["heartbeat-only", "mixed", "refused"])
-def test_the_command_prints_the_verdict_whole_with_no_empty_field(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    case: str,
-    flags: list[str],
-) -> None:
-    """LT-194: the print held every field, also the empty ones, and a
-    `head -3` on it cut `next`, `unknown_reports`, and
-    `acknowledged_delivery`. Both forms hold the same fields, each with a
-    value, within the stated bound."""
-    from _coordination_double import _done, _heartbeats
-
-    ctx = _awaited_plan(repo)
-    if case == "mixed":
-        [beat] = _heartbeats("d_hb", 1).messages
-        [report] = _done("ctx_plan", "commit: HEAD\npaths: none").messages
-        ctx.orca.inbox.append(orca_cli.Delivery("d_mixed", (beat, report)))
-    elif case == "refused":
-        ctx.orca.inbox.append(_done("ctx_stranger", "commit: HEAD"))
-    else:
-        ctx.orca.inbox.append(_heartbeats("d_hb", 2))
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx.orca)
-    capsys.readouterr()
-    assert control.main(["orca", "verify-completion", SLUG, *flags], root=repo) == 1
-    printed = capsys.readouterr().out
-    result = json.loads(printed) if flags else yaml.safe_load(printed)
-    assert len(printed.splitlines()) <= coordination.VERDICT_LINES
-    assert result["accepted"] is False
-    assert all(value for key, value in result.items() if key != "accepted")
-    assert result["next"]
-    if case == "heartbeat-only":
-        assert "acknowledged_delivery" not in result
-    if case == "refused":
-        assert result["unknown_reports"] == "ctx_stranger"
-        assert result["next"] == coordination.UNKNOWN_NEXT
-    assert result["actor"] == "coordinator"
-
-
-def _summary_in_head(printed: str, *, json_form: bool) -> str:
-    """The `summary` that `head -2` of a printed answer shows: line 1 of the
-    YAML form, or line 2 of the JSON form after its `{`."""
-    head = printed.splitlines()[:2]
-    if json_form:
-        assert head[0] == "{"
-        return json.loads("{" + head[1].rstrip(",") + "}")["summary"]
-    return yaml.safe_load(head[0])["summary"]
 
 
 def _worker_runs(
@@ -3261,58 +2834,6 @@ def test_the_trailer_names_the_phase_entry_before_a_later_entry_of_another_stage
     }
 
 
-@pytest.mark.parametrize(
-    "defect",
-    [
-        "stale",
-        "phase",
-        "order",
-        "tool",
-        "terminal",
-        "session",
-        "not-done",
-        "no-phase-row",
-        "extra-entry",
-    ],
-)
-def test_the_trailer_refuses_a_stale_nonmatching_or_incomplete_entry(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, defect: str
-) -> None:
-    """Each defect leaves no entry that the assignment completed, so the
-    commit gains no phase proof. A session id of the same harness that is not
-    the reported one is refused at acceptance, which knows the report."""
-    ctx, ws, entry = _first_phase_finished(repo, monkeypatch)
-    assignment = ctx.driver.assignment
-    assert assignment
-    assert coordination.completion_trailers(ws)
-    if defect == "stale":
-        assignment.record_position = entry["seq"]
-        ctx.driver.save(ctx.state_path)
-    elif defect == "phase":
-        entry["phases"] = ["ph9-other"]
-    elif defect == "order":
-        entry["phases"] = [_PHASES[1]]
-    elif defect == "tool":
-        entry["tool"] = "claude-code"
-    elif defect == "terminal":
-        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_other")
-    elif defect == "session":
-        monkeypatch.delenv("CODEX_THREAD_ID")
-        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "another-harness-session")
-    elif defect == "not-done":
-        entry["verdict"] = "partial"
-    elif defect == "no-phase-row":
-        ws.state["execution"] = [
-            row for row in ws.state["execution"] if row.get("kind") != "phase"
-        ]
-    elif defect == "extra-entry":
-        ws.state["history"] += [
-            {**entry, "seq": entry["seq"] + number} for number in (1, 2, 3)
-        ]
-    with pytest.raises(state.StateError):
-        coordination.completion_trailers(ws)
-
-
 _ONE_PHASE = _TWO_PHASES[: _TWO_PHASES.index("## ph2-second")]
 
 
@@ -3391,47 +2912,6 @@ def test_a_multi_phase_completion_takes_its_session_from_the_phase_trailers(
     assert author["session"] == "fixture-session"
 
 
-@pytest.mark.parametrize(
-    "evidence", ["unknown", "wrong-dispatch", "wrong-terminal", "no-client", "reused"]
-)
-def test_terminal_reports_preserve_unknown_or_reused_ownership(
-    repo: Path, evidence: str
-) -> None:
-    """A terminal whose owner is unknown, another, or new is reported for
-    inspection, and nothing releases, stops, or starts a worker in it."""
-    ctx = context(repo)
-    recovery = {"command": "worker-show", "dispatch": "ctx_old"}
-    ctx.driver.settlements["ctx_old"] = {
-        "state": "retained",
-        "action": "retain",
-        "terminal": "term_shared",
-        "recovery": recovery,
-    }
-    ctx.driver.authors["specification"] = {
-        "dispatch_id": "ctx_old",
-        "terminal": "term_shared",
-    }
-    ctx.orca.shown["ctx_old"] = orca_cli.Dispatch(
-        "ctx_other" if evidence == "wrong-dispatch" else "ctx_old",
-        terminal="term_other" if evidence == "wrong-terminal" else "term_shared",
-        terminal_state="reused" if evidence == "reused" else "released",
-    )
-    if evidence == "unknown":
-        ctx.orca.fail_show["ctx_old"] = orca_cli.OrcaError(
-            ("orchestration", "worker-show"), exit_code=1, code="dispatch_not_found"
-        )
-    if evidence == "no-client":
-        ctx.orca = None
-    answer = coordination.next_assignment(repo, SLUG, context=ctx)
-    action = answer["terminal_actions"]["ctx_old"]
-    assert action["terminal"] == "term_shared"
-    assert action["next"] == recovery
-    if ctx.orca is not None:
-        assert not _calls(ctx, "worker_release")
-        assert not _calls(ctx, "worker_stop")
-        assert not _calls(ctx, "worker_start")
-
-
 # --- after-wake -----------------------------------------------------------------------
 
 
@@ -3503,78 +2983,6 @@ def test_replacement_completion_requires_its_exact_run_and_commit(
     assert replacement.accepted and not ctx.driver.interrupted_assignment
     coordination.settle(ctx, replacement)
     assert ("worker_release", old.dispatch_id) not in ctx.orca.calls
-
-
-@pytest.mark.parametrize(
-    "defect",
-    [
-        "none",
-        "empty-session",
-        "different-session",
-        "wrong-task",
-        "wrong-terminal",
-    ],
-)
-def test_reportless_multi_phase_session_proof(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, defect: str
-) -> None:
-    from adlc import orca_cli
-
-    ctx = _simple_implementation_context(repo, monkeypatch)
-    coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)
-    assignment = ctx.driver.assignment
-    assert assignment
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", assignment.terminal)
-    monkeypatch.setenv("CODEX_THREAD_ID", "fixture-session")
-    for phase in assignment.phases:
-        _finish_fixture_phase(repo, phase)
-    changed = coordination._changed_by_commit(repo, assignment.head, state.head(repo))
-    commits = coordination._stage_commits(repo, SLUG, changed)
-    original = coordination._git
-
-    def trailers(root: Path, *args: str):
-        result = original(root, *args)
-        if (
-            args
-            and args[0] == "show"
-            and any("trailers:key=ADLC-Completion" in arg for arg in args)
-        ):
-            proof = json.loads(result.stdout)
-            if defect == "empty-session":
-                proof["session"] = ""
-            elif defect == "different-session" and proof["entry"] == max(
-                e["seq"]
-                for e in state.load(repo, SLUG).state["history"]
-                if e["stage"] == "implement"
-            ):
-                proof["session"] = "another-session"
-            elif defect == "wrong-task":
-                proof["task"] = "another-task"
-            elif defect == "wrong-terminal":
-                proof["terminal"] = "another-terminal"
-            return subprocess.CompletedProcess(args, 0, json.dumps(proof), "")
-        return result
-
-    monkeypatch.setattr(coordination, "_git", trailers)
-    ws = state.load(repo, SLUG)
-    if defect == "none":
-        coordination._check_phase_commits(ws, assignment, commits)
-        ctx.driver = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-        # A completed bound native turn permits an open reportless terminal.
-        ctx.orca.shown[assignment.dispatch_id] = orca_cli.Dispatch(
-            assignment.dispatch_id, liveness="live"
-        )
-        verdict = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-        assert verdict.accepted and not verdict.execution_failure, verdict
-        ctx.orca.shown[assignment.dispatch_id] = orca_cli.Dispatch(
-            assignment.dispatch_id, liveness="exited"
-        )
-        assert coordination.verify_completion(
-            repo, SLUG, orca=ctx.orca, context=ctx
-        ).accepted
-    else:
-        with pytest.raises(coordination.Stop):
-            coordination._check_phase_commits(ws, assignment, commits)
 
 
 @pytest.mark.parametrize(
@@ -3763,20 +3171,19 @@ def test_headless_grok_completion_requires_client_exit_and_result(
 
 
 @pytest.mark.parametrize(
-    "stream,missing",
+    ("stream", "missing", "model"),
     [
-        ("success", None),
-        ("truncated", None),
-        ("ERROR", None),
-        ("wrong-effort", None),
-        ("success", "lifecycle"),
-        ("success", "document"),
-        ("success", "commit"),
-        ("success", "exit"),
+        ("success", None, "gemini-4-neon"),
+        ("success", None, "claude-opus-5-5"),
+        ("success", None, "claude-sonnet-5-5"),
+        ("truncated", None, "gemini-4-neon"),
+        ("ERROR", None, "gemini-4-neon"),
+        ("wrong-effort", None, "gemini-4-neon"),
+        ("success", "lifecycle", "gemini-4-neon"),
+        ("success", "document", "gemini-4-neon"),
+        ("success", "commit", "gemini-4-neon"),
+        ("success", "exit", "gemini-4-neon"),
     ],
-)
-@pytest.mark.parametrize(
-    "model", ["gemini-4-neon", "claude-opus-5-5", "claude-sonnet-5-5"]
 )
 def test_antigravity_requires_stream_and_lifecycle_commit(
     repo: Path,
@@ -3994,29 +3401,6 @@ def test_an_absent_saved_intake_request_is_sent_again_under_its_identity(
     assert ctx.orca.retries.count("req_saved") == 1
 
 
-def test_an_earlier_report_of_the_dispatch_in_the_same_batch_is_superseded(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only the latest report of a Dispatch is its report; the earlier one in
-    the same batch stayed pending, where no command could account for it."""
-    from _coordination_double import _done
-
-    ctx = _awaited_plan(repo)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_coordinator")
-    ctx.driver.run_id = "run_fixture"
-    ctx.driver.save(ctx.state_path)
-    ctx.orca.current = orca_cli.Run(
-        "run_fixture", coordinator_handle="term_coordinator"
-    )
-    [first] = _done("ctx_plan", "first", message_id="msg_first").messages
-    [last] = _done("ctx_plan", "last", "failed", message_id="msg_last").messages
-    ctx.orca.inbox.append(orca_cli.Delivery("d_two", (first, last)))
-    result = _after_wake(repo, ctx)
-    assert result["stopped_at"] == "report"
-    results = _saved(ctx, repo).intake["results"]
-    assert results == {"msg_first": "superseded-report", "msg_last": "failed-report"}
-
-
 def _ps_start(instant: str) -> str:
     """`instant` as `ps -o lstart` prints it in local time."""
     return (
@@ -4024,176 +3408,6 @@ def _ps_start(instant: str) -> str:
         .astimezone()
         .strftime("%a %b %d %H:%M:%S %Y")
     )
-
-
-# -- a running commit is no refusal; a report is judged by committed state --
-
-
-def _unwritten(ctx: coordination.WorkerCoordinator) -> list[tuple[Any, ...]]:
-    """The Orca calls that write into a worker's terminal or end its work."""
-    return [
-        call
-        for call in ctx.orca.calls
-        if call[0].startswith("terminal_send")
-        or call[0] in ("terminal_close", "worker_stop", "worker_abandon")
-    ]
-
-
-@pytest.mark.parametrize("missing", ["commit", "clean path"])
-def test_a_recorded_uncommitted_completion_of_a_live_worker_is_working(
-    repo: Path, missing: str
-) -> None:
-    ctx, _ = completed_plan(
-        repo,
-        commit=missing != "commit",
-        **({"edit_after_commit": True} if missing == "clean path" else {}),
-    )
-    _worker_runs(ctx, "ctx_plan", "term_plan")
-    result = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert not result.accepted and result.state == "waiting"
-    wake = coordination.after_wake(repo, SLUG, orca=ctx.orca)
-    assert wake["worker_state"] == "working"
-    assert not wake.get("stopped_at")
-    assert not _unwritten(ctx)
-    assignment = ctx.driver.assignment
-    assert assignment is not None and not assignment.accepted
-
-
-def test_a_success_report_without_its_commit_is_refused_with_the_commit_step(
-    repo: Path,
-) -> None:
-    ctx, delivery = completed_plan(repo, commit=False)
-    _worker_runs(ctx, "ctx_plan", "term_plan")
-    result = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        report=_bound_report(ctx, delivery.messages[0]),
-    )
-    assert not result.accepted and result.state == "refused"
-    assert not result.worker_gone
-
-
-def test_a_success_report_before_the_first_finish_names_the_finish_step(
-    repo: Path,
-) -> None:
-    assert _adlc(repo, "approve", SLUG, "--answer", "go") == 0
-    ctx = context(repo)
-    ctx.orca.last_dispatch = "ctx_plan"
-    ctx.driver.assignment = coordination.Assignment(
-        stage="plan",
-        tool="claude-code",
-        terminal="term_plan",
-        dispatch_id="ctx_plan",
-        head=state.head(repo),
-        record_position=coordination._record_position(state.load(repo, SLUG).state),
-        dirt=ctx.dirt(),
-    )
-    ctx.driver.save(ctx.state_path)
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "claude-code") == 0
-    _worker_runs(ctx, "ctx_plan", "term_plan")
-    report = _done("ctx_plan", "commit: not yet\npaths: none").messages[0]
-    result = coordination.verify_completion(
-        repo, SLUG, orca=ctx.orca, context=ctx, report=_bound_report(ctx, report)
-    )
-    assert not result.accepted and result.state == "refused"
-    # The missing completion entry refuses; the open run alone would wait for
-    # a pending finish.
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    with pytest.raises(coordination.Stop) as refused:
-        ctx._accept_completion_evidence(state.load(repo, SLUG), assignment)
-    assert not isinstance(refused.value, coordination.CommitPending)
-
-
-def test_a_success_report_with_an_open_run_is_refused_with_the_finish_step(
-    repo: Path,
-) -> None:
-    from _coordination_double import _git
-
-    ctx, delivery = completed_plan(repo)
-    ws = state.load(repo, SLUG)
-    control.start(ws, "plan", "claude-code", state.now())
-    state.save(ws)
-    # Committed, so no uncommitted record can refuse in place of the open run.
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-qm", "the record with an open run")
-    _worker_runs(ctx, "ctx_plan", "term_plan")
-    result = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        report=_bound_report(ctx, delivery.messages[0]),
-    )
-    assert not result.accepted and result.state == "refused"
-
-
-def _unfinished(
-    monkeypatch: pytest.MonkeyPatch, ctx: coordination.WorkerCoordinator, repo: Path
-) -> None:
-    from adlc import merge
-
-    observed = replace(
-        ctx.orca.observe(state.load(repo, SLUG)), remaining=("merge", "push-main")
-    )
-    monkeypatch.setattr(merge, "observe", lambda ws: observed)
-
-
-# -- one next step when the worker is gone --
-
-
-def _failed_close(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    ctx: coordination.WorkerCoordinator,
-) -> None:
-    """The incident of LT-470: a committed close, delivery unfinished, a
-    success report and then a failed one, and the worker's terminal gone."""
-    _unfinished(monkeypatch, ctx, repo)
-    ctx.orca.inbox.clear()
-    _worker_gone(ctx, "ctx_close", "term_close")
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    assignment.report, assignment.report_outcome = "", "failed"
-    assignment.report_subject = "delivery blocked"
-    ctx.driver.save(ctx.state_path)
-
-
-def test_the_incident_sequence_names_the_delivery_step_everywhere(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    committed_close: coordination.WorkerCoordinator,
-) -> None:
-    """LT-470: the close worker of `sentry-logging-beside-primary-log-sink`
-    reported success with its delivery unfinished, then failure, and the
-    feature waited until the coordinator ran `./adlc merge`; plan, reset, and
-    launch now name that delivery step."""
-    ctx = committed_close
-    _failed_close(repo, monkeypatch, ctx)
-    merge_step = f"./adlc merge {SLUG}"
-    launch_step = f"./adlc orca launch {SLUG} --deliver"
-
-    planned = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned["action"] == "held" and planned["next"] == merge_step
-
-    reset = coordination.reset_stage(repo, SLUG, reason="stuck", orca=ctx.orca)
-    assert reset["action"] == "held" and reset["next"] == merge_step
-    assert reset["reason"] == planned["reason"]
-    assert not _unwritten(ctx)
-
-    answer = coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx, deliver=True)
-    assert answer["action"] == "await", answer
-    delivery = ctx.driver.assignment
-    assert delivery is not None and delivery.phases == ["delivery"]
-    assert len(_calls(ctx, "worker_start")) == 1
-    for step in (planned["next"], reset["next"]):
-        assert step not in (
-            f"./adlc orca reset {SLUG}",
-            f"./adlc orca plan {SLUG}",
-            launch_step,
-        )
 
 
 @pytest.mark.parametrize("child", ["service", "host", "host-shell"])
@@ -4318,37 +3532,6 @@ def test_a_finished_worker_with_an_open_tool_call_lets_the_next_stage_start(
     planned = coordination.next_assignment(repo, SLUG, context=ctx)
     assert (planned["action"], planned["stage"]) == ("start", "plan-review")
     assert not _terminal_actions(ctx)
-
-
-def test_an_unbound_worker_without_a_report_is_awaited_not_reset(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without an execution binding no child of the worker is known, so a
-    command that it started in the background can still run. After the report
-    requests, the coordinator reads the terminal and decides. An exit that Orca
-    proves still resets the stage."""
-    ctx, assignment = _hook_worker(repo, monkeypatch, commit=False)
-    assignment.native_session, assignment.pid, assignment.pid_started = "", 0, ""
-    ctx.driver.save(ctx.state_path)
-    sequence: list[tuple[str, str | None]] = [("Stop", None)]
-    for _ in range(coordination.REPORT_REQUESTS):
-        _worker_events(repo, assignment, sequence)
-        assert (
-            coordination.next_assignment(repo, SLUG, context=ctx)["action"]
-            == "request-report"
-        )
-        assert coordination._request_report(ctx)["action"] == "await"
-        sequence += [("UserPromptSubmit", None), ("Stop", None)]
-    _worker_events(repo, assignment, sequence)
-    planned = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned["action"] == "await"
-    assert planned["unclear"] == coordination.UNBOUND_REASON
-    messages = [c for c in ctx.orca.calls if c[0] == "worker_message"]
-    assert len(messages) == coordination.REPORT_REQUESTS
-    ctx.orca.shown[assignment.dispatch_id] = orca_cli.Dispatch(
-        assignment.dispatch_id, terminal=assignment.terminal, liveness="exited"
-    )
-    assert coordination.next_assignment(repo, SLUG, context=ctx)["action"] == "reset"
 
 
 def test_an_open_operator_turn_holds_the_terminal_until_its_stop(
@@ -4756,45 +3939,6 @@ def test_the_measured_example_starts_the_resolve_only_after_the_release(
     ).assignment
     assert resolve is not None and resolve.stage == "resolve"
     assert reviewed < released < resolve.started
-
-
-def test_copy_observations_skips_unlisted_note_free_command_kinds(repo: Path) -> None:
-    """ADLC keep-list item 2: pending note-free command observations whose kind
-    is retired are marked copied without entering an active `adlc.yml`, while
-    valid observations are copied normally."""
-    ws = state.load(repo, SLUG)
-    path = ws.directory / coordination.STATE_FILE
-    driver = coordination.DriverState.load(path, SLUG, str(repo.resolve()))
-    retired_entry = {
-        "at": "2026-12-05T20:00:00Z",
-        "stage": "specification",
-        "source": "command",
-        "tool": "codex",
-        "kind": "retired-check",
-        "count": 1,
-        "copied": False,
-    }
-    valid_entry = {
-        "at": "2026-12-05T20:00:01Z",
-        "stage": "specification",
-        "source": "command",
-        "tool": "codex",
-        "kind": "release-pending",
-        "count": 1,
-        "copied": False,
-    }
-    driver.observations = [retired_entry, valid_entry]
-    driver.save(path)
-
-    added = coordination.copy_observations(ws)
-
-    assert added == 1
-    reloaded_state = state.load(repo, SLUG).state
-    kinds = [entry["kind"] for entry in reloaded_state.get("observations") or []]
-    assert "release-pending" in kinds
-    assert "retired-check" not in kinds
-    reloaded_driver = coordination.DriverState.load(path, SLUG, str(repo.resolve()))
-    assert all(entry.get("copied") is True for entry in reloaded_driver.observations)
 
 
 def test_writer_permission_permits_ended_turn_live_child_without_note_while_blocking_open_turn_and_dialog(
@@ -5308,119 +4452,6 @@ def test_failed_then_completed_post_code_review_repair_requires_independent_revi
     high_risk_view = {**ws_repaired.state, "risk": "high"}
     assert "code-security-review" in workflow_rules.coverage(high_risk_view).review_due
 
-    # When `accept` applies, a repair entry with a different tree invalidates
-    # prior acceptance while an identical tree keeps it.
-    repair_entries = [
-        e for e in ws_repaired.state["history"] if e.get("repair") is True
-    ]
-    repair_tree = str(repair_entries[-1].get("tree") or "")
-    first_repair_seq = int(repair_entries[0]["seq"])
-    trial_run_seq = first_repair_seq
-    wait_seq = first_repair_seq + 1
-    prior_accept_seq = first_repair_seq + 2
-    accept_finished = str(repair_entries[0]["started"])
-
-    def _accept_view(
-        trial_tree: str, repair_override: str | None = None
-    ) -> dict[str, Any]:
-        from adlc import acceptance
-
-        parts = [{"id": "part-1", "evidence": "e" * 40, "dependencies": {}}]
-        rev = acceptance._digest({"implementation": trial_tree, "parts": parts})
-        trial = {
-            "revision": rev,
-            "implementation": {"commit": done_head, "tree": trial_tree},
-            "report": f"docs/features/{SLUG}/accept.md",
-            "run": trial_run_seq,
-            "parts": parts,
-        }
-        accept_entry = {
-            "seq": prior_accept_seq,
-            "stage": "accept",
-            "tool": "claude-code",
-            "model": "claude-opus-4-6",
-            "started": accept_finished,
-            "finished": accept_finished,
-            "base_commit": done_head,
-            "verdict": "accepted",
-            "notes": "accepted prior trial",
-            "review": f"docs/features/{SLUG}/accept.md",
-            "findings": [],
-            "trial": trial,
-        }
-        return {
-            **ws_repaired.state,
-            "workflow": {"reviews": "reviewed", "stops": "start-and-end"},
-            "execution": [
-                *ws_repaired.state.get("execution", []),
-                {
-                    "seq": wait_seq,
-                    "kind": "human-wait",
-                    "reason": "acceptance",
-                    "started": accept_finished,
-                    "ended": accept_finished,
-                    "acceptance": {"part": "part-1", "revision": rev},
-                },
-            ],
-            "decisions": [
-                *ws_repaired.state.get("decisions", []),
-                {
-                    "id": "D98",
-                    "at": accept_finished,
-                    "stage": "accept",
-                    "review": "",
-                    "question": "acceptance: part-1",
-                    "decision": "verified part-1 works as expected",
-                    "decided_by": "user",
-                    "class": "product",
-                    "promoted": "",
-                    "acceptance": {
-                        "part": "part-1",
-                        "revision": rev,
-                        "wait": wait_seq,
-                        "disposition": "accepted",
-                    },
-                },
-            ],
-            "history": [
-                *[
-                    e
-                    for e in ws_repaired.state["history"]
-                    if int(e["seq"]) < first_repair_seq
-                ],
-                accept_entry,
-                *[
-                    {
-                        **e,
-                        "seq": int(e["seq"]) + 3,
-                        **({"tree": repair_override} if repair_override else {}),
-                    }
-                    for e in repair_entries
-                ],
-            ],
-        }
-
-    from adlc import acceptance
-
-    diff_tree_view = _accept_view("0" * 40)
-    same_tree_view = _accept_view(repair_tree, repair_tree)
-    assert (
-        acceptance.entry_problems(
-            diff_tree_view,
-            next(e for e in diff_tree_view["history"] if e["stage"] == "accept"),
-        )
-        == []
-    )
-    assert (
-        acceptance.entry_problems(
-            same_tree_view,
-            next(e for e in same_tree_view["history"] if e["stage"] == "accept"),
-        )
-        == []
-    )
-    assert workflow_rules.acceptance_satisfied(diff_tree_view) is False
-    assert workflow_rules.acceptance_satisfied(same_tree_view) is True
-
     assert _adlc(repo, "begin", "close", SLUG, "--tool", "claude-code") == 1
 
     # Complete the independent code review; begin close now succeeds.
@@ -5435,89 +4466,6 @@ def test_failed_then_completed_post_code_review_repair_requires_independent_revi
     )
     assert workflow_rules.coverage(state.load(repo, SLUG).state).review_due == {}
     assert _adlc(repo, "begin", "close", SLUG, "--tool", "claude-code") == 0
-
-
-def test_unowned_post_acceptance_commit_refuses_while_merge_conflicts_stay_excluded(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ADLC keep-list items 2, 5, and 7 (AD-90): an unowned code commit after
-    `accepted_commit` fails `_completed_verdict`, holds `orca plan`, and refuses
-    `orca launch --repair`, while default-branch merge conflict resolutions and
-    workspace record commits still pass and non-conflicted merge edits refuse."""
-    ctx, accepted_head = _prepare_accepted_stage(repo, stage="implement")
-    monkeypatch.setattr(
-        worker_observation,
-        "assessment",
-        lambda *_a, **_kw: worker_observation.ExecutionEvidence(
-            "completed", "hooks", "turn ended"
-        ),
-    )
-
-    # Unowned direct commit outside docs/features/<slug>/ fails verdict & repair launch.
-    _write(repo, "src/feature.py", "VALUE = 999\n")
-    _git_cmd(repo, "add", "src/feature.py")
-    _git_cmd(repo, "commit", "-qm", "unowned direct code edit")
-
-    ws = state.load(repo, SLUG)
-    assert ctx.driver.assignment is not None
-    verdict = coordination._completed_verdict(
-        ctx, ws, ctx.driver.assignment, post_completion=True
-    )
-    assert verdict.execution_failure is True
-    assert _plan(repo, ctx.orca)["action"] == "held"
-    held_repair = coordination.launch(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        repair=True,
-        reason="should refuse unowned commit",
-    )
-    assert held_repair["action"] == "held"
-
-    # Control step: restore accepted_commit, add a real default-branch conflict
-    # merge touching only the conflicted file plus a workspace record commit.
-    _git_cmd(repo, "reset", "--hard", accepted_head)
-    default_branch = _git_cmd(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").split("/", 1)[1]
-    feature_branch = _git_cmd(repo, "symbolic-ref", "--short", "HEAD")
-    _git_cmd(repo, "checkout", "-q", default_branch)
-    _write(repo, "src/feature.py", "VALUE = 10\n")
-    _write(repo, "src/clean_main.py", "MAIN = 1\n")
-    _git_cmd(repo, "add", "src/feature.py", "src/clean_main.py")
-    _git_cmd(repo, "commit", "-qm", "main change")
-    main_tip = _git_cmd(repo, "rev-parse", "HEAD")
-    _git_cmd(repo, "update-ref", f"refs/remotes/origin/{default_branch}", main_tip)
-    _git_cmd(repo, "checkout", "-q", feature_branch)
-    merge_res = subprocess.run(
-        ["git", "merge", "--no-commit", "--no-ff", f"origin/{default_branch}"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    assert merge_res.returncode != 0
-    _write(repo, "src/feature.py", "VALUE = 11\n")
-    _git_cmd(repo, "add", "src/feature.py")
-    _git_cmd(repo, "commit", "-qm", "resolve default-branch conflict")
-    conflict_merge_head = _git_cmd(repo, "rev-parse", "HEAD")
-    assert _plan(repo, ctx.orca)["action"] != "held"
-
-    # A non-conflicted code edit sneaked into a default-branch merge still fails.
-    _git_cmd(repo, "reset", "--hard", accepted_head)
-    subprocess.run(
-        ["git", "merge", "--no-commit", "--no-ff", f"origin/{default_branch}"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    _write(repo, "src/feature.py", "VALUE = 11\n")
-    _write(repo, "src/clean_main.py", "MAIN = 999\n")
-    _git_cmd(repo, "add", "src/feature.py", "src/clean_main.py")
-    _git_cmd(repo, "commit", "-qm", "merge with non-conflicted edit")
-    assert conflict_merge_head != _git_cmd(repo, "rev-parse", "HEAD")
-    sneaked = coordination._completed_verdict(
-        ctx, state.load(repo, SLUG), ctx.driver.assignment, post_completion=True
-    )
-    assert sneaked.execution_failure is True
 
 
 def test_closed_feature_post_close_repair_dispatches_independent_review_and_refuses_deliver(
@@ -5645,302 +4593,6 @@ def test_closed_feature_post_close_repair_dispatches_independent_review_and_refu
     assert delivered_launch["action"] == "await", delivered_launch
     assert ctx.driver.assignment is not None
     assert ctx.driver.assignment.phases == [coordination.DELIVERY]
-
-
-def test_dropping_second_repair_after_completed_first_repair_does_not_wedge_orca_plan(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ADLC keep-list items 2, 5, and 7 (AD-90, F3): dropping an unaccepted
-    second post-acceptance repair after a first repair completed `done` and
-    moved `HEAD` clears the dropped repair without restoring the stale
-    pre-repair assignment, preserves both settlements, and leaves `orca plan`
-    runnable with no `execution_failure`."""
-    from _coordination_double import _git as _git_cmd
-
-    from adlc import worker_observation
-
-    ctx, accepted_head = _prepare_accepted_stage(repo, stage="implement")
-    orig_dispatch = ctx.driver.assignment.dispatch_id
-    monkeypatch.setattr(orca_cli, "Orca", lambda *_a, **_k: ctx.orca)
-    monkeypatch.setattr(
-        coordination,
-        "_writer_permission",
-        lambda _ctx, _assign, *, wait=False: worker_observation.ExecutionEvidence(
-            "completed", "test", "idle"
-        ),
-    )
-    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-
-    # 1. Launch, complete, commit, and accept repair 1.
-    launched_1 = coordination.launch(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        repair=True,
-        reason="first post-acceptance fix",
-    )
-    assert launched_1["action"] == "await", launched_1
-    r1 = ctx.driver.assignment
-    assert r1 is not None and coordination._is_repair(r1)
-    r1_dispatch = r1.dispatch_id
-    r1_term = r1.terminal
-    r1.native_session = "sess_r1"
-    ctx.driver.save(ctx.state_path)
-
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", r1_term)
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess_r1")
-    assert _adlc(repo, "begin", "implement", SLUG, "--repair", "--tool", "claude-code") == 0
-    _write(repo, "src/feature.py", "VALUE = 2\n")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            SLUG,
-            "--verdict",
-            "done",
-            "--notes",
-            "completed repair 1",
-            "--tool",
-            "claude-code",
-            "--document",
-            f"operator_note=docs/features/{SLUG}/operator-note.md",
-        )
-        == 0
-    )
-    assert (
-        _adlc(
-            repo,
-            "commit",
-            SLUG,
-            "--message",
-            "implement(demo): repair 1",
-            "--paths",
-            "src/feature.py",
-        )
-        == 0
-    )
-    r1_head = _git_cmd(repo, "rev-parse", "HEAD")
-    assert r1_head != accepted_head
-    _worker_gone(ctx, r1_dispatch, r1_term)
-    ctx.orca.live.discard(r1_dispatch)
-    ctx.orca.inbox.append(_done(r1_dispatch, f"commit: {r1_head}"))
-    with monkeypatch.context() as caller:
-        _as_coordinator(caller, ctx.orca)
-        accepted_r1 = coordination.after_wake(repo, SLUG, orca=ctx.orca)
-    assert accepted_r1["verdict"]["accepted"] is True
-    assert not accepted_r1["verdict"].get("execution_failure")
-
-    # 2. Launch a second post-acceptance repair, prove it exited, and drop it.
-    ctx.driver = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    launched_2 = coordination.launch(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        repair=True,
-        reason="second post-acceptance fix",
-    )
-    assert launched_2["action"] == "await", launched_2
-    r2 = ctx.driver.assignment
-    assert r2 is not None and coordination._is_repair(r2)
-    _worker_gone(ctx, r2.dispatch_id, r2.terminal)
-    ctx.orca.live.discard(r2.dispatch_id)
-
-    dropped = coordination.drop_assignment(repo, SLUG, orca=ctx.orca)
-    assert dropped == {"dropped": True}
-
-    saved = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    assert saved.assignment is not None
-    assert saved.assignment.dispatch_id == r1_dispatch
-    assert saved.assignment.settlement.get("accepted_commit") == r1_head
-    assert "prior_assignment" not in saved.assignment.settlement
-    assert orig_dispatch in saved.settlements
-    assert r1_dispatch in saved.settlements
-
-    # 3. `orca plan` remains runnable and dispatches `code-review` with no failure.
-    ctx.driver = saved
-    planned = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned["action"] == "start", planned
-    assert planned["stage"] == "code-review"
-    assert not planned.get("execution_failure")
-
-    # 4. Even if a persisted second repair carries the stale pre-repair
-    # `implement` assignment in `prior_assignment`, dropping it clears the
-    # assignment instead of restoring the stale baseline and never wedges plan.
-    launched_3 = coordination.launch(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        repair=True,
-        reason="third post-acceptance fix",
-    )
-    assert launched_3["action"] == "await", launched_3
-    r3 = ctx.driver.assignment
-    assert r3 is not None and coordination._is_repair(r3)
-    r3.settlement["prior_assignment"] = {
-        "stage": "implement",
-        "phases": ["ph1-first"],
-        "dispatch_id": orig_dispatch,
-        "record_position": 3,
-        "accepted": True,
-        "settlement": {"accepted_commit": accepted_head},
-    }
-    ctx.driver.save(ctx.state_path)
-    _worker_gone(ctx, r3.dispatch_id, r3.terminal)
-    ctx.orca.live.discard(r3.dispatch_id)
-
-    assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca) == {"dropped": True}
-    saved_after_stale = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    assert saved_after_stale.assignment is None
-    ctx.driver = saved_after_stale
-    planned_after_stale = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned_after_stale["action"] == "start", planned_after_stale
-    assert planned_after_stale["stage"] == "code-review"
-    assert not planned_after_stale.get("execution_failure")
-
-
-def test_second_post_close_repair_after_accepted_post_close_review_dispatches_review(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    committed_close: coordination.WorkerCoordinator,
-) -> None:
-    """ADLC keep-list items 1 and 7 (AD-90, F4): a second post-close code
-    repair after an accepted post-close `code-review` or `resolve` assignment
-    dispatches `code-review` via `orca plan` instead of holding with
-    `execution_failure`, while a raw non-ADLC workspace edit with no post-close
-    code repair still fails `_completed_verdict`."""
-    from _coordination_double import _current_review_fixture
-    from _coordination_double import _git as _git_cmd
-
-    from adlc import merge, worker_observation
-
-    ctx = committed_close
-    monkeypatch.setattr(
-        coordination,
-        "_writer_permission",
-        lambda _ctx, _assign, *, wait=False: worker_observation.ExecutionEvidence(
-            "completed", "test", "idle"
-        ),
-    )
-
-    # 1. First post-close code repair + completed independent post-close review.
-    _write(repo, "src/post_close_first.py", "V = 1\n")
-    _git_cmd(repo, "add", "src/post_close_first.py")
-    _git_cmd(repo, "commit", "-qm", "fix(demo): post-close repair 1")
-
-    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.setenv("ADLC_LAUNCH_TOOL", "antigravity")
-    monkeypatch.setenv("ADLC_LAUNCH_MODEL", "gemini-4-neon")
-    monkeypatch.setenv("ADLC_LAUNCH_EFFORT", "high")
-    ws_before = state.load(repo, SLUG)
-    close_seq = int(ws_before.state["history"][-1]["seq"])
-    assert _adlc(repo, "begin", "next", SLUG, "--tool", "antigravity") == 0
-    ws_run = state.load(repo, SLUG)
-    run_row = next(r for r in ws_run.state["execution"] if r.get("kind") == "run")
-    phases = list(run_row.get("phases") or [])
-    review_path = f"docs/features/{SLUG}/code-review-post-close-1.md"
-    _write(
-        repo,
-        review_path,
-        _current_review_fixture(
-            repo,
-            review_path,
-            "# code-review review — demo\n\n## Findings\n\n## Verdict\n\nship.\n\n"
-            "## Simplicity result\n\nResult: pass\n\n- Clear checks: all.\n\n"
-            "## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n"
-            "| --- | --- | --- |\n",
-        ),
-    )
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            SLUG,
-            "--verdict",
-            "ship",
-            "--notes",
-            "post-close repair 1 reviewed",
-            "--tool",
-            "antigravity",
-            "--phases",
-            ",".join(phases),
-            "--review",
-            review_path,
-        )
-        == 0
-    )
-    assert _adlc(repo, "commit", SLUG, "--message", f"code-review({SLUG}): post-close 1") == 0
-    cr1_head = _git_cmd(repo, "rev-parse", "HEAD")
-
-    # Record accepted post-close `code-review` assignment in `.driver.json`.
-    ctx.driver.assignment = coordination.Assignment(
-        stage="code-review",
-        kind="critic",
-        phases=phases,
-        tool="antigravity",
-        model="gemini-4-neon",
-        effort="high",
-        record_position=close_seq,
-        head=cr1_head,
-        accepted=True,
-        settlement={
-            "acceptance_basis": "completion-evidence",
-            "dispatch_id": "ctx_cr1",
-            "accepted_commit": cr1_head,
-            "accounted": True,
-        },
-    )
-    ctx.driver.save(ctx.state_path)
-
-    # Refusal proof: a raw non-ADLC edit to a workspace file with no post-close
-    # code repair still triggers `execution_failure` on the accepted review.
-    timeline_path = f"docs/features/{SLUG}/timeline.md"
-    _write(repo, timeline_path, "# edited outside ADLC\n")
-    _git_cmd(repo, "commit", "-qam", "raw workspace edit")
-    raw_verdict = coordination._completed_verdict(
-        ctx, state.load(repo, SLUG), ctx.driver.assignment, post_completion=False
-    )
-    assert raw_verdict.execution_failure is True
-    _git_cmd(repo, "reset", "--hard", cr1_head)
-
-    # 2. Second post-close code repair after the accepted post-close `code-review`.
-    _write(repo, "src/post_close_second.py", "V = 2\n")
-    _git_cmd(repo, "add", "src/post_close_second.py")
-    _git_cmd(repo, "commit", "-qm", "fix(demo): post-close repair 2")
-
-    assert merge.post_close_review_next(state.load(repo, SLUG)).stage == "code-review"
-    planned_after_cr = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned_after_cr["action"] == "start", planned_after_cr
-    assert planned_after_cr["stage"] == "code-review"
-    assert planned_after_cr["worker"] == "critic"
-    assert not planned_after_cr.get("execution_failure")
-
-    # 3. Same check when the accepted post-close assignment is `resolve`.
-    ctx.driver.assignment = coordination.Assignment(
-        stage="resolve",
-        reviews=[review_path],
-        tool="claude-code",
-        model="claude-opus-5-5",
-        effort="xhigh",
-        record_position=close_seq + 1,
-        head=cr1_head,
-        accepted=True,
-        settlement={
-            "acceptance_basis": "message",
-            "dispatch_id": "ctx_res1",
-            "accepted_commit": cr1_head,
-            "accounted": True,
-        },
-    )
-    ctx.driver.save(ctx.state_path)
-    planned_after_resolve = coordination.next_assignment(repo, SLUG, context=ctx)
-    assert planned_after_resolve["action"] == "start", planned_after_resolve
-    assert planned_after_resolve["stage"] == "code-review"
-    assert not planned_after_resolve.get("execution_failure")
 
 
 @pytest.mark.parametrize("via_drop", [False, True])

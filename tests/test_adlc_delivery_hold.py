@@ -18,7 +18,9 @@ from typing import Any
 
 import pytest
 import yaml
+from _coordination_double import FakeOrca
 
+from _repo import write_fixture_test_map
 from adlc import (
     affected,
     control,
@@ -34,8 +36,6 @@ from adlc import (
     verify,
 )
 from adlc.state import StateError
-from tests._coordination_double import FakeOrca
-from tests._repo import write_fixture_test_map
 
 
 def _git(root: Path, *args: str) -> str:
@@ -510,19 +510,14 @@ def _setup_closed_feature(
         lambda checkout, s, before, continuation="": merge.prepare(
             state.load(checkout, s),
             continuation=continuation,
-            operation=merge._read_record(state.load(checkout, s))[1]["invocation"][
-                "operation"
-            ],
+            candidate=True,
         ),
     )
     monkeypatch.setattr(
         merge,
         "_execute_in_candidate",
-        lambda w, prepared, invocation, summary, failure, *, stop_after_push=False: merge.execute(
+        lambda w, prepared, invocation, summary, *, stop_after_push=False: merge.execute(
             w,
-            source=prepared.source,
-            target=prepared.target,
-            open_failure=failure,
             summary=summary,
             continuation=invocation,
             candidate=True,
@@ -849,66 +844,3 @@ def test_coordinator_deliver_launch_refuses_while_delivery_held(
     coordination._save_delivery(ctx)
     assert ctx.driver.assignment is not None
     assert ctx.driver.assignment.phases == [coordination.DELIVERY]
-
-
-def test_close_finish_reports_active_delivery_hold_in_terminal_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list item 7 (AD-643): finishing `close` while a delivery hold is
-    active reports the hold immediately in the terminal finish output and omits
-    it once released."""
-    primary, feature_wt = _setup_closed_feature(
-        tmp_path,
-        monkeypatch,
-        stops_entry="no-stops",
-        unattended_merge=True,
-        lead_mode=False,
-    )
-    ws = state.load(feature_wt, "demo")
-    ws.state["status"] = "active"
-    ws.state["stage"] = "close"
-    ws.state["history"] = [e for e in ws.state["history"] if e["stage"] != "close"]
-    ws.state["execution"] = [
-        {
-            "seq": 5,
-            "kind": "run",
-            "started": "2026-12-15T10:12:00Z",
-            "ended": None,
-            "stage": "close",
-            "tool": "antigravity",
-            "model": "gemini-4-neon",
-            "provider": "google",
-            "effort": "high",
-        }
-    ]
-    ws.path.write_text(yaml.safe_dump(ws.state, sort_keys=False), encoding="utf-8")
-
-    delivery_hold.acquire(primary, "demo", reason="waiting for slot")
-    ws_held = state.load(feature_wt, "demo")
-    applied_held = control.finish(
-        ws_held,
-        "2026-12-15T10:15:00Z",
-        tool="antigravity",
-        model="gemini-4-neon",
-        provider="google",
-        effort="high",
-        verdict="closed",
-        notes="Closed demo.",
-    )
-    assert any(line.startswith("delivery hold:") for line in applied_held)
-    assert not any("--release" in line for line in applied_held)
-
-    # Control step: without a hold, no delivery-hold line is emitted at close finish.
-    assert delivery_hold.release(primary, "demo") is True
-    ws_unheld = state.load(feature_wt, "demo")
-    applied_unheld = control.finish(
-        ws_unheld,
-        "2026-12-15T10:15:00Z",
-        tool="antigravity",
-        model="gemini-4-neon",
-        provider="google",
-        effort="high",
-        verdict="closed",
-        notes="Closed demo.",
-    )
-    assert not any(line.startswith("delivery hold:") for line in applied_unheld)

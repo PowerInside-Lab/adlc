@@ -250,37 +250,6 @@ def verdict_of(
     )
 
 
-def producer_providers(
-    state: dict[str, Any],
-    stage: str,
-    phases: tuple[str, ...] = (),
-    target: str = "",
-    *,
-    extra_producers: tuple[tuple[str, str], ...] = (),
-    table: policy.Policy | None = None,
-) -> tuple[str, ...]:
-    """The providers that produced the object this stage reviews.
-
-    A review on the producer's own provider shares its blind spots, so the
-    reviewer needs to know who wrote the thing. A stage that reviews nothing has
-    no producer; a producer the record does not identify is `unknown`.
-    """
-    if stage not in workflow_rules.CRITIC_STAGES:
-        return ()
-    found = {
-        provider
-        for _tool, provider in producer_runs(
-            state,
-            stage,
-            phases,
-            target,
-            extra_producers=extra_producers,
-            table=table,
-        )
-    }
-    return tuple(sorted(found)) or (policy.UNKNOWN,)
-
-
 def tool_provider(table: policy.Policy, tool: str, model: str = "") -> str:
     """Resolve `tool` (and optional `model`) to its policy provider, or `unknown`.
 

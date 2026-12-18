@@ -373,8 +373,8 @@ def _preflight(root: Path, slugs: tuple[str, ...]) -> ArchivePlan:
         elif content != original:
             changed_paths.add(new_relative)
 
-    # Plan the generated output too: historical closed timelines can use an
-    # earlier renderer, so their relocated bytes differ from a current render.
+    # A different checkout may have only the committed timeline. In that case
+    # keep its measurements and the relocated links already in final_bytes.
     for item in moving:
         if not item.live:
             continue
@@ -384,6 +384,8 @@ def _preflight(root: Path, slugs: tuple[str, ...]) -> ArchivePlan:
                 f"{source_report.relative_to(root)} is not an owned generated timeline",
                 "inspect and move aside or restore the file, then repeat the command",
             )
+        if not kpi.has_verification_file(root, item.slug):
+            continue
         state_relative = (item.destination / workspace.STATE_FILE).relative_to(root)
         record = yaml.safe_load(final_bytes[state_relative])
         rendered = timeline.render(
@@ -495,9 +497,6 @@ def _preflight_item(root: Path, slug: str) -> ArchiveItem:
     _regular_contained_directory(root, source, "active workspace")
     _safe_destination(root, destination)
     record = _read_record(root, source)
-    from adlc import lead, state
-
-    lead.require_writer(state.Workspace(root, slug, source / workspace.STATE_FILE, record))
     found = _terminal_problems(record, root=root)
     if found:
         raise StateError(
@@ -549,15 +548,11 @@ def _terminal_problems(
     """Prove terminal state using the rules of the record's own schema."""
     if execution.is_live(record):
         problems = lifecycle.validate(record, root=root)
-        history = [
-            entry for entry in record.get("history") or [] if isinstance(entry, dict)
-        ]
-        closed = bool(history and history[-1].get("stage") == "close")
-        if record.get("status") != "closed" or not (
-            closed or execution.is_dropped_scope(record)
+        if record.get("status") != "closed" or (
+            execution.close_entry(record) is None and not execution.is_dropped_scope(record)
         ):
             problems.append(
-                "schema-4 record is not terminal: it needs a final close or a "
+                "schema-4 record is not terminal: it needs a close or a "
                 "dropped scope with status closed"
             )
         open_rows = [
@@ -763,7 +758,10 @@ def _protected_ranges(
         def visit(value: yaml.Node) -> None:
             if isinstance(value, yaml.MappingNode):
                 for key, child in value.value:
-                    if key.value == "trial" and isinstance(child, yaml.MappingNode):
+                    if key.value == "excerpt" and isinstance(child, yaml.ScalarNode):
+                        # A quoted review is historical evidence, not a live link.
+                        ranges.append((child.start_mark.index, child.end_mark.index))
+                    elif key.value == "trial" and isinstance(child, yaml.MappingNode):
                         for trial_key, trial_value in child.value:
                             if trial_key.value == "parts":
                                 ranges.append(

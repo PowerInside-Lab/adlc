@@ -34,18 +34,12 @@ def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
         history=[author],
         runners={"review": ["antigravity", "claude-code"]},
     )
-    assert {"google", "anthropic"} <= set(
-        stage_selection.producer_providers(record, "code-review", table=table)
-    )
     assert stage_selection.select_stage(table, record, "code-review") is None
     # Change only attribution: a known Google author permits the Anthropic critic.
     author["model"] = "gemini-4-neon"
     chosen = stage_selection.select_stage(table, record, "code-review")
     assert chosen and chosen.tool == "claude-code"
     author["model"] = "claude-sonnet-5-5"
-    assert stage_selection.producer_providers(record, "code-review", table=table) == (
-        "anthropic",
-    )
     chosen = stage_selection.select_stage(table, record, "code-review")
     assert chosen and table.provider_of(chosen.tool, chosen.model) == "google"
     author["model"] = "unknown"

@@ -127,7 +127,7 @@ The end of the run, in order:
    The operator triages in Linear: they change the priority, Area, or Kind, merge a duplicate, or close the issue.
    A question for each proposal cost the operator one wait each, and `no-stops` filed none, so two proposals were lost on 2026-11-03.
    A feature without a Linear issue files its follow-up without a parent, in the one connected team.
-   A Linear failure is a technical failure of this run: recover a lost response by the message the command prints, and when you cannot, report `worker_done --outcome failed`, because the completion refuses a follow-up item that names no key.
+   A Linear failure is a technical failure of this run: recover a lost response by the message the command prints, and when you cannot, record `Deferred` or note why no issue key is present (`finish` on `close` prints an informational note for unfiled follow-up items instead of refusing completion).
    No follow-ups means no filing: write "None." or omit the section.
    The completion refuses a retrospective without a summary section: the three written sections are found by heading in any order and letter case.
    Run the completion command with `--document retrospective=<features_dir>/{{feature_slug}}/retrospective.md`; the close entry is on the feature branch, and the feature is `status: closed`.

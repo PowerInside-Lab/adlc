@@ -32,5 +32,5 @@ A follow-up for a request that an open issue already owns splits that work: the 
 A costed problem that an eligible open issue owns names that key in its problem item and gets no follow-up.
 File each one with `./adlc task follow-up` before the close completion, in every stops entry, and write its printed key after `issue:`; the area is `ADLC` for a follow-up that changes ADLC.
 Close asks no question about a follow-up: the operator changes its priority, area, or kind, merges a duplicate, or closes it in Linear.
-The close completion refuses a numbered item that names no `issue: <KEY>`, because a follow-up proposed and never filed was lost twice on 2026-11-03.
+When a follow-up item names no issue key (and is not `None`/`Deferred`/`Not filed`), `finish` on `close` prints an informational note instead of refusing completion.
 A proposed rule change is a child issue that holds the rule text; close changes no rule.>

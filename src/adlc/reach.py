@@ -749,29 +749,6 @@ def _source_modules(root: Path) -> list[str]:
     return sorted(set(modules))
 
 
-def named_paths(tree: ast.AST) -> set[str]:
-    """Every path-like name a module states: each word of its string
-    literals, and each run of literals joined by `/` (`path_chains`).
-
-    Docstrings are prose, never a path the code opens, so their words are
-    left out: a migration that cites an archived review names no reader.
-    """
-    words, chains = _named_paths(list(ast.walk(tree)))
-    return words | chains
-
-
-def path_chains(tree: ast.AST) -> set[str]:
-    """Each run of string literals a module joins with `/`.
-
-    `ROOT / "docs" / "x.md"` names `docs/x.md`, not the words `docs` and
-    `x.md`: a test that builds a path a segment at a time reads that path.
-    Any other operand ends a run, so `FIXTURES / host / "x.json"` names
-    `x.json`. A one-segment run such as `ROOT / "docs"` names a directory the
-    module builds, which a bare word in prose or data does not.
-    """
-    return _named_paths(list(ast.walk(tree)))[1]
-
-
 def _named_paths(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
     """The words and the joined runs of one walk's nodes, outermost first."""
     consumed: set[int] = set()

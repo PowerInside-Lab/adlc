@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import yaml
 
-from adlc import archive, kpi, lifecycle, resources, state, timeline, workspace
+from adlc import archive, kpi, lead, lifecycle, resources, state, timeline, workspace
 from adlc.state import StateError
 
 AUDIT = {
@@ -116,6 +116,79 @@ def _snapshot(root: Path) -> dict[str, bytes]:
         for path in root.rglob("*")
         if path.is_file() and ".git" not in path.parts
     }
+
+
+def test_archive_keeps_post_close_review_without_the_original_lead(repo: Path) -> None:
+    source = _write_schema3(repo, "demo")
+    _commit(repo)
+    ws = state.load(repo, "demo")
+    selection = {key: AUDIT[key] for key in ("tool", "model", "effort")}
+    owner = {**selection, "provider": "openai", "id": "author", "session_digest": "a" * 16}
+    ws.state.update(
+        execution_mode="lead",
+        lead={
+            "selection": selection,
+            "owner": owner,
+            "sessions": [{**owner, "run_seqs": [], "phase_ids": []}],
+            "children": [],
+        },
+    )
+    report = source / "code-review.md"
+    report.write_text("# Code review\n", encoding="utf-8")
+    ws.state["history"].append(
+        {
+            **AUDIT,
+            "seq": 3,
+            "stage": "code-review",
+            "phases": ["1"],
+            "verdict": "ship",
+            "notes": "Reviewed after close.",
+            "review": report.relative_to(repo).as_posix(),
+            "findings": [],
+        }
+    )
+    ws.state["lead"]["checkpoint"] = lead.pending(ws)
+    ws.path.write_text(state.dumps(ws.state), encoding="utf-8")
+    _commit(repo)
+
+    archive.run(repo, ["demo"], emit=lambda _: None)
+
+    moved = yaml.safe_load((source.parent / "archive/demo/adlc.yml").read_text())
+    assert moved["lead"] == ws.state["lead"]
+    review = moved["history"][-1]
+    assert review["verdict"] == "ship"
+    assert review["review"] == "docs/features/archive/demo/code-review.md"
+
+
+def test_archive_preserves_the_review_excerpt_while_moving_its_report(repo: Path) -> None:
+    source = _write_frozen(repo, "demo")
+    path = source / "adlc.yml"
+    record = yaml.safe_load(path.read_text())
+    report = "docs/features/demo/plan.md"
+    excerpt = f"See {report} for the original decision."
+    record["history"] = [{"finding_records": [{"excerpt": excerpt}]}]
+    path.write_text(state.dumps(record))
+    _commit(repo)
+
+    archive.run(repo, ["demo"], emit=lambda _: None)
+
+    moved = yaml.safe_load((source.parent / "archive/demo/adlc.yml").read_text())
+    assert moved["documents"]["plan"] == "docs/features/archive/demo/plan.md"
+    assert moved["history"] == record["history"]
+
+
+def test_archive_keeps_counts_recorded_on_another_machine(repo: Path) -> None:
+    source = _write_schema3(repo, "demo")
+    record = state.load(repo, "demo").state
+    inputs = kpi.collect(repo, record, source, verification_runs=[{"seq": 1}])
+    before = timeline.render(record, "docs/features/demo/adlc.yml", inputs)
+    (source / "timeline.md").write_text(before)
+    _commit(repo)
+
+    archive.run(repo, ["demo"], emit=lambda _: None)
+
+    after = (source.parent / "archive/demo/timeline.md").read_text()
+    assert after == before.replace("docs/features/demo/", "docs/features/archive/demo/")
 
 
 def test_archiving_preserves_verification_counts_and_cleans_local(

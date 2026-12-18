@@ -189,10 +189,6 @@ RESET_KEPT = ("adlc.yml", "timeline.md")
 #: The `request-show` state of a request that Orca holds no receipt of; the
 #: other two, `pending` and `completed`, show a request that arrived.
 ABSENT_REQUEST = "absent"
-#: The consecutive launches without a proof that a requested start has no
-#: worker after which the coordinator records the exhaustion decision: reading
-#: the evidence again did not help, and no attempt can start without the proof.
-ABSENT_MISSES = 2
 #: What the coordinator does while an exhausted attempt chain holds the feature.
 RESUME_NEXT = (
     'ask the operator in your own terminal, as "Operator questions" in '
@@ -355,10 +351,6 @@ class Assignment:
     created_terminal: bool = False
     terminals_before: list[str] = field(default_factory=list)
     log: str = ""
-    # The consecutive launches that found no proof that this requested start
-    # has no worker (`_absent_miss`), so a new coordinator session counts the
-    # same misses.
-    absent_misses: int = 0
     # How the launch of a resolve or a presentation gave it its context, for
     # its agent row: one of `execution.SESSION_STARTS`, and with `new` one of
     # `execution.NEW_SESSION_REASONS`; "" for any other assignment and for a
@@ -460,7 +452,6 @@ class DriverState:
     # with the worktree, so the record is the durable home.
     observations: list[dict[str, Any]] = field(default_factory=list)
     assignment: Assignment | None = None
-    absent_start_retry: dict[str, Any] = field(default_factory=dict)
     interrupted_assignment: dict[str, Any] = field(default_factory=dict)
     # A proved quota stop of a build harness's worker. Retain its closed
     # identifiers, its evidence, and a stopped repair's reason and prior
@@ -527,7 +518,6 @@ class DriverState:
             assignment=(
                 Assignment.saved(assignment) if isinstance(assignment, dict) else None
             ),
-            absent_start_retry=dict(data.get("absent_start_retry") or {}),
             usage_limit_switch=dict(data.get("usage_limit_switch") or {}),
             stage_reset=dict(data.get("stage_reset") or {}),
             interrupted_assignment=dict(data.get("interrupted_assignment") or {}),
@@ -582,7 +572,6 @@ class DriverState:
             "observations": self.observations,
             "assignment": asdict(self.assignment) if self.assignment else None,
             "interrupted_assignment": self.interrupted_assignment,
-            "absent_start_retry": self.absent_start_retry,
             "usage_limit_switch": self.usage_limit_switch,
             "stage_reset": self.stage_reset,
             "authors": self.authors,
@@ -962,7 +951,7 @@ def record_observation(
         "at": at,
         "stage": stage or _event_stage(root, saved),
         "source": source,
-        "tool": tool or _coordinator_tool(root),
+        "tool": tool or _saved_tool(saved, root),
         "kind": kind,
         "count": 1,
     }
@@ -996,16 +985,6 @@ def _record_stage(root: Path, slug: str) -> str:
     record = timeline.load_state(path)
     run = lifecycle.open_run(record)
     return str((run or record).get("stage") or stops.SPECIFICATION)
-
-
-def _coordinator_tool(root: Path) -> str:
-    path = _hook_state_path(root)
-    saved = (
-        DriverState.load(path, path.parent.name, str(root.resolve()))
-        if path and path.is_file()
-        else None
-    )
-    return _saved_tool(saved, root)
 
 
 def _saved_tool(saved: DriverState | None, root: Path) -> str:
@@ -1099,7 +1078,7 @@ def _note_held_start(
         if assignment is not None:
             return False
         _end_start_hold(
-            saved, "superseded", at, tool=_coordinator_tool(Path(saved.worktree))
+            saved, "superseded", at, tool=_saved_tool(saved, Path(saved.worktree))
         )
     saved.start_hold = {"stage": stage, "request": request, "since": at}
     return True
@@ -1142,9 +1121,7 @@ def _note_removed_outside_adlc(
     changed, and end its open start hold `removed-outside-adlc`.
 
     `at` is the detection, an upper bound of the edit's instant. A
-    presentation's entry takes the record's stage. The entry is built here
-    with the tool of `saved`, because `record_observation` and
-    `_coordinator_tool` load the state again, which would detect again.
+    presentation's entry takes the record's stage.
     """
     root = Path(saved.worktree)
     tool = _saved_tool(saved, root)
@@ -1176,7 +1153,7 @@ def _end_hold(ctx: WorkerCoordinator, result: str, request: str = "") -> None:
             ctx.driver,
             result,
             ctx.clock(),
-            tool=_coordinator_tool(Path(ctx.driver.worktree)),
+            tool=_saved_tool(ctx.driver, Path(ctx.driver.worktree)),
             request=request,
         )
 
@@ -2743,9 +2720,6 @@ class WorkerCoordinator:
             ws,
             following.stage,
             tool=selection.tool,
-            model=selection.model,
-            provider="",
-            effort=selection.effort,
             target=target,
             repair=following.repair,
         )
@@ -4221,6 +4195,45 @@ def start_feature(
             say(f"build: {chosen_build} — {reason}")
         return {**request, "base_branch": selected, "base_commit": initial}
 
+    def check_saved_mode(checkout: Path, saved_identity: dict[str, Any]) -> None:
+        saved_mode = saved_identity.get("execution_mode", "coordinator")
+        if saved_mode == "lead" and chosen is not None:
+            raise StateError(
+                "a saved Lead feature cannot select a coordinator",
+                "resume its saved Lead",
+            )
+        if mode is not None and mode != saved_mode:
+            raise StateError(
+                "an existing feature retains its execution mode",
+                "resume without a mode conversion",
+            )
+        if lead_model is not None:
+            earlier = saved_identity.get("lead") or {}
+            earlier_choice = (
+                earlier.get("selection") if isinstance(earlier, dict) else None
+            ) or earlier
+            if (
+                lead.selection_for(checkout, lead_model, build or "codex")
+                != earlier_choice
+            ):
+                raise StateError(
+                    "an existing Lead retains its saved model choice",
+                    "resume with the saved selection",
+                )
+
+    def save_new_request(checkout: Path, saved_driver: DriverState) -> None:
+        nonlocal selected, initial
+        if not requested:
+            raise missing_request()
+        refuse_open_blockers()
+        selected = workspace.selected_branch_name(
+            checkout, explicit=base_branch, new=True
+        )
+        _fetch_selected_branch(checkout, selected, say=say)
+        initial = workspace.selected_branch_head(checkout, {"base_branch": selected})[1]
+        saved_driver.start = make_request(checkout, initial)
+        saved_driver.save(pending)
+
     def recover_worktree() -> orca_cli.Worktree:
         nonlocal selected, initial
         with coordination_lock(pending):
@@ -4273,22 +4286,7 @@ def start_feature(
                 ]
                 if identities:
                     lead.validate_preferences(target)
-                    saved_mode = identities[0].get("execution_mode", "coordinator")
-                    if saved_mode == "lead" and chosen is not None:
-                        raise StateError("a saved Lead feature cannot select a coordinator", "resume its saved Lead")
-                    if mode is not None and mode != saved_mode:
-                        raise StateError("an existing feature retains its execution mode", "resume without a mode conversion")
-                    if lead_model is not None:
-                        earlier = identities[0].get("lead") or {}
-                        earlier_choice = earlier.get("selection") or earlier
-                        if (
-                            lead.selection_for(target, lead_model, build or "codex")
-                            != earlier_choice
-                        ):
-                            raise StateError(
-                                "an existing Lead retains its saved model choice",
-                                "resume with the saved selection",
-                            )
+                    check_saved_mode(target, identities[0])
                     selected = workspace.selected_branch_name(
                         target, identities[0], explicit=base_branch
                     )
@@ -4340,19 +4338,7 @@ def start_feature(
                             ),
                         )
                 else:
-                    if not requested:
-                        raise missing_request()
-                    refuse_open_blockers()
-                    selected = workspace.selected_branch_name(
-                        target, explicit=base_branch, new=True
-                    )
-                    _fetch_selected_branch(target, selected, say=say)
-                    initial = workspace.selected_branch_head(
-                        target, {"base_branch": selected}
-                    )[1]
-                    saved = DriverState.load(pending, slug, str(root))
-                    saved.start = make_request(target)
-                    saved.save(pending)
+                    save_new_request(target, DriverState.load(pending, slug, str(root)))
             if matches:
                 say(f"worktree: found {matches[0].path}")
                 return orca_cli.Worktree(f"path:{matches[0].path}", matches[0].path)
@@ -4364,19 +4350,7 @@ def start_feature(
                 raise StateError("an existing feature request has no matching Orca worktree", "recover the saved worktree identity before creating anything")
             saved = DriverState.load(pending, slug, str(root))
             if saved.start:
-                saved_mode = saved.start.get("execution_mode", "coordinator")
-                if mode is not None and mode != saved_mode:
-                    raise StateError(
-                        "an existing feature retains its execution mode",
-                        "resume without a mode conversion",
-                    )
-                if lead_model is not None and lead.selection_for(
-                    root, lead_model, build or "codex"
-                ) != saved.start.get("lead"):
-                    raise StateError(
-                        "an existing Lead retains its saved model choice",
-                        "resume with the saved selection",
-                    )
+                check_saved_mode(root, saved.start)
                 selected = workspace.selected_branch_name(
                     root, saved.start, explicit=base_branch
                 )
@@ -4394,18 +4368,7 @@ def start_feature(
                     )
                 start_config(root, initial)
             else:
-                if not requested:
-                    raise missing_request()
-                refuse_open_blockers()
-                selected = workspace.selected_branch_name(
-                    root, explicit=base_branch, new=True
-                )
-                _fetch_selected_branch(root, selected, say=say)
-                initial = workspace.selected_branch_head(
-                    root, {"base_branch": selected}
-                )[1]
-                saved.start = make_request(root, initial)
-                saved.save(pending)
+                save_new_request(root, saved)
                 say("request: saved before worktree creation")
             created = orca.worktree_create(
                 slug, linear_issue=linear_issue, base_branch=f"origin/{selected}"
@@ -4440,11 +4403,6 @@ def start_feature(
                     saved.start = request
                     saved.worktree = str(target)
                     saved.save(path)
-                    if DriverState.load(path, slug, str(target)).start != request:
-                        raise StateError(
-                            "the startup request copy could not be verified",
-                            "preserve the pending request and retry",
-                        )
                     pending.unlink()
         if hold_delivery:
             held, _ = delivery_hold.acquire(
@@ -8583,10 +8541,6 @@ def _adopt(
     )
     assignment.terminal = dispatched.terminal or assignment.terminal
     assignment.step = "dispatched"
-    if ctx.driver.absent_start_retry.get("target") == _reset_target(
-        assignment.stage, assignment.phases, assignment.reviews
-    ):
-        ctx.driver.absent_start_retry = {}
     _end_hold_at_dispatch(ctx, assignment)
     if pending.get("request_id") == assignment.request_id:
         ctx.driver.settlements[source["dispatch_id"]] = {
@@ -8763,46 +8717,14 @@ def _requested_dispatch(
     except orca_cli.OrcaError as error:
         missing = _orca_gap(error)
     if missing:
-        raise _absent_miss(ctx, assignment, missing)
+        raise _absent_miss(assignment, missing)
     _remove_absent_start(ctx, assignment)
     return None
-
-
-def _save_requested(ctx: WorkerCoordinator, assignment: Assignment) -> None:
-    """Save a requested start where it is kept: a recovery's pending
-    replacement, else the driver's assignment, which is `assignment` itself."""
-    source = ctx.driver.interrupted_assignment
-    pending = source.get("pending_replacement") or {}
-    if pending.get("request_id") == assignment.request_id:
-        source["pending_replacement"] = asdict(assignment)
-    ctx.driver.save(ctx.state_path)
 
 
 def _remove_absent_start(ctx: WorkerCoordinator, assignment: Assignment) -> None:
     """Remove only the requested start that Orca proved started no worker,
     and note the repair for the next commit."""
-    target = _reset_target(assignment.stage, assignment.phases, assignment.reviews)
-    retry = ctx.driver.absent_start_retry
-    if retry and retry.get("target") != target:
-        raise Stop("another start retry owns recovery")
-    if retry.get("request_id") == assignment.request_id:
-        decision = _record_absent_exhaustion(
-            ctx,
-            assignment,
-            "the reserved fresh retry also started no worker",
-            proved_absent=True,
-        )
-        raise Stop(
-            _exhaustion_report(decision),
-            RESUME_NEXT.format(slug=ctx.slug),
-            "stop-or-resume",
-        )
-    if not retry:
-        ctx.driver.absent_start_retry = {
-            "target": target,
-            "request_id": orca_cli.new_request_id(),
-        }
-        ctx.driver.save(ctx.state_path)
     source = ctx.driver.interrupted_assignment
     pending = source.get("pending_replacement") or {}
     if pending.get("request_id") == assignment.request_id:
@@ -8823,26 +8745,42 @@ def _remove_absent_start(ctx: WorkerCoordinator, assignment: Assignment) -> None
     ctx.driver.save(ctx.state_path)
 
 
-def _absent_miss(ctx: WorkerCoordinator, assignment: Assignment, missing: str) -> Stop:
-    """Hold a requested start that has no proof; the `ABSENT_MISSES`-th
-    consecutive hold records the exhaustion decision. The assignment stays,
-    because only the proof can remove it."""
-    assignment.absent_misses += 1
-    decision = None
-    if assignment.absent_misses >= ABSENT_MISSES:
-        decision = _record_absent_exhaustion(ctx, assignment, missing)
-        assignment.absent_misses = 0
-    _save_requested(ctx, assignment)
-    if decision is not None:
-        return Stop(
-            _exhaustion_report(decision),
-            RESUME_NEXT.format(slug=ctx.slug),
-            "stop-or-resume",
-        )
+def _absent_miss(assignment: Assignment, missing: str) -> Stop:
+    """Hold a requested start that has no proof. The assignment stays, because
+    only the proof can remove it."""
     return Stop(
         f"no proof that the requested {assignment.stage} start has no worker: "
         f"{missing}; the next launch reads the evidence again"
     )
+
+
+def _ensure_worker_terminal(
+    ctx: WorkerCoordinator, assignment: Assignment, *, conflict_message: str
+) -> bool:
+    if assignment.step != "planned" or assignment.agent:
+        return False
+    candidates = [
+        t
+        for t in ctx.orca.terminal_list()
+        if t.handle not in assignment.terminals_before and t.title == assignment.title
+    ]
+    if len(candidates) > 1:
+        raise Stop(conflict_message.format(handles=", ".join(t.handle for t in candidates)))
+    terminal = (
+        candidates[0]
+        if candidates
+        else ctx.orca.terminal_create(
+            assignment.launch,
+            assignment.title,
+            worktree=f"path:{ctx.root.resolve()}",
+        )
+    )
+    assignment.terminal, assignment.created_terminal, assignment.step = (
+        terminal.handle,
+        True,
+        "terminal",
+    )
+    return True
 
 
 def _launch_recovery(ctx: WorkerCoordinator, answer: dict[str, Any]) -> dict[str, Any]:
@@ -8910,9 +8848,7 @@ def _launch_recovery(ctx: WorkerCoordinator, answer: dict[str, Any]) -> dict[str
                     else ctx.worker_spec(ws, following, chosen)
                 )
             ),
-            request_id=_start_request(
-                ctx, following.stage, list(answer["phases"]), list(answer["reviews"])
-            ),
+            request_id=orca_cli.new_request_id(),
             started=ctx.clock(),
             head=state.head(ctx.root),
             dirt=ctx.dirt(),
@@ -8965,29 +8901,11 @@ def _launch_recovery(ctx: WorkerCoordinator, answer: dict[str, Any]) -> dict[str
             "unexplained live worker prevents recovery: "
             + ", ".join(d.dispatch_id for d in unexplained)
         )
-    if replacement.step == "planned" and not replacement.agent:
-        candidates = [
-            t
-            for t in ctx.orca.terminal_list()
-            if t.handle not in replacement.terminals_before
-            and t.title == replacement.title
-        ]
-        if len(candidates) > 1:
-            raise Stop("several terminals match the saved replacement request")
-        terminal = (
-            candidates[0]
-            if candidates
-            else ctx.orca.terminal_create(
-                replacement.launch,
-                replacement.title,
-                worktree=f"path:{ctx.root.resolve()}",
-            )
-        )
-        replacement.terminal, replacement.created_terminal, replacement.step = (
-            terminal.handle,
-            True,
-            "terminal",
-        )
+    if _ensure_worker_terminal(
+        ctx,
+        replacement,
+        conflict_message="several terminals match the saved replacement request",
+    ):
         source["pending_replacement"] = asdict(replacement)
         ctx.driver.save(ctx.state_path)
     if replacement.step == "terminal":
@@ -9104,12 +9022,25 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
     if existing and not existing.accepted:
         ws = _feature_record(ctx.root, ctx.slug, ctx.driver.start)
         runners = policy.runners_of(ws.state)
+        unstarted_draft = (
+            existing.step == "planned"
+            and not existing.dispatch_id
+            and not existing.created_terminal
+            and not _start_requested(ctx.root, existing)
+            and existing.phases not in ([DELIVERY], [REPAIR])
+        )
+
+        def hold_or_refresh_draft(reason: str) -> dict[str, Any]:
+            if unstarted_draft:
+                ctx.driver.assignment = None
+                ctx.driver.save(ctx.state_path)
+                return _launch(ctx)
+            return {**answer, "action": "held", "reason": reason}
+
         if existing.tool in runners.excluded:
-            return {
-                **answer,
-                "action": "held",
-                "reason": f"the saved assignment executor {existing.tool} is excluded; inspect its request and drop it only after exit proof",
-            }
+            return hold_or_refresh_draft(
+                f"the saved assignment executor {existing.tool} is excluded; inspect its request and drop it only after exit proof"
+            )
         if (
             existing.kind != "present"
             and existing.phases != [DELIVERY]
@@ -9121,11 +9052,9 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
             )
             and existing.stage not in stops.for_record(ws.state).stages
         ):
-            return {
-                **answer,
-                "action": "held",
-                "reason": f"the saved {existing.stage} assignment is outside the effective workflow; inspect and drop it through the existing recovery path",
-            }
+            return hold_or_refresh_draft(
+                f"the saved {existing.stage} assignment is outside the effective workflow; inspect and drop it through the existing recovery path"
+            )
         target = _reset_target(existing.stage, existing.phases, existing.reviews)
         if existing.kind == "critic" and not (
             existing.log and (ctx.root / existing.log).exists()
@@ -9169,11 +9098,9 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                 selected.model,
                 selected.effort,
             ):
-                return {
-                    **answer,
-                    "action": "held",
-                    "reason": "the saved executor differs from the current critic selection; inspect and drop it only after exit proof",
-                }
+                return hold_or_refresh_draft(
+                    "the saved executor differs from the current critic selection; inspect and drop it only after exit proof"
+                )
         # Only an operator's specification model on a harness that is not
         # excluded is an explicit setting; an assessed need moves to another
         # harness with the selection (an exclusion, the quota cutoff).
@@ -9228,58 +9155,9 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
             override.model,
             override.effort,
         ):
-            return {
-                **answer,
-                "action": "held",
-                "reason": "the saved executor differs from the explicit model setting; inspect and drop it through the existing recovery path",
-            }
-        if existing.step == "requested":
-            role = (
-                "present"
-                if existing.kind == "present"
-                else "delivery" if existing.phases == [DELIVERY] else existing.stage
+            return hold_or_refresh_draft(
+                "the saved executor differs from the explicit model setting; inspect and drop it through the existing recovery path"
             )
-            stage_class = existing.cell.partition(" × ")[0]
-            chosen = stage_selection.Selection(
-                stage=role,
-                stage_class=stage_class,
-                tool=existing.tool,
-                model=existing.model,
-                effort=existing.effort,
-                complexity=policy.complexity_of(ws.state),
-                # Explicit selections retain their saved label during
-                # recovery, so rebuilt restrictions match the submitted task.
-                label=(
-                    existing.cell
-                    if stage_class
-                    in (
-                        stops.SPECIFICATION,
-                        "plan",
-                        "review",
-                        "spec-review",
-                        "plan-review",
-                    )
-                    else ""
-                ),
-            )
-            required = brief.restriction_lines(
-                ctx.root,
-                ws.state,
-                role,
-                existing.stage,
-                chosen,
-                ctx.driver.start.get("description", ""),
-            )
-            if any(
-                line.strip() not in existing.task
-                for line in required
-                if "Assigned scope:" not in line
-            ):
-                return {
-                    **answer,
-                    "action": "held",
-                    "reason": "the requested start's restrictions changed; recover its receipt or inspect and drop it only after exit proof before a replacement",
-                }
         # A requested start keeps its exact task for idempotent recovery.
         # Before submission, rebuild from current saved settings on restart.
         if existing.step != "requested":
@@ -9434,9 +9312,7 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
             if harness and not argv and not reuse and not headless
             else ""
         )
-        request_id = _start_request(
-            ctx, answer["stage"], answer["phases"], answer["reviews"]
-        )
+        request_id = orca_cli.new_request_id()
         repair_settlement: dict[str, Any] = {}
         if answer.get("phases") == [REPAIR] and existing is not None:
             prior = existing.settlement.get("prior_assignment") or (
@@ -9598,32 +9474,11 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
         _end_hold_at_dispatch(ctx, assignment)
         ctx.driver.save(ctx.state_path)
         return next_assignment(ctx.root, ctx.slug, context=ctx)
-    if assignment.step == "planned" and not assignment.agent:
-        candidates = [
-            t
-            for t in ctx.orca.terminal_list()
-            if t.handle not in assignment.terminals_before
-            and t.title == assignment.title
-        ]
-        if len(candidates) > 1:
-            raise Stop(
-                "several new terminals match the assignment: "
-                + ", ".join(t.handle for t in candidates)
-            )
-        terminal = (
-            candidates[0]
-            if candidates
-            else ctx.orca.terminal_create(
-                assignment.launch,
-                assignment.title,
-                worktree=f"path:{ctx.root.resolve()}",
-            )
-        )
-        assignment.terminal, assignment.created_terminal, assignment.step = (
-            terminal.handle,
-            True,
-            "terminal",
-        )
+    if _ensure_worker_terminal(
+        ctx,
+        assignment,
+        conflict_message="several new terminals match the assignment: {handles}",
+    ):
         ctx.driver.save(ctx.state_path)
     if assignment.step == "terminal":
         raise _RecoveryAvailability(assignment.terminal, assignment.request_id, ordinary=True)
@@ -10302,13 +10157,6 @@ def _switch_locked(ctx: WorkerCoordinator, orca: Any) -> dict[str, Any]:
                 "action": "unchanged",
                 "reason": "the switch is already recorded",
             }
-        if (
-            cause["tool"] not in ctx.policy.build_harness
-            or cause["signal"] != "usage-limit"
-        ):
-            return held(
-                "the saved cause does not prove a usage-limit stop of a build harness"
-            )
         run = lifecycle.open_run(ws.state)
         if run and not _usage_limit_run_matches(ws.state, run, cause):
             return held("the open run differs from the stopped assignment")
@@ -10400,7 +10248,7 @@ def _switch_locked(ctx: WorkerCoordinator, orca: Any) -> dict[str, Any]:
                 "at": instant,
                 "stage": cause["stage"],
                 "source": "command",
-                "tool": _coordinator_tool(root),
+                "tool": _saved_tool(saved, root),
                 "kind": "usage-limit",
                 "count": 1,
             },
@@ -11397,67 +11245,6 @@ def _earlier_attempts(chain: list[dict[str, Any]]) -> list[str]:
     ]
 
 
-def _record_absent_exhaustion(
-    ctx: WorkerCoordinator,
-    assignment: Assignment,
-    missing: str,
-    *,
-    proved_absent: bool = False,
-) -> dict[str, Any]:
-    """Record the exhaustion decision of a requested start that stayed without
-    its proof (`_absent_miss`), and return it. The assignment and any open run
-    stay, because no worker is proved stopped; a decision that already holds
-    the feature is returned instead of a second one."""
-    target = _reset_target(assignment.stage, assignment.phases, assignment.reviews)
-    with state.record_lock(ctx.workspace_dir):
-        if (ctx.workspace_dir / workspace.STATE_FILE).is_file():
-            ws = state.load(ctx.root, ctx.slug)
-        elif assignment.stage == stops.SPECIFICATION:
-            ws = _create_from_start(
-                ctx.root, ctx.slug, ctx.clock(), ctx.driver.start
-            )
-        else:
-            raise Stop(
-                f"the feature has no record for the exhaustion of its {target} start"
-            )
-        exhausted = _exhaustion(ws.state)
-        if exhausted is not None:
-            return exhausted
-        chain = _reset_chain(ws.state, target)
-        instant = ctx.clock()
-        control.decide(
-            ws,
-            instant,
-            question=execution.RESET_EXHAUSTED_QUESTION.format(target=target),
-            decision=" ".join(
-                (
-                    *_earlier_attempts(chain),
-                    (
-                        f"Attempt {len(chain) + 1} requested {assignment.tool} "
-                        f"{assignment.model} effort {assignment.effort} under request "
-                        f"{assignment.request_id}: {missing}."
-                        if proved_absent
-                        else f"Attempt {len(chain) + 1} requested {assignment.tool} {assignment.model} effort {assignment.effort} under request {assignment.request_id}, and at {ABSENT_MISSES} consecutive "
-                        f"launches Orca gave no proof that it started no worker: {missing}."
-                    ),
-                    (
-                        "The proved-absent retry remains exhausted. "
-                        if proved_absent
-                        else "The assignment stays, because only that proof can remove it. "
-                    )
-                    + "The attempt chain is exhausted: no attempt starts until the "
-                    "operator resumes it.",
-                )
-            ),
-            by="agent",
-            klass="engineering-local",
-            review=next(iter(assignment.reviews), ""),
-        )
-        ws.state["updated"] = instant
-        state._save_pair(ws)
-        return ws.state["decisions"][-1]
-
-
 def reset_stage(
     root: Path,
     slug: str,
@@ -11599,28 +11386,11 @@ def _reset_locked(ctx: WorkerCoordinator, reason: str) -> dict[str, Any]:
     reset = saved.stage_reset
     if assignment is None and reset and not reset.get("superseded_commit"):
         original = reset.get("completion_inputs")
-        if (
-            not isinstance(original, dict)
-            or not {
-                "head",
-                "dirt",
-                "record_position",
-                "run_seq",
-                "native_session",
-                "source_identity",
-            }
-            <= original.keys()
-        ):
-            return {
-                "action": "held",
-                "execution_failure": True,
-                "reason": "saved reset lacks original completion inputs; coordinator repair required",
-                "next": f"./adlc orca assignment show {slug}",
-            }
-        candidate = Assignment.saved(original)
-        if _completion_entry(record, candidate) is not None:
-            assignment = candidate
-            saved.assignment = assignment
+        if isinstance(original, dict):
+            candidate = Assignment.saved(original)
+            if _completion_entry(record, candidate) is not None:
+                assignment = candidate
+                saved.assignment = assignment
     gap = ""
     if assignment is not None and record_path.is_file():
         ws = state.load(root, slug)
@@ -11736,6 +11506,11 @@ def _reset_locked(ctx: WorkerCoordinator, reason: str) -> dict[str, Any]:
                 return held("the worker's turn is open again; no reset applied", plan)
         compact = instant.replace("-", "").replace(":", "")
         ref = f"refs/adlc/reset/{slug}/{assignment.stage}-{compact}"
+        if (
+            _git(root, "rev-parse", "--verify", "--quiet", ref).returncode == 0
+            and assignment.request_id
+        ):
+            ref = f"{ref}-{assignment.request_id[:8]}"
         if _git(root, "check-ref-format", ref).returncode:
             return held(f"{ref} is not a valid Git ref name", plan)
         if _git(root, "rev-parse", "--verify", "--quiet", ref).returncode == 0:
@@ -11892,9 +11667,6 @@ def _resume_attempts(root: Path, slug: str) -> dict[str, Any]:
         )
         ws.state["updated"] = instant
         state._save_pair(ws)
-        saved = DriverState.load(path, slug, str(root.resolve()))
-        saved.absent_start_retry = {}
-        saved.save(path)
     return {
         "action": "resumed",
         "target": target,
@@ -12037,41 +11809,8 @@ def _intake_delivery(ctx: WorkerCoordinator) -> orca_cli.Delivery:
     """Save the request before consume and the batch before any effect."""
     if hasattr(ctx.orca, "require_v3"):
         ctx.orca.require_v3()
-    caller = _caller_gate(ctx.driver, ctx.state_path, ctx.root, environ=ctx.environ)
-    if ctx.driver.coordinator.get("sessions") and caller not in (
-        "observed",
-        "rebindable",
-    ):
-        raise _intake_refusal(ctx, "current coordinator execution identity is unproved")
+    _caller_gate(ctx.driver, ctx.state_path, ctx.root, environ=ctx.environ)
     pending = ctx.driver.intake
-    if pending and (
-        not all(
-            isinstance(pending.get(key), str)
-            for key in ("request_id", "run_id", "terminal", "session")
-        )
-        or not all(isinstance(pending.get(key), dict) for key in ("results", "effects"))
-    ):
-        raise _intake_refusal(ctx, "saved intake binding or progress is malformed")
-    refused_id = pending.get("effects", {}).get("refused_report_saved")
-    if refused_id and "batch" in pending:
-        rows = pending["batch"].get("messages", [])
-        assignment = ctx.driver.assignment
-        if (
-            assignment is not None
-            and not assignment.accepted
-            and pending["effects"].get("refused_assignment")
-            == _assignment_identity(assignment)
-            and rows
-            and all(row["id"] in pending["results"] for row in rows)
-            and any(
-                row["id"] == refused_id and row["body"] == assignment.report
-                for row in rows
-            )
-        ):
-            # The assignment retains the refusal while intake can receive its
-            # correction. Inspection alone cannot supply this saved report.
-            ctx.driver.intake = pending = {}
-            ctx.driver.save(ctx.state_path)
     if pending:
         ctx.bind_run()
     fresh = not pending
@@ -12140,8 +11879,6 @@ def _intake_delivery(ctx: WorkerCoordinator) -> orca_cli.Delivery:
         delivery = orca_cli.Delivery(**{**batch, "messages": messages})
     except (TypeError, KeyError) as error:
         raise _intake_refusal(ctx, "saved batch is malformed") from error
-    if delivery.run_id != pending["run_id"]:
-        raise _intake_refusal(ctx, "saved batch belongs to another Run")
     return delivery
 
 
@@ -12181,10 +11918,6 @@ def _account_intake(
                 and ctx.driver.assignment.report == message.body
             ):
                 results[message.id] = "refused-report-saved"
-                pending["effects"]["refused_report_saved"] = message.id
-                pending["effects"]["refused_assignment"] = _assignment_identity(
-                    ctx.driver.assignment
-                )
             elif report is not None and message.dispatch_id == report.dispatch_id:
                 # An earlier report of the current Dispatch in the same batch:
                 # the latest one is its report.
@@ -12275,11 +12008,7 @@ def _verify_completion(
     verdict.stale_reports, verdict.unknown_reports = stale, unknown
     if delivery is not None:
         unresolved = _account_intake(ctx, delivery, verdict)
-        if (
-            not unresolved
-            and not verdict.accepted
-            and verdict.state not in ("refused", "failed")
-        ):
+        if not unresolved and not verdict.accepted and verdict.state != "failed":
             ctx.driver.intake = {}
             ctx.driver.save(ctx.state_path)
         verdict.delivery = replace(
@@ -12552,16 +12281,6 @@ def _evaluate_completion(
             if processes is None or not assignment.pid or not assignment.pid_started:
                 raise Stop("the exact critic client exit cannot be inspected")
             worker_observation.remember_children(assignment, processes)
-            if not assignment.runner_started and (
-                assignment.pid_started
-                and _started_at(assignment.pid) == assignment.pid_started
-            ):
-                return Verdict(
-                    False,
-                    ["the headless critic client still runs"],
-                    "inspect the exact critic client exit",
-                    state="waiting",
-                )
         ctx._accept_completion_evidence(ws, assignment)
         return _completed_verdict(ctx, ws, assignment)
     except CommitPending as error:
@@ -13404,17 +13123,8 @@ COMMAND_PREFIXES = ("./adlc ", "orca ")
 #: shell syntax, quotes, and line breaks never reach the hook feedback.
 COMMAND_SPAN = re.compile(r"`([^`]*)`")
 REASON_COMMAND = re.compile(r"[A-Za-z0-9 ._/=-]+")
-#: How many stops one answer blocks with its commands before an attempt.
-#: How long an unchanged runnable answer waits after its attempt or its last
-#: command block before the hooks name its commands again.
-#: The Orca client timeout of a hook evaluation; one evaluation of no or an
-#: accepted assignment makes at most `EVALUATION_CALLS` reads plus one per
-#: pending settlement (`_pending_settlements`).
+#: The Orca client timeout of a hook evaluation.
 HOOK_ORCA_TIMEOUT_SECONDS = 10.0
-EVALUATION_CALLS = 3
-#: The part of the 120-second Codex and Grok `Stop` timeout that the Orca
-#: reads may take. A timed-out `Stop` hook lets the turn end, so a larger
-#: count of reads blocks the stop without an evaluation.
 #: How long a hook waits for the coordination lock for one load or save.
 HOOK_LOCK_SECONDS = 5.0
 #: The version of the coordinator hooks that this checkout's configurations
@@ -13490,12 +13200,6 @@ def obligation_digest(answer: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
 
 
-def match_string(command: str) -> str:
-    """The part of `command` that a shell call of it contains: its text before
-    the first `<` placeholder, without the spaces and quotes before it."""
-    return command.partition("<")[0].rstrip(" '\"")
-
-
 def _obligation(saved: DriverState) -> dict[str, Any]:
     value = saved.coordinator.get("obligation")
     return dict(value) if isinstance(value, dict) else {}
@@ -13505,95 +13209,28 @@ def save_obligation(
     root: Path,
     slug: str,
     answer: dict[str, Any],
-    seen: str,
     *,
     closed: str | None = None,
-    wait_seconds: float | None = None,
 ) -> dict[str, Any]:
-    """Save the coordinator's obligation for `answer`, and return it.
-
-    An answer with another digest replaces the obligation and its counters;
-    the same digest keeps them. `seen` is the first instant at which the
-    coordinator could read the answer: a hook passes the current instant,
-    and `plan` passes "", because the coordinator reads its answer only when
-    the shell call that ran it ends, and that call's post-shell hook sets it
-    (`record_attempt`). `closed` is the delivery state that only `plan`
-    reads (`hook_answer`); `None` keeps the saved one. The state holds no
-    command output and no prose.
-    """
+    """Save the coordinator's obligation digest and closed-record delivery
+    state (`hook_answer`), and return it."""
     path = workspace.workspace_dir(root, slug) / STATE_FILE
     digest = obligation_digest(answer)
-    replacement = {
-        "digest": digest,
-        "matches": [
-            text
-            for text in dict.fromkeys(map(match_string, answer_commands(answer)))
-            if text
-        ],
-        "seen": seen,
-        "attempt": "",
-        "closed": "",
-    }
+    replacement = {"digest": digest, "closed": ""}
     if not path.is_file():
-        # A feature with no driver state has no coordinator to oblige.
         return replacement
-    with coordination_lock(path, wait_seconds=wait_seconds):
-        saved = DriverState.load(path, slug, str(root.resolve()))
-        current = _obligation(saved)
-        changed = current.get("digest") != digest
-        if changed:
-            current = replacement
-        elif seen and not current.get("seen"):
-            # A `plan` from another shell saved this answer unseen, and no
-            # post-shell hook of the coordinator set `seen`; the hook that
-            # names the command now shows it.
-            current["seen"] = seen
-            changed = True
-        if closed is not None and current.get("closed") != closed:
-            current["closed"] = closed
-            changed = True
-        if changed:
-            saved.coordinator["obligation"] = current
-            saved.save(path)
+    saved = DriverState.load(path, slug, str(root.resolve()))
+    current = _obligation(saved)
+    changed = current.get("digest") != digest
+    if changed:
+        current = replacement
+    if closed is not None and current.get("closed") != closed:
+        current["closed"] = closed
+        changed = True
+    if changed:
+        saved.coordinator["obligation"] = current
+        saved.save(path)
     return current
-
-
-def record_attempt(payload: dict[str, Any], root: Path) -> None:
-    """Record a shell call that ran a command of the saved obligation.
-
-    An attempt is positive evidence: the call's command contains a match
-    string of the answer's commands, after a successful or a failed call.
-    A call that ended while the answer was not yet seen is the call that
-    showed it, so it sets `seen` and records no attempt. Only the instant is
-    saved, never the command or its output. A busy lock records nothing, so
-    the next stop names the command again.
-    """
-    arguments = payload.get("tool_input")
-    command = arguments.get("command") if isinstance(arguments, dict) else None
-    if payload.get("tool_name") != "Bash" or not isinstance(command, str):
-        return
-    path = _hook_state_path(root)
-    if path is None:
-        return
-    try:
-        with coordination_lock(path, wait_seconds=HOOK_LOCK_SECONDS):
-            saved = DriverState.load(path, path.parent.name, str(root.resolve()))
-            obligation = _obligation(saved)
-            if not obligation.get("digest"):
-                return
-            if not obligation.get("seen"):
-                obligation["seen"] = state.now()
-            elif any(
-                isinstance(text, str) and text and text in command
-                for text in obligation.get("matches") or ()
-            ):
-                obligation["attempt"] = state.now()
-            else:
-                return
-            saved.coordinator["obligation"] = obligation
-            saved.save(path)
-    except (StateError, OSError):
-        return
 
 
 def coordinator_tool_failure(payload: dict[str, Any], root: Path) -> tuple[int, str]:
@@ -13605,12 +13242,7 @@ def coordinator_tool_failure(payload: dict[str, Any], root: Path) -> tuple[int, 
     and `orca-error` with the stable error code. It stores the code only and
     never the message, which can hold worker text. An interrupted call
     records nothing, because the operator stopped it.
-
-    Codex and Grok run this hook after every shell call, and Claude Code
-    after a failed one, so it first records an attempt of the saved
-    obligation (`record_attempt`), also for a successful call.
     """
-    record_attempt(payload, root)
     if (
         payload.get("tool_name") != "Bash"
         or payload.get("is_interrupt") is True
@@ -13633,7 +13265,7 @@ def coordinator_tool_failure(payload: dict[str, Any], root: Path) -> tuple[int, 
     with coordination_lock(path):
         saved = DriverState.load(path, path.parent.name, str(root.resolve()))
         at = state.now()
-        tool = str(payload.get("coordinator_tool") or _coordinator_tool(root))
+        tool = str(payload.get("coordinator_tool") or _saved_tool(saved, root))
         if "--wait" in words:
             record_observation(saved, "lost-wait", at, tool=tool)
         record_observation(
@@ -13708,11 +13340,10 @@ def coordinator_answer(
     through `with_actor`, so a hook reads the same `next` as the coordinator.
 
     Only the load holds the coordination lock: `plan` waits up to
-    `LOCK_WAIT_SECONDS` for that lock, and the Orca reads of one evaluation
-    take up to `EVALUATION_CALLS` plus one per pending settlement client
-    timeouts. The loaded state saves nothing (`UnsavedDriverState`), and no
-    `preconditions` or `delivery` is passed, so a hook fetches no branch and
-    reads no Linear issue (`hook_answer` reads delivery from `plan`).
+    `LOCK_WAIT_SECONDS` for that lock. The loaded state saves nothing
+    (`UnsavedDriverState`), and no `preconditions` or `delivery` is passed, so
+    a hook fetches no branch and reads no Linear issue (`hook_answer` reads
+    delivery from `plan`).
     """
     path = workspace.workspace_dir(root, slug) / STATE_FILE
     # The lock would create the workspace of a branch that has none.
@@ -13813,49 +13444,24 @@ def _recovery_command(command: str) -> str:
 
 
 def _recovery_evidence(root: Path, slug: str, saved: DriverState) -> str:
-    """Fingerprint the Git, record, ownership, and worker facts of a refusal.
-
-    Coordinator turns and hook counters are excluded: another turn alone
-    cannot make a refused recovery command runnable. A changed worker state,
-    decision, assignment, checkout, or default-branch ref requires a new
-    attempt. An unreadable snapshot permits no exemption.
-    """
-    from adlc import worker_observation
-
+    """Fingerprint the lightweight Git, record, and driver-state facts of a
+    refused recovery command without launching Orca reads or hashing the
+    checkout tree."""
     try:
-        ctx = WorkerCoordinator(root, slug, orca=_hook_orca(root), persist=False)
-        assignment = saved.assignment
-        record = state.load(root, slug).state
-        evidence = (
-            asdict(worker_observation.assessment(ctx, assignment, record))
-            if assignment is not None and ctx.orca is not None
-            else {"status": "unavailable"}
-            if assignment is not None
-            else None
-        )
+        record_path = workspace.state_path(root, slug)
+        record = state.load(root, slug).state if record_path.is_file() else {}
         facts = {
             "head": state.head(root),
-            "refs": [
-                _git(root, "rev-parse", "--verify", ref).stdout.strip()
-                for ref in _target_branch_refs(root, slug)
-            ],
-            "dirt": ctx.dirt(),
-            "workspace_diff": _git(
-                root,
-                "diff",
-                "HEAD",
-                "--",
-                workspace.relative_workspace_dir(root, slug).as_posix(),
-            ).stdout,
-            "record": record,
-            "assignment": asdict(assignment) if assignment else None,
+            "record_updated": record.get("updated", ""),
+            "history_len": len(record.get("history") or ()),
+            "decisions_len": len(record.get("decisions") or ()),
+            "assignment": asdict(saved.assignment) if saved.assignment else None,
             "reset": saved.stage_reset,
             "interrupted": saved.interrupted_assignment,
             "intake": saved.intake,
-            "worker": evidence,
         }
         return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
-    except (Stop, StateError, OSError, orca_cli.OrcaError, ValueError):
+    except (Stop, StateError, OSError, ValueError):
         return ""
 
 
@@ -14210,22 +13816,7 @@ def _gate_locked(
     root: Path, slug: str, path: Path, *, environ: Mapping[str, str] | None = None
 ) -> str:
     saved = DriverState.load(path, slug, str(root.resolve()))
-    caller = _caller_gate(saved, path, root, environ=environ)
-    environment = os.environ if environ is None else environ
-    sessions = saved.coordinator.get("sessions") or [{}]
-    # Bootstrap and offline bookkeeping have no active Orca caller.
-    # Intake independently requires the exact current registered execution.
-    if (
-        sessions[-1].get("registered")
-        and caller == "other"
-        and orca_cli.caller_worktree(environment) == str(root.resolve())
-        and orca_cli.in_orca_terminal(environment)
-    ):
-        raise StateError(
-            "current coordinator execution identity is unproved",
-            f"coordinator: recover the saved session with `./adlc orca coordinator {slug}`; this caller cannot consume or mutate its Run",
-        )
-    return caller
+    return _caller_gate(saved, path, root, environ=environ)
 
 
 def _warning(
@@ -14294,7 +13885,6 @@ def plan(
                 root,
                 slug,
                 shown,
-                "",
                 closed=(
                     ""
                     if not closed
@@ -14889,18 +14479,6 @@ TURN_END_PAUSE_SECONDS = 2
 #: The report requests that one assignment gets.
 REPORT_REQUESTS = 2
 REPORT_REQUEST = "Your assigned turn ended without a completion report. Send worker_done for this exact assignment with its actual outcome and completion commit; do not start another stage or invent an operator answer."
-
-
-def _start_request(
-    ctx: WorkerCoordinator, stage: str, phases: list[str], reviews: list[str]
-) -> str:
-    retry = ctx.driver.absent_start_retry
-    target = _reset_target(stage, phases, reviews)
-    if retry:
-        if retry.get("target") != target:
-            raise Stop("another target owns the reserved start retry")
-        return str(retry["request_id"])
-    return orca_cli.new_request_id()
 
 
 def _request_report(ctx: WorkerCoordinator) -> dict[str, Any]:

@@ -41,7 +41,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 import uuid
@@ -93,9 +92,8 @@ _RECORD_KEYS = {
     "full_run",
     "invocation",
 }
-#: Optional top-level keys accepted alongside `_RECORD_KEYS`: current
-#: (`publication`, `candidate`) and historical 0.2.38/0.2.39 (`proofs`, `intent`).
-_OPTIONAL_RECORD_KEYS = {"publication", "candidate", "proofs", "intent"}
+#: Optional top-level keys accepted alongside `_RECORD_KEYS`.
+_OPTIONAL_RECORD_KEYS = {"publication", "candidate"}
 _WRITES = {"publish-branch", "merge", "push-main", "post-completion"}
 #: The keys an answer sets, and a new proposal resets.
 _ANSWER_KEYS = ("answer", "answered", "reason", "summary", "full_run")
@@ -122,65 +120,11 @@ def _input_git(root: Path, content: str, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _tip_source_ref(root: Path, ref: str) -> str | None:
-    """Return owner `source_ref`, `""` for a valid ownerless record, or `None` when unreadable."""
-    result = subprocess.run(
-        ["git", "show", f"{ref}:delivery.json"],
-        cwd=root,
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode:
-        return None
-    try:
-        data = json.loads(result.stdout.decode("utf-8"))
-    except (UnicodeError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    proposal = data.get("proposal")
-    if proposal is not None:
-        if not isinstance(proposal, dict):
-            return None
-        scope = proposal.get("scope")
-        if scope is not None:
-            if not isinstance(scope, dict):
-                return None
-            source_ref = scope.get("source_ref")
-            if source_ref is not None:
-                return source_ref if isinstance(source_ref, str) else None
-    publication = data.get("publication")
-    if publication is not None:
-        if not isinstance(publication, dict):
-            return None
-        source_ref = publication.get("source_ref")
-        if source_ref is not None:
-            return source_ref if isinstance(source_ref, str) else None
-    return ""
-
-
 def _record_ref(ws: Workspace) -> str:
-    base = f"refs/adlc/delivery/{ws.slug}"
-    if _git(ws.root, "check-ref-format", base).returncode:
+    ref = f"refs/adlc/delivery/{ws.slug}"
+    if _git(ws.root, "check-ref-format", ref).returncode:
         raise StateError("invalid delivery ref", "correct the feature slug")
-    source_ref = ""
-    if ws.state:
-        try:
-            source_ref = workspace.feature_branch(ws.root, ws.slug, ws.state)
-        except ValueError:
-            source_ref = str(ws.state.get("branch") or "")
-    if not source_ref:
-        return base
-    scoped = f"{base}.{_digest(source_ref)[:12]}"
-    if _rev(ws.root, scoped):
-        return scoped
-    if _rev(ws.root, base):
-        # Keep one ref per branch: use the suffixed ref only when it already
-        # exists or when the plain ref's tip belongs to another branch.
-        owner = _tip_source_ref(ws.root, base)
-        if owner and owner != source_ref:
-            return scoped
-    return base
+    return ref
 
 
 def _reload_if_changed(ws: Workspace) -> Workspace:
@@ -189,6 +133,32 @@ def _reload_if_changed(ws: Workspace) -> Workspace:
         return ws
     current = ws.path.read_bytes()
     return state.load(ws.root, ws.slug) if current != ws.loaded_bytes else ws
+
+
+def _require_closed(ws: Workspace) -> dict[str, Any]:
+    close = execution.close_entry(ws.state)
+    if close is None or ws.state.get("status") != "closed":
+        raise StateError(
+            f"{ws.slug} has no terminal close entry: a merge follows `close`",
+            f"run the close stage first: `./adlc begin close {ws.slug} --tool <tool>`",
+        )
+    return close
+
+
+def _source_ref(ws: Workspace) -> str:
+    try:
+        return workspace.feature_branch(ws.root, ws.slug, ws.state)
+    except ValueError as error:
+        raise StateError(str(error), "then run the same command again") from None
+
+
+def _target_ref(ws: Workspace) -> str:
+    try:
+        return workspace.selected_branch_name(ws.root, ws.state)
+    except ValueError as error:
+        raise StateError(
+            str(error), "fetch the selected branch before delivery"
+        ) from None
 
 
 def _empty_record(slug: str) -> dict[str, Any]:
@@ -206,25 +176,6 @@ def _empty_record(slug: str) -> dict[str, Any]:
     )
 
 
-def _is_valid_start(record: dict[str, Any], slug: str) -> bool:
-    """Accept current start records and historical 0.2.38/0.2.39 start records."""
-    if (
-        set(record) - _OPTIONAL_RECORD_KEYS != _RECORD_KEYS
-        or not set(record) <= (_RECORD_KEYS | _OPTIONAL_RECORD_KEYS)
-        or type(record.get("version")) is not int
-    ):
-        return False
-    if {key: record[key] for key in _RECORD_KEYS} != _empty_record(slug):
-        return False
-    if record.get("publication") is not None or record.get("candidate") is not None:
-        return False
-    if "proofs" in record and record["proofs"] != []:
-        return False
-    if "intent" in record and record["intent"] is not None:
-        return False
-    return True
-
-
 def _object_name(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -233,34 +184,92 @@ def _object_name(value: Any) -> bool:
     )
 
 
-def _validate_record_transition(before: dict[str, Any], after: dict[str, Any]) -> None:
+def _validate_record(record: dict[str, Any], slug: str) -> None:
     if (
-        set(after) - _OPTIONAL_RECORD_KEYS != _RECORD_KEYS
-        or not set(after) <= (_RECORD_KEYS | _OPTIONAL_RECORD_KEYS)
-        or type(after["version"]) is not int
-        or after["version"] != 1
-        or after["slug"] != before["slug"]
+        set(record) - _OPTIONAL_RECORD_KEYS != _RECORD_KEYS
+        or not set(record) <= (_RECORD_KEYS | _OPTIONAL_RECORD_KEYS)
+        or type(record["version"]) is not int
+        or record["version"] != 1
+        or record["slug"] != slug
     ):
         raise ValueError("unknown delivery record shape or feature")
-    event = after["event"]
-    allowed = {
-        "invocation": {"invocation"},
-        "round": {"invocation"},
-        "candidate": {"candidate"},
-        "proposal": {"proposal", *_ANSWER_KEYS},
-        "answer": set(_ANSWER_KEYS),
-        "publication": {"publication"},
-        # Historical 0.2.38/0.2.39 events accepted when replaying existing refs.
-        "intent": {"intent"},
-        "seal": {"intent", "proofs", "invocation"},
-        "end": {"proposal", *_ANSWER_KEYS},
-    }
-    if event not in allowed or any(
-        before.get(key) != after.get(key)
-        for key in (_RECORD_KEYS | _OPTIONAL_RECORD_KEYS) - allowed[event] - {"event"}
+    if record["event"] not in {
+        "start",
+        "invocation",
+        "round",
+        "candidate",
+        "proposal",
+        "answer",
+        "publication",
+    }:
+        raise ValueError("unknown delivery event")
+    if type(record["full_run"]) is not bool or (
+        record["full_run"] and record["answer"] != "go"
     ):
-        raise ValueError("invalid delivery transition")
-    publication = after.get("publication")
+        raise ValueError("a full run belongs only to the answer go")
+    answer_val = record["answer"]
+    if (
+        answer_val not in {"pending", "go", "stop"}
+        or not isinstance(record["answered"], str)
+        or not isinstance(record["reason"], str)
+        or not isinstance(record["summary"], str)
+    ):
+        raise ValueError("invalid answer fields")
+    proposal = record["proposal"]
+    if proposal is not None:
+        if not isinstance(proposal, dict) or not {"id", "scope", "writes"} <= set(proposal):
+            raise ValueError("invalid proposal")
+        scope = proposal["scope"]
+        required_scope = ("feature", "source_ref", "repository", "push", "target_ref")
+        if (
+            not isinstance(scope, dict)
+            or not {*required_scope, "created"} <= set(scope)
+            or any(not isinstance(scope[k], str) or not scope[k] for k in required_scope)
+            or not isinstance(scope["created"], str)
+        ):
+            raise ValueError("invalid approval scope")
+        floor = scope.get("respecify_floor")
+        if floor is not None and (type(floor) is not int or floor < 1):
+            raise ValueError("invalid respecify floor")
+        if (
+            not isinstance(proposal["writes"], list)
+            or not proposal["writes"]
+            or not set(proposal["writes"]) <= _WRITES
+        ):
+            raise ValueError("invalid authorized writes")
+        if proposal["id"] != _digest({k: v for k, v in proposal.items() if k != "id"}):
+            raise ValueError("changed proposal payload")
+    if answer_val == "go":
+        if not proposal or not record["answered"] or not record["summary"] or record["reason"]:
+            raise ValueError("approval lacks proposal or completion summary")
+    elif answer_val == "stop":
+        if not proposal or not record["answered"] or not record["reason"]:
+            raise ValueError("stop lacks proposal or reason")
+    elif (record["answered"], record["reason"], record["summary"]) != ("", "", ""):
+        raise ValueError("pending answer carries stale decision fields")
+    inv = record["invocation"]
+    if inv is not None:
+        if not isinstance(inv, dict) or set(inv) != {"id", "operation", "count", "pair"}:
+            raise ValueError("invalid invocation")
+        if (
+            not isinstance(inv["id"], str)
+            or not inv["id"]
+            or inv["operation"] not in {"prepare", "execute"}
+            or type(inv["count"]) is not int
+            or not 0 <= inv["count"] <= MAX_CANDIDATE_ATTEMPTS
+        ):
+            raise ValueError("invalid invocation identity or count")
+        pair = inv["pair"]
+        if inv["count"] == 0:
+            if pair != []:
+                raise ValueError("invalid invocation start")
+        elif (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(isinstance(s, str) and s for s in pair)
+        ):
+            raise ValueError("invalid candidate pair")
+    publication = record.get("publication")
     if publication is not None:
         if not isinstance(publication, dict) or set(publication) != {
             "destination",
@@ -273,201 +282,68 @@ def _validate_record_transition(before: dict[str, Any], after: dict[str, Any]) -
         }:
             raise ValueError("invalid publication identity")
         if (
-            any(
-                not _object_name(publication[key])
-                for key in ("source", "target", "commit")
-            )
+            any(not _object_name(publication[k]) for k in ("source", "target", "commit"))
             or type(publication["confirmed"]) is not bool
-        ):
-            raise ValueError("invalid publication commit")
-        for key in ("target_ref", "source_ref"):
-            workspace.validate_branch(publication[key])
-        if (
-            not isinstance(publication["destination"], str)
+            or not isinstance(publication["destination"], str)
             or not publication["destination"]
         ):
-            raise ValueError("invalid publication destination")
-    if event == "publication":
-        old = before.get("publication")
-        if publication is None or (old and old["confirmed"] and publication != old):
-            raise ValueError("confirmed publication cannot be replaced")
-        if publication["confirmed"] and (
-            not old or {**old, "confirmed": True} != publication
-        ):
-            raise ValueError("publication confirmation changes its identity")
-    if type(after["full_run"]) is not bool or (
-        after["full_run"] and after["answer"] != "go"
+            raise ValueError("invalid publication commit or destination")
+        for key in ("target_ref", "source_ref"):
+            workspace.validate_branch(publication[key])
+    if "candidate" in record and record["candidate"] is not None and not _object_name(record["candidate"]):
+        raise ValueError("invalid candidate commit")
+
+
+def _validate_record_transition(before: dict[str, Any], after: dict[str, Any]) -> None:
+    _validate_record(after, before["slug"])
+    event = after["event"]
+    allowed = {
+        "invocation": {"invocation"},
+        "round": {"invocation"},
+        "candidate": {"candidate"},
+        "proposal": {"proposal", *_ANSWER_KEYS},
+        "answer": set(_ANSWER_KEYS),
+        "publication": {"publication"},
+    }
+    if event not in allowed or any(
+        before.get(key) != after.get(key)
+        for key in (_RECORD_KEYS | _OPTIONAL_RECORD_KEYS) - allowed[event] - {"event"}
     ):
-        raise ValueError("a full run belongs only to the answer go")
-    if event in {"invocation", "round"}:
+        raise ValueError("invalid delivery transition")
+    if event == "invocation":
         inv = after["invocation"]
-        if not isinstance(inv, dict) or set(inv) != {
-            "id",
-            "operation",
-            "count",
-            "pair",
-        }:
-            raise ValueError("invalid invocation")
+        if not inv or inv["count"] != 0 or inv["id"] == (before["invocation"] or {}).get("id"):
+            raise ValueError("invalid invocation start")
+    elif event == "round":
+        old, inv = before["invocation"], after["invocation"]
         if (
-            not isinstance(inv["id"], str)
-            or not inv["id"]
-            or inv["operation"] not in {"prepare", "execute"}
+            not old
+            or not inv
+            or inv["id"] != old["id"]
+            or inv["operation"] != old["operation"]
+            or inv["count"] != old["count"] + 1
         ):
-            raise ValueError("invalid invocation identity")
-        if (
-            type(inv["count"]) is not int
-            or not 0 <= inv["count"] <= MAX_CANDIDATE_ATTEMPTS
-        ):
-            raise ValueError("invalid candidate count")
-        if event == "invocation":
-            if (
-                inv["count"] != 0
-                or inv["pair"] != []
-                or inv["id"] == (before["invocation"] or {}).get("id")
-            ):
-                raise ValueError("invalid invocation start")
-        else:
-            old = before["invocation"]
-            if (
-                not old
-                or inv["id"] != old["id"]
-                or inv["operation"] != old["operation"]
-                or inv["count"] != old["count"] + 1
-            ):
-                raise ValueError("candidate budget reset")
-            if (
-                not isinstance(inv["pair"], list)
-                or len(inv["pair"]) != 2
-                or not all(isinstance(s, str) and s for s in inv["pair"])
-            ):
-                raise ValueError("invalid candidate pair")
-    elif event == "candidate":
-        if not _object_name(after.get("candidate")):
-            raise ValueError("invalid candidate commit")
+            raise ValueError("candidate budget reset")
     elif event == "proposal":
-        p = after["proposal"]
-        if not isinstance(p, dict) or not {"id", "scope", "writes"} <= set(p):
-            raise ValueError("invalid proposal")
-        scope = p["scope"]
-        if not isinstance(scope, dict) or not {
-            "feature",
-            "repository",
-            "push",
-            "target_ref",
-        } <= set(scope):
-            raise ValueError("invalid approval scope")
-        if any(
-            not isinstance(scope[key], str) or not scope[key]
-            for key in ("feature", "repository", "push", "target_ref")
-        ):
-            raise ValueError("invalid approval scope")
-        if "source_ref" in scope and (
-            not isinstance(scope["source_ref"], str) or not scope["source_ref"]
-        ):
-            raise ValueError("invalid approval scope")
-        if "created" in scope and not isinstance(scope["created"], str):
-            raise ValueError("invalid approval scope")
-        floor = scope.get("respecify_floor")
-        if floor is not None and (type(floor) is not int or floor < 1):
-            raise ValueError("invalid respecify floor")
-        if (
-            not isinstance(p["writes"], list)
-            or not p["writes"]
-            or not set(p["writes"]) <= _WRITES
-        ):
-            raise ValueError("invalid authorized writes")
-        if p["id"] != _digest({k: v for k, v in p.items() if k != "id"}):
-            raise ValueError("changed proposal payload")
         preserves_stop = (
             before["answer"] == "stop"
             and (after["answer"], after["answered"], after["reason"], after["summary"])
             == ("stop", before["answered"], before["reason"], before["summary"])
             and after["full_run"] is False
         )
-        if not preserves_stop and (
-            after["answer"],
-            after["answered"],
-            after["reason"],
-            after["summary"],
-        ) != ("pending", "", "", ""):
+        if not preserves_stop and after["answer"] != "pending":
             raise ValueError("proposal granted approval")
     elif event == "answer":
-        if (
-            not before["proposal"]
-            or after["answer"] not in {"go", "stop"}
-            or not isinstance(after["answered"], str)
-            or not after["answered"]
+        if not before["proposal"] or (
+            after["answer"] == "stop" and after["summary"] != before["summary"]
         ):
-            raise ValueError("answer without proposal")
-        if after["answer"] == "go" and (not after["summary"] or after["reason"]):
-            raise ValueError("approval lacks completion summary")
-        if after["answer"] == "stop" and (
-            not after["reason"] or after["summary"] != before["summary"]
-        ):
-            raise ValueError("stop lacks reason")
-    elif event == "end":
-        if (
-            not before["proposal"]
-            or after["proposal"] is not None
-            or (after["answer"], after["answered"], after["reason"], after["summary"])
-            != ("pending", "", "", "")
-        ):
-            raise ValueError("invalid end of the delivery answer")
-    elif event == "intent":
-        if not isinstance(after.get("intent"), dict):
-            raise ValueError("invalid legacy intent")
-    elif event == "seal":
-        if not isinstance(after.get("proofs"), list):
-            raise ValueError("invalid legacy seal")
-        old = before["invocation"]
-        new = after["invocation"]
-        if old is None and new is not None:
-            raise ValueError("seal created an invocation")
-        if old is not None and (
-            not isinstance(new, dict)
-            or set(new) != {"id", "operation", "count", "pair"}
-            or new["id"] != old["id"]
-            or new["operation"] != old["operation"]
-            or new["count"] != old["count"]
-        ):
-            raise ValueError("seal reset candidate budget")
-
-
-def _read_git_objects(root: Path, names: list[str]) -> dict[str, tuple[str, bytes]]:
-    result = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=root,
-        input=("\n".join(names) + "\n").encode(),
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode:
-        raise ValueError("unreadable delivery objects")
-    data = result.stdout
-    objects: dict[str, tuple[str, bytes]] = {}
-    for expected in names:
-        header, separator, data = data.partition(b"\n")
-        parts = header.decode("ascii").split()
-        if not separator or len(parts) != 3 or parts[0] != expected:
-            raise ValueError("missing delivery object")
-        name, kind, size = parts
-        count = int(size)
-        body, data = data[:count], data[count:]
-        if len(body) != count or not data.startswith(b"\n"):
-            raise ValueError("truncated delivery object")
-        data = data[1:]
-        raw = kind.encode() + b" " + str(count).encode() + b"\0" + body
-        digest = (
-            hashlib.sha1(raw, usedforsecurity=False).hexdigest()
-            if len(name) == 40
-            else hashlib.sha256(raw).hexdigest()
-        )
-        if digest != name:
-            raise ValueError("corrupt delivery object")
-        objects[name] = (kind, body)
-    if data:
-        raise ValueError("extra delivery object content")
-    return objects
+            raise ValueError("invalid answer transition")
+    elif event == "publication":
+        old, pub = before.get("publication"), after.get("publication")
+        if pub is None or (old and old["confirmed"] and pub != old):
+            raise ValueError("confirmed publication cannot be replaced")
+        if pub["confirmed"] and (not old or {**old, "confirmed": True} != pub):
+            raise ValueError("publication confirmation changes its identity")
 
 
 def _read_record(ws: Workspace) -> tuple[str, dict[str, Any]]:
@@ -476,57 +352,34 @@ def _read_record(ws: Workspace) -> tuple[str, dict[str, Any]]:
     if not head:
         return "", _empty_record(ws.slug)
     try:
-        listed = _git(
-            ws.root,
-            "rev-list",
-            "--objects",
-            "--no-object-names",
-            "--first-parent",
-            head,
+        if _git(ws.root, "cat-file", "-t", head).stdout.strip() != "commit":
+            raise ValueError("delivery ref is not a commit")
+        listed = _git(ws.root, "ls-tree", head)
+        entries = listed.stdout.splitlines()
+        if listed.returncode or len(entries) != 1:
+            raise ValueError("record tree is not one regular delivery.json")
+        header, sep, filename = entries[0].partition("\t")
+        parts = header.split()
+        if (
+            not sep
+            or filename != "delivery.json"
+            or len(parts) != 3
+            or parts[:2] != ["100644", "blob"]
+        ):
+            raise ValueError("record tree is not one regular delivery.json")
+        shown = subprocess.run(
+            ["git", "cat-file", "blob", parts[2]],
+            cwd=ws.root,
+            capture_output=True,
+            check=False,
         )
-        if listed.returncode:
-            raise ValueError("unreadable record ancestry")
-        # Listing this head's objects lets one batch read commits, trees and blobs.
-        objects = _read_git_objects(ws.root, listed.stdout.splitlines())
-        names = [name for name, (kind, _) in objects.items() if kind == "commit"]
-        trees: list[str] = []
-        for index, name in enumerate(names):
-            _, body = objects[name]
-            headers = body.split(b"\n\n", 1)[0].decode().splitlines()
-            parents = [line[7:] for line in headers if line.startswith("parent ")]
-            if parents != names[index + 1 : index + 2]:
-                raise ValueError("record parent chain changed")
-            tree = [line[5:] for line in headers if line.startswith("tree ")]
-            if len(tree) != 1:
-                raise ValueError("invalid record tree")
-            trees.append(tree[0])
-        blobs: list[str] = []
-        for tree in trees:
-            kind, body = objects[tree]
-            prefix = b"100644 delivery.json\0"
-            if (
-                kind != "tree"
-                or not body.startswith(prefix)
-                or len(body) != len(prefix) + len(head) // 2
-            ):
-                raise ValueError("record tree is not one regular delivery.json")
-            blobs.append(body[len(prefix) :].hex())
-        chain = []
-        for blob in blobs:
-            kind, content = objects[blob]
-            if kind != "blob":
-                raise ValueError("record file is not a blob")
-            record = json.loads(content)
-            if not isinstance(record, dict):
-                raise ValueError("invalid record")
-            chain.append(record)
-        if not chain or not _is_valid_start(chain[-1], ws.slug):
-            raise ValueError("record has no writer start")
-        previous = chain[-1]
-        for record in reversed(chain[:-1]):
-            _validate_record_transition(previous, record)
-            previous = record
-        return head, previous
+        if shown.returncode:
+            raise ValueError("unreadable delivery blob")
+        record = json.loads(shown.stdout.decode("utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError("invalid record")
+        _validate_record(record, ws.slug)
+        return head, record
     except (
         ValueError,
         TypeError,
@@ -550,8 +403,6 @@ def _save_record(
             "the delivery answer changed concurrently",
             "read the current proposal and answer before retrying",
         )
-    if not old:
-        old = _write_record(ws, "", before)
     after = {**before, **changes, "event": event}
     try:
         _validate_record_transition(before, after)
@@ -637,38 +488,12 @@ def _commit_shape(root: Path, sha: str) -> tuple[str, list[str]]:
 def _scope_applicability(
     ws: Workspace, *, source_ref: str, target_ref: str, record: dict[str, Any]
 ) -> str:
-    proposal = record["proposal"]
-    saved = proposal["scope"]
+    saved = record["proposal"]["scope"]
     current = _destination_scope(ws, source_ref=source_ref, target_ref=target_ref)
-    for key in ("feature", "repository", "push", "target_ref"):
+    for key in ("feature", "source_ref", "created", "repository", "push", "target_ref"):
         if saved.get(key) != current.get(key):
             return "the feature, repository, or delivery destination changed"
-    if "source_ref" in saved and saved.get("source_ref") != current["source_ref"]:
-        return "the feature, repository, or delivery destination changed"
-    legacy_state: dict[str, Any] | None = None
-    if "created" not in saved or "respecify_floor" not in saved:
-        source = proposal.get("source")
-        try:
-            rel_state = ws.path.relative_to(ws.root).as_posix()
-        except ValueError:
-            rel_state = ""
-        if _object_name(source) and rel_state:
-            legacy_state = _state_at_commit(ws.root, source, rel_state)
-        if legacy_state is None:
-            return "the feature's earlier state is unreadable"
-    saved_created = (
-        saved["created"]
-        if "created" in saved
-        else str((legacy_state or {}).get("created") or "")
-    )
-    if saved_created != current["created"]:
-        return "the feature, repository, or delivery destination changed"
-    saved_floor = (
-        saved["respecify_floor"]
-        if "respecify_floor" in saved
-        else lifecycle.respecify_floor(legacy_state or {})
-    )
-    if saved_floor != current["respecify_floor"]:
+    if saved.get("respecify_floor") != current["respecify_floor"]:
         return "the feature was respecified after this proposal"
     return ""
 
@@ -733,7 +558,6 @@ def approval_status(
         approval_reason=reason,
         proposal=(record["proposal"] or {}).get("id", ""),
         completion_summary=record["summary"],
-        acknowledged_failure=(record["proposal"] or {}).get("failure", ""),
         attempts=(record["invocation"] or {}).get("count", 0),
     )
 
@@ -811,22 +635,9 @@ def answer(
     if answer == "explain":
         return ["Explain — keep pending: no approval was granted or restored"]
     if answer == "go":
-        close = execution.close_entry(ws.state)
-        if close is None or ws.state.get("status") != "closed":
-            raise StateError(
-                f"{ws.slug} has no terminal close entry: a merge follows `close`",
-                f"run the close stage first: `./adlc begin close {ws.slug} --tool <tool>`",
-            )
-        try:
-            source_ref = workspace.feature_branch(ws.root, ws.slug, ws.state)
-        except ValueError as error:
-            raise StateError(str(error), "then run the same command again") from None
-        try:
-            target_ref = workspace.selected_branch_name(ws.root, ws.state)
-        except ValueError as error:
-            raise StateError(
-                str(error), "fetch the selected branch before delivery"
-            ) from None
+        _require_closed(ws)
+        source_ref = _source_ref(ws)
+        target_ref = _target_ref(ws)
         problem = _scope_applicability(
             ws, source_ref=source_ref, target_ref=target_ref, record=record
         )
@@ -886,21 +697,9 @@ def _invocation(ws: Workspace, continuation: str, operation: str) -> str:
     return identity
 
 
-def _can_count_candidate_round(
-    ws: Workspace, prepared: Prepared, invocation: str
+def _count_candidate_round(
+    ws: Workspace, prepared: Prepared, invocation: str, *, record_round: bool = True
 ) -> bool:
-    _, record = _read_record(ws)
-    inv = record["invocation"]
-    if not inv or inv["id"] != invocation:
-        raise StateError(
-            "another outer command replaced this delivery invocation",
-            "read the active delivery before retrying; the saved answer remains",
-        )
-    pair = [prepared.source, prepared.target]
-    return inv["pair"] == pair or inv["count"] < MAX_CANDIDATE_ATTEMPTS
-
-
-def _count_candidate_round(ws: Workspace, prepared: Prepared, invocation: str) -> bool:
     _, record = _read_record(ws)
     inv = record["invocation"]
     if not inv or inv["id"] != invocation:
@@ -913,9 +712,10 @@ def _count_candidate_round(ws: Workspace, prepared: Prepared, invocation: str) -
         return True
     if inv["count"] >= MAX_CANDIDATE_ATTEMPTS:
         return False
-    _save_record(
-        ws, "round", invocation={**inv, "count": inv["count"] + 1, "pair": pair}
-    )
+    if record_round:
+        _save_record(
+            ws, "round", invocation={**inv, "count": inv["count"] + 1, "pair": pair}
+        )
     return True
 
 
@@ -937,38 +737,23 @@ def has_built_candidate(
         if local_state.get("active_pin") and leased_slug and leased_slug != slug:
             return False
         head = _rev(root, "HEAD")
+        if not head:
+            return False
         current_branch = _git(
             root, "symbolic-ref", "--quiet", "--short", "HEAD"
         ).stdout.strip()
-        branch_state = (
-            {"branch": current_branch}
-            if current_branch == slug or current_branch.endswith(f"/{slug}")
-            else {}
-        )
-        _, record = _read_record(
-            Workspace(root=root, slug=slug, path=root, state=branch_state)
-        )
+        _, record = _read_record(Workspace(root=root, slug=slug, path=root, state={}))
         scope = (record.get("proposal") or {}).get("scope") or {}
         source_ref = str(scope.get("source_ref") or "")
         if source_ref and current_branch and current_branch != source_ref:
             return False
         candidate = record.get("candidate")
-        if head and isinstance(candidate, str) and candidate:
+        if isinstance(candidate, str) and candidate:
             try:
                 if _is_ancestor(root, candidate, head):
                     return True
             except Exception:
                 pass
-        if not head:
-            return False
-        for proof in record.get("proofs") or ():
-            if proof.get("kind") != "target":
-                continue
-            try:
-                if _is_ancestor(root, proof["commit"], head):
-                    return True
-            except Exception:
-                continue
         # Recover a merged `.adlc/lock` pin when interrupted immediately after
         # `_merge_target` (before `_record_candidate`) or after a manual conflict
         # resolution merge, without loading `.adlc/config.yml`.
@@ -1091,11 +876,8 @@ class Prepared:
     proposal: str = ""
     attempts: int = 0
     retryable: bool = False
-    retry_command: str = ""
     destination: str = ""
     completion_summary: str = ""
-    acknowledged_failure: str = ""
-    continuation: str = ""
     slug: str = ""
 
     @property
@@ -1164,8 +946,9 @@ class Prepared:
         )
         slug = self.slug or self.source_ref.removeprefix("feature/")
         if self.retryable:
-            retry = self.retry_command or f"./adlc merge {slug}"
-            lines.append(f"retryable: run `{retry}`; the saved approval remains")
+            lines.append(
+                f"retryable: run `./adlc merge {slug}`; the saved approval remains"
+            )
         if self.eligible:
             lines.append(f"proposed: {self.operation}")
             if self.approval == "suspended" or (
@@ -1187,21 +970,6 @@ class Prepared:
                     f"after go: ./adlc merge {slug} runs the merge check and "
                     "delivers when it passes, with no other question"
                 )
-                return lines
-            if self.unattended:
-                lines.append(
-                    "no-stops: the delivery runs without the operator's answer"
-                )
-            lines.append(
-                f"execute: ./adlc merge {slug} "
-                f"--execute --source {self.source} --target {self.target} "
-                + "--summary "
-                + (
-                    shlex.quote(self.completion_summary)
-                    if self.completion_summary
-                    else "'<two to four sentences, with the feedback decisions>'"
-                )
-            )
         return lines
 
     def as_json(self) -> str:
@@ -1232,7 +1000,6 @@ class Executed:
     lines: list[str] = field(default_factory=list)
     retryable: bool = False
     attempts: int = 0
-    retry_command: str = ""
     needs_refresh: bool = False
     pushed_commit: str = ""
     post_completion_pending: bool = False
@@ -1244,7 +1011,6 @@ class Executed:
             "lines": list(self.lines),
             "retryable": self.retryable,
             "attempts": self.attempts,
-            "retry_command": self.retry_command,
         }
         if self.needs_refresh:
             body["needs_refresh"] = True
@@ -1340,26 +1106,22 @@ def _precheck_without_lock(
     return found, asked, True
 
 
-def _finalize_prepared(ws: Workspace, prepared: Prepared, invocation: str) -> Prepared:
+def _finalize_prepared(ws: Workspace, prepared: Prepared) -> Prepared:
     # The candidate already checked approval with its own loaded policy code.
     # The parent can no longer interpret files the target merge changed.
     if not prepared.candidate:
         prepared = approval_status(ws, prepared)
         if prepared.eligible and prepared.unattended and prepared.approval != "suspended":
             prepared = replace(prepared, completion_summary=_unattended_summary(ws))
-    return replace(prepared, continuation=invocation)
+    return prepared
 
 
-def _expired_prepared(
-    ws: Workspace, base: Prepared, error: heavy_run.AcquisitionExpired
-) -> Prepared:
-    return approval_status(
-        ws,
-        replace(
-            base,
-            verification=f"INCOMPLETE — {error}",
-            problems=(*base.problems, str(error)),
-            retryable=False,
+def _exhausted_prepared(asked: Prepared) -> Prepared:
+    return replace(
+        asked,
+        retryable=True,
+        problems=(
+            "candidate attempts exhausted; retry the outer command with the saved approval",
         ),
     )
 
@@ -1375,15 +1137,8 @@ def _prepare_round_locked(
     checkout = Path(found.source_checkout)
     before = result.source
     if not _is_ancestor(checkout, result.target, before):
-        if not _can_count_candidate_round(ws, result, invocation):
-            return replace(
-                asked,
-                retryable=True,
-                retry_command=f"./adlc merge {ws.slug}",
-                problems=(
-                    "candidate attempts exhausted; retry the outer command with the saved approval",
-                ),
-            )
+        if not _count_candidate_round(ws, result, invocation, record_round=False):
+            return _exhausted_prepared(asked)
         _merge_target(checkout, result.target, result.target_ref)
         built = _rev(checkout, "HEAD")
         _record_candidate(ws, built)
@@ -1396,14 +1151,7 @@ def _prepare_round_locked(
             "(or stages it until an active turn ends)",
         )
     if not _count_candidate_round(ws, result, invocation):
-        return replace(
-            asked,
-            retryable=True,
-            retry_command=f"./adlc merge {ws.slug}",
-            problems=(
-                "candidate attempts exhausted; retry the outer command with the saved approval",
-            ),
-        )
+        return _exhausted_prepared(asked)
     invalid = _candidate_record_problems(checkout, ws.slug)
     if invalid:
         return _delivery(
@@ -1493,13 +1241,7 @@ def _prepare_round_locked(
         ) from None
     source = _rev(checkout, "HEAD")
     ws = _reload_if_changed(ws)
-    try:
-        current_target_ref = workspace.selected_branch_name(ws.root, ws.state)
-    except ValueError as error:
-        raise StateError(
-            str(error), "fetch the selected branch before delivery"
-        ) from None
-    if current_target_ref != result.target_ref:
+    if _target_ref(ws) != result.target_ref:
         return _propose(ws, _delivery(ws, _resolve(ws).prepared))
     if not problems:
         actual_tree = affected.tree_hash(checkout, ws.slug, revision=source)
@@ -1534,12 +1276,32 @@ def _prepare_round_locked(
     )
 
 
-def _failure(prepared: Prepared) -> str:
-    return (
-        prepared.acknowledged_failure
-        if prepared.approval == "valid for this refresh"
-        else prepared.open_failure
-    ) or "none"
+def _finish_unlocked_already_merged(
+    ws: Workspace,
+    prepared: Prepared,
+    *,
+    invocation: str,
+    summary: str,
+    used_candidate: bool,
+    outer_done: list[str],
+    current_prepared: Prepared | None = None,
+) -> Executed:
+    if used_candidate:
+        return _execute_in_candidate(ws, prepared, invocation, summary)
+    step = _execute_inner(
+        ws,
+        summary=summary,
+        invocation=invocation,
+        prepared=current_prepared if current_prepared is not None else prepared,
+    )
+    if not outer_done:
+        return step
+    return Executed(
+        step.merge_commit,
+        [*outer_done, *step.lines],
+        retryable=step.retryable,
+        attempts=step.attempts,
+    )
 
 
 def _complete_locked_step(
@@ -1549,7 +1311,6 @@ def _complete_locked_step(
     *,
     invocation: str,
     summary: str,
-    failure: str,
     used_candidate: bool,
     outer_done: list[str],
     include_tail: bool = True,
@@ -1564,7 +1325,6 @@ def _complete_locked_step(
             [*outer_done, *step.lines],
             retryable=step.retryable,
             attempts=step.attempts,
-            retry_command=step.retry_command,
         )
     finished_lines = [*outer_done, *step.lines]
     if step.pushed_commit and not prepared.unattended and step.start_full_run:
@@ -1575,7 +1335,6 @@ def _complete_locked_step(
             replace(prepared, target=step.pushed_commit or prepared.target),
             invocation,
             summary,
-            failure,
         )
         post_lines = [
             line for line in post.lines if line != "delivered: nothing remains"
@@ -1601,61 +1360,46 @@ def _complete_locked_step(
 
 
 def prepare(
-    ws: Workspace, *, continuation: str = "", operation: str = "prepare"
+    ws: Workspace,
+    *,
+    continuation: str = "",
+    operation: str = "prepare",
+    candidate: bool = False,
 ) -> Prepared:
     """Prepare one bounded delivery using candidate code and exact evidence."""
     ws = _reload_if_changed(ws)
+    if continuation and candidate:
+        operation = (
+            (_read_record(ws)[1]["invocation"] or {}).get("operation") or operation
+        )
     invocation = _invocation(ws, continuation, operation)
-    prepared = _prepare_round(ws, invocation)
-    return _finalize_prepared(ws, prepared, invocation)
-
-
-def _prepare_round(ws: Workspace, invocation: str) -> Prepared:
     found, checked, ready = _precheck_without_lock(ws)
-    if not ready:
-        return checked
-    return _prepare_round_locked(ws, found, checked, invocation)
+    raw = _prepare_round_locked(ws, found, checked, invocation) if ready else checked
+    return _finalize_prepared(ws, raw)
 
 
 def deliver(ws: Workspace) -> Prepared | Executed:
-    """Propose or deliver a closed feature under remote lease and local heavy-run locks.
-
-    Attended proposals without a saved `go`, active delivery holds, already-merged
-    features, and ineligible deliveries return immediately without acquiring the
-    remote delivery lease or local `heavy_run`. Authorized target-pushing deliveries
-    acquire `delivery_lease` on `origin` first (failing open when `origin` refuses
-    `refs/adlc/delivery-lease/*`), then queue on local `heavy_run`, re-resolve and
-    re-validate after acquisition, verify lease ownership before `push-main`, and
-    release both locks before `post-completion`, `regression.start_full_run`, or an
-    external refresh retry.
-    """
+    """Propose or deliver a closed feature under remote lease and local heavy-run locks."""
     ws = _reload_if_changed(ws)
     invocation = _invocation(ws, "", "prepare")
     budget = heavy_run.AdmissionBudget()
     outer_done: list[str] = []
     used_candidate = False
 
-    def _finish_already_merged(prepared: Prepared) -> Executed:
-        summary, failure = prepared.completion_summary, _failure(prepared)
-        if used_candidate:
-            return _execute_in_candidate(ws, prepared, invocation, summary, failure)
-        return _execute_inner(
-            ws,
-            source=prepared.source,
-            target=prepared.target,
-            open_failure=failure,
-            summary=summary,
-            invocation=invocation,
-            prepared=prepared,
-        )
-
     while True:
         ws = _reload_if_changed(ws)
         _, prechecked, ready = _precheck_without_lock(ws)
         if not ready:
-            prepared = _finalize_prepared(ws, prechecked, invocation)
+            prepared = _finalize_prepared(ws, prechecked)
             if prepared.already_merged and prepared.eligible and _is_authorized(prepared):
-                return _finish_already_merged(prepared)
+                return _finish_unlocked_already_merged(
+                    ws,
+                    prepared,
+                    invocation=invocation,
+                    summary=prepared.completion_summary,
+                    used_candidate=used_candidate,
+                    outer_done=outer_done,
+                )
             if not prepared.already_merged and prepared.eligible and _is_authorized(prepared):
                 continue
             return prepared
@@ -1671,7 +1415,7 @@ def deliver(ws: Workspace) -> Prepared | Executed:
                     ws = _reload_if_changed(ws)
                     found, checked, ready_after = _precheck_without_lock(ws)
                     if not ready_after:
-                        prepared_locked = _finalize_prepared(ws, checked, invocation)
+                        prepared_locked = _finalize_prepared(ws, checked)
                         if (
                             prepared_locked.already_merged
                             and prepared_locked.eligible
@@ -1681,7 +1425,7 @@ def deliver(ws: Workspace) -> Prepared | Executed:
                         else:
                             return prepared_locked
                     elif checked.target_ref != prechecked.target_ref:
-                        prepared_locked = _finalize_prepared(ws, checked, invocation)
+                        prepared_locked = _finalize_prepared(ws, checked)
                         step = Executed(
                             "",
                             [
@@ -1693,7 +1437,7 @@ def deliver(ws: Workspace) -> Prepared | Executed:
                         raw = _prepare_round_locked(ws, found, checked, invocation)
                         if not raw.candidate:
                             ws = _reload_if_changed(ws)
-                        prepared_locked = _finalize_prepared(ws, raw, invocation)
+                        prepared_locked = _finalize_prepared(ws, raw)
                         if prepared_locked.candidate:
                             used_candidate = True
                         if not (
@@ -1709,49 +1453,57 @@ def deliver(ws: Workspace) -> Prepared | Executed:
                                 attempts=prepared_locked.attempts,
                                 needs_refresh=True,
                             )
-                        else:
-                            summary = prepared_locked.completion_summary
-                            failure = _failure(prepared_locked)
-                            if prepared_locked.candidate or used_candidate:
-                                if not lease.verify_owned():
-                                    step = Executed(
-                                        "",
-                                        [
-                                            f"remote delivery lease on {prepared_locked.target_ref} was lost before push; releasing locks to refresh"
-                                        ],
-                                        attempts=prepared_locked.attempts,
-                                        needs_refresh=True,
-                                    )
-                                else:
-                                    step = _execute_in_candidate(
-                                        ws,
-                                        prepared_locked,
-                                        invocation,
-                                        summary,
-                                        failure,
-                                        stop_after_push=True,
-                                    )
-                            else:
-                                step = _execute_inner(
-                                    ws,
-                                    source=prepared_locked.source,
-                                    target=prepared_locked.target,
-                                    summary=summary,
-                                    open_failure=failure,
-                                    invocation=invocation,
-                                    prepared=prepared_locked,
-                                    stop_after_push=True,
-                                    lease=lease,
+                        elif prepared_locked.candidate or used_candidate:
+                            if not lease.verify_owned():
+                                step = Executed(
+                                    "",
+                                    [
+                                        f"remote delivery lease on {prepared_locked.target_ref} was lost before push; releasing locks to refresh"
+                                    ],
+                                    attempts=prepared_locked.attempts,
+                                    needs_refresh=True,
                                 )
+                            else:
+                                step = _execute_in_candidate(
+                                    ws,
+                                    prepared_locked,
+                                    invocation,
+                                    prepared_locked.completion_summary,
+                                    stop_after_push=True,
+                                )
+                        else:
+                            step = _execute_inner(
+                                ws,
+                                summary=prepared_locked.completion_summary,
+                                invocation=invocation,
+                                prepared=prepared_locked,
+                                stop_after_push=True,
+                                lease=lease,
+                            )
         except heavy_run.AcquisitionExpired as error:
             return _finalize_prepared(
-                ws, _expired_prepared(ws, prechecked, error), invocation
+                ws,
+                approval_status(
+                    ws,
+                    replace(
+                        prechecked,
+                        verification=f"INCOMPLETE — {error}",
+                        problems=(*prechecked.problems, str(error)),
+                        retryable=False,
+                    ),
+                ),
             )
 
-        # Remote lease and local `heavy_run` are now released. Complete non-target writes or loop on refresh.
         assert prepared_locked is not None
         if need_unlocked_already_merged:
-            return _finish_already_merged(prepared_locked)
+            return _finish_unlocked_already_merged(
+                ws,
+                prepared_locked,
+                invocation=invocation,
+                summary=prepared_locked.completion_summary,
+                used_candidate=used_candidate,
+                outer_done=outer_done,
+            )
 
         assert step is not None
         completed = _complete_locked_step(
@@ -1760,7 +1512,6 @@ def deliver(ws: Workspace) -> Prepared | Executed:
             prepared_locked,
             invocation=invocation,
             summary=prepared_locked.completion_summary,
-            failure=_failure(prepared_locked),
             used_candidate=used_candidate,
             outer_done=outer_done,
         )
@@ -2244,63 +1995,19 @@ def _post_close_review_problems(ws: Workspace, *, source: str) -> list[str]:
     return problems
 
 
-def _delivered_with_workspace_metadata_only(
-    ws: Workspace, *, close_base: str, source: str, target: str, target_ref: str
-) -> bool:
-    """Read-only check: saved publication already merged this feature into `target`
-    and only files under the feature workspace changed after its published source."""
-    if not close_base:
-        return False
-    try:
-        publication = _read_record(ws)[1].get("publication")
-        if not publication:
-            return False
-        _verify_publication(
-            ws,
-            publication,
-            sha=close_base,
-            branch=target_ref,
-            head=target,
-            source=source,
-        )
-    except StateError:
-        return False
-    return True
-
-
 def _resolve(ws: Workspace) -> _Found:
     """Fetch both branches, resolve the commits and the feature checkout, and
-    check them; write nothing but the two remote-tracking refs.
-
-    The target is origin's selected target branch as fetched here, never the local
-    branch: the push writes origin, and the local branch is the operator's,
-    which can hold commits origin lacks or lag behind it. An unreadable
-    origin, or one without the selected target branch, leaves the target unknown,
-    and that problem stops the delivery.
-    """
+    check them; write nothing but the two remote-tracking refs."""
     root = ws.root
-    close = execution.close_entry(ws.state)
-    if close is None or ws.state.get("status") != "closed":
-        raise StateError(
-            f"{ws.slug} has no terminal close entry: a merge follows `close`",
-            f"run the close stage first: `./adlc begin close {ws.slug} --tool <tool>`",
-        )
-    try:
-        source_ref = workspace.feature_branch(root, ws.slug, ws.state)
-    except ValueError as error:
-        raise StateError(str(error), "then run the same command again") from None
+    _require_closed(ws)
+    source_ref = _source_ref(ws)
     source = _rev(root, f"refs/heads/{source_ref}")
     if not source:
         raise StateError(
             f"branch {source_ref} does not exist",
             "check out or fetch the feature branch",
         )
-    try:
-        target_ref = workspace.selected_branch_name(root, ws.state)
-    except ValueError as error:
-        raise StateError(
-            str(error), "fetch the selected branch before delivery"
-        ) from None
+    target_ref = _target_ref(ws)
     remote, unread = _fetch(root, (target_ref, source_ref))
     target = remote.get(target_ref, "")
     problems: list[str] = []
@@ -2312,19 +2019,17 @@ def _resolve(ws: Workspace) -> _Found:
     if source_checkout:
         problems += _checkout_problems(Path(source_checkout), "the feature checkout")
     already = bool(target) and _is_ancestor(root, source, target)
-    if not already and target:
-        already = _delivered_with_workspace_metadata_only(
-            ws,
-            close_base=str(close.get("base_commit") or ""),
-            source=source,
-            target=target,
-            target_ref=target_ref,
-        )
     if not already:
         hold = delivery_hold.read(root, ws.slug)
         if hold is not None:
             problems.append(delivery_hold.format_problem(ws.slug, hold))
         problems += _post_close_review_problems(ws, source=source)
+    counted = (
+        _git(root, "rev-list", "--count", f"{target}..refs/heads/{target_ref}")
+        if target
+        else None
+    )
+    unpushed = int(counted.stdout.strip()) if counted and counted.returncode == 0 else 0
     prepared = Prepared(
         source_ref=source_ref,
         source=source,
@@ -2335,8 +2040,7 @@ def _resolve(ws: Workspace) -> _Found:
         problems=tuple(problems),
         already_merged=already,
         remote_source=remote.get(source_ref, ""),
-        # A missing local branch fails the count, which reads as none.
-        unpushed=_count(root, f"{target}..refs/heads/{target_ref}") if target else 0,
+        unpushed=unpushed,
         slug=ws.slug,
     )
     return _Found(prepared=prepared, source_checkout=source_checkout)
@@ -2520,8 +2224,8 @@ def _prepared_from_evidence(ws: Workspace, found: Prepared) -> Prepared | None:
 def execute(
     ws: Workspace,
     *,
-    source: str,
-    target: str,
+    source: str = "",
+    target: str = "",
     open_failure: str = "none",
     summary: str,
     continuation: str = "",
@@ -2530,6 +2234,7 @@ def execute(
     stop_after_push: bool = False,
 ) -> Executed:
     """Deliver the approved feature, refreshing target advances and checking the exact candidate."""
+    _ = (source, target, open_failure)
     linear.refuse_secret_shaped(summary, "--summary")
     ws = _reload_if_changed(ws)
     operation = (
@@ -2545,18 +2250,12 @@ def execute(
     ):
         return _execute_with_outer_lock(
             ws,
-            source=source,
-            target=target,
-            open_failure=open_failure,
             summary=summary,
             invocation=invocation,
             prepared=prepared,
         )
     return _execute_inner(
         ws,
-        source=source,
-        target=target,
-        open_failure=open_failure,
         summary=summary,
         invocation=invocation,
         prepared=prepared,
@@ -2567,9 +2266,6 @@ def execute(
 def _execute_inner(
     ws: Workspace,
     *,
-    source: str,
-    target: str,
-    open_failure: str,
     summary: str,
     invocation: str,
     prepared: Prepared | None = None,
@@ -2628,12 +2324,8 @@ def _execute_inner(
                         ws, locked_found, locked_checked, invocation
                     )
         if fresh.retryable:
-            return Executed(
-                "", [*done, *fresh.lines()], True, fresh.attempts, fresh.retry_command
-            )
+            return Executed("", [*done, *fresh.lines()], True, fresh.attempts)
         if fresh.candidate:
-            # The prepare handed control to candidate code. This process may
-            # hand execution on, but performs no delivery write afterwards.
             if lease is not None and not lease.verify_owned():
                 return Executed(
                     "",
@@ -2649,7 +2341,6 @@ def _execute_inner(
                 fresh,
                 invocation,
                 summary,
-                open_failure,
                 stop_after_push=stop_after_push,
             )
         ws = _reload_if_changed(ws)
@@ -2821,9 +2512,6 @@ def _execute_inner(
 def _execute_with_outer_lock(
     ws: Workspace,
     *,
-    source: str,
-    target: str,
-    open_failure: str,
     summary: str,
     invocation: str,
     prepared: Prepared | None,
@@ -2844,23 +2532,14 @@ def _execute_with_outer_lock(
             )
         _require_authority(ws, pre)
         if pre.already_merged:
-            if used_candidate:
-                return _execute_in_candidate(ws, pre, invocation, summary, open_failure)
-            step = _execute_inner(
+            return _finish_unlocked_already_merged(
                 ws,
-                source=pre.source,
-                target=pre.target,
-                open_failure=open_failure,
-                summary=summary,
+                pre,
                 invocation=invocation,
-                prepared=current_prepared,
-            )
-            return Executed(
-                step.merge_commit,
-                [*outer_done, *step.lines],
-                retryable=step.retryable,
-                attempts=step.attempts,
-                retry_command=step.retry_command,
+                summary=summary,
+                used_candidate=used_candidate,
+                outer_done=outer_done,
+                current_prepared=current_prepared,
             )
         step_locked: Executed | None = None
         locked_prepared: Prepared | None = None
@@ -2898,9 +2577,6 @@ def _execute_with_outer_lock(
                             )
                             step_locked = _execute_inner(
                                 ws,
-                                source=source,
-                                target=target,
-                                open_failure=open_failure,
                                 summary=summary,
                                 invocation=invocation,
                                 prepared=current_prepared,
@@ -2923,9 +2599,6 @@ def _execute_with_outer_lock(
                             if step_locked.needs_refresh:
                                 locked_prepared = found
                             else:
-                                # Only the candidate can read a stops file whose
-                                # format changed in the merge. It reads the
-                                # delivery again in _complete_locked_step.
                                 after_push = (
                                     replace(found, source=source_now)
                                     if used_candidate
@@ -2946,35 +2619,24 @@ def _execute_with_outer_lock(
                 f"inspect the holder and run `./adlc merge {ws.slug}` again; the saved approval remains",
             ) from None
 
+        assert locked_prepared is not None
         if need_unlocked_already_merged:
-            if used_candidate and locked_prepared is not None:
-                return _execute_in_candidate(
-                    ws, locked_prepared, invocation, summary, open_failure
-                )
-            step = _execute_inner(
+            return _finish_unlocked_already_merged(
                 ws,
-                source=source,
-                target=target,
-                open_failure=open_failure,
-                summary=summary,
+                locked_prepared,
                 invocation=invocation,
-            )
-            return Executed(
-                step.merge_commit,
-                [*outer_done, *step.lines],
-                retryable=step.retryable,
-                attempts=step.attempts,
-                retry_command=step.retry_command,
+                summary=summary,
+                used_candidate=used_candidate,
+                outer_done=outer_done,
             )
 
-        assert step_locked is not None and locked_prepared is not None
+        assert step_locked is not None
         completed = _complete_locked_step(
             ws,
             step_locked,
             locked_prepared,
             invocation=invocation,
             summary=summary,
-            failure=open_failure,
             used_candidate=used_candidate,
             outer_done=outer_done,
             include_tail=False,
@@ -3023,7 +2685,6 @@ def _execute_in_candidate(
     prepared: Prepared,
     invocation: str,
     summary: str,
-    failure: str,
     *,
     stop_after_push: bool = False,
 ) -> Executed:
@@ -3042,8 +2703,6 @@ def _execute_in_candidate(
         prepared.source,
         "--target",
         prepared.target,
-        "--open-failure",
-        failure,
         "--summary",
         summary,
     ]
@@ -3068,14 +2727,6 @@ def _execute_in_candidate(
         ) from None
 
 
-def complete(ws: Workspace, *, summary: str) -> list[str]:
-    """Serialize completion capture and writes with late-note publication."""
-    from adlc import coordination
-
-    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
-        return _complete(ws, summary=summary)
-
-
 def _delete_reset_refs(ws: Workspace) -> None:
     """Delete the merged feature's obsolete snapshots by their observed values."""
     prefix = f"refs/adlc/reset/{ws.slug}/"
@@ -3087,7 +2738,6 @@ def _delete_reset_refs(ws: Workspace) -> None:
         )
     for line in listed.stdout.splitlines():
         ref, oid = line.split()
-        # Delete the named ref even if a symbolic ref replaced the snapshot.
         deleted = _git(ws.root, "update-ref", "--no-deref", "-d", ref, oid)
         if deleted.returncode:
             raise StateError(
@@ -3096,71 +2746,62 @@ def _delete_reset_refs(ws: Workspace) -> None:
             )
 
 
-def _complete(ws: Workspace, *, summary: str) -> list[str]:
-    """Verify the merge, then post the completion on a linked feature.
+def complete(ws: Workspace, *, summary: str) -> list[str]:
+    """Verify the merge and post completion on a linked feature under `coordination_lock`."""
+    from adlc import coordination, retrospective
 
-    The delivery's last write and `./adlc task merged`, which a manual merge
-    still needs, share this one home.
-    """
-    from adlc import retrospective
-
-    commit = verified_merge(ws)
-    _delete_reset_refs(ws)
-    lines = [f"the merge is verified: {commit[:12]} contains the feature"]
-    # The entries after the cutoff: the committed record cannot hold them,
-    # and on a feature with no issue this result is their only reader.
-    if not ws.state.get("task"):
-        linear.capture_notes(ws)
-        lines += [
-            f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
-        ]
-        return [*lines, "Linear: not linked; nothing to post"]
-    captured: list[dict[str, Any]] = []
-
-    def report() -> tuple[str, list[dict[str, Any]]]:
-        captured.extend(linear.capture_notes(ws))
-        # The written sections and the entries after the cutoff are recorded
-        # text, which `post_completion` refuses with a credential shape. The
-        # end-report line and the execution report are generated text, and a
-        # test case name can have a credential shape, so it is replaced there.
-        generated = "\n".join(
-            [
-                retrospective.summary_line(ws.state),
-                "",
-                timeline.execution_report(
-                    ws.state, kpi.collect(ws.root, ws.state, ws.path.parent)
-                ),
+    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+        commit_sha = verified_merge(ws)
+        _delete_reset_refs(ws)
+        lines = [f"the merge is verified: {commit_sha[:12]} contains the feature"]
+        if not ws.state.get("task"):
+            linear.capture_notes(ws)
+            lines += [
+                f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
             ]
-        )
-        rendered = "\n".join(
-            [
-                *retrospective.written_sections(ws),
-                *retrospective.after_cutoff(ws, captured),
-                linear.redact_secret_shaped(generated),
-            ]
-        )
-        lines.extend(
-            f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
-        )
-        return rendered, captured
+            return [*lines, "Linear: not linked; nothing to post"]
+        captured: list[dict[str, Any]] = []
 
-    try:
-        posted = linear.post_completion(
-            linear.client(),
-            ws,
-            commit=commit,
-            summary=summary,
-            report=report,
-        )
-    except StateError as error:
-        raise StateError(f"Linear: {error}", error.next_action) from None
-    result = [*lines, *(f"Linear: {line}" for line in posted)]
-    publication = linear.publish_notes(linear.client(), ws)
-    if publication["status"] != "not-needed":
-        result.append(
-            "Observation publication: " + json.dumps(publication, ensure_ascii=True)
-        )
-    return result
+        def report() -> tuple[str, list[dict[str, Any]]]:
+            captured.extend(linear.capture_notes(ws))
+            generated = "\n".join(
+                [
+                    retrospective.summary_line(ws.state),
+                    "",
+                    timeline.execution_report(
+                        ws.state, kpi.collect(ws.root, ws.state, ws.path.parent)
+                    ),
+                ]
+            )
+            rendered = "\n".join(
+                [
+                    *retrospective.written_sections(ws),
+                    *retrospective.after_cutoff(ws, captured),
+                    linear.redact_secret_shaped(generated),
+                ]
+            )
+            lines.extend(
+                f"after the cutoff: {line}" for line in retrospective.pending_lines(ws)
+            )
+            return rendered, captured
+
+        try:
+            posted = linear.post_completion(
+                linear.client(),
+                ws,
+                commit=commit_sha,
+                summary=summary,
+                report=report,
+            )
+        except StateError as error:
+            raise StateError(f"Linear: {error}", error.next_action) from None
+        result = [*lines, *(f"Linear: {line}" for line in posted)]
+        publication = linear.publish_notes(linear.client(), ws)
+        if publication["status"] != "not-needed":
+            result.append(
+                "Observation publication: " + json.dumps(publication, ensure_ascii=True)
+            )
+        return result
 
 
 # --- git ---------------------------------------------------------------------------
@@ -3311,11 +2952,6 @@ def _unread(command: str, result: subprocess.CompletedProcess[str]) -> str:
     )
 
 
-def _count(root: Path, revisions: str) -> int:
-    counted = _git(root, "rev-list", "--count", revisions)
-    return int(counted.stdout.strip()) if counted.returncode == 0 else 0
-
-
 def _worktrees(root: Path) -> dict[str, str]:
     """`{branch ref: worktree path}` for every checkout of this repository."""
     output = _git(root, "worktree", "list", "--porcelain").stdout
@@ -3412,26 +3048,7 @@ def _prepare_in_candidate(
         "--attempt-counted",
     ]
     if continuation:
-        # Read the Git delivery ref without `state.load`, because merging the
-        # target into `checkout` can change `references/stops.yml` before the
-        # candidate's own `./adlc` process takes over.
-        branch = _git(
-            checkout, "symbolic-ref", "--quiet", "--short", "HEAD"
-        ).stdout.strip()
-        _, record = _read_record(
-            Workspace(
-                root=checkout,
-                slug=slug,
-                path=checkout,
-                state={"branch": branch} if branch else {},
-            )
-        )
-        command += [
-            "--continuation",
-            continuation,
-            "--delivery-operation",
-            record["invocation"]["operation"],
-        ]
+        command += ["--continuation", continuation]
     try:
         from adlc import runtime
 
@@ -3622,20 +3239,6 @@ def _summary(report: verify.Report) -> str:
     )
 
 
-def _only_workspace_changes(ws: Workspace, base: str, tip: str) -> bool:
-    """Whether `tip` descends from `base` with only feature-workspace changes (or identical tree)."""
-    if workspace.is_ancestor(ws.root, base, tip) is not True:
-        return False
-    diff = _git(
-        ws.root, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", base, tip
-    )
-    if diff.returncode != 0:
-        return False
-    ws_prefix = _workspace_prefix(ws)
-    changed = [path for path in diff.stdout.split("\0") if path]
-    return all(path.startswith(ws_prefix) for path in changed)
-
-
 def _verify_publication(
     ws: Workspace,
     publication: dict[str, Any],
@@ -3643,9 +3246,8 @@ def _verify_publication(
     sha: str,
     branch: str,
     head: str,
-    source: str = "",
 ) -> str:
-    """Validate that `publication` proves delivery of `sha` (and optional workspace-only `source`) onto `branch` at `head` (read-only)."""
+    """Validate that `publication` proves delivery of `sha` onto `branch` at `head` (read-only)."""
     commit = publication["commit"]
     pub_source = publication["source"]
     if publication["target_ref"] != branch or publication[
@@ -3664,44 +3266,10 @@ def _verify_publication(
             "preserve the publication record and repair its commit proof",
         )
     if (
-        workspace.is_ancestor(ws.root, pub_source, commit) is not True
+        workspace.is_ancestor(ws.root, sha, pub_source) is not True
+        or workspace.is_ancestor(ws.root, pub_source, commit) is not True
         or workspace.is_ancestor(ws.root, commit, head) is not True
     ):
-        raise StateError(
-            "the saved publication does not prove delivery of the closed feature",
-            "fetch the publication objects and resolve the missing ancestry",
-        )
-    sha_in_pub = workspace.is_ancestor(ws.root, sha, pub_source) is True
-    if sha_in_pub and not source:
-        return commit
-    try:
-        rel_state = ws.path.relative_to(ws.root).as_posix()
-    except ValueError:
-        rel_state = ""
-    pub_state = _state_at_commit(ws.root, pub_source, rel_state) if rel_state else None
-    if (
-        pub_state is None
-        or pub_state.get("created") != ws.state.get("created")
-        or lifecycle.respecify_floor(pub_state) != lifecycle.respecify_floor(ws.state)
-    ):
-        raise StateError(
-            "the saved publication does not prove delivery of the closed feature",
-            "fetch the publication objects and resolve the missing ancestry",
-        )
-    if not sha_in_pub:
-        pub_close = execution.close_entry(pub_state)
-        pub_sha = str((pub_close or {}).get("base_commit") or "")
-        if (
-            len(pub_sha) < 7
-            or pub_sha == "unknown"
-            or workspace.is_ancestor(ws.root, pub_sha, pub_source) is not True
-            or not _only_workspace_changes(ws, pub_source, sha)
-        ):
-            raise StateError(
-                "the saved publication does not prove delivery of the closed feature",
-                "fetch the publication objects and resolve the missing ancestry",
-            )
-    if source and not _only_workspace_changes(ws, pub_source, source):
         raise StateError(
             "the saved publication does not prove delivery of the closed feature",
             "fetch the publication objects and resolve the missing ancestry",
@@ -3711,32 +3279,15 @@ def _verify_publication(
 
 def verified_merge(ws: Workspace) -> str:
     """Origin's selected target branch head that contains the closed feature, failing
-    closed.
-
-    The task's completion is posted only for a merge that happened: the close
-    entry's `base_commit` must be an ancestor of origin's selected target branch as
-    fetched here, and a missing value, an unreadable origin, an unanswerable
-    check, or a failing one refuses. The local selected target branch is not read: it
-    can lag origin after a delivery that could not fast-forward it.
-    """
-    closed = execution.close_entry(ws.state)
-    if closed is None or ws.state.get("status") != "closed":
-        raise StateError(
-            "no terminal close entry: the merge is verified after `close` wrote its entry",
-            f"run the close stage first: `./adlc begin close {ws.slug} --tool <tool>`",
-        )
+    closed."""
+    closed = _require_closed(ws)
     sha = str(closed.get("base_commit") or "")
     if len(sha) < 7 or sha == "unknown":
         raise StateError(
             f"the close entry's base_commit {sha!r} is not a commit",
             "correct the record before verifying the merge",
         )
-    try:
-        branch = workspace.selected_branch_name(ws.root, ws.state)
-    except ValueError as error:
-        raise StateError(
-            str(error), "fetch the selected remote branch and retry"
-        ) from None
+    branch = _target_ref(ws)
     remote, unread = _fetch(ws.root, (branch,))
     if unread:
         raise StateError(

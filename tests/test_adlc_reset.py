@@ -1093,12 +1093,12 @@ def test_unavailable_or_conflicting_evidence_is_no_proof(
     assert lost.terminal in ctx.orca.terminals
 
 
-def test_two_launches_without_the_proof_record_one_exhaustion(
+def test_repeated_launches_without_the_proof_hold_without_exhaustion(
     repo: Path, monkeypatch: pytest.MonkeyPatch, clock: Clock
 ) -> None:
-    """Two consecutive launches without the proof write one exhaustion
-    decision, and the assignment stays. Orca's own message, which can hold
-    a credential, never reaches that decision."""
+    """Repeated launches without the proof keep the assignment held without
+    writing an exhaustion decision, and Orca's own message, which can hold a
+    credential, never leaks into the reason."""
     ctx = _approved(repo, clock)
     lost = _lost_start(repo, ctx)
     monkeypatch.setattr(
@@ -1107,13 +1107,14 @@ def test_two_launches_without_the_proof_record_one_exhaustion(
 
     first = coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)
     assert first["action"] == "held"
+    assert "sk-live" not in first["reason"]
     assert not _decisions(repo, "stage reset")
 
     clock.tick()
     second = coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)
-    [exhausted] = _decisions(repo, "stage reset exhausted: plan")
     assert second["action"] == "held"
-    assert "sk-live" not in exhausted["decision"]
+    assert "sk-live" not in second["reason"]
+    assert not _decisions(repo, "stage reset")
     assignment = ctx.driver.assignment
     assert assignment is not None and assignment.request_id == lost.request_id
 

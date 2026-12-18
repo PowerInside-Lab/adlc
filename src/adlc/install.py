@@ -1751,11 +1751,6 @@ def remember_manual_run(root: Path, ws: Any, tool: str) -> None:
                        manual_pid_started=started)
 
 
-def activation_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[str]:
-    """Prove worker idleness independently of whether its assignment is settled."""
-    return _activation_hold(root, slug=slug, orca=orca)[0]
-
-
 def _activation_hold(
     root: Path, *, slug: str = "", orca: Any = None, requested: bool = False
 ) -> tuple[list[str], bool]:

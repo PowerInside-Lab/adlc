@@ -66,9 +66,7 @@ A file this phase creates is a `New:` item: `./adlc` refuses one that `git ls-fi
 A search that proves a name is gone follows `simplicity.md`, "Removal".
 A line of the feature impact this phase changes goes here too, with its change.>
 
-<Use descriptive trial names that can be copied into completion, phase, and process notes.
-The note commands refuse retired stage labels before saving, because a saved label can fail a later check and requires a history repair.
-If a label is refused, replace it with a descriptive name and repeat the same command.>
+<Use descriptive trial names that can be copied into completion, phase, and process notes.>
 
 ## Order and approval stops
 

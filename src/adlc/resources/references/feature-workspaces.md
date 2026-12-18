@@ -73,7 +73,9 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   It keeps tracked files, symlinks, busy locks, and uncertain directories, reports each refusal, and can be run again.
   Acceptance trial parts retain their original dependency paths, because those paths are part of the hashed snapshot of the tested tree.
   The command rebases Markdown links and refuses links that the move breaks; existing unresolved historical links do not block the move.
-  It plans the current rendering of closed schema-4 timelines before the move, so validation compares the written report with that planned rendering.
+  It keeps quoted review excerpts unchanged when it updates document links.
+  It renders closed schema-4 timelines from local verification logs when available.
+  Without a local log, it moves the committed timeline and updates its links to preserve the recorded measurements.
   An already complete archived workspace is an idempotent success.
   It commits exactly the paths it moved or rewrote, because a moved record left uncommitted is a step the operator must remember, and it leaves every other change as it was.
   After the archive commit succeeds (including an already-archived rerun), it deletes the feature's local verification file `<git common dir>/adlc/verification/<slug>.yml`.
@@ -259,23 +261,23 @@ An implement `run` or `abandoned` row's optional `context_check` is the decision
 
 ## Local delivery approval
 
-`merge.py` alone owns the feature's local delivery ref in the repository's local Git common directory: `refs/adlc/delivery/<slug>` by default, or `refs/adlc/delivery/<slug>.<hash>` when that branch already has a suffixed ref or the plain ref already belongs to another branch.
+`merge.py` alone owns the feature's local delivery ref in the repository's local Git common directory: `refs/adlc/delivery/<slug>`.
 This ref is not pushed and is separate from `adlc.yml`, `.driver.json`, and local verification storage.
-Each version-1 record commit has one regular `delivery.json` file and only its previous record commit as a parent.
-The reader validates the object hashes, record transitions, proposal payload digest, and parent chain while remaining backward-compatible with existing `0.2.38`/`0.2.39` saved records (including historical `proofs`, `intent`, `end`, `scope.policy`, and `presentation` fields); an exported JSON file or standalone `go` is no authority.
+Each version-1 record commit has one regular `delivery.json` file and updates the ref atomically.
+The reader validates the tip commit, record schema, and proposal payload digest; an exported JSON file or standalone `go` is no authority.
 The validated answer writer is `./adlc approve <slug> --object merge --prepared <proposal-id> --answer go|stop|explain`.
 `go` requires the completion summary; `stop` requires the operator's reason; `explain` keeps the decision pending and grants nothing.
 Saving an explicit answer is separate from readiness to write: `approve --object merge` records `go` or `stop` for the presented proposal even while delivery is temporarily ineligible (such as a conflict after the target moved), provided the closed feature and its local destination still match.
 In an attended delivery, `./adlc merge <slug>` records the proposal before any merge check, so the operator answers once before the check, and with a saved `go` the same command checks and delivers.
 
-The proposal binds the feature slug, source branch (`source_ref`), feature creation identity (`created`, or recovered from the legacy source commit), local repository identity, push destination digest, destination branch (`target_ref`), respecification floor (`lifecycle.respecify_floor`, or recovered from the legacy source commit), and authorized writes.
-Saved `go` stays valid across moving target branches, ADLC version and policy-format changes (including existing legacy records), configuration changes, regenerated verification evidence, conflict resolution, post-close review and resolve commits, test and code repairs, failed or retried checks, batch regression status changes, lock or lease contention, restarts, partial writes, and routine metadata updates.
+The proposal binds the feature slug, source branch (`source_ref`), feature creation identity (`created`), local repository identity, push destination digest, destination branch (`target_ref`), respecification floor (`lifecycle.respecify_floor`), and authorized writes.
+Saved `go` stays valid across moving target branches, ADLC version and policy-format changes, configuration changes, regenerated verification evidence, conflict resolution, post-close review and resolve commits, test and code repairs, failed or retried checks, batch regression status changes, lock or lease contention, restarts, partial writes, and routine metadata updates.
 Explicit `stop` suspends delivery across restarts, repairs, upgrades, and switches to unattended (`no-stops`) mode until explicitly replaced by the operator.
 An optional `candidate` commit SHA marks a built merge candidate so lock-pin activation works before reading config.
 Invocation identity and consumed rounds are local records too: a child cannot reset the three-candidate bound.
 No saved step counter decides completion; Git and Linear remain its owners.
 A stopped, absent, malformed, pending, or inapplicable record permits no attended delivery, and an explicit `stop` blocks unattended delivery too.
-For a damaged record, preserve the exact ref named in the refusal message so unconfirmed publication proof or an explicit `stop` is not lost; inspect that ref's commits and repair its invalid transition before retrying without touching another branch's ref (read-only observation treats an invalid record as absent).
+For a damaged record, preserve the ref named in the refusal message so an explicit `stop` is not lost, and inspect `delivery.json` before retrying (read-only observation treats an invalid record as absent).
 Git object integrity detects altered history; it does not authenticate a hostile workstation shell user who can manufacture an entirely valid command history.
 A clone at another location needs its own explicit delivery answer.
 

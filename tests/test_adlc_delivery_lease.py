@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 import yaml
 
+from _repo import write_fixture_test_map
 from adlc import (
     affected,
     clock,
@@ -27,7 +28,6 @@ from adlc import (
     verify,
 )
 from adlc.state import StateError
-from tests._repo import write_fixture_test_map
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 
@@ -443,19 +443,14 @@ def _stub_fast_merge_checks(monkeypatch: pytest.MonkeyPatch, on_verify=None) -> 
         lambda checkout, s, before, continuation="": merge.prepare(
             state.load(checkout, s),
             continuation=continuation,
-            operation=merge._read_record(state.load(checkout, s))[1]["invocation"][
-                "operation"
-            ],
+            candidate=True,
         ),
     )
     monkeypatch.setattr(
         merge,
         "_execute_in_candidate",
-        lambda ws, prep, inv, summ, fail, *, stop_after_push=False: merge.execute(
+        lambda ws, prep, inv, summ, *, stop_after_push=False: merge.execute(
             ws,
-            source=prep.source,
-            target=prep.target,
-            open_failure=fail,
             summary=summ,
             continuation=inv,
             candidate=True,
@@ -531,12 +526,10 @@ def test_two_host_concurrent_merge_deliver_serializes_without_starvation(
         "    )\n"
         "merge._merge_run = _run\n"
         "merge._prepare_in_candidate = lambda checkout, s, before, continuation='': merge.prepare(\n"
-        "    state.load(checkout, s), continuation=continuation,\n"
-        "    operation=merge._read_record(state.load(checkout, s))[1]['invocation']['operation'],\n"
+        "    state.load(checkout, s), continuation=continuation, candidate=True,\n"
         ")\n"
-        "merge._execute_in_candidate = lambda ws, prep, inv, summ, fail, *, stop_after_push=False: merge.execute(\n"
-        "    ws, source=prep.source, target=prep.target, open_failure=fail, summary=summ,\n"
-        "    continuation=inv, candidate=True, stop_after_push=stop_after_push,\n"
+        "merge._execute_in_candidate = lambda ws, prep, inv, summ, *, stop_after_push=False: merge.execute(\n"
+        "    ws, summary=summ, continuation=inv, candidate=True, stop_after_push=stop_after_push,\n"
         ")\n"
         "out = merge.deliver(state.load(root, slug))\n"
         "print(json.dumps({'type': type(out).__name__, 'attempts': out.attempts, 'merge_commit': getattr(out, 'merge_commit', ''), 'problems': list(getattr(out, 'problems', ()))}))\n",

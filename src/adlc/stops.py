@@ -659,18 +659,23 @@ def route_answers(text: str) -> dict[str, dict[str, Any]]:
     author never stated.
     """
     lines = documents._outside_fences(text)
-    sections = [i for i, line in enumerate(lines) if line.rstrip() == ROUTE_SECTION]
+    sections = [
+        i
+        for i, line in enumerate(lines)
+        if re.match(r"^#{2,4}\s+route\s+answers\s*$", line, re.IGNORECASE)
+    ]
     problem = ""
     answers: dict[str, dict[str, Any]] = {}
     if len(sections) != 1:
         problem = f"it has {len(sections)} `{ROUTE_SECTION}` sections, not one"
     else:
         start = sections[0]
+        level = len(lines[start].lstrip().split()[0])
         end = next(
             (
                 i
                 for i in range(start + 1, len(lines))
-                if re.match(r"^#{1,3} ", lines[i])
+                if re.match(rf"^#{{1,{level}}}\s", lines[i])
             ),
             len(lines),
         )
@@ -678,7 +683,11 @@ def route_answers(text: str) -> dict[str, dict[str, Any]]:
             found = [
                 i
                 for i, line in enumerate(lines)
-                if re.match(rf"^[\s*`_#+-]*{re.escape(words)}\b", line, re.IGNORECASE)
+                if re.match(
+                    rf"^\s*(?:[-*+]|\d+[.)])?\s*[*`_]*{re.escape(words)}\b",
+                    line,
+                    re.IGNORECASE,
+                )
             ]
             if len(found) != 1:
                 problem = f"it has {len(found)} lines {words!r}, not one"
@@ -686,9 +695,14 @@ def route_answers(text: str) -> dict[str, dict[str, Any]]:
             if not start < found[0] < end:
                 problem = f"the line {words!r} is outside the section"
                 break
+            cleaned = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", lines[found[0]].strip())
+            cleaned = cleaned.replace("**", "").strip()
+            if cleaned.endswith("."):
+                cleaned = cleaned[:-1].rstrip()
             match = re.fullmatch(
-                rf"\*\*{re.escape(words)}: (?:(no)|yes [—–-] (.*\S))\.\*\*",
-                lines[found[0]].strip(),
+                rf"{re.escape(words)}\s*:\s*(?:(no)|yes\s*(?:--|[—–-])\s*(.*\S))",
+                cleaned,
+                re.IGNORECASE,
             )
             if match is None:
                 problem = (
@@ -721,14 +735,19 @@ def done_when_items(text: str) -> int:
     specification without an item would leave it nothing to try.
     """
     lines = documents._outside_fences(text)
-    sections = [i for i, line in enumerate(lines) if line.rstrip() == "## Done when"]
+    sections = [
+        i
+        for i, line in enumerate(lines)
+        if re.match(r"^#{2,3}\s+done\s+when\s*$", line, re.IGNORECASE)
+    ]
     if len(sections) != 1:
         return 0
+    level = len(lines[sections[0]].lstrip().split()[0])
     end = next(
         (
             i
             for i in range(sections[0] + 1, len(lines))
-            if re.match(r"^#{1,2} ", lines[i])
+            if re.match(rf"^#{{1,{level}}}\s", lines[i])
         ),
         len(lines),
     )

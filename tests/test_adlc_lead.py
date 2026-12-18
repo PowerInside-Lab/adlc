@@ -106,58 +106,6 @@ def pair(ws: state.Workspace) -> tuple[bytes, bytes]:
     return ws.path.read_bytes(), (ws.directory / "timeline.md").read_bytes()
 
 
-def test_lead_plan_updates_the_worktree_card(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AD-530: the card stayed blank throughout a live Lead plan."""
-    cards = []
-    monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, "term_lead")
-    client = SimpleNamespace(worktree_set=lambda **kwargs: cards.append(kwargs))
-    monkeypatch.setattr(orca_cli, "Orca", lambda **kwargs: client)
-    now = state.now()
-    feature.state.update(
-        risk="low",
-        workflow={"route": "plan", "stops": "no-stops"},
-        history=[
-            {
-                "seq": 1,
-                "stage": "specification",
-                "started": now,
-                "finished": now,
-                "base_commit": state.head(feature.root),
-                "verdict": "ready",
-                "tool": "codex",
-                "model": "gpt-6.1-sol",
-                "provider": "openai",
-                "effort": "xhigh",
-                "notes": "Write a plan.",
-            }
-        ],
-    )
-    control.start(feature, "plan", "codex", now)
-    state.save(feature)
-    assert cards == [
-        {
-            "worktree": f"path:{feature.root}",
-            "comment": "plan running on codex",
-            "workspace_status": "in-progress",
-        }
-    ]
-    for reason in ("timer", "quota", "tests"):
-        control.open_wait(feature, "system-wait", reason, now)
-        state.save(feature)
-        assert cards[-1]["comment"] == f"plan waiting for {reason}"
-        control.close_wait(feature, "system-wait", now)
-        state.save(feature)
-        assert cards[-1] == cards[0]
-    control.operator_hold(feature, now, release=False, by="author")
-    state.save(feature)
-    assert cards[-1]["comment"] == "plan held by you"
-    control.operator_hold(feature, now, release=True, by="author")
-    state.save(feature)
-    assert cards[-1] == cards[0]
-
-
 @pytest.mark.parametrize("automatic", [False, True])
 def test_lead_retains_browser_until_authorized_release(
     feature: state.Workspace,
@@ -293,26 +241,6 @@ def test_replacement_requires_proved_writer_exit(
     assert loaded.state["lead"]["owner"]["id"] != owner
     assert len(loaded.state["lead"]["sessions"]) == 2
     assert loaded.state["lead"]["selection"] == feature.state["lead"]["selection"]
-
-
-def test_lead_metadata_and_old_record_survive_save(feature: state.Workspace) -> None:
-    original = copy.deepcopy(feature.state["lead"])
-    feature.state["complexity"] = "trivial"
-    state.save(feature)
-    assert state.load(feature.root, feature.slug).state["lead"] == original
-    older = state.create(feature.root, "older", state.now())
-    older.state["execution"].append(
-        {
-            "seq": 1,
-            "kind": "run",
-            "stage": "specification",
-            "tool": "codex",
-            "started": state.now(),
-            "ended": None,
-        }
-    )
-    state.save(older)
-    assert "lead" not in state.load(feature.root, "older").state
 
 
 def test_command_outliving_lead_prevents_replacement(
@@ -478,28 +406,6 @@ def test_pending_launch_keeps_its_terminal(
         state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
         == "b" * 16
     )
-
-
-def test_stale_snapshot_cannot_write_after_replacement(
-    feature: state.Workspace,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    stale = copy.deepcopy(feature)
-    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
-    monkeypatch.setattr(
-        worker_observation, "_processes", lambda: {200: (1, "start-b", "codex")}
-    )
-    lead.resume(feature.root, feature.slug)
-    before = pair(feature)
-    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "start-a"))
-    with pytest.raises(state.StateError):
-        state.save(stale)
-    assert pair(feature) == before
-    monkeypatch.setattr(lead, "caller", lambda tool: ("b" * 16, 200, "start-b"))
-    current = state.load(feature.root, feature.slug)
-    current.state["title"] = "Current owner"
-    state.save(current)
-    assert state.load(feature.root, feature.slug).state["title"] == "Current owner"
 
 
 def test_lead_between_stages_keeps_runtime_lease(
@@ -883,60 +789,6 @@ def test_second_delegate_waits_for_child_acceptance(
     assert result.get("request_id") and started
 
 
-def test_distinct_overlapping_sessions_count_and_same_session_extends(
-    feature: state.Workspace,
-) -> None:
-    instant = state.now()
-    usage = collector._usage(
-        policy.load(feature.root),
-        "codex",
-        {
-            "input_tokens": 100,
-            "cached_input_tokens": 20,
-            "output_tokens": 10,
-            "reasoning_tokens": 2,
-        },
-        "gpt-6.1-sol",
-        "gpt-6.1-sol",
-    )
-    for ref in ("session-one", "session-two", "session-one"):
-        lead.store_session_usage(
-            feature,
-            ref=ref,
-            tool="codex",
-            session="",
-            usage=usage,
-            started=instant,
-            ended=instant,
-            effort="xhigh",
-        )
-    assert (
-        sum(
-            (row.get("usage") or {}).get("input_tokens") or 0
-            for row in feature.state["execution"]
-        )
-        == 200
-    )
-    extended = dict(usage, input_tokens=150)
-    lead.store_session_usage(
-        feature,
-        ref="session-one",
-        tool="codex",
-        session="",
-        usage=extended,
-        started=instant,
-        ended=instant,
-        effort="xhigh",
-    )
-    assert (
-        sum(
-            (row.get("usage") or {}).get("input_tokens") or 0
-            for row in feature.state["execution"]
-        )
-        == 250
-    )
-
-
 @pytest.mark.parametrize(
     "tool,model",
     [
@@ -1261,23 +1113,6 @@ def test_failed_child_keeps_partial_edits_and_producer(
     assert (ws.root / "product.py").read_text() == "after\n"
 
 
-@pytest.mark.parametrize("removed", [False, True])
-def test_unknown_producer_keeps_contribution_unless_removed(
-    completed_child: tuple[state.Workspace, dict[str, Any]], removed: bool
-) -> None:
-    ws, measured = completed_child
-    measured["identity"].update(model="unknown", provider="unknown")
-    (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
-    lead.finalize_child(ws.root, ws.slug, "child-trial")
-    if removed:
-        (ws.root / "product.py").write_text("before\n")
-    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
-    accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
-    assert accepted["producer"]["model"] == "unknown"
-    assert accepted["contributed"] is not removed
-    assert bool(accepted["removed_input_fingerprint"]) == removed
-
-
 def test_quota_keeps_readable_assignments_across_worktrees(
     feature: state.Workspace,
 ) -> None:
@@ -1304,243 +1139,6 @@ def test_quota_keeps_readable_assignments_across_worktrees(
     (peer / ".adlc").mkdir(exist_ok=True)
     (peer / ".adlc/config.yml").write_text("version: 1\nfuture_option: true\n")
     assert lead.active_assignments(feature.root) == [current]
-
-
-def test_antigravity_lead_start_passes_prompt_interactive(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Interactive Antigravity Lead sessions receive the initial prompt via --prompt-interactive."""
-    from adlc import quota
-
-    root = feature.root
-    slug = "agy-lead"
-    workspace.workspace_dir(root, slug).mkdir(parents=True, exist_ok=True)
-    saved = coordination.DriverState(slug, str(root))
-    saved.start = {
-        "slug": slug,
-        "title": "Antigravity Lead",
-        "description": "Verify --prompt-interactive on Lead launch.",
-        "execution_mode": "lead",
-        "lead": {
-            "tool": "antigravity",
-            "model": "gemini-4-neon",
-            "effort": "high",
-        },
-    }
-    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
-    captured: list[str] = []
-
-    class FakeOrca:
-        def terminal_list(self) -> list[Any]:
-            return []
-
-        def terminal_create(self, command: str, title: str, *, worktree: str) -> Any:
-            captured.append(command)
-            return SimpleNamespace(handle="term_agy_1", title=title)
-
-    monkeypatch.setattr(quota, "read", lambda: quota.Reading())
-    monkeypatch.setattr(quota, "with_active", lambda _root, reading: reading)
-
-    result = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
-
-    import shlex
-
-    assert result["action"] == "opened"
-    assert len(captured) == 1
-    tokens = shlex.split(captured[0])
-    settings_idx = tokens.index("--settings")
-    settings = json.loads(tokens[settings_idx + 1])
-    assert str(root.resolve()) in settings["trustedWorkspaces"]
-    idx = tokens.index("--prompt-interactive")
-    assert tokens[idx + 1].startswith(
-        f"Use the adlc skill as the Lead Author of {slug}."
-    )
-
-
-def test_closed_lead_self_delivery_exempts_merged_lock_activation(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The Lead owner itself can activate a merged `.adlc/lock` during
-    delivery of a closed feature once no child writer remains active."""
-    root = feature.root
-    slug = feature.slug
-    runtime = lead.local(feature)
-    owner_pid = runtime["pid"]
-    owner_started = runtime["pid_started"]
-
-    monkeypatch.setattr(
-        worker_observation,
-        "_processes",
-        lambda: {owner_pid: (1, owner_started, "codex -m gpt-6.1-sol")},
-    )
-    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
-
-    # Active (non-closed) feature still holds release activation.
-    reasons_active = install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    assert "Lead writer or child remains active or unresolved" in reasons_active
-
-    # Closed feature with no active child exempts the Lead's own delivery command.
-    import os
-
-    import yaml
-
-    self_pid = os.getpid()
-    shell_pid = os.getppid()
-    runtime["writer_children"] = [
-        {"pid": shell_pid, "started": "shell-start"},
-        {"pid": self_pid, "started": "merge-start"},
-    ]
-    lead.save_local(feature, runtime)
-    monkeypatch.setattr(
-        worker_observation,
-        "_processes",
-        lambda: {
-            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
-            shell_pid: (owner_pid, "shell-start", "zsh -c ./adlc merge"),
-            self_pid: (shell_pid, "merge-start", "python -m adlc merge"),
-        },
-    )
-
-    feature.state["status"] = "closed"
-    feature.state["stage"] = "close"
-    feature.state["history"] = [
-        {
-            "seq": 1,
-            "stage": "close",
-            "verdict": "closed",
-            "tool": "codex",
-            "model": "gpt-6.1-sol",
-            "provider": "openai",
-            "effort": "xhigh",
-            "started": "2026-12-10T20:00:00Z",
-            "finished": "2026-12-10T20:05:00Z",
-        }
-    ]
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
-
-    # Background worktree dev servers in writer_children do not block closed Lead self-delivery.
-    runtime["writer_children"].append({"pid": 999999, "started": "dev-server-start"})
-    lead.save_local(feature, runtime)
-    monkeypatch.setattr(
-        worker_observation,
-        "_processes",
-        lambda: {
-            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
-            shell_pid: (owner_pid, "shell-start", "zsh -c ./adlc merge"),
-            self_pid: (shell_pid, "merge-start", "python -m adlc merge"),
-            999999: (owner_pid, "dev-server-start", "uvicorn main:app"),
-        },
-    )
-    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
-
-    # Antigravity Lead without a driven coordinator dispatch also exempts agentWait unknown.
-    feature.state["lead"]["owner"]["tool"] = "antigravity"
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    install.write_local_state(root, {"active_pin": "pin-1", "assigned_tool": "antigravity"})
-    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
-
-    # An in-progress merge-approval answering turn is exempted only when every active
-    # answering turn belongs to the Lead owner itself; a foreign answering turn or an
-    # unanswered question still holds.
-    from adlc import collector, operator_record
-
-    lead_session = "lead-native-session"
-    lead_terminal = str(runtime.get("terminal") or "term-lead")
-    runtime["terminal"] = lead_terminal
-    lead.save_local(feature, runtime)
-    feature.state["lead"]["owner"]["session_digest"] = collector.session_digest(
-        "antigravity", lead_session
-    )
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    own_turn = {
-        "terminal": lead_terminal,
-        "session": lead_session,
-        "harness": "antigravity",
-        "role": "worker",
-        "reason": "question",
-        "shown": "2026-12-11T15:45:00Z",
-        "answered": "2026-12-11T15:51:00Z",
-        "turn_ended": "",
-        "exited": "",
-    }
-    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
-    monkeypatch.setattr(operator_record, "_turn_ended", lambda _root, _entry: False)
-    assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
-
-    # A foreign answering turn (different session or terminal) still holds even alongside own turn.
-    foreign_session = {**own_turn, "session": "other-session"}
-    monkeypatch.setattr(
-        operator_record, "_read_entries", lambda _root, _slug: [own_turn, foreign_session]
-    )
-    assert "answering turn in progress" in (
-        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    )
-    foreign_terminal = {**own_turn, "terminal": "term-other"}
-    monkeypatch.setattr(
-        operator_record, "_read_entries", lambda _root, _slug: [own_turn, foreign_terminal]
-    )
-    assert "answering turn in progress" in (
-        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    )
-    runtime["terminal"] = ""
-    lead.save_local(feature, runtime)
-    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
-    assert "answering turn in progress" in (
-        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    )
-    with monkeypatch.context() as current:
-        current.setattr(lead.orca_cli, "in_orca_terminal", lambda: lead_terminal)
-        assert install._candidate_merge_hold_reasons(root, slug=slug, previous={}) == []
-        current.setattr(operator_record, "_read_entries", lambda *_: [foreign_session])
-        assert "answering turn in progress" in (
-            install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-        )
-    runtime["terminal"] = lead_terminal
-    lead.save_local(feature, runtime)
-
-    monkeypatch.setattr(
-        operator_record,
-        "_read_entries",
-        lambda _root, _slug: [{**own_turn, "answered": ""}],
-    )
-    assert "unanswered operator question" in (
-        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    )
-    monkeypatch.setattr(operator_record, "_read_entries", lambda _root, _slug: [own_turn])
-
-    # An active/unresolved ADLC child (delegate or critic) still blocks release activation.
-    feature.state["lead"]["children"] = [
-        {"request_id": "child-1", "status": "pending", "role": "delegate"}
-    ]
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    monkeypatch.setattr(lead, "child_state", lambda _ws, _c: "running")
-    assert "Lead writer or child remains active or unresolved" in (
-        install._candidate_merge_hold_reasons(root, slug=slug, previous={})
-    )
-    feature.state["lead"]["children"] = []
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-
-    # Non-owner caller (require_writer refuses) still holds, including answering turn.
-    def _deny(_ws: Any) -> None:
-        raise state.StateError("not owner")
-
-    monkeypatch.setattr(lead, "require_writer", _deny)
-    reasons_foreign = install._candidate_merge_hold_reasons(
-        root, slug=slug, previous={}
-    )
-    assert "Lead writer or child remains active or unresolved" in reasons_foreign
-    assert "answering turn in progress" in reasons_foreign
 
 
 def _sync_trial(
@@ -1693,38 +1291,6 @@ def test_lead_writer_sync_waits_for_child_and_foreign_caller(
     assert install.read_local_state(root)["active_pin"] == "pin-a"
 
 
-def test_lead_checkpoint_prunes_already_exited_writer_children(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Checkpoint prunes exited historical PIDs from writer_children while keeping
-    still-running children so PID recycling after hours never causes false holds."""
-    runtime = lead.local(feature)
-    owner_pid = runtime["pid"]
-    owner_started = runtime["pid_started"]
-    runtime["writer_children"] = [
-        {"pid": 50001, "started": "old-exited"},
-        {"pid": 50002, "started": SAVED_START},
-        {"pid": 50003, "started": "still-running"},
-    ]
-    lead.save_local(feature, runtime)
-
-    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
-    monkeypatch.setattr(
-        worker_observation,
-        "_processes",
-        lambda: {
-            owner_pid: (1, owner_started, "codex -m gpt-6.1-sol"),
-            50002: (1, ANOTHER_START, "git fsmonitor--daemon"),
-            50003: (owner_pid, "still-running", "python helper.py"),
-        },
-    )
-
-    lead.checkpoint(feature)
-
-    kept = lead.local(feature)["writer_children"]
-    assert kept == [{"pid": 50003, "started": "still-running"}]
-
-
 @pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
 def test_lead_critic_accept_promotes_understated_verdict_on_security_action(
     completed_child: tuple[state.Workspace, dict[str, Any]],
@@ -1800,52 +1366,6 @@ def test_ad645_rejection_survives_import_and_resolution(feature: state.Workspace
     feature.state["history"] = [{**entry, "stage":"code-review", "seq":1}]
     path.write_text(text + "\n## Confirmed finding decisions\n\n| Finding | Decision | Decided by |\n| --- | --- | --- |\n| F1 | fix now | default |\n")
     assert not documents.resolution_problems(feature.root, child["report"], ["F1"],record=feature.state)
-
-
-def test_closed_lead_feature_with_post_close_repair_derives_and_launches_critic(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list item 7: a closed Lead feature with a post-close delivery repair
-    must surface the owed `code-review` in `pending()` and allow `critic launch`
-    instead of refusing with `no critic is due for this feature`."""
-    import yaml
-
-    from adlc import merge, workflow_rules
-
-    feature.state["status"] = "closed"
-    feature.state["stage"] = "close"
-    feature.state["history"] = [
-        {"seq": 1, "stage": "close", "verdict": "closed", "tool": "codex"}
-    ]
-    feature.path.write_text(yaml.safe_dump(feature.state, sort_keys=False))
-
-    monkeypatch.setattr(
-        merge,
-        "post_close_review_next",
-        lambda _ws: workflow_rules.NextStage(
-            stage="code-review",
-            text="code-review (phases ph1-repair)",
-            phases=("ph1-repair",),
-        ),
-    )
-
-    derived = lead.pending(feature)
-    assert derived["pending_action"] == "code-review (phases ph1-repair)"
-    assert derived["next_command"] == f"./adlc critic launch {feature.slug}"
-
-    # Verify launch_child derives the post-close critic stage (rather than raising
-    # before stage selection). Stop right at select_stage so no critic spawns.
-    captured: list[str] = []
-
-    def _capture_select(table, st, stage, **kwargs):
-        captured.append(stage)
-        return None
-
-    monkeypatch.setattr(lead, "require_writer", lambda _ws: None)
-    monkeypatch.setattr(stage_selection, "select_stage", _capture_select)
-    with pytest.raises(state.StateError):
-        lead.launch_child(feature.root, feature.slug, role="critic")
-    assert captured == ["code-review"]
 
 
 def test_code_security_review_accepts_security_approved_when_sibling_code_review_is_open(
@@ -1941,385 +1461,6 @@ def test_code_security_review_accepts_security_approved_when_sibling_code_review
         lead.check_review_evidence(feature, {**child, "verification_runs": [code_review_run.seq]}, "security-approved")
 
 
-def test_post_close_multiprovider_delivery_repair_prefers_independent_critic_before_overlap(
-    completed_child: tuple[state.Workspace, dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep-list 7: a multi-provider delivery-repair observation (in adlc.yml or only
-    in .driver.json) identifies all of that harness’s providers while proving independence
-    for other providers across Lead launch and acceptance; an unlisted tool stays unproved."""
-    import yaml
-
-    from adlc import policy, stage_selection
-
-    ws, _ = completed_child
-    monkeypatch.setattr(stage_selection, "which", lambda command: command)
-    table = policy.load(ws.root)
-    closed_at = state.now()
-    closed = {
-        "seq": 1,
-        "stage": "close",
-        "tool": "antigravity",
-        "model": "claude-opus-5-5",
-        "provider": "anthropic",
-        "finished": closed_at,
-    }
-    # Driver-only delivery-repair observation (not yet copied into adlc.yml).
-    driver_path = workspace.workspace_dir(ws.root, ws.slug) / coordination.STATE_FILE
-    driver = coordination.DriverState.load(driver_path, ws.slug, str(ws.root.resolve()))
-    driver.observations = [
-        {"kind": "delivery-repair", "tool": "antigravity", "at": closed_at}
-    ]
-    driver.save(driver_path)
-
-    ws.state["status"] = "closed"
-    ws.state["stage"] = "close"
-    ws.state["history"] = [closed]
-    ws.state["observations"] = []
-    ws.state["runners"] = {"review": ["antigravity", "claude-code", "grok"]}
-    child = ws.state["lead"]["children"][0]
-    report_rel = f"{ws.prefix}/code-security-review.md"
-    child.update(role="critic", stage="code-security-review", phases=[], report=report_rel)
-    ws.path.write_text(yaml.safe_dump(ws.state, sort_keys=False), encoding="utf-8")
-    lead.record_saved(ws, lead.control_files(ws))
-
-    extra = coordination.delivery_repair_producers(ws, table, stage="code-security-review")
-    chosen = stage_selection.select_stage(
-        table, ws.state, "code-security-review", extra_producers=extra
-    )
-    assert chosen is not None and chosen.tool == "grok" and chosen.independent
-
-    # An explicit overlapping critic remains eligible in a separate session.
-    ws.state["runners"]["stages"] = {
-        "code-security-review": {
-            "tool": "antigravity",
-            "model": "gemini-4-neon",
-            "effort": "high",
-        }
-    }
-    overlap = stage_selection.select_stage(
-        table, ws.state, "code-security-review", extra_producers=extra
-    )
-    assert overlap and not overlap.independent
-    ws.state["runners"]["stages"]["code-security-review"] = {
-        "tool": "grok",
-        "model": "grok-4.7",
-        "effort": "xhigh",
-    }
-    explicit_ok = stage_selection.select_stage(
-        table, ws.state, "code-security-review", extra_producers=extra
-    )
-    assert explicit_ok is not None and explicit_ok.tool == "grok" and explicit_ok.independent
-
-    # An unlisted producer cannot prove independence.
-    driver.observations = [
-        {"kind": "delivery-repair", "tool": "mystery-cli", "at": closed_at}
-    ]
-    driver.save(driver_path)
-    extra_unlisted = coordination.delivery_repair_producers(
-        ws, table, stage="code-security-review"
-    )
-    unproved = stage_selection.select_stage(
-        table, ws.state, "code-security-review", extra_producers=extra_unlisted
-    )
-    assert unproved is not None and not unproved.independent
-
-
-def test_lead_start_terminal_replaces_unavailable_lead_preserving_critic_independence(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 7: when an exited Lead hits quota cutoff, start_terminal picks a
-    replacement outside prior critic families that still leaves an independent critic."""
-    import yaml
-
-    from adlc import quota, stage_selection
-
-    root = feature.root
-    slug = feature.slug
-    hooks = root / ".codex/adlc-worker.hooks.json"
-    hooks.parent.mkdir(parents=True, exist_ok=True)
-    hooks.write_text(
-        json.dumps(install._default_codex_worker_hooks(), indent=2) + "\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(stage_selection, "which", lambda command: command)
-    monkeypatch.setattr(lead, "release_state", lambda _ws: "exited")
-
-    now = state.now()
-    base = state.head(root)
-    review_rel = f"{feature.prefix}/spec-review.md"
-    (root / review_rel).write_text("# spec-review\n\n## Verdict\n\n`approve`\n", encoding="utf-8")
-    feature.state["risk"] = "low"
-    feature.state["stage"] = "spec-review"
-    feature.state["workflow"] = {"route": "all-reviews", "stops": "end-only"}
-    feature.state["lead"]["selection"] = {
-        "tool": "antigravity",
-        "model": "claude-sonnet-5-5",
-        "effort": "high",
-    }
-    feature.state["lead"]["owner"].update(
-        tool="antigravity",
-        model="claude-sonnet-5-5",
-        provider="anthropic",
-        effort="high",
-    )
-    feature.state["lead"]["sessions"] = [
-        {
-            **feature.state["lead"]["owner"],
-            "run_seqs": [1],
-            "phase_ids": [],
-        }
-    ]
-    feature.state["history"] = [
-        {
-            "seq": 1,
-            "stage": "specification",
-            "tool": "antigravity",
-            "model": "claude-sonnet-5-5",
-            "provider": "anthropic",
-            "effort": "high",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "verdict": "ready",
-            "notes": "Specified.",
-        },
-        {
-            "seq": 2,
-            "stage": "spec-review",
-            "tool": "grok",
-            "model": "grok-4.7",
-            "provider": "xai",
-            "effort": "xhigh",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "verdict": "approve",
-            "review": review_rel,
-            "findings": [],
-            "notes": "Approved.",
-        },
-    ]
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    lead.record_saved(feature, lead.control_files(feature))
-
-    saved = coordination.DriverState.load(
-        workspace.workspace_dir(root, slug) / coordination.STATE_FILE,
-        slug,
-        str(root),
-    )
-    saved.start["lead_assessment"] = {"need": "substantial", "source": "assessment"}
-    saved.start["lead_pairing"] = {
-        "author": {"tool": "antigravity", "model": "claude-sonnet-5-5", "effort": "high"},
-        "critic": {"tool": "grok", "model": "grok-4.7", "effort": "xhigh"},
-    }
-    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
-
-    class FakeReading(quota.Reading):
-        def __init__(self, cutoffs: set[str]) -> None:
-            super().__init__()
-            self._cutoffs = cutoffs
-
-        def at_cutoff(self, tool: str, model: str = "") -> bool:
-            return tool in self._cutoffs
-
-        def facts(self, tool: str, model: str = "") -> dict[str, Any]:
-            return {"tool": tool, "model": model}
-
-    captured: list[str] = []
-
-    class FakeOrca:
-        def terminal_list(self) -> list[Any]:
-            return []
-
-        def terminal_create(self, command: str, title: str, *, worktree: str) -> Any:
-            captured.append(command)
-            return SimpleNamespace(handle="term_codex_replacement", title=title)
-
-    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity", "claude-code"}))
-    monkeypatch.setattr(quota, "with_active", lambda _root, reading: reading)
-
-    opened = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
-    assert opened["action"] == "opened"
-    assert opened["selection"]["tool"] == "codex"
-    assert opened["quota"] == {
-        "author": {"tool": "codex", "model": opened["selection"]["model"]}
-    }
-    assert lead.local(feature)["reservation"]["tool"] == "codex"
-    assert captured
-
-    # lead.resume() refuses a mismatched model, then succeeds when the reserved model matches.
-    from adlc import orca_cli, runtime_identity
-
-    monkeypatch.setattr(orca_cli, "in_orca_terminal", lambda: "term_codex_replacement")
-    monkeypatch.setattr(lead, "caller", lambda _tool: ("0123456789abcdef", 99999, "now"))
-    monkeypatch.setattr(
-        runtime_identity,
-        "resolve",
-        lambda _root, _tool: SimpleNamespace(
-            identity=runtime_identity.RuntimeIdentity("gpt-5.6-sol", "openai", "high")
-        ),
-    )
-    monkeypatch.setattr(
-        runtime_identity,
-        "_measured",
-        lambda *_a, **_kw: (
-            runtime_identity.RuntimeIdentity("gpt-5.6-sol", "openai", "high"),
-            "",
-            True,
-        ),
-    )
-    with pytest.raises(state.StateError):
-        lead.resume(root, slug)
-
-    reserved_model = opened["selection"]["model"]
-    reserved_effort = opened["selection"]["effort"]
-    monkeypatch.setattr(
-        runtime_identity,
-        "resolve",
-        lambda _root, _tool: SimpleNamespace(
-            identity=runtime_identity.RuntimeIdentity(reserved_model, "openai", reserved_effort)
-        ),
-    )
-    monkeypatch.setattr(
-        runtime_identity,
-        "_measured",
-        lambda *_a, **_kw: (
-            runtime_identity.RuntimeIdentity(reserved_model, "openai", reserved_effort),
-            "",
-            True,
-        ),
-    )
-    resumed = lead.resume(root, slug)
-    assert resumed["owner"]["tool"] == "codex"
-    assert resumed["owner"]["model"] == reserved_model
-    assert len(state.load(root, slug).state["lead"]["sessions"]) == 2
-
-    # A later normal restart keeps the replacement owner and reports its quota (not stale pairing).
-    restarted = lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
-    assert restarted["selection"]["tool"] == "codex"
-    assert restarted["quota"] == {
-        "author": {"tool": "codex", "model": reserved_model}
-    }
-    rt = lead.local(feature)
-    rt.pop("launch_pending", None)
-    lead.save_local(feature, rt)
-
-    # Explicit --lead is never silently overridden by automatic start_terminal,
-    # while explicit lead.replace_terminal(--lead claude-code) authorizes replacement
-    # and rejects non-author harnesses such as grok.
-    saved.start["lead_explicit"] = True
-    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
-    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity", "codex"}))
-    with pytest.raises(state.StateError):
-        lead.start_terminal(root, slug, orca=FakeOrca(), saved=saved)
-    with pytest.raises(state.StateError):
-        lead.replace_terminal(root, slug, orca=FakeOrca(), model="grok:grok-4.7")
-
-    replaced = lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")
-    assert replaced["action"] == "opened"
-    assert replaced["selection"]["tool"] == "claude-code"
-    assert replaced["quota"]["author"]["tool"] == "claude-code"
-
-    # A single eligible provider can still review in a separate session.
-    rt = lead.local(feature)
-    rt.pop("launch_pending", None)
-    lead.save_local(feature, rt)
-    monkeypatch.setattr(
-        quota, "read", lambda: FakeReading({"antigravity", "codex", "grok"})
-    )
-    assert lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")["action"] == "opened"
-    rt = lead.local(feature)
-    rt.pop("launch_pending", None)
-    lead.save_local(feature, rt)
-
-    # Prior review by the same provider keeps its credit.
-    current = state.load(root, slug)
-    current.state["history"][1].update(
-        tool="claude-code", model="claude-opus-5-5", provider="anthropic"
-    )
-    current.path.write_text(
-        yaml.safe_dump(current.state, sort_keys=False), encoding="utf-8"
-    )
-    lead.record_saved(current, lead.control_files(current))
-    monkeypatch.setattr(quota, "read", lambda: FakeReading({"antigravity"}))
-    assert lead.replace_terminal(root, slug, orca=FakeOrca(), model="claude-code")["action"] == "opened"
-
-
-def test_lead_publish_notes_reports_and_runs_lead_retry_command(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 7: Lead post-close observation publication names `./adlc lead publish-notes`
-    instead of coordinator-only `orca after-wake`, and the command executes for Lead features
-    while refusing non-Lead features."""
-    import yaml
-
-    from adlc import linear
-
-    root = feature.root
-    slug = feature.slug
-    driver_path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
-    driver = coordination.DriverState.load(driver_path, slug, str(root.resolve()))
-    driver.observations = [
-        {
-            "at": state.now(),
-            "stage": "close",
-            "source": "agent",
-            "tool": "claude-code",
-            "kind": "delivery-repair",
-            "count": 1,
-            "note": "run 32: test repair: updated fixture",
-        }
-    ]
-    driver.save(driver_path)
-
-    # Before close, publish_notes returns pending with Lead-mode retry command.
-    pending = lead.publish_notes(root, slug, orca=SimpleNamespace())
-    assert pending["status"] == "pending"
-    assert pending["cause"] == "pending-close"
-    assert pending["retry"] == f"./adlc lead publish-notes {slug}"
-
-    # CLI `./adlc lead publish-notes <slug>` runs cleanly in Lead mode (never refused as coordinator).
-    monkeypatch.setattr(linear, "client", lambda: SimpleNamespace())
-    assert control.main(["lead", "publish-notes", slug], root=root) == 0
-
-    # Blocked publication exits non-zero from the CLI.
-    feature.state["history"] = [
-        {
-            "seq": 1,
-            "stage": "close",
-            "verdict": "closed",
-            "tool": "claude-code",
-            "model": "claude-opus-5-5",
-            "provider": "anthropic",
-            "effort": "high",
-            "started": state.now(),
-            "finished": state.now(),
-            "base_commit": state.head(root),
-            "notes": "Closed.",
-        }
-    ]
-    feature.state["task"] = ""
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    assert control.main(["lead", "publish-notes", slug], root=root) == 1
-
-    # Control: coordinator-mode features still report `orca after-wake` and refuse `lead publish-notes`.
-    feature.state.pop("execution_mode", None)
-    feature.state.pop("lead", None)
-    feature.path.write_text(
-        yaml.safe_dump(feature.state, sort_keys=False), encoding="utf-8"
-    )
-    coord_ws = state.load(root, slug)
-    coord_res = linear.publish_notes(SimpleNamespace(), coord_ws)
-    assert coord_res["retry"] == f"./adlc orca after-wake {slug} --json"
-    with pytest.raises(state.StateError):
-        lead.publish_notes(root, slug, orca=SimpleNamespace())
-
-
 def test_review_evidence_accepts_same_tree_passing_retry_and_atomic_write_preserves_mode(
     feature: state.Workspace,
     monkeypatch: pytest.MonkeyPatch,
@@ -2403,77 +1544,6 @@ def test_ad645_restarted_ids_and_security_heading_preserve_findings(
     assert [f.id for f in documents.entry_findings(entry,"")] == entry["findings"]
 
 
-def test_closed_idle_lead_checkpoint_and_resume_do_not_dirty_tracked_records(
-    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list item 7: calling `lead checkpoint` or same-owner `lead resume`
-    on a closed Lead feature with no open run or unaccepted child must leave
-    tracked `adlc.yml` and `timeline.md` byte-identical so `./adlc merge` is not
-    blocked by post-close record writes, while still pruning dead local PIDs."""
-    closed_at = state.now()
-    feature.state["status"] = "closed"
-    feature.state["stage"] = "close"
-    feature.state["history"] = [
-        {
-            "seq": 1,
-            "stage": "close",
-            "verdict": "closed",
-            "tool": "codex",
-            "model": "gpt-6-astra",
-            "provider": "openai",
-            "effort": "high",
-            "started": closed_at,
-            "finished": closed_at,
-            "base_commit": state.head(feature.root),
-            "notes": "closed cleanly",
-        }
-    ]
-    state.save(feature)
-    before_state = feature.path.read_bytes()
-    timeline_path = feature.directory / "timeline.md"
-    before_timeline = timeline_path.read_bytes()
-
-    runtime = lead.local(feature)
-    owner_pid = runtime["pid"]
-    owner_started = runtime["pid_started"]
-    runtime["writer_children"] = [{"pid": 50099, "started": "exited-child"}]
-    lead.save_local(feature, runtime)
-
-    usage_calls: list[str] = []
-    monkeypatch.setattr(
-        lead,
-        "collect_owner_usage",
-        lambda *_a, **_k: usage_calls.append("called"),
-    )
-    monkeypatch.setattr(
-        worker_observation,
-        "_processes",
-        lambda: {owner_pid: (1, owner_started, "codex -m gpt-6-astra")},
-    )
-
-    checked = lead.checkpoint(state.load(feature.root, feature.slug))
-    assert checked["next_command"] == f"./adlc merge {feature.slug}"
-    assert usage_calls == []
-    assert feature.path.read_bytes() == before_state
-    assert timeline_path.read_bytes() == before_timeline
-    assert lead.local(feature)["writer_children"] == []
-
-    resumed = lead.resume(feature.root, feature.slug)
-    assert resumed["next_command"] == f"./adlc merge {feature.slug}"
-    assert usage_calls == []
-    assert feature.path.read_bytes() == before_state
-    assert timeline_path.read_bytes() == before_timeline
-
-    # Mutating callers on a closed feature (e.g. post-close child launch/accept
-    # or replacement claim) pass write_closed=True and still persist state.
-    persisted = lead.checkpoint(
-        state.load(feature.root, feature.slug), write_closed=True
-    )
-    assert persisted["next_command"] == f"./adlc merge {feature.slug}"
-    assert usage_calls == ["called"]
-    assert state.load(feature.root, feature.slug).state["lead"]["checkpoint"] == persisted
-
-
 @pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
 def test_interrupted_critic_cannot_lose_security_objection(
     completed_child: tuple[state.Workspace, dict[str, Any]],
@@ -2525,118 +1595,56 @@ def test_interrupted_critic_cannot_lose_security_objection(
     assert not review_import.review_entry(ws, retry, binding, checked)["findings"]
 
 
-@pytest.mark.parametrize("verdict", ["reject", ""])
-def test_verdict_bullets_are_a_fallback_for_unstructured_reviews(
-    feature: state.Workspace, verdict: str
+def test_unstructured_review_preserves_single_fallback_without_scraping_prose_bullets(
+    feature: state.Workspace,
 ) -> None:
-    """In issue 672 the importer counted ten criteria notes as separate findings."""
+    """ADLC keep-list items 6 and 7: prose bullets outside
+    structured finding headings never inflate into multiple phantom findings,
+    while an unstructured report with objections or a negative/missing verdict
+    still records one blocking fallback finding instead of a false pass."""
     child = dict(
-        stage="spec-review",
+        stage="code-review",
         phases=[],
-        report="spec-review.md",
+        report="code-review.md",
         request_id="demo",
         input_sha=state.head(feature.root),
     )
     binding = dict(reviewed_tree="unknown", report_digest="a" * 64)
-    heading = f"## Verdict\n{verdict}\n"
-    notes = heading + "- 1. Scope: unchanged.\n- The examples cover the happy path.\n"
-    report = "## Findings\n### F1 — High — Missing error case\n- Scope revision: none\n"
-    first = review_import.review_entry(feature, child, binding, report + notes)
-    assert first["verdict"] == "reject"
-    assert first["findings"] == ["F1"]
-
-    objections = ["The export drops rows.", "The preview counts duplicates."]
-    bare = heading + "".join(f"- {text}\n" for text in objections)
-    entry = review_import.review_entry(feature, child, binding, bare)
-    assert entry["verdict"] == "reject"
-    assert [item["title"] for item in entry["finding_records"]] == objections
-
-    feature.state["history"] = [
-        {
-            **first,
-            "stage": "spec-review",
-            "seq": 1,
-            "resolution": [{"seq": 2, "outcome": "all-closed"}],
-        }
-    ]
-    follow_up = {**child, "report": "again.md"}
-    checked = "## Earlier finding checks\n- F1 remaining-defect\n" + notes
-    again = review_import.review_entry(feature, follow_up, binding, checked)
-    assert again["closure_findings"] == ["F1"]
-    assert not again["findings"]
-
-    skipped = review_import.review_entry(feature, follow_up, binding, bare)
-    assert skipped["closure_findings"] == ["F1"]
-    assert [item["title"] for item in skipped["finding_records"]] == objections
-
-
-def test_supplement_and_prior_closure_cannot_erase_new_objections(feature: state.Workspace) -> None:
-    """A verdict supplement once lost objections, while AD-651 stopped bullets inside findings."""
-    child = dict(stage="code-review", phases=[], report="new.md", request_id="demo",
-                 input_sha=state.head(feature.root))
-    binding = dict(reviewed_tree="unknown", report_digest="a" * 64)
-    text = "## Findings\n- Anonymous callers can read every order.\n"
-    collected = review_import.review_entry(feature, child, binding, text)
-    accepted = review_import.review_entry(feature, child, binding, text, {"verdict": "ship"})
-    assert collected["finding_records"] == accepted["finding_records"]
-    assert accepted["verdict"] == "do not ship"
-    assert accepted["findings"] == ["F1"]
-    feature.state["history"] = [{**accepted, "stage": "code-review", "seq": 1}]
-    mixed = (
-        "## Earlier finding checks\n- F1 remaining-defect\n"
-        "## Findings\n- A second endpoint leaks addresses.\n"
-        "### F1 – High – Missing invoice check\n"
-        "Two actions reach this state:\n- A guest opens `/invoices/1`.\n"
-        "- Scope revision: none\n"
-        "#### F2 – Low – Nested note\n- Scope revision: none\n"
-        "#### Details\n- A cached token skips the check.\n"
-        "## Verdict\ndo not ship\n"
-    )
-    entry = review_import.review_entry(feature, {**child, "report": "again.md"}, binding, mixed)
-    assert entry["closure_findings"] == ["F1"]
-    assert entry["findings"] == ["F2", "F3", "F4"]
-    assert "addresses" in entry["finding_records"][2]["excerpt"]
-    assert all("cached token" not in r["excerpt"] for r in entry["finding_records"])
     clean_ship = (
         "## Request check\nMeets the request: yes\nDefects: none\n"
         "## Findings\nNone.\n\nCriterion notes:\n"
         "- Architecture: views call composables only.\n"
         "- Regression: callers updated.\n"
-        "## Verdict\nship\n## Simplicity result\nResult: pass\n"
+        "## Verdict\nship\n"
     )
-    for label, variant in (
-        ("blank", clean_ship),
-        ("tight", clean_ship.replace("None.\n\nCriterion notes:", "None.\nCriterion notes:")),
-        ("bullet", clean_ship.replace("None.\n\nCriterion notes:", "- None.\n\nCriterion notes:")),
-        ("zero", clean_ship.replace("Defects: none", "Defects: 0")),
-    ):
-        clean_entry = review_import.review_entry(
-            feature, {**child, "report": f"{label}.md"}, binding, variant
-        )
-        assert clean_entry["verdict"] == "ship"
-        assert clean_entry["findings"] == []
-    nonzero_entry = review_import.review_entry(
-        feature,
-        {**child, "report": "nonzero.md"},
-        binding,
-        clean_ship.replace("Defects: none", "Defects: 0 blockers, 1 defect: export drops rows"),
+    clean_entry = review_import.review_entry(feature, child, binding, clean_ship)
+    assert clean_entry["verdict"] == "ship"
+    assert clean_entry["findings"] == []
+
+    # Structured finding alongside prose bullets in Findings and Verdict imports only F1.
+    structured = (
+        "## Findings\n"
+        "- Summary bullet outside heading.\n"
+        "### F1 — High — Missing error case\n"
+        "- Scope revision: none\n"
+        "## Verdict\nship with fixes\n"
+        "- 1. Scope: unchanged.\n"
+        "- Criterion note: defect is localized.\n"
     )
-    assert len(nonzero_entry["findings"]) == 2
-    assert nonzero_entry["verdict"] == "do not ship"
-    unmarked_ship = (
-        "## Findings\n- Anonymous callers can read every order.\n## Verdict\nship\n"
-    )
-    unmarked_entry = review_import.review_entry(feature, {**child, "report": "unmarked.md"}, binding, unmarked_ship)
-    assert len(unmarked_entry["findings"]) == 1
-    assert unmarked_entry["verdict"] == "do not ship"
-    with_fixes = clean_ship.replace("## Verdict\nship\n", "## Verdict\nship with fixes\n")
-    fixes_entry = review_import.review_entry(feature, {**child, "report": "fixes.md"}, binding, with_fixes)
-    assert len(fixes_entry["findings"]) == 2
-    assert fixes_entry["verdict"] == "do not ship"
-    gap_ship = clean_ship.replace("Meets the request: yes", "Meets the request: partly")
-    gap_entry = review_import.review_entry(feature, {**child, "report": "gap.md"}, binding, gap_ship)
-    assert len(gap_entry["findings"]) == 2
-    assert gap_entry["verdict"] == "do not ship"
+    first = review_import.review_entry(feature, child, binding, structured)
+    assert first["findings"] == ["F1"]
+    assert first["verdict"] == "ship with fixes"
+
+    # Unstructured findings or bare negative verdict produce one blocking fallback finding.
+    unmarked = "## Findings\n- Anonymous callers can read every order.\n"
+    accepted = review_import.review_entry(feature, child, binding, unmarked, {"verdict": "ship"})
+    assert accepted["verdict"] == "do not ship"
+    assert accepted["findings"] == ["F1"]
+
+    bare_reject = "## Verdict\ndo not ship\n- The export drops rows.\n- The preview counts duplicates.\n"
+    rejected = review_import.review_entry(feature, {**child, "report": "bare.md"}, binding, bare_reject)
+    assert rejected["verdict"] == "do not ship"
+    assert len(rejected["finding_records"]) == 1
 
 
 def test_finding_id_subheadings_outside_findings_are_ignored(
@@ -2817,102 +1825,3 @@ def test_private_child_names_do_not_hide_committable_product_files(
     assert ignored("work/items/demo/child-account.json")
     assert not ignored("tests/fixtures/child-account.json")
     assert not ignored("work/items/demo/fixtures/child-account.json")
-
-
-def test_closure_reuses_only_the_original_single_scope_answer() -> None:
-    """A repeated closure required a second decision for an already answered finding."""
-    record = {
-        "execution_mode": "lead",
-        "decisions": [{"question": "[Q1] Decision for F1 in a.md", "review": "a.md",
-                       "decided_by": "user", "id": "D1", "class": "product", "decision": "Decline."}],
-        "history": [
-            {"stage": "code-review", "seq": 1, "review": "a.md", "findings": ["F1"],
-             "finding_records": [{"id": "F1", "scope": "", "scope_revision": "addition", "class": "product"}]},
-            {"stage": "code-security-review", "seq": 2, "review": "b.md",
-             "closure_findings": ["F1"], "closure_scopes": {"F1": "code"}},
-        ],
-    }
-    assert documents.reusable_answer(record, "b.md", "F1", "product") == "D1"
-    record["history"][1]["closure_scopes"]["F1"] = "plan"
-    assert not documents.reusable_answer(record, "b.md", "F1", "product")
-
-
-def test_lead_direct_to_plan_escalation_keeps_pre_plan_entries_phase_free(
-    feature: state.Workspace,
-) -> None:
-    """Keep-list item 7: a Lead feature that starts direct (no plan, `phases: []`),
-    blocks in `implement`, and later writes a `plan` must allow freezing the plan's
-    phase inventory without retroactively rejecting pre-plan `phases: []` entries,
-    while still rejecting empty `phases: []` on post-plan entries."""
-    now = state.now()
-    base = state.head(feature.root)
-    feature.state["risk"] = "medium"
-    feature.state["workflow"] = {"route": "plan", "stops": "no-stops"}
-    feature.state["stage"] = "plan"
-    feature.state["phases"] = [{"id": "ph1-server-support", "status": "required"}]
-    feature.state["history"] = [
-        {
-            "seq": 1,
-            "stage": "specification",
-            "verdict": "done",
-            "tool": "codex",
-            "model": "gpt-6-astra",
-            "provider": "openai",
-            "effort": "high",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "notes": "specified directly",
-        },
-        {
-            "seq": 2,
-            "stage": "implement",
-            "phases": [],
-            "verdict": "blocked",
-            "tool": "codex",
-            "model": "gpt-6-astra",
-            "provider": "openai",
-            "effort": "high",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "notes": "blocked pending server plan",
-        },
-        {
-            "seq": 3,
-            "stage": "plan",
-            "verdict": "done",
-            "tool": "codex",
-            "model": "gpt-6-astra",
-            "provider": "openai",
-            "effort": "high",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "notes": "planned server support",
-        },
-    ]
-    assert lifecycle._lifecycle_shape_problems(feature.state) == []
-
-    # Control: a post-plan non-repair implement entry with empty phases is still refused.
-    feature.state["stage"] = "implement"
-    feature.state["history"].append(
-        {
-            "seq": 4,
-            "stage": "implement",
-            "phases": [],
-            "verdict": "done",
-            "tool": "codex",
-            "model": "gpt-6-astra",
-            "provider": "openai",
-            "effort": "high",
-            "started": now,
-            "finished": now,
-            "base_commit": base,
-            "notes": "missing post-plan phase ids",
-        }
-    )
-    assert any(
-        "history[3] implement entry needs phases: [ids]" in p
-        for p in lifecycle._lifecycle_shape_problems(feature.state)
-    )

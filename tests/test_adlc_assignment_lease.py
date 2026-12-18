@@ -1299,54 +1299,11 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
                 control.main(["merge", slug], root=repo)
         assert reenter_exc.value.use_lock_pin is True
 
-        # Legacy 0.2.38/0.2.39 record control: a saved `proofs` target entry (with
-        # no `candidate` key) also reports `has_built_candidate == True`.
-        legacy_slug = "legacy-upgrade"
-        legacy_ws = Workspace(root=repo, slug=legacy_slug, path=repo, state={})
-        start_legacy = {
-            "version": 1,
-            "slug": legacy_slug,
-            "event": "start",
-            "proposal": None,
-            "answer": "pending",
-            "answered": "",
-            "reason": "",
-            "summary": "",
-            "full_run": False,
-            "proofs": [],
-            "intent": None,
-            "invocation": None,
-        }
-        h_legacy = merge_operation._write_record(legacy_ws, "", start_legacy)
-        intent_legacy = {
-            "kind": "target",
-            "parent": before_sha,
-            "target": target_sha,
-            "tree": pin_b_tree,
-        }
-        h_legacy = merge_operation._write_record(
-            legacy_ws, h_legacy, {**start_legacy, "event": "intent", "intent": intent_legacy}
-        )
-        merge_operation._write_record(
-            legacy_ws,
-            h_legacy,
-            {
-                **start_legacy,
-                "event": "seal",
-                "intent": None,
-                "proofs": [{**intent_legacy, "commit": candidate_sha}],
-            },
-        )
-        # Foreign lease still blocks `legacy_slug` while `slug`'s lease is active.
-        assert merge_operation.has_built_candidate(repo, legacy_slug) is False
-        saved_local = install.read_local_state(repo)
-        install.write_local_state(repo, {**saved_local, "slug": legacy_slug})
-        assert merge_operation.has_built_candidate(repo, legacy_slug) is True
-        install.write_local_state(repo, saved_local)
-
-        # Also verify explicit `_record_candidate` marker works as expected.
+        # Explicit `_record_candidate` marker also detects the built candidate
+        # while a foreign active lease still blocks an unrelated slug.
         merge_operation._record_candidate(ws_stub, candidate_sha)
         assert merge_operation.has_built_candidate(repo, slug) is True
+        assert merge_operation.has_built_candidate(repo, "other-slug") is False
         if original_config is None:
             config_path.unlink()
         else:

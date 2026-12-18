@@ -34,18 +34,6 @@ from typing import Any
 
 from adlc import execution, observations, workflow_rules
 
-RETIRED_STAGE_ID = re.compile(r"\bT[0-8](?:\.5)?\b(?!-)")
-
-
-def retired_stage_ids(text: str) -> list[str]:
-    """Return retired stage labels, except explicitly named threat references."""
-    return [
-        match.group(0)
-        for match in RETIRED_STAGE_ID.finditer(text)
-        if not text[: match.start()].endswith("threat model ")
-    ]
-
-
 #: What every history entry and every resolve pass states. `started` and
 #: `finished` bracket the run; `model`, `provider`, and `effort` are the audit
 #: trail the close-out reads when it checks that each review ran at its stage

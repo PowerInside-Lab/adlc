@@ -230,6 +230,11 @@ class Check:
     #: environment variables for configured checks (including configured skips
     #: and prerequisite failures); None for built-in and historical checks.
     execution_fingerprint: str | None = None
+    #: True when ADLC generated this entry (`records` validator, pytest runner
+    #: `tests`/`collection`/`configuration`, suite `*-readiness` probes, and
+    #: `prerequisite:*` checks) rather than executing a configured `checks.commands`
+    #: item.
+    generated: bool = False
     # Invocation-local boundary; not part of the check record.
     signal_events_limit: int | None = None
     # Invocation-local wall-clock stop marker; not part of the check record.
@@ -1466,6 +1471,7 @@ def _redacted_check_record(
     failed_tests: Sequence[str] = (),
     failed_tests_more: int = 0,
     execution_fingerprint: str | None = None,
+    generated: bool = False,
 ) -> Check:
     """Record a check without stdout/stderr tail or raw decision lines.
 
@@ -1485,6 +1491,7 @@ def _redacted_check_record(
         stopped=check.stopped,
         selection=selection,
         execution_fingerprint=execution_fingerprint,
+        generated=generated or check.generated,
     )
 
 
@@ -1677,7 +1684,9 @@ def _run_prerequisites(
             continue
         merged_env = _expand_env(root, env_overrides)
         check = run_check(f"prerequisite:{command[-1]}", command, root, env=merged_env)
-        results[key] = _redacted_check_record(check.name, check, "run" if check.passed else "failed", {})
+        results[key] = _redacted_check_record(
+            check.name, check, "run" if check.passed else "failed", {}, generated=True
+        )
     return results
 
 
@@ -1878,6 +1887,7 @@ def _readiness_check(root: Path, suite: str) -> Check | None:
         f"{suite}-readiness", command, returncode=1,
         tail=[f"The {suite} suite readiness check failed. " +
               (hint or "Restore the test prerequisite and repeat verification.")],
+        generated=True,
     )
 
 
@@ -2191,10 +2201,13 @@ def run_all(
                             if cfg_check is not None
                             else None
                         ),
+                        generated=cfg_check is None,
                     )
                 )
                 continue
             check = future.result()
+            if cfg_check is None:
+                check.generated = True
             if note:
                 check.decision.append(note)
             checks.append(check)
@@ -2248,6 +2261,7 @@ def run_all(
                     _TESTS_COMMAND,
                     returncode=None,
                     skipped=f"{failed} failed" if failed else blocked,
+                    generated=True,
                 )
             )
             final_result = "incomplete"
@@ -2352,7 +2366,7 @@ def run_all(
             waited_seconds = waited.seconds if waited is not None else None
             admission = waited.evidence() if waited is not None else None
             for check in test_checks:
-                if check.name == "tests":
+                if check.generated and check.name == "tests":
                     check.decision.append(
                         f"queue: waited {waited.seconds} s for {waited.holder}"
                         if waited is not None and waited.holder
@@ -2413,6 +2427,7 @@ def _expired_selection(
                     suite: scope["modules"] for suite, scope in scopes.items()
                 },
                 stopped=str(error),
+                generated=True,
             )
         ],
     )
@@ -3184,6 +3199,8 @@ def _check_to_dict(check: Check, *, measured: bool = True) -> dict[str, Any]:
         entry["selection"] = copy.deepcopy(check.selection)
     if check.execution_fingerprint is not None:
         entry["execution_fingerprint"] = check.execution_fingerprint
+    if check.generated:
+        entry["generated"] = True
     if check.stopped is not None:
         entry["stopped"] = check.stopped
     if measured and check.seconds is not None:
@@ -3233,6 +3250,7 @@ def _check_from_dict(data: dict[str, Any]) -> Check:
             if isinstance(raw_fingerprint, str) and raw_fingerprint
             else None
         ),
+        generated=data.get("generated") is True,
     )
 
 
@@ -3340,7 +3358,15 @@ def _report_from_record(
     reuse was decided, so the record reads in the order it was written, and
     `reused_from` is the link to when the result it carries was proved.
     """
-    checks = [_check_from_dict(c) for c in record.get("checks") or []]
+    generated_indices = _generated_check_indices(record)
+    checks: list[Check] = []
+    for index, raw_check in enumerate(record.get("checks") or []):
+        if not isinstance(raw_check, dict):
+            continue
+        loaded = _check_from_dict(raw_check)
+        if index in generated_indices:
+            loaded.generated = True
+        checks.append(loaded)
     for check in checks:
         # A reuse ran no command: no seconds and no failures of its own.
         check.seconds, check.failed_tests, check.failed_tests_more = None, [], 0
@@ -3592,9 +3618,7 @@ def _delivery_proof(
         check.name: environment
         for check in report.checks
         if check.name in final_check_names
-        and not _is_builtin_check(
-            check, root=root, slug=slug, run_scope=report.scope
-        )
+        and not check.generated
         and (environment := _carried_check_environment(root, check)) is not None
     }
     proof: dict[str, Any] = {
@@ -3635,7 +3659,10 @@ def _configuration_probe(
         with _recorded_run(slug):
             built = _build_pytest_invocation(root, payload, path)
             if built is None:
-                return Check("configuration", _TESTS_COMMAND, returncode=2), None
+                return (
+                    Check("configuration", _TESTS_COMMAND, returncode=2, generated=True),
+                    None,
+                )
             command, child_env = built
             check = run_check(
                 "configuration",
@@ -3645,6 +3672,7 @@ def _configuration_probe(
                 suite=request["suite"],
                 env=child_env,
             )
+            check.generated = True
         evidence = read_pytest_case_events(events)
     if (
         check.passed
@@ -3792,187 +3820,175 @@ def _check_result_passed_cleanly(
     return check.selection is None
 
 
-def _is_builtin_records_command(command: str, slug: str | None) -> bool:
-    """True when `command` is the built-in `records` validator command."""
-    for base in {RECORDS_CHECK[1], ("./adlc", "validate")}:
-        if not base:
-            continue
-        launcher, *arguments = base
-        prefixes = (" ".join(base), " ".join((launcher, "--use-lock-pin", *arguments)))
-        for prefix in prefixes:
-            if command == prefix:
-                return True
-            if slug is not None:
-                if command == f"{prefix} {slug} --all":
-                    return True
-            elif (
-                command.startswith(f"{prefix} ")
-                and command.endswith(" --all")
-                and len(command[len(prefix) + 1 : -len(" --all")].split()) == 1
-            ):
-                return True
-    return False
-
-
-def _is_suite_readiness_command(
-    root: Path | None, suite: str, command: str
-) -> bool:
-    """True when `command` matches the configured readiness command for `suite`."""
-    if root is None:
+def _eligible_check_reuse_run(run: Mapping[str, Any]) -> bool:
+    """True when `run` is a `static`, `final`, or non-narrowed `debug` run
+    that can supply or invalidate carried command checks."""
+    scope = run.get("scope")
+    if scope not in _CHECK_REUSE_SCOPES:
         return False
-    suite_cfg = config.load_config(root).pytest_suites.get(suite)
-    if suite_cfg is None or not suite_cfg.readiness_command:
-        return False
-    candidates = {shlex.join(suite_cfg.readiness_command)}
-    try:
-        python = suite_python(root, configured=suite_cfg.python)
-    except StateError:
-        python = None
-    if python is not None:
-        candidates.add(
-            shlex.join(
-                python if token == "{python}" else token
-                for token in suite_cfg.readiness_command
-            )
+    if scope == "debug":
+        return not (
+            run.get("environment")
+            or run.get("selector") == "named cases"
+            or run.get("keyword")
+            or run.get("marker")
         )
-    return command in candidates
+    return True
 
 
-def _is_configured_prerequisite_command(
-    root: Path | None, name: str, command: str
-) -> bool:
-    """True when `(name, command)` matches a configured suite or check prerequisite."""
-    if root is None or not name.startswith("prerequisite:"):
-        return False
-    cfg = config.load_config(root)
-    prereqs = [
-        *(s.prerequisite for s in cfg.pytest_suites.values() if s.prerequisite),
-        *(c.prerequisite for c in cfg.checks if c.prerequisite),
-    ]
-    return any(
-        name == f"prerequisite:{prereq[-1]}" and command == " ".join(prereq)
-        for prereq in prereqs
-    )
+def _generated_check_indices(run: Mapping[str, Any]) -> frozenset[int]:
+    """Indices of ADLC-generated check entries in `run['checks']`.
 
-
-def _is_builtin_check_values(
-    name: Any,
-    command: Any,
-    *,
-    returncode: Any,
-    skipped: Any,
-    stopped: Any,
-    decision: Any,
-    execution_fingerprint: Any,
-    origin_run: Any,
-    root: Path | None = None,
-    slug: str | None = None,
-    run_scope: str | None = None,
-) -> bool:
-    """True when a check entry is an un-fingerprinted ADLC-generated check
-    rather than a configured command check."""
-    if execution_fingerprint is not None or origin_run is not None:
-        return False
-    if not isinstance(name, str) or not isinstance(command, str):
-        return False
-    if isinstance(skipped, str) and (
-        skipped.startswith(NO_INPUT_SKIP_PREFIX)
-        or skipped == DOCUMENT_ONLY_SKIP
+    Current runs stamp `generated: true` where generated entries are created.
+    Pre-provenance historical runs are classified from run structure without
+    comparing commands against today's `.adlc/config.yml`.
+    """
+    raw_checks = run.get("checks") or []
+    if not isinstance(raw_checks, list):
+        return frozenset()
+    if any(isinstance(c, Mapping) and "generated" in c for c in raw_checks):
+        return frozenset(
+            idx
+            for idx, c in enumerate(raw_checks)
+            if isinstance(c, Mapping) and c.get("generated") is True
+        )
+    run_scope = run.get("scope")
+    if run_scope == "debug" and (
+        run.get("selector") == "named cases"
+        or run.get("keyword")
+        or run.get("marker")
     ):
-        return False
-    if name == RECORDS_CHECK[0]:
-        return (
-            run_scope != "debug"
+        return frozenset(
+            idx for idx, c in enumerate(raw_checks) if isinstance(c, Mapping)
+        )
+    generated: set[int] = set()
+    seen_blocked_tests = False
+    records_candidates: list[int] = []
+    first_final_phase_idx: int | None = None
+    for idx, entry in enumerate(raw_checks):
+        if not isinstance(entry, Mapping):
+            continue
+        if (
+            entry.get("execution_fingerprint") is not None
+            or entry.get("origin_run") is not None
+        ):
+            continue
+        name = entry.get("name")
+        command = entry.get("command")
+        if not isinstance(name, str) or not isinstance(command, str):
+            continue
+        skipped = entry.get("skipped")
+        if isinstance(skipped, str) and (
+            skipped.startswith(NO_INPUT_SKIP_PREFIX)
+            or skipped == DOCUMENT_ONLY_SKIP
+        ):
+            continue
+        returncode = entry.get("returncode")
+        stopped = entry.get("stopped")
+        decision = entry.get("decision")
+        if run_scope == "final" and returncode is None and skipped is not None:
+            if first_final_phase_idx is None:
+                first_final_phase_idx = idx
+        if name == RECORDS_CHECK[0]:
+            if run_scope not in ("debug", "base") and skipped is None:
+                records_candidates.append(idx)
+            continue
+        if name in ("tests", "collection", "configuration") and run_scope != "static":
+            if " -m pytest -p adlc_pytest_plugin " in command and (
+                skipped is None or stopped is not None
+            ):
+                generated.add(idx)
+                if first_final_phase_idx is None:
+                    first_final_phase_idx = idx
+                continue
+            if command == _TESTS_COMMAND:
+                if (
+                    type(returncode) is int
+                    and returncode == 2
+                    and skipped is None
+                    and stopped is None
+                ):
+                    generated.add(idx)
+                    if first_final_phase_idx is None:
+                        first_final_phase_idx = idx
+                    continue
+                if name == "tests" and stopped is not None and (
+                    returncode is None
+                    or (type(returncode) is int and returncode == 1)
+                ):
+                    generated.add(idx)
+                    if first_final_phase_idx is None:
+                        first_final_phase_idx = idx
+                    continue
+                if (
+                    name == "tests"
+                    and returncode is None
+                    and skipped is not None
+                    and stopped is None
+                    and not seen_blocked_tests
+                ):
+                    seen_blocked_tests = True
+                    generated.add(idx)
+                    if first_final_phase_idx is None:
+                        first_final_phase_idx = idx
+                    continue
+        if (
+            name.startswith("prerequisite:")
             and skipped is None
-            and _is_builtin_records_command(command, slug)
-        )
-    if name in ("tests", "collection", "configuration"):
-        if run_scope == "static":
-            return False
-        if " -m pytest -p adlc_pytest_plugin " in command:
-            return True
-        if command != _TESTS_COMMAND:
-            return False
-        if type(returncode) is int and returncode == 2 and skipped is None and stopped is None:
-            return True
-        return name == "tests" and (
-            (returncode is None and (skipped is not None or stopped is not None))
-            or (type(returncode) is int and returncode == 1 and stopped is not None)
-        )
-    if name.startswith("prerequisite:"):
-        return (
-            skipped is None
             and type(returncode) is int
             and returncode != 0
             and isinstance(decision, (list, tuple))
             and list(decision) == [f"{name} result: failed"]
-            and _is_configured_prerequisite_command(root, name, command)
-        )
-    if name.endswith("-readiness") and (suite := name.removesuffix("-readiness")) in SUITES:
-        return (
+            and not entry.get("summaries")
+            and not entry.get("failed_tests")
+        ):
+            generated.add(idx)
+            continue
+        if (
             run_scope != "static"
+            and name.endswith("-readiness")
+            and name.removesuffix("-readiness") in SUITES
             and skipped is None
             and stopped is None
             and type(returncode) is int
             and returncode == 1
-            and _is_suite_readiness_command(root, suite, command)
-        )
-    return False
+            and entry.get("seconds") is None
+            and not decision
+            and not entry.get("summaries")
+        ):
+            generated.add(idx)
+            if first_final_phase_idx is None:
+                first_final_phase_idx = idx
+    if records_candidates:
+        if (
+            run_scope == "final"
+            and len(records_candidates) >= 2
+            and first_final_phase_idx is not None
+            and records_candidates[-1] > first_final_phase_idx
+        ):
+            generated.add(records_candidates[0])
+        else:
+            generated.add(records_candidates[-1])
+    return frozenset(generated)
 
 
-def _is_builtin_check_entry(
-    entry: Mapping[str, Any],
-    *,
-    root: Path | None = None,
-    slug: str | None = None,
-    run_scope: str | None = None,
-) -> bool:
-    """True when a recorded check dict is an ADLC-generated entry."""
-    return _is_builtin_check_values(
-        entry.get("name"),
-        entry.get("command"),
-        returncode=entry.get("returncode"),
-        skipped=entry.get("skipped"),
-        stopped=entry.get("stopped"),
-        decision=entry.get("decision"),
-        execution_fingerprint=entry.get("execution_fingerprint"),
-        origin_run=entry.get("origin_run"),
-        root=root,
-        slug=slug,
-        run_scope=run_scope,
-    )
-
-
-def _is_builtin_check(
-    check: Check,
-    *,
-    root: Path | None = None,
-    slug: str | None = None,
-    run_scope: str | None = None,
-) -> bool:
-    """True when a `Check` object is an ADLC-generated entry."""
-    return _is_builtin_check_values(
-        check.name,
-        check.command,
-        returncode=check.returncode,
-        skipped=check.skipped,
-        stopped=check.stopped,
-        decision=check.decision,
-        execution_fingerprint=check.execution_fingerprint,
-        origin_run=check.origin_run,
-        root=root,
-        slug=slug,
-        run_scope=run_scope,
-    )
+def _configured_check_entries(run: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return non-generated check dicts recorded on `run`."""
+    raw_checks = run.get("checks") or []
+    if not isinstance(raw_checks, list):
+        return []
+    generated_indices = _generated_check_indices(run)
+    return [
+        entry
+        for idx, entry in enumerate(raw_checks)
+        if idx not in generated_indices and isinstance(entry, dict)
+    ]
 
 
 def _merge_carried_checks(
     checks: Sequence[Check],
     carried: Iterable[Check],
     *,
-    root: Path | None = None,
-    slug: str | None = None,
-    run_scope: str | None = None,
     preserve_executed: bool = False,
 ) -> list[Check]:
     """Merge carried check results into `checks` by `(name, command)` while
@@ -3981,10 +3997,7 @@ def _merge_carried_checks(
         {
             (check.name, check.command)
             for check in checks
-            if check.skipped is None
-            and not _is_builtin_check(
-                check, root=root, slug=slug, run_scope=run_scope
-            )
+            if check.skipped is None and not check.generated
         }
         if preserve_executed
         else set()
@@ -3998,8 +4011,7 @@ def _merge_carried_checks(
     return [
         check
         for check in checks
-        if _is_builtin_check(check, root=root, slug=slug, run_scope=run_scope)
-        or (check.name, check.command) not in replaced
+        if check.generated or (check.name, check.command) not in replaced
     ] + applied
 
 
@@ -4019,12 +4031,13 @@ def _covered_checks(
     and critic `--feature` runs without `--rerun` or `--env`). A check with
     nonempty `paths` selected by `decision` is covered when:
     - tracing from its latest non-input-skipped configured record across
-      `static`, `debug` (without `environment`), and `final` runs follows any
-      chained `origin_run` (or copied run `reused_from` when the check carries
-      no explicit `origin_run`) back to one executing run on an unchanged known
+      `static`, non-narrowed `debug` (without `environment`, `named cases`,
+      `keyword`, or `marker`), and `final` runs follows any chained
+      `origin_run` (or copied run `reused_from` when the check carries no
+      explicit `origin_run`) back to one executing run on an unchanged known
       Git tree (`tree_before == tree_after`);
-    - no later `static`, `debug` (without `environment`), or `final` run after
-      the executing run recorded a failed, incomplete, or non-input-skipped
+    - no later `static`, non-narrowed `debug`, or `final` run after the
+      executing run recorded a failed, incomplete, or non-input-skipped
       result for that configured check;
     - the executing run passed cleanly (`_check_result_passed_cleanly`) with
       matching `command` and `execution_fingerprint` (retaining compatibility
@@ -4074,15 +4087,9 @@ def _covered_checks(
                 (idx, run, check, loaded)
                 for idx in range(len(runs) - 1, -1, -1)
                 for run in (runs[idx],)
-                if isinstance(run, dict)
-                and run.get("scope") in _CHECK_REUSE_SCOPES
-                and not run.get("environment")
-                for check in run.get("checks") or []
-                if isinstance(check, dict)
-                and check.get("name") == cfg_check.name
-                and not _is_builtin_check_entry(
-                    check, root=root, slug=slug, run_scope=run.get("scope")
-                )
+                if isinstance(run, dict) and _eligible_check_reuse_run(run)
+                for check in _configured_check_entries(run)
+                if check.get("name") == cfg_check.name
                 and not _is_input_skip(loaded := _check_from_dict(check))
             ),
             (-1, None, None, None),
@@ -4118,21 +4125,14 @@ def _covered_checks(
                 valid_chain = False
                 break
             next_run = runs[next_index]
-            if (
-                next_run.get("scope") not in _CHECK_REUSE_SCOPES
-                or next_run.get("environment")
-            ):
+            if not _eligible_check_reuse_run(next_run):
                 valid_chain = False
                 break
             next_record = next(
                 (
                     c
-                    for c in next_run.get("checks") or []
-                    if isinstance(c, dict)
-                    and c.get("name") == cfg_check.name
-                    and not _is_builtin_check_entry(
-                        c, root=root, slug=slug, run_scope=next_run.get("scope")
-                    )
+                    for c in _configured_check_entries(next_run)
+                    if c.get("name") == cfg_check.name
                 ),
                 None,
             )
@@ -4153,16 +4153,11 @@ def _covered_checks(
             continue
         if any(
             isinstance(later, dict)
-            and later.get("scope") in _CHECK_REUSE_SCOPES
-            and not later.get("environment")
+            and _eligible_check_reuse_run(later)
             and any(
-                isinstance(c, dict)
-                and c.get("name") == cfg_check.name
-                and not _is_builtin_check_entry(
-                    c, root=root, slug=slug, run_scope=later.get("scope")
-                )
+                c.get("name") == cfg_check.name
                 and _check_record_failed_or_incomplete(_check_from_dict(c), cfg_check)
-                for c in later.get("checks") or []
+                for c in _configured_check_entries(later)
             )
             for later in runs[origin_index + 1 :]
         ):
@@ -4254,13 +4249,9 @@ def _reuse_delivery(
                         and later.get("passed") is False
                     )
                     or any(
-                        isinstance(c, dict)
-                        and c.get("name") in final_check_names
-                        and not _is_builtin_check_entry(
-                            c, root=root, slug=slug, run_scope=later.get("scope")
-                        )
+                        c.get("name") in final_check_names
                         and not _check_from_dict(c).passed
-                        for c in later.get("checks") or []
+                        for c in _configured_check_entries(later)
                     )
                 )
                 for later in runs[index + 1 :]
@@ -4298,14 +4289,8 @@ def _reuse_delivery(
         origin_seq = int(previous.get("reused_from") or previous["seq"])
         carried_checks: list[Check] = []
         valid_carried = True
-        for raw_check in previous.get("checks") or []:
-            if (
-                not isinstance(raw_check, dict)
-                or raw_check.get("name") not in final_check_names
-                or _is_builtin_check_entry(
-                    raw_check, root=root, slug=slug, run_scope=previous.get("scope")
-                )
-            ):
+        for raw_check in _configured_check_entries(previous):
+            if raw_check.get("name") not in final_check_names:
                 continue
             carried = _check_from_dict(raw_check)
             if not carried.passed or (
@@ -4436,7 +4421,7 @@ def _apply_outer_admission(report: Report) -> None:
         else "queue: no wait"
     )
     for check in report.checks:
-        if check.name != "tests":
+        if not check.generated or check.name != "tests":
             continue
         for index, line in enumerate(check.decision):
             if line.startswith("queue: "):
@@ -4509,13 +4494,7 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
             report, probes = None, []
         if report is not None:
             if carried_static:
-                report.checks = _merge_carried_checks(
-                    report.checks,
-                    carried_static,
-                    root=root,
-                    slug=slug,
-                    run_scope=report.scope,
-                )
+                report.checks = _merge_carried_checks(report.checks, carried_static)
             _apply_outer_admission(report)
             report.record_warning = warning
             _record(ws, report)
@@ -4529,13 +4508,7 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
                 match, relevant_dirty(root, slug), state.now(), root=root
             )
             if carried_static:
-                report.checks = _merge_carried_checks(
-                    report.checks,
-                    carried_static,
-                    root=root,
-                    slug=slug,
-                    run_scope=report.scope,
-                )
+                report.checks = _merge_carried_checks(report.checks, carried_static)
             report.reused_from = int(match["seq"])
             report.record_warning = warning
             return report
@@ -4573,9 +4546,6 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
     report.checks = _merge_carried_checks(
         report.checks,
         carried.values(),
-        root=root,
-        slug=slug,
-        run_scope=report.scope,
         preserve_executed=True,
     )
     _apply_outer_admission(report)
@@ -4740,7 +4710,7 @@ def run_with_wait(ws: Workspace, *, rerun: bool = False, full: bool = False) -> 
         records_only=records_only,
     )
     for check in report.checks:
-        if check.name == "records":
+        if check.generated and check.name == RECORDS_CHECK[0]:
             if regenerated is not None:
                 check.decision.append(
                     f"regenerated {regenerated.as_posix()} before the check"
@@ -4938,9 +4908,7 @@ def run_debug_cases(
                 carried_check = carried.get(check.name)
                 if (
                     carried_check is not None
-                    and not _is_builtin_check(
-                        check, root=root, slug=slug, run_scope=report.scope
-                    )
+                    and not check.generated
                     and check.command == carried_check.command
                 ):
                     check.origin_run = carried_check.origin_run
@@ -4974,9 +4942,6 @@ def run_debug_cases(
                 checks = _merge_carried_checks(
                     checks,
                     carried.values(),
-                    root=root,
-                    slug=slug,
-                    run_scope="debug",
                     preserve_executed=True,
                 )
         report = Report(
@@ -5160,6 +5125,7 @@ def run_debug_cases(
                     _TESTS_COMMAND,
                     returncode=None,
                     stopped="a termination signal stopped the run before execution",
+                    generated=True,
                 )
             ]
         except _NotReady as error:
@@ -5298,12 +5264,8 @@ def _reusable_feature_run(
         if selected_checks:
             previous_checks = {
                 (c["name"], str(c.get("command", ""))): _check_from_dict(c)
-                for c in previous.get("checks") or []
-                if isinstance(c, dict)
-                and isinstance(c.get("name"), str)
-                and not _is_builtin_check_entry(
-                    c, root=root, slug=slug, run_scope=previous.get("scope")
-                )
+                for c in _configured_check_entries(previous)
+                if isinstance(c.get("name"), str)
             }
             for cfg_check in selected_checks:
                 carried_check = covered_checks.get(cfg_check.name)
@@ -9685,6 +9647,7 @@ def run_selected_cases(
                     _TESTS_COMMAND,
                     returncode=None,
                     skipped="; ".join(reasons),
+                    generated=True,
                 )
             ],
         )
@@ -9741,7 +9704,12 @@ def run_selected_cases(
             built = _build_pytest_invocation(root, payload, request)
             if built is None:
                 return (
-                    Check("collection" if collect else "tests", _TESTS_COMMAND, returncode=2),
+                    Check(
+                        "collection" if collect else "tests",
+                        _TESTS_COMMAND,
+                        returncode=2,
+                        generated=True,
+                    ),
                     read_pytest_case_events(events),
                 )
             command, child_env = built
@@ -9767,6 +9735,7 @@ def run_selected_cases(
                     operation=operation,
                     progress_stream=progress_stream,
                 )
+                check.generated = True
             except KeyboardInterrupt:
                 if not heavy_run.stopping():
                     raise
@@ -9779,6 +9748,7 @@ def run_selected_cases(
                     returncode=None,
                     skipped="a termination signal stopped the run first",
                     stopped="a termination signal stopped the run first",
+                    generated=True,
                 )
             evidence = read_pytest_case_events(events, ids)
             if check.signal_events_limit is not None:
@@ -9926,6 +9896,7 @@ def run_selected_cases(
                     _TESTS_COMMAND,
                     returncode=None,
                     skipped=nothing_collected,
+                    generated=True,
                 )
             )
         if (collection_failed and not continue_after_failure) or nothing_collected:

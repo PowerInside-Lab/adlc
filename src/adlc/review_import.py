@@ -86,39 +86,6 @@ def _record(source: str, title: str, body: list[str]) -> dict[str, Any]:
     }
 
 
-def _objections(lines: list[str], known: set[str]) -> list[str]:
-    """Preserve top-level prose bullets outside numbered finding blocks."""
-    reasons = []
-    finding_level = 0
-    for line in lines:
-        heading = re.match(r"^(#{1,6})\s+", line)
-        if heading:
-            level = len(heading[1])
-            if HEADING.match(line):
-                finding_level = min(finding_level, level) if finding_level else level
-            elif finding_level and level <= finding_level:
-                finding_level = 0
-            continue
-        if finding_level:
-            continue
-        match = re.match(r"^[-*+]\s+(.+)", line)
-        if not match:
-            continue
-        reason = match[1].strip()
-        if reason.strip(" *_.").lower() in {"none", "n/a", "no findings", "nothing"}:
-            continue
-        if re.match(
-            r"^(?:[* ]*)(?:severity|scope(?: revision)?|class|basis|evidence|attacker|"
-            r"impact|action|risk|pre-filter|verification run|proposed decision|restates|"
-            r"verified absent|file|location|remedy|trigger|recommendation):", reason, re.I,
-        ):
-            continue
-        ref = IDENTIFIER.match(reason.lstrip("*_["))
-        if not ref or ref[0] not in known:
-            reasons.append(reason)
-    return reasons
-
-
 def finding_texts(text: str) -> Iterator[tuple[bool, dict[str, Any], str]]:
     """The exporter can match older recorded IDs outside the current section."""
     for inside, match, body in documents.finding_blocks(text, HEADING):
@@ -291,9 +258,6 @@ def review_entry(
     for line in checks:
         if "remaining-defect" in line.lower():
             closures.extend(i for i in IDENTIFIER.findall(line) if i in origins)
-    # A skipped recheck carries an old finding forward, but the critic may
-    # still have put the only new objections in the verdict.
-    reported_closure = bool(closures)
     context = workflow_rules.review_context(ws.state, stage, tuple(child["phases"]))
     for earlier in context.previous:
         closures.extend(
@@ -313,7 +277,6 @@ def review_entry(
             continue
         if ref in origins:
             closures.append(ref)
-            reported_closure = True
         else:
             items.append(_record(ref, defects, []))
     closures = list(dict.fromkeys(closures))
@@ -329,8 +292,6 @@ def review_entry(
                 "kind": "K",
             }
         )
-    # Establish the objections before considering any Lead-supplied verdict.
-    known = defined | set(closures)
     findings_lines = sections.get("findings", [])
     first_finding = next(
         (
@@ -340,28 +301,24 @@ def review_entry(
         ),
         "",
     )
-    explicitly_clean_findings = (
-        stated == POSITIVE[stage][0]
-        and not gap
-        and not has_defects
-        and not items
-        and not closures
-        and first_finding
-        in {"none", "n/a", "no findings", "no new findings", "nothing"}
-    )
-    reasons = (
-        []
-        if explicitly_clean_findings
-        else _objections(findings_lines, known)
-    )
-    if not (defined or reported_closure) and (stated in NEGATIVE or not stated):
-        reasons.extend(_objections(sections.get("verdict", []), known))
-    for reason in dict.fromkeys(reasons):
-        items.append(_record("", reason, [reason]))
-    unclassified = "\n".join(findings_lines).strip(" .\n*_")
-    if not items and not closures and (
-        stated in NEGATIVE or gap or (not stated and unclassified.lower() not in {"", "none", "n/a", "no findings"})
-        or (not stated and (not verdict or verdict in NEGATIVE))
+    has_unstructured_findings = not defined and first_finding not in {
+        "",
+        "none",
+        "n/a",
+        "no findings",
+        "no new findings",
+        "nothing",
+    }
+    qualified_positive = len(POSITIVE[stage]) > 1 and stated == POSITIVE[stage][1]
+    if has_unstructured_findings:
+        body = [line for line in findings_lines if line.strip()]
+        title = body[0].lstrip("-*+ ").strip()
+        items.append(_record("", title, body))
+    elif not items and not closures and (
+        stated in NEGATIVE
+        or not stated
+        or qualified_positive
+        or gap
         or has_defects
     ):
         items.append(_record("", visible.strip().split("\n")[0], [visible]))

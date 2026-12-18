@@ -4,6 +4,31 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.42 — 2026-12-18
+
+### Changed
+
+- `./adlc verify` marks the checks that ADLC generates so that a project check with a similar command keeps its own result and reuse rules.
+- In Lead mode, review import keeps an unstructured `Findings` section together as one finding.
+  It no longer turns individual sentences in the verdict into extra findings.
+- The specification accepts numbered lists and optional bold text in `Route answers`.
+  The `Route answers` and `Done when` headings can vary in case and level.
+- At `close`, `./adlc finish` reports follow-up items that lack a Linear issue key and lets the feature close.
+- `./adlc merge` reads the latest local delivery record for the feature instead of replaying its full history.
+
+### Fixed
+
+- `./adlc archive` can move a closed Lead feature from another session or checkout.
+  A completed code or security review after `close` no longer prevents archiving.
+- `./adlc archive` preserves quoted review excerpts when it updates document links.
+  On a machine without the local verification log, it retains the measurements in the committed timeline.
+
+### Known issues
+
+- `./adlc merge` rejects older local delivery records that contain `proofs` or `intent`.
+  If a delivery still uses one of these records, finish it in its existing worktree with the previous version before updating that worktree.
+  You can archive a closed feature without changing its delivery record.
+
 ## 0.2.41 — 2026-12-18
 
 ### Action needed
