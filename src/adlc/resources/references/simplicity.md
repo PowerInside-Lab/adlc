@@ -98,6 +98,9 @@ For a state constructed by editing internals, check whether a caller can produce
 
 Weigh the likelihood and severity of the loss and the ease of recovery against the whole repair, including routine interruptions, complexity, maintenance and tests.
 Correct even a minor error at its source when possible.
+When behavior depends on distinguishing internal and caller-supplied entries in one collection or record, distinguish them where they are created rather than inferring provenance downstream from command text or naming heuristics.
+Guessing provenance from untagged strings produced cascading multi-round heuristics and hundreds of lines of synthetic collision tests.
+When the current scope excludes changing that representation and no real caller hits the collision, reject or defer the heuristic instead of layering string-matching fallbacks.
 If an earlier repair caused the failure, first try removing it or reusing the existing implementation.
 
 ## Safeguards

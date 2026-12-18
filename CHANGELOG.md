@@ -4,6 +4,30 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.41 — 2026-12-18
+
+### Action needed
+
+- If a configured check declares `paths` but omits repository inputs that can change its result, add those inputs to `paths` or `invalidate_on` in the upgrade commit.
+  ADLC cannot detect changes to external services or database contents from the Git tree.
+  For a check that must run every time it is selected, remove `paths` and `invalidate_on`.
+  See the [configuration guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md).
+
+### Changed
+
+- `./adlc verify` and `./adlc merge` can reuse a passing configured check across static, debug and final runs when its declared inputs and selection still match.
+  The output names the run that executed the check.
+  Use `./adlc verify <slug> --debug --feature --rerun` to rerun selected non-deferred final checks.
+- For checks with `selection: true`, edits to the current feature's own active or archived workspace no longer change the list of selected paths.
+- In `resolve`, authors can decline an excessive proposed repair for an unlikely case while correcting the underlying defect.
+  The instructions for unfinished fixes now apply only after the author agrees to a fix or reserves it for merge preparation.
+
+### Fixed
+
+- In Lead mode, a review that says `Meets the request: partly` can retain `ship with fixes`.
+  That answer alone no longer changes the verdict to `do not ship`.
+  The findings still go to `resolve`.
+
 ## 0.2.40 — 2026-12-17
 
 ### Changed

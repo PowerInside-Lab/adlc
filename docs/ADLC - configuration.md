@@ -188,9 +188,9 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `name` | required | A unique name, which the verification record shows. |
 | `command` | required | The command as a list of strings. |
 | `paths` | `[]` | The check runs only when a changed path matches. An empty list runs the check for every change. `--full` runs every check. |
-| `exclude_paths` | `[]` | Changed repository-relative paths, trailing-slash directories, or glob patterns (`*`, `?`, and full-segment `**`) that do not start the check or invalidate carried delivery results unless matched by `invalidate_on`. |
-| `invalidate_on` | `[]` | Additional paths that invalidate a passed delivery result without selecting the check on their own. Requires non-empty `paths`. A matching entry still prevents reuse inside `exclude_paths`. |
-| `scope` | `static` | `static`: the check runs at each `./adlc verify`. `final`: the check runs only in the final and delivery checks, after the tests. |
+| `exclude_paths` | `[]` | Changed repository-relative paths, trailing-slash directories, or glob patterns (`*`, `?`, and full-segment `**`) that do not start the check or invalidate carried check results unless matched by `invalidate_on`. |
+| `invalidate_on` | `[]` | Additional paths that invalidate a passed check result without selecting the check on their own. Requires non-empty `paths`. A matching entry still prevents reuse inside `exclude_paths`. |
+| `scope` | `static` | `static`: the check runs at each `./adlc verify` and in final and delivery checks. `final`: non-deferred checks run in derived (`--debug`) and `--debug --feature` runs as well as `--full` and delivery checks; deferred checks (with `requires`) run in `--full` and delivery checks only. |
 | `prerequisite` | none | A command that runs once before the checks, for example `[uv, sync, --quiet]`. When it fails, the verification fails. |
 | `requires` | `{}` | Execution conditions: `{primary_checkout: true, urls: [...], env: [...]}`. Missing conditions defer this check. |
 | `redact_output` | `false` | The record keeps the exit code and the counts, but omits raw command output tails and decision lines. Use it for a check whose output can contain secrets. With `selection: true`, ADLC also stores redacted test identifiers, closed-set reasons, and case outcomes from `results_json`. |
@@ -204,22 +204,26 @@ A failing prerequisite remains a failure.
 Prerequisites receive `VIRTUAL_ENV` for the applicable repository or suite environment without a separate prerequisite environment map.
 `{root}` is not replaced in `command`; use a path relative to the repository root.
 
-A delivery check does not start a check with `paths` again when its latest final run passed that check and the result still covers the current tree.
-ADLC compares the tree that the earlier run tested with the current tree, including deletions and both sides of renames.
-The result covers the current tree when no changed path matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`.
+Delivery verification (`./adlc merge <slug>`) and derived or feature debug verification (`./adlc verify <slug> --debug` and `./adlc verify <slug> --debug --feature` across `implement`, `resolve`, and code critics) share one declared-input check-reuse rule for configured command checks with non-empty `paths`.
+ADLC traces from the check's latest non-input-skipped record across `static`, `debug` (without recorded `environment` overrides), and `final` runs through any chained `origin_run` back to the executing run, and carries that result without starting its command, prerequisite, or queue wait when all of these hold:
+
+- the check declares non-empty `paths` and the current request selects the check;
+- the executing run tested one unchanged known Git tree (`tree_before == tree_after`) and passed cleanly with zero failed or unrun cases, matching `command`, and matching `execution_fingerprint` (covering active `.adlc/config.yml` and `.adlc/test-map.yml`, check definition, and `ENVIRONMENT` / `DEBUG`, while retaining compatibility when a historical `final` record predates `execution_fingerprint`);
+- no later `static`, `debug` (without recorded `environment` overrides), or `final` run after that executing run recorded a failed, incomplete, or non-input-skipped execution of that check;
+- no path that differs between the executing run's tested tree and the current tree (including deletions and both sides of renames) matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`;
+- for a check with `selection: true`, a `full` result covers every changed request on unchanged check inputs, and a `focused` result covers requests whose non-workspace `changed_paths_sha256` matches.
+
 `exclude_paths` applies to ordinary triggers; an explicit `invalidate_on` match still prevents reuse inside an excluded path.
 In `exclude_paths`, `*` and `?` match within one path segment without crossing `/`; `**` as a complete path segment matches zero or more directories when leading or intermediate and any file beneath the preceding path when trailing (just like a trailing `/`).
 Non-wildcard characters such as `[` and `]` match literally so framework route paths (for example, `frontend/src/routes/[id]/page.tsx`) keep exact matching.
 Configuration loading refuses absolute paths, backslashes, drive prefixes, `.` or `..` segments, empty segments (`//`), non-standalone `**` (such as `**.test.ts`), leading `!` negation, and `{` / `}` brace expansion before verification runs.
 `invalidate_on` does not change initial selection, prerequisites, full runs, or `ADLC_CHECK_INPUT`, and keeps no-reader entries in the tested tree snapshot without turning them into triggers for command checks or Python tests.
-For a check with `selection: true`, a `focused` result covers only the same change set, and a `full` result covers each request; when invalidated, the rerun keeps the current feature's selection request.
-The verification block then shows `result of run <n>, inputs unchanged` for a carried check, and the check adds no command time.
+When invalidated, the rerun keeps the current feature's selection request; outstanding Python cases still run normally, and a carried check records `origin_run` pointing to the executing run, prints `result of run <n>, inputs unchanged`, and adds no command time.
+`./adlc verify <slug> --debug --feature --rerun` bypasses carry for selected non-deferred `scope: final` checks (and `./adlc verify <slug> --full --rerun` bypasses whole-run reuse on explicit full runs).
+`--env` is accepted by the CLI only on forced named pytest selections (`./adlc verify <slug> --debug --rerun --env NAME=VALUE <selection> ...`), which start no configured command checks; any recorded debug run carrying `environment` neither supplies nor invalidates configured check carry.
 Use `paths` for files that should select the check, and `invalidate_on` for runtime dependencies (such as API code, database schemas, workers, or runtime-version files for a browser suite) that should invalidate reuse without selecting the check on unrelated features.
-ADLC compares only declared repository paths and no external state, such as a running server, database rows, environment values, or remote services.
-A check without `paths` states no inputs, is never carried to a different tree, and cannot declare non-empty `invalidate_on`; review verification can reuse its result only on the same tested tree.
-
-Review verification (`./adlc verify <slug> --debug --feature` in `code-review` or `code-security-review`) reuses a complete passing result of a non-deferred `scope: final` command check from the latest eligible `debug` or `final` run (including `implement`, `resolve`, and failed critic-launch retries) when the tested tree, selection baseline, active policy, check definition, runner environment (`ENVIRONMENT`, `DEBUG`, and no `--env` override), and selection coverage match with no later non-passing check record.
-Outstanding Python cases still run normally, carried checks record `origin_run` without re-queuing or re-executing the covered command, explicit `--rerun` and `resolve` runs still execute the check, and delivery checks (`scope: final`) keep their separate `final`-only reuse rule above.
+ADLC compares only declared repository paths, active policy, check definition, and `ENVIRONMENT` / `DEBUG`, and compares no external state such as a running server, database rows, or remote services.
+A check without `paths` states no inputs, is never carried across runs, and cannot declare non-empty `invalidate_on`.
 
 #### Project test selection (`selection: true`)
 
@@ -247,7 +251,7 @@ Before launching an opted-in check, ADLC deletes `results_json`, writes one JSON
 ADLC sets `mode` to one of three values:
 
 - `changed`: supplies the sorted, deduplicated repository-relative POSIX paths from the change decision that selected the check, covering additions, deletions, both endpoints of renames, and filenames with spaces.
-  The list is unfiltered; a consumer selector can ignore paths outside its check's `paths`, and runs the full suite when a changed path inside those `paths` selects no narrower test.
+  For a named feature slug, ADLC excludes that feature's active and archived workspace directories (`<features_dir>/<slug>/` and `<features_dir>/archive/<slug>/`) so lifecycle record commits do not alter `changed_paths_sha256`; all other paths remain unfiltered repository-wide, and a consumer selector can ignore paths outside its check's `paths` and run the full suite when a changed path inside those `paths` selects no narrower test.
 - `unavailable`: applies when the verification baseline is unresolved or the input tree is unknown (`changed_paths` is `null`); requires the full suite.
 - `full`: applies on explicit `--full` runs and batch regression runs (`changed_paths` is `null`); requires the full suite and never inherits a narrowed selection.
 

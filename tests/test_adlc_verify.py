@@ -4168,6 +4168,7 @@ def _init_selection_git_fixture(
     clone_repository: Callable[[Path, Path], None],
     *,
     commands: list[dict[str, Any]],
+    pytest_suites: dict[str, Any] | None = None,
     slug: str = "demo",
 ) -> Workspace:
     """Create a real Git repository fixture with opted-in configured checks and
@@ -4186,7 +4187,11 @@ def _init_selection_git_fixture(
     _write_checks_config(
         root,
         commands=commands,
-        pytest_suites={"unit": {"config_file": "pyproject.toml"}},
+        pytest_suites=(
+            pytest_suites
+            if pytest_suites is not None
+            else {"unit": {"config_file": "pyproject.toml"}}
+        ),
     )
     (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
     (root / ".gitignore").write_text(
@@ -4733,14 +4738,17 @@ _COVERED_INPUTS = [
 
 def _write_start_counter(root: Path) -> None:
     """Write a tracked command that adds one line to the ignored file
-    `report/starts-<argument>` at each start."""
+    `report/starts-<argument>` at each start and exits 1 when
+    `report/fail-<argument>` exists."""
     (root / "count_start.py").write_text(
         "import sys\n"
         "from pathlib import Path\n"
-        "out = Path('report') / ('starts-' + sys.argv[1])\n"
-        "out.parent.mkdir(exist_ok=True)\n"
-        "with out.open('a', encoding='utf-8') as lines:\n"
-        "    lines.write('start\\n')\n",
+        "report = Path('report')\n"
+        "report.mkdir(exist_ok=True)\n"
+        "with (report / ('starts-' + sys.argv[1])).open('a', encoding='utf-8') as lines:\n"
+        "    lines.write('start\\n')\n"
+        "if (report / ('fail-' + sys.argv[1])).exists():\n"
+        "    raise SystemExit(1)\n",
         encoding="utf-8",
     )
     _write(
@@ -4958,6 +4966,100 @@ def test_delivery_check_carries_no_check_that_the_change_set_does_not_select(
     assert [_starts(tmp_path, name) for name in names] == [1, 1, 1]
 
 
+def test_delivery_check_traces_copied_full_run_reused_from_and_refuses_intervening_failure(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6: a copied `--full` run (`reused_from`
+    without check-level `origin_run`) traces back to the executing `--full` run
+    for clean reuse and cannot conceal an intervening failing static run on the
+    same tree; malformed or unresolvable `reused_from` links refuse coverage."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/src/"],
+            },
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature")
+
+    # 1. Clean control: repeated `--full` copies run 1 (`reused_from == full1.seq`
+    #    with no check-level `origin_run`); delivery traces back to executing `full1.seq`.
+    full1 = verify.run_with_wait(ws, full=True)
+    assert full1.passed and full1.reused_from is None
+    assert _starts(tmp_path, "lint") == 1
+
+    full2 = verify.run_with_wait(ws, full=True)
+    assert full2.passed and full2.reused_from == full1.seq
+    assert _starts(tmp_path, "lint") == 1
+    assert next(c for c in full2.checks if c.name == "web-lint").origin_run is None
+
+    clean_merge = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert clean_merge.passed and clean_merge.reused_from is None
+    assert _starts(tmp_path, "lint") == 1
+    assert (
+        next(c for c in clean_merge.checks if c.name == "web-lint").origin_run
+        == full1.seq
+    )
+
+    # 2. Failure case: `--full` passes, a static `web-lint` fails on the same tree,
+    #    then a repeated `--full` copies the first pass (`reused_from == full3.seq`).
+    #    Delivery traces through `reused_from`, sees the intervening failure, and
+    #    starts `web-lint` fresh.
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 3;\n", "edit 2")
+    full3 = verify.run_with_wait(ws, full=True)
+    assert full3.passed and full3.reused_from is None
+    assert _starts(tmp_path, "lint") == 2
+
+    fail_flag = tmp_path / "report" / "fail-lint"
+    fail_flag.write_text("1", encoding="utf-8")
+    failed_static = verify.run_with_wait(ws)
+    assert not failed_static.passed and failed_static.scope == "static"
+    assert failed_static.tree_before == failed_static.tree_after == full3.tree_after
+    assert _starts(tmp_path, "lint") == 3
+    fail_flag.unlink()
+
+    full4 = verify.run_with_wait(ws, full=True)
+    assert full4.passed and full4.reused_from == full3.seq
+    assert _starts(tmp_path, "lint") == 3
+    assert next(c for c in full4.checks if c.name == "web-lint").origin_run is None
+
+    after_fail_merge = verify.run_for_merge(ws, target=ws.state["base_commit"])
+    assert after_fail_merge.passed and after_fail_merge.reused_from is None
+    assert _starts(tmp_path, "lint") == 4
+    assert (
+        next(c for c in after_fail_merge.checks if c.name == "web-lint").origin_run
+        is None
+    )
+
+    # 3. Unresolvable or malformed `reused_from` on a copied run refuses coverage.
+    runs, tree, decision = _delivery_facts(tmp_path, ws.state["base_commit"])
+    for bad_reused in (999, "corrupt"):
+        broken = json.loads(json.dumps(runs))
+        copied = json.loads(json.dumps(broken[-1]))
+        copied["seq"] = broken[-1]["seq"] + 1
+        copied["reused_from"] = bad_reused
+        for check in copied["checks"]:
+            check.pop("origin_run", None)
+        assert (
+            verify._covered_checks(
+                tmp_path, [*broken, copied], tree, decision, slug="demo"
+            )
+            == {}
+        )
+
+
 def _delivery_facts(root: Path, target: str) -> tuple[list[dict[str, Any]], str, affected.Decision]:
     runs, _ = verify._load_records(verify._records_path(root, "demo"))
     decision, _base = affected.decide("demo", root=root, target=target, predict=False)
@@ -5016,16 +5118,20 @@ def test_delivery_check_compares_the_entry_and_the_selection(
         encoding="utf-8",
     )
     target = ws.state["base_commit"]
-    assert verify.run_for_merge(ws, target=target).passed
-    # The first run writes the feature's timeline, which joins the change set.
+    # Run once: `_build_check_selection_context` excludes the feature's own
+    # workspace (`timeline.md`), so `same_request` is covered immediately.
     assert verify.run_for_merge(ws, target=target).passed
 
-    same_request = verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target))
+    same_request = verify._covered_checks(
+        tmp_path, *_delivery_facts(tmp_path, target), slug="demo"
+    )
     assert "web-e2e" in same_request, "the same tree and change set are covered"
 
     _commit_change(tmp_path, "web/other.ts", "export const y = 2;\n", "second change")
     runs, tree, decision = _delivery_facts(tmp_path, target)
-    assert ("web-e2e" in verify._covered_checks(tmp_path, runs, tree, decision)) is covered
+    assert (
+        "web-e2e" in verify._covered_checks(tmp_path, runs, tree, decision, slug="demo")
+    ) is covered
 
     recorded = next(
         c["selection"] for c in runs[-1]["checks"] if c["name"] == "web-e2e"
@@ -5040,7 +5146,10 @@ def test_delivery_check_compares_the_entry_and_the_selection(
         config_path.read_text(encoding="utf-8") + "# another entry changed\n",
         "configuration change",
     )
-    assert verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target)) == {}
+    assert (
+        verify._covered_checks(tmp_path, *_delivery_facts(tmp_path, target), slug="demo")
+        == {}
+    )
 
 
 @pytest.mark.parametrize(
@@ -5830,7 +5939,8 @@ def test_author_to_critic_transition_reuses_browser_for_implement_resolve_and_di
     extra_browser = next(c for c in review_extra.checks if c.name == "browser-e2e")
     assert extra_browser.origin_run == impl.seq
 
-    # 4. Resolve edits web code and executes browser-e2e; resolve never reuses a prior pass.
+    # 4. Resolve edits web code and executes browser-e2e; repeating resolve
+    #    without `--rerun` carries that pass, while `--rerun` forces execution.
     resolve_ws = _set_open_stage(ws, "resolve", 3)
     _commit_change(tmp_path, "web/app.ts", "export const x = 3;\n", "resolve fix")
     res_first = verify.run_debug_cases(resolve_ws, [], feature=False)
@@ -5840,6 +5950,13 @@ def test_author_to_critic_transition_reuses_browser_for_implement_resolve_and_di
 
     res_second = verify.run_debug_cases(resolve_ws, [], feature=False)
     assert res_second is not None and res_second.passed
+    assert _starts(tmp_path, "browser") == 2
+    assert len(held_calls) == 2
+    res_second_browser = next(c for c in res_second.checks if c.name == "browser-e2e")
+    assert res_second_browser.origin_run == res_first.seq
+
+    res_forced = verify.run_debug_cases(resolve_ws, [], feature=False, rerun=True)
+    assert res_forced is not None and res_forced.passed
     assert _starts(tmp_path, "browser") == 3
     assert len(held_calls) == 3
 
@@ -5850,7 +5967,7 @@ def test_author_to_critic_transition_reuses_browser_for_implement_resolve_and_di
     assert _starts(tmp_path, "browser") == 3
     assert len(held_calls) == 3
     review2_browser = next(c for c in review2.checks if c.name == "browser-e2e")
-    assert review2_browser.origin_run == res_second.seq
+    assert review2_browser.origin_run == res_forced.seq
 
 
 def test_review_check_reuse_for_zero_python_change_without_queue(
@@ -6068,15 +6185,16 @@ def test_review_check_reuse_refuses_stale_failed_partial_or_incompatible_evidenc
         assert _starts(tmp_path, "browser") == 1
 
 
-def test_review_check_reuse_full_selection_covers_changed_request_and_delivery_stays_isolated(
+def test_unified_check_reuse_full_selection_carries_debug_pass_into_review_and_merge(
     tmp_path: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ADLC keep-list items 1, 6 (AD-650): a `full` browser selection covers a
-    changed-mode review request, while `run_for_merge` keeps delivery policy
-    unchanged and never carries a `scope: debug` browser pass."""
+    """ADLC keep-list items 1, 6, 7: a `full` browser pass recorded in
+    `implement` (`scope: debug`) carries across `code-review`, the first
+    `run_for_merge`, and a later merge after an excluded target advance, with
+    `origin_run` tracing back to the executing `debug` run."""
     ws, _ = _init_review_reuse_fixture(
         tmp_path,
         git_template,
@@ -6103,20 +6221,20 @@ def test_review_check_reuse_full_selection_covers_changed_request_and_delivery_s
     assert _starts(tmp_path, "browser") == 1
     assert next(c for c in review.checks if c.name == "browser-e2e").origin_run == impl.seq
 
-    # Delivery check (`run_for_merge`) must NOT carry a `debug` pass; it runs browser-e2e itself.
+    # First delivery check carries the executing `debug` pass without re-running browser-e2e.
     first_merge = verify.run_for_merge(review_ws, target=ws.state["base_commit"])
     assert first_merge.passed and first_merge.final_result == "passed"
-    assert _starts(tmp_path, "browser") == 2
+    assert _starts(tmp_path, "browser") == 1
     merge_browser = next(c for c in first_merge.checks if c.name == "browser-e2e")
-    assert merge_browser.origin_run is None
+    assert merge_browser.origin_run == impl.seq
 
-    # Control: AD-541 / AD-676 delivery carrying from a `final` run remains intact.
+    # Excluded target advance still traces chained `origin_run` back to `impl.seq`.
     new_target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
     second_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=new_target)
     assert second_merge.passed and second_merge.final_result == "passed"
-    assert _starts(tmp_path, "browser") == 2
+    assert _starts(tmp_path, "browser") == 1
     carried_merge = next(c for c in second_merge.checks if c.name == "browser-e2e")
-    assert carried_merge.origin_run == first_merge.seq
+    assert carried_merge.origin_run == impl.seq
 
 
 def test_concurrent_record_write_during_wait_keeps_delivery_carry_and_rechecks_review(
@@ -6379,4 +6497,1153 @@ def test_exclude_paths_pattern_skips_check_and_preserves_invalidate_on_precedenc
     assert control.passed
 
 
+# --- unified configured check reuse -----------------------------------
 
+
+def _advance_origin_and_merge(root: Path, path: str, content: str = "target\n") -> str:
+    """Commit `path` on `main`, advance `origin/main`, merge into `demo`, and return target SHA."""
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=root, check=True)
+    _commit_change(root, path, content, f"advance origin/main ({path})")
+    target = state.head(root)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", target], cwd=root, check=True
+    )
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=root, check=True)
+    subprocess.run(["git", "merge", "-q", "--no-edit", "main"], cwd=root, check=True)
+    return target
+
+
+def _close_workspace(root: Path, slug: str) -> None:
+    """Close `slug` in its active workspace with a valid close history entry and commit."""
+    ws = state.load(root, slug)
+    next_seq = max((int(e.get("seq", 0)) for e in ws.state["history"]), default=0) + 1
+    ws.state["execution"] = [
+        row for row in ws.state.get("execution") or [] if row.get("kind") != "run"
+    ]
+    ws.state["history"].append(
+        {
+            "seq": next_seq,
+            "stage": "close",
+            "started": "2026-12-15T00:10:00Z",
+            "finished": "2026-12-15T00:11:00Z",
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "provider": "google",
+            "effort": "high",
+            "base_commit": state.head(root),
+            "verdict": "closed",
+            "notes": "fixture close",
+        }
+    )
+    ws.state["stage"] = "close"
+    ws.state["status"] = "closed"
+    state.save(ws)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", f"close {slug}"], cwd=root, check=True)
+
+
+def test_unified_check_reuse_static_close_pass_covers_merge_and_handles_skips(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7: a `static` pass on `close` covers
+    `scope: static` checks with nonempty `paths` in `run_for_merge` without
+    re-running commands, prerequisites, or taking the machine lock; ignores
+    intervening document-only or no-input skips; and re-executes on empty
+    `paths`, missing static fingerprint, runner environment changes (bypassing
+    whole-run reuse), non-input skips, later failures, or declared input edits."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", tuple(_counting("builtin-records")))
+    )
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    _write_start_counter(tmp_path)
+    held_calls = _spy_heavy_run_held(monkeypatch)
+    cfg_records_cmd = " ".join(_counting("cfg-records"))
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/src/"],
+                "prerequisite": _counting("lint-prereq"),
+            },
+            {
+                "name": "records",
+                "command": _counting("cfg-records"),
+                "paths": ["web/src/"],
+            },
+            {
+                "name": "always-check",
+                "command": _counting("always"),
+                "paths": [],
+            },
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature edit")
+
+    # 1. Close runs static verification (`scope: static`): all configured checks and
+    #    the built-in `records` validator run once, with 0 queue entries.
+    close_ws = _set_open_stage(ws, "close", 1)
+    close_static = verify.run_with_wait(close_ws)
+    assert close_static.passed and close_static.scope == "static"
+    assert _starts(tmp_path, "lint") == 1
+    assert _starts(tmp_path, "lint-prereq") == 1
+    assert _starts(tmp_path, "cfg-records") == 1
+    assert _starts(tmp_path, "always") == 1
+    assert _starts(tmp_path, "builtin-records") == 1
+    assert len(held_calls) == 0
+
+    # 2. Intervening document-only skip and no-input skip do not shadow the clean static pass,
+    #    even while the built-in `records` validator runs concurrently on the document stage.
+    doc_ws = _set_open_stage(close_ws, "accept", 2)
+    doc_static = verify.run_with_wait(doc_ws)
+    assert doc_static.passed
+    assert next(c for c in doc_static.checks if c.name == "web-lint").skipped == verify.DOCUMENT_ONLY_SKIP
+    assert (
+        next(
+            c
+            for c in doc_static.checks
+            if c.name == "records" and c.command == cfg_records_cmd
+        ).skipped
+        == verify.DOCUMENT_ONLY_SKIP
+    )
+    assert _starts(tmp_path, "cfg-records") == 1
+    assert _starts(tmp_path, "builtin-records") == 2
+
+    records_path = verify._records_path(tmp_path, "demo")
+    runs_before_merge, _ = verify._load_records(records_path)
+    no_input_skip = json.loads(json.dumps(runs_before_merge[-1]))
+    no_input_skip["seq"] = runs_before_merge[-1]["seq"] + 1
+    for check in no_input_skip["checks"]:
+        if check.get("name") == "web-lint":
+            check["skipped"] = f"{verify.NO_INPUT_SKIP_PREFIX}web-lint in the change set"
+            check["returncode"] = None
+        elif check.get("name") == "records" and check.get("command") == cfg_records_cmd:
+            check["skipped"] = f"{verify.NO_INPUT_SKIP_PREFIX}records in the change set"
+            check["returncode"] = None
+    verify._save_records(records_path, [*runs_before_merge, no_input_skip])
+
+    # 2b. Refusal proofs: missing `execution_fingerprint` on a `static` record refuses reuse,
+    #     and a changed configured `records` command still invalidates reuse.
+    runs_no_fp, tree_now, decision_now = _delivery_facts(tmp_path, ws.state["base_commit"])
+    stripped_static = json.loads(json.dumps(runs_no_fp))
+    for check in stripped_static[0]["checks"]:
+        if check.get("name") == "web-lint" or (
+            check.get("name") == "records" and check.get("command") == cfg_records_cmd
+        ):
+            check.pop("execution_fingerprint", None)
+    assert verify._covered_checks(tmp_path, stripped_static, tree_now, decision_now, slug="demo") == {}
+
+    changed_cmd = json.loads(json.dumps(runs_no_fp))
+    for check in changed_cmd[0]["checks"]:
+        if check.get("name") == "records" and check.get("command") == cfg_records_cmd:
+            check["command"] = "python other_records.py"
+    assert "records" not in verify._covered_checks(
+        tmp_path, changed_cmd, tree_now, decision_now, slug="demo"
+    )
+
+    # 3. Advancing `origin/main` on an unrelated file carries `web-lint` and configured
+    #    `records` from `close_static` with 0 restarts and 0 queue entries, while both
+    #    `always-check` and the built-in `records` validator execute normally.
+    target = _advance_origin_and_merge(tmp_path, "unrelated/notes.txt", "note\n")
+    first_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert first_merge.passed and first_merge.final_result == "passed"
+    assert _starts(tmp_path, "lint") == 1
+    assert _starts(tmp_path, "lint-prereq") == 1
+    assert _starts(tmp_path, "cfg-records") == 1
+    assert _starts(tmp_path, "always") == 2
+    assert _starts(tmp_path, "builtin-records") == 3
+    assert len(held_calls) == 0
+    carried_lint = next(c for c in first_merge.checks if c.name == "web-lint")
+    assert carried_lint.origin_run == close_static.seq
+    assert carried_lint.seconds is None
+    first_records = [c for c in first_merge.checks if c.name == "records"]
+    assert len(first_records) == 2
+    carried_records = next(c for c in first_records if c.command == cfg_records_cmd)
+    builtin_records = next(c for c in first_records if c.command != cfg_records_cmd)
+    assert carried_records.origin_run == close_static.seq
+    assert carried_records.skipped is None and carried_records.seconds is None
+    assert builtin_records.origin_run is None and builtin_records.skipped is None and builtin_records.passed
+
+    # 3b. Positive control for whole-run reuse (`_find_reusable`): unchanged repeat reuses
+    #     `first_merge`, adds 0 configured starts, and preserves both `records` entries.
+    repeated_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert repeated_merge.passed and repeated_merge.reused_from == first_merge.seq
+    assert _starts(tmp_path, "lint") == 1
+    assert _starts(tmp_path, "cfg-records") == 1
+    assert _starts(tmp_path, "builtin-records") == 3
+    assert next(c for c in repeated_merge.checks if c.name == "web-lint").origin_run == close_static.seq
+    repeated_records = [c for c in repeated_merge.checks if c.name == "records"]
+    assert len(repeated_records) == 2
+    assert next(c for c in repeated_records if c.command == cfg_records_cmd).origin_run == close_static.seq
+    assert next(c for c in repeated_records if c.command != cfg_records_cmd).origin_run is None
+
+    # 3c. Refusal proof (F1): changing runner `DEBUG` invalidates fingerprints
+    #     and bypasses `_find_reusable`, forcing configured checks to execute in the new environment.
+    monkeypatch.setenv("DEBUG", "1")
+    after_debug_env = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert after_debug_env.passed and after_debug_env.reused_from is None
+    assert _starts(tmp_path, "lint") == 2
+    assert _starts(tmp_path, "cfg-records") == 2
+    assert _starts(tmp_path, "builtin-records") == 4
+    assert next(c for c in after_debug_env.checks if c.name == "web-lint").origin_run is None
+    assert (
+        next(
+            c
+            for c in after_debug_env.checks
+            if c.name == "records" and c.command == cfg_records_cmd
+        ).origin_run
+        is None
+    )
+
+    # 4. Refusal proof: with `DEBUG` unchanged, a non-input-skipped static run invalidates
+    #    `web-lint` and forces execution while unaffected configured `records` still carries.
+    runs, _ = verify._load_records(records_path)
+    prereq_skip = json.loads(json.dumps(runs[0]))
+    prereq_skip["seq"] = runs[-1]["seq"] + 1
+    prereq_skip["passed"] = False
+    for check in prereq_skip["checks"]:
+        if check.get("name") == "web-lint":
+            check["skipped"] = "uv sync failed"
+            check["returncode"] = None
+            check.pop("origin_run", None)
+        elif check.get("name") == "records" and check.get("command") == cfg_records_cmd:
+            check["skipped"] = f"{verify.NO_INPUT_SKIP_PREFIX}records in the change set"
+            check["returncode"] = None
+            check.pop("origin_run", None)
+    verify._save_records(records_path, [*runs, prereq_skip])
+    after_skip = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert after_skip.passed
+    assert _starts(tmp_path, "lint") == 3
+    assert next(c for c in after_skip.checks if c.name == "web-lint").origin_run is None
+    assert _starts(tmp_path, "cfg-records") == 2
+    assert (
+        next(
+            c
+            for c in after_skip.checks
+            if c.name == "records" and c.command == cfg_records_cmd
+        ).origin_run
+        == after_debug_env.seq
+    )
+
+    # 5. Refusal proof: changing a trigger path forces re-execution of both checks.
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 3;\n", "trigger edit")
+    after_edit = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert after_edit.passed
+    assert _starts(tmp_path, "lint") == 4
+    assert _starts(tmp_path, "cfg-records") == 3
+    assert next(c for c in after_edit.checks if c.name == "web-lint").origin_run is None
+    assert (
+        next(
+            c
+            for c in after_edit.checks
+            if c.name == "records" and c.command == cfg_records_cmd
+        ).origin_run
+        is None
+    )
+
+
+def test_unified_check_reuse_debug_full_carries_across_resolve_review_merge_and_chains_origin(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7: a `debug` pass for a `scope: final`
+    `selection: true` (`scope: full`) check carries across unrelated Python test
+    and doc edits in derived `resolve`, `code-review`, and `run_for_merge` after
+    closing the active workspace and advancing `origin/main` on an excluded path,
+    with 0 additional browser starts or queue entries, tracing multi-hop
+    `origin_run` to the executing run and refusing intervening non-passing runs
+    or malformed `origin_run`."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=True,
+        unit_lock="none",
+        browser_scope="full",
+    )
+    held_calls = _spy_heavy_run_held(monkeypatch)
+
+    # 1. Implement runs Python + browser-e2e once (1 machine-lock queue entry).
+    impl = verify.run_debug_cases(ws, [], feature=False)
+    assert impl is not None and impl.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+
+    # 2. Resolve edits only an unrelated Python unit test -> browser-e2e carries with 0 queue entries.
+    resolve_ws = _set_open_stage(ws, "resolve", 2)
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_extra.py",
+        "def test_extra_reader():\n    assert 1 + 1 == 2\n",
+        "unrelated python test edit",
+    )
+    res_py = verify.run_debug_cases(resolve_ws, [], feature=False)
+    assert res_py is not None and res_py.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert _starts(tmp_path, "browser-prereq") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in res_py.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # 3. Resolve edits only an unrelated doc and runs derived debug -> browser-e2e still carries.
+    _commit_change(tmp_path, "unrelated/notes.md", "doc note\n", "unrelated doc edit")
+    res_doc = verify.run_debug_cases(resolve_ws, [], feature=False)
+    assert res_doc is not None and res_doc.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in res_doc.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # 4. Code-review runs `--feature` -> carries executing `impl.seq` with 0 browser starts.
+    review_ws = _set_open_stage(resolve_ws, "code-review", 3)
+    review = verify.run_debug_cases(review_ws, [], feature=True)
+    assert review is not None and review.passed
+    assert _starts(tmp_path, "browser") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in review.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # 5. Advance `origin/main` on excluded `web/docs/guide.md` and close workspace,
+    #    then run `run_for_merge` -> still carries executing `impl.seq` with 0 starts.
+    target = _advance_origin_and_merge(tmp_path, "web/docs/guide.md", "updated guide\n")
+    _close_workspace(tmp_path, "demo")
+    merged = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert merged.passed and merged.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+    assert len(held_calls) == 1
+    assert next(c for c in merged.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # 6. Chained 2-hop `origin_run` tracing, intervening failure refusal, and malformed `origin_run`.
+    runs, tree, decision = _delivery_facts(tmp_path, target)
+    chained = json.loads(json.dumps(runs))
+    hop1 = json.loads(json.dumps(chained[-1]))
+    hop1["seq"] = chained[-1]["seq"] + 1
+    for c in hop1["checks"]:
+        if c.get("name") == "browser-e2e":
+            c["origin_run"] = impl.seq
+    hop2 = json.loads(json.dumps(hop1))
+    hop2["seq"] = hop1["seq"] + 1
+    for c in hop2["checks"]:
+        if c.get("name") == "browser-e2e":
+            c["origin_run"] = hop1["seq"]
+    two_hop = [*chained, hop1, hop2]
+    covered = verify._covered_checks(tmp_path, two_hop, tree, decision, slug="demo")
+    assert covered["browser-e2e"].origin_run == impl.seq
+
+    intervening_fail = json.loads(json.dumps(hop1))
+    intervening_fail["seq"] = hop1["seq"] + 1
+    intervening_fail["passed"] = False
+    intervening_fail["result"] = "failed"
+    for c in intervening_fail["checks"]:
+        if c.get("name") == "browser-e2e":
+            c["returncode"] = 1
+            c.pop("origin_run", None)
+    hop2_after_fail = json.loads(json.dumps(hop2))
+    hop2_after_fail["seq"] = intervening_fail["seq"] + 1
+    assert (
+        verify._covered_checks(
+            tmp_path, [*chained, hop1, intervening_fail, hop2_after_fail], tree, decision, slug="demo"
+        )
+        == {}
+    )
+
+    malformed = json.loads(json.dumps(two_hop))
+    for c in malformed[-1]["checks"]:
+        if c.get("name") == "browser-e2e":
+            c["origin_run"] = "corrupt"
+    assert verify._covered_checks(tmp_path, malformed, tree, decision, slug="demo") == {}
+
+
+def test_unified_check_reuse_workspace_exclusion_focused_historical_final_and_concurrent_fail(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7: `_build_check_selection_context`
+    excludes active and archived `<features_dir>/<slug>/` paths without altering
+    repository-wide non-workspace `ADLC_CHECK_INPUT`, keeping `focused` reuse
+    valid across `close` record commits and archival while forcing rerun when
+    non-workspace `changed_paths_sha256` changes; historical `final` records
+    without `execution_fingerprint` remain compatible while `debug`/`static`
+    without fingerprint refuse; a concurrent failing check during delivery
+    queue wait invalidates carry and executes the check."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=True,
+        browser_scope="focused",
+    )
+
+    # 1. Direct context check: excludes active & archived `demo` workspace only.
+    sample_decision = affected.Decision(
+        (),
+        "sample",
+        baseline="base-sha",
+        changed=(
+            "docs/features/demo/operator-note.md",
+            "docs/features/archive/demo/retrospective.md",
+            "docs/features/other/spec.md",
+            "web/app.ts",
+            "unrelated/file.txt",
+        ),
+    )
+    ctx = verify._build_check_selection_context(
+        sample_decision,
+        selection_mode="reach",
+        selection_base="base-sha",
+        tree="tree-sha",
+        root=tmp_path,
+        slug="demo",
+    )
+    assert ctx.changed_paths == (
+        "docs/features/other/spec.md",
+        "unrelated/file.txt",
+        "web/app.ts",
+    )
+
+    # 2. Implement runs focused browser-e2e; `ADLC_CHECK_INPUT` omits `docs/features/demo/`.
+    impl = verify.run_debug_cases(ws, [], feature=False)
+    assert impl is not None and impl.passed
+    assert _starts(tmp_path, "browser") == 1
+    first_input = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
+    assert all(not p.startswith("docs/features/demo/") for p in first_input["changed_paths"])
+    assert "web/app.ts" in first_input["changed_paths"]
+
+    # 3. Committing workspace docs (`operator-note.md`, `retrospective.md`), closing
+    #    the workspace, and advancing `origin/main` on excluded `web/docs/guide.md`
+    #    preserves `changed_paths_sha256` -> `run_for_merge` carries focused `impl.seq`.
+    _commit_change(tmp_path, "docs/features/demo/operator-note.md", "# Note\n", "operator note")
+    _commit_change(tmp_path, "docs/features/demo/retrospective.md", "# Retro\n", "retro")
+    target = _advance_origin_and_merge(tmp_path, "web/docs/guide.md", "excluded target\n")
+    _close_workspace(tmp_path, "demo")
+
+    merged = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert merged.passed and merged.final_result == "passed"
+    assert _starts(tmp_path, "browser") == 1
+    assert next(c for c in merged.checks if c.name == "browser-e2e").origin_run == impl.seq
+
+    # 4. Refusal proof: adding a non-workspace file changes `changed_paths_sha256`
+    #    and forces focused `browser-e2e` to re-execute.
+    _commit_change(tmp_path, "unrelated/extra.txt", "extra\n", "non-workspace edit")
+    merged_after_extra = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert merged_after_extra.passed
+    assert _starts(tmp_path, "browser") == 2
+    assert next(c for c in merged_after_extra.checks if c.name == "browser-e2e").origin_run is None
+
+    # 5. Historical `final` compatibility vs non-final refusal when `execution_fingerprint` is absent.
+    runs, tree, decision = _delivery_facts(tmp_path, target)
+    legacy_final = json.loads(json.dumps(runs))
+    for c in legacy_final[-1]["checks"]:
+        if c.get("name") == "browser-e2e":
+            c.pop("execution_fingerprint", None)
+    covered_legacy = verify._covered_checks(
+        tmp_path, legacy_final, tree, decision, slug="demo"
+    )
+    assert covered_legacy["browser-e2e"].origin_run == legacy_final[-1]["seq"]
+    legacy_debug = json.loads(json.dumps(legacy_final))
+    legacy_debug[-1]["scope"] = "debug"
+    assert verify._covered_checks(tmp_path, legacy_debug, tree, decision, slug="demo") == {}
+
+    # 6. Concurrent failing browser record during delivery queue wait invalidates carry.
+    #    `backend/tests/unit/test_app.py` is already in `changed_paths`, so editing it
+    #    keeps `browser-e2e` carried while requiring Python execution under `heavy_run.held`.
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_app.py",
+        "def test_ok():\n    assert 3 == 3\n",
+        "trigger python test for delivery wait",
+    )
+    records_path = verify._records_path(tmp_path, "demo")
+    real_held = heavy_run.held
+    injected = False
+
+    @contextlib.contextmanager
+    def held_with_concurrent_browser_fail(command: str, slug: str, **kwargs: Any):
+        nonlocal injected
+        if not injected:
+            injected = True
+            cur, _ = verify._load_records(records_path)
+            failing = json.loads(json.dumps(cur[-1]))
+            failing["seq"] = cur[-1]["seq"] + 1
+            failing["passed"] = False
+            failing["final_result"] = "failed"
+            for c in failing.get("checks") or []:
+                if c.get("name") == "browser-e2e":
+                    c["returncode"] = 1
+                    c.pop("origin_run", None)
+            verify._save_records(records_path, [*cur, failing])
+        with real_held(command, slug, **kwargs) as waited:
+            yield waited
+
+    monkeypatch.setattr(heavy_run, "held", held_with_concurrent_browser_fail)
+    after_wait = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert injected
+    assert after_wait.passed
+    assert _starts(tmp_path, "browser") == 3
+    assert next(c for c in after_wait.checks if c.name == "browser-e2e").origin_run is None
+
+
+def test_unified_check_reuse_delivery_proof_static_invalidation_and_wait_origin_refresh(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6, 7: `_reuse_delivery` preserves
+    selected static check origins and refuses whole-run reuse when a later
+    static run fails that check; during a delivery queue wait, a concurrent
+    static failure followed by a fresh passing static run refreshes carried
+    `origin_run` to the fresh passing run so subsequent runs reuse it cleanly."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    clone_repository(git_template, tmp_path)
+    _write_start_counter(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(
+        ".adlc/local/\n.adlc-locks/\n.adlc-cache/\nreport/\n__pycache__/\n.pytest_cache/\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "web").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    unit_dir = tmp_path / "backend" / "tests" / "unit"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    (unit_dir / "test_app.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    write_fixture_test_map(
+        tmp_path,
+        batch_features=3,
+        evening_hour=23,
+        overrides={
+            "safe_trees": ["web/"],
+            "test_trees": ["backend/tests/"],
+            "source_trees": ["backend/"],
+            "reverse_map": {"web/": []},
+        },
+    )
+    _write_checks_config(
+        tmp_path,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/"],
+            }
+        ],
+        pytest_suites={"unit": {"config_file": "pyproject.toml", "lock": "machine"}},
+    )
+    subprocess.run(["git", "checkout", "-qB", "main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+    base_sha = state.head(tmp_path)
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base_sha], cwd=tmp_path, check=True)
+    subprocess.run(["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "checkout", "-qb", "demo"], cwd=tmp_path, check=True)
+    ws = state.create(tmp_path, "demo", "2026-12-15T00:00:00Z")
+    ws.state["base_commit"] = base_sha
+    ws.state["base_branch"] = "main"
+    ws.state["risk"] = "low"
+    ws.state["workflow"] = {"route": "plan", "stops": "no-stops"}
+    ws.state["history"].append(
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": "2026-12-15T00:00:00Z",
+            "finished": "2026-12-15T00:01:00Z",
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "provider": "google",
+            "effort": "high",
+            "base_commit": base_sha,
+            "verdict": "complete",
+            "notes": "fixture specification",
+        }
+    )
+    ws.state["execution"] = [
+        {
+            "seq": 2,
+            "kind": "run",
+            "stage": "close",
+            "started": "2026-12-15T00:02:00Z",
+            "ended": None,
+            "tool": "antigravity",
+        }
+    ]
+    state.save(ws)
+    reach.write(tmp_path, reach.ReachMap(head=base_sha, recorded="2026-12-15T00:00:00Z", modules={}))
+    _commit_change(tmp_path, "web/app.ts", "export const x = 2;\n", "web change")
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_app.py",
+        "def test_ok():\n    assert 1 + 1 == 2\n",
+        "python test change",
+    )
+
+    # 1. Static pass on close runs `web-lint` once; first delivery carries it and records `delivery_proof`.
+    close_static = verify.run_with_wait(state.load(tmp_path, "demo"))
+    assert close_static.passed and _starts(tmp_path, "lint") == 1
+    _close_workspace(tmp_path, "demo")
+    first_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=base_sha)
+    assert first_merge.passed and first_merge.delivery_proof is not None
+    assert _starts(tmp_path, "lint") == 1
+    assert next(c for c in first_merge.checks if c.name == "web-lint").origin_run == close_static.seq
+
+    # 2. Unchanged repeat hits `_reuse_delivery` and preserves `web-lint`'s executing origin.
+    reused_merge = verify.run_for_merge(state.load(tmp_path, "demo"), target=base_sha)
+    assert reused_merge.passed and reused_merge.reused_from == first_merge.seq
+    assert _starts(tmp_path, "lint") == 1
+    assert next(c for c in reused_merge.checks if c.name == "web-lint").origin_run == close_static.seq
+
+    # 3. Refusal proof (F1): a later failing static run for `web-lint` bypasses `_reuse_delivery`
+    #    even after the reduced proof record was saved, forcing `web-lint` to execute.
+    records_path = verify._records_path(tmp_path, "demo")
+    runs, _ = verify._load_records(records_path)
+    failed_static = json.loads(json.dumps(runs[0]))
+    failed_static["seq"] = runs[-1]["seq"] + 1
+    failed_static["passed"] = False
+    for check in failed_static["checks"]:
+        if check.get("name") == "web-lint":
+            check["returncode"] = 1
+            check.pop("origin_run", None)
+    verify._save_records(records_path, [*runs, failed_static])
+    after_static_fail = verify.run_for_merge(state.load(tmp_path, "demo"), target=base_sha)
+    assert after_static_fail.passed and after_static_fail.reused_from is None
+    assert _starts(tmp_path, "lint") == 2
+    assert next(c for c in after_static_fail.checks if c.name == "web-lint").origin_run is None
+
+    # 4. Queue-wait origin refresh (F2): edit the Python test so delivery enters `heavy_run.held`
+    #    carrying `web-lint` from `after_static_fail`; during wait, inject a failing static run
+    #    followed by a fresh passing static run on the same inputs. Delivery must record the fresh
+    #    passing run as `origin_run` (not the invalidated earlier run), and the next lookup reuses it.
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_app.py",
+        "def test_ok():\n    assert 2 + 2 == 4\n",
+        "trigger python wait",
+    )
+    real_held = heavy_run.held
+    fresh_pass_seq: int | None = None
+
+    @contextlib.contextmanager
+    def held_with_fail_then_pass(command: str, slug: str, **kwargs: Any):
+        nonlocal fresh_pass_seq
+        if fresh_pass_seq is None:
+            cur, _ = verify._load_records(records_path)
+            template_static = json.loads(json.dumps(cur[0]))
+            cur_tree = affected.tree_hash(tmp_path, "demo")
+            fail_run = json.loads(json.dumps(template_static))
+            fail_run["seq"] = cur[-1]["seq"] + 1
+            fail_run["tree_before"] = cur_tree
+            fail_run["tree_after"] = cur_tree
+            fail_run["passed"] = False
+            for check in fail_run["checks"]:
+                if check.get("name") == "web-lint":
+                    check["returncode"] = 1
+                    check.pop("origin_run", None)
+            pass_run = json.loads(json.dumps(template_static))
+            pass_run["seq"] = fail_run["seq"] + 1
+            pass_run["tree_before"] = cur_tree
+            pass_run["tree_after"] = cur_tree
+            pass_run["passed"] = True
+            for check in pass_run["checks"]:
+                if check.get("name") == "web-lint":
+                    check["returncode"] = 0
+                    check["skipped"] = None
+                    check.pop("origin_run", None)
+            fresh_pass_seq = pass_run["seq"]
+            verify._save_records(records_path, [*cur, fail_run, pass_run])
+        with real_held(command, slug, **kwargs) as waited:
+            yield waited
+
+    monkeypatch.setattr(heavy_run, "held", held_with_fail_then_pass)
+    after_wait = verify.run_for_merge(state.load(tmp_path, "demo"), target=base_sha)
+    assert fresh_pass_seq is not None
+    assert after_wait.passed
+    assert _starts(tmp_path, "lint") == 2
+    assert next(c for c in after_wait.checks if c.name == "web-lint").origin_run == fresh_pass_seq
+
+    # Next lookup cleanly reuses `web-lint` tracing back to `fresh_pass_seq`.
+    next_runs, next_tree, next_decision = _delivery_facts(tmp_path, base_sha)
+    covered = verify._covered_checks(tmp_path, next_runs, next_tree, next_decision, slug="demo")
+    assert covered["web-lint"].origin_run == fresh_pass_seq
+
+
+def test_builtin_validator_and_empty_pytest_selection_stay_separate_from_configured_checks(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6: un-fingerprinted ADLC-generated
+    entries (`records` validator, synthetic empty pytest debug selection,
+    suite `*-readiness` probes, and `prerequisite:*` checks) stay separate
+    from configured checks even with identical names/commands, while real
+    configured failures, historical un-fingerprinted static prerequisite skips,
+    and historical clean `final` bare `[pytest]` passes behave accurately."""
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    _write_start_counter(tmp_path)
+    unit_dir = tmp_path / "backend" / "tests" / "unit"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    (unit_dir / "test_app.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    fake_bin = tmp_path / "report" / "fake-bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    fake_pytest = fake_bin / "pytest"
+    fake_pytest.write_text(
+        f"#!{sys.executable}\n"
+        "from pathlib import Path\n"
+        "out = Path('report') / 'starts-cfg-tests'\n"
+        "out.parent.mkdir(exist_ok=True)\n"
+        "with out.open('a', encoding='utf-8') as lines:\n"
+        "    lines.write('start\\n')\n",
+        encoding="utf-8",
+    )
+    fake_pytest.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", tuple(_counting("records-cmd")))
+    )
+    identical_records_cmd = list(verify._records_command(tmp_path, "demo"))
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "records",
+                "command": identical_records_cmd,
+                "scope": "final",
+                "paths": ["web/"],
+                "prerequisite": _counting("final-readiness"),
+            },
+            {
+                "name": "tests",
+                "command": ["pytest"],
+                "scope": "static",
+                "paths": ["web/"],
+                "prerequisite": _counting("tests-prereq"),
+            },
+            {
+                "name": "unit-readiness",
+                "command": _counting("cfg-readiness"),
+                "scope": "static",
+                "paths": ["web/"],
+            },
+            {
+                "name": "prerequisite:suite-prereq",
+                "command": _counting("cfg-prereq-check"),
+                "scope": "static",
+                "paths": ["web/"],
+            },
+            {
+                "name": "prerequisite:final-readiness",
+                "command": _counting("cfg-final-readiness"),
+                "scope": "static",
+                "paths": ["web/"],
+            },
+        ],
+        pytest_suites={
+            "unit": {
+                "config_file": "pyproject.toml",
+                "readiness_command": _counting("suite-readiness"),
+                "prerequisite": _counting("suite-prereq"),
+            }
+        },
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "web edit")
+
+    # 1. Close passes static configured `tests` (`[pytest]`), `unit-readiness`,
+    #    and `prerequisite:suite-prereq` once alongside the built-in validator.
+    close_ws = _set_open_stage(ws, "close", 1)
+    close_static = verify.run_with_wait(close_ws)
+    assert close_static.passed and close_static.scope == "static"
+    assert _starts(tmp_path, "cfg-tests") == 1
+    assert _starts(tmp_path, "tests-prereq") == 1
+    assert _starts(tmp_path, "cfg-readiness") == 1
+    assert _starts(tmp_path, "cfg-prereq-check") == 1
+    assert _starts(tmp_path, "cfg-final-readiness") == 1
+    assert _starts(tmp_path, "records-cmd") == 1
+
+    # 2. Named debug runs that emit synthetic `tests`/`pytest` skip, failing
+    #    suite readiness probe (`unit-readiness`), or failing suite prerequisite
+    #    (`prerequisite:suite-prereq`) must not invalidate the unrelated static passes.
+    resolve_ws = _set_open_stage(close_ws, "resolve", 2)
+    empty_debug = verify.run_debug_cases(
+        resolve_ws,
+        ["backend/tests/unit/test_app.py"],
+        keyword="does_not_match_anything",
+        feature=False,
+    )
+    assert empty_debug is not None and empty_debug.result == "incomplete"
+    assert any(
+        c.name == "tests"
+        and c.command == "pytest"
+        and c.skipped is not None
+        and c.execution_fingerprint is None
+        for c in empty_debug.checks
+    )
+
+    fail_suite_readiness = tmp_path / "report" / "fail-suite-readiness"
+    fail_suite_readiness.write_text("1", encoding="utf-8")
+    bad_readiness_debug = verify.run_debug_cases(
+        resolve_ws, ["backend/tests/unit/test_app.py"], feature=False
+    )
+    assert bad_readiness_debug is not None and bad_readiness_debug.result == "incomplete"
+    assert any(
+        c.name == "unit-readiness"
+        and c.returncode == 1
+        and c.execution_fingerprint is None
+        for c in bad_readiness_debug.checks
+    )
+    fail_suite_readiness.unlink()
+
+    fail_suite_prereq = tmp_path / "report" / "fail-suite-prereq"
+    fail_suite_prereq.write_text("1", encoding="utf-8")
+    bad_prereq_debug = verify.run_debug_cases(
+        resolve_ws, ["backend/tests/unit/test_app.py"], feature=False
+    )
+    assert bad_prereq_debug is not None and bad_prereq_debug.result == "incomplete"
+    assert any(
+        c.name == "prerequisite:suite-prereq"
+        and c.returncode == 1
+        and c.execution_fingerprint is None
+        for c in bad_prereq_debug.checks
+    )
+    fail_suite_prereq.unlink()
+
+    # 3. With the final `records` prerequisite (`final-readiness`) failing, two
+    #    delivery attempts on the same tree must remain incomplete with 2
+    #    prerequisite starts and 0 configured `records` starts, and the generated
+    #    `prerequisite:final-readiness` failure must not invalidate the unrelated
+    #    static check of the same name.
+    fail_prereq = tmp_path / "report" / "fail-final-readiness"
+    fail_prereq.write_text("1", encoding="utf-8")
+    target = ws.state["base_commit"]
+
+    attempt1 = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert not attempt1.passed and attempt1.final_result == "incomplete"
+    assert _starts(tmp_path, "final-readiness") == 1
+    assert _starts(tmp_path, "records-cmd") == 2  # close + attempt1 built-in validator only
+    assert [
+        c
+        for c in attempt1.checks
+        if c.name == "records" and c.execution_fingerprint is not None
+    ] == []
+
+    attempt2 = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert not attempt2.passed and attempt2.final_result == "incomplete"
+    assert _starts(tmp_path, "final-readiness") == 2
+    assert _starts(tmp_path, "records-cmd") == 3  # still built-in validator only
+    assert _starts(tmp_path, "cfg-final-readiness") == 1
+    assert [
+        c
+        for c in attempt2.checks
+        if c.name == "records" and c.execution_fingerprint is not None
+    ] == []
+
+    # 4. Once the prerequisite passes, delivery executes configured `records` for
+    #    real while carrying `tests`, `unit-readiness`, `prerequisite:suite-prereq`,
+    #    and `prerequisite:final-readiness` from `close_static` with 1 static start each.
+    fail_prereq.unlink()
+    attempt3 = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
+    assert attempt3.passed and attempt3.final_result == "passed"
+    assert _starts(tmp_path, "final-readiness") == 3
+    assert _starts(tmp_path, "records-cmd") == 5  # built-in validator #4 + real configured #1
+    assert _starts(tmp_path, "cfg-tests") == 1
+    assert _starts(tmp_path, "tests-prereq") == 1
+    assert _starts(tmp_path, "cfg-readiness") == 1
+    assert _starts(tmp_path, "cfg-prereq-check") == 1
+    assert _starts(tmp_path, "cfg-final-readiness") == 1
+    attempt3_records = [c for c in attempt3.checks if c.name == "records"]
+    assert len(attempt3_records) == 2
+    assert any(c.execution_fingerprint is None and c.origin_run is None for c in attempt3_records)
+    assert any(c.execution_fingerprint is not None and c.origin_run is None for c in attempt3_records)
+    for static_name in (
+        "tests",
+        "unit-readiness",
+        "prerequisite:suite-prereq",
+        "prerequisite:final-readiness",
+    ):
+        assert (
+            next(
+                c
+                for c in attempt3.checks
+                if c.name == static_name and c.execution_fingerprint is not None
+            ).origin_run
+            == close_static.seq
+        )
+
+    # Confirm the failed probe records remain persisted on their own debug runs.
+    records_path = verify._records_path(tmp_path, "demo")
+    persisted, _ = verify._load_records(records_path)
+    by_seq = {run["seq"]: run for run in persisted}
+    assert any(
+        c.get("name") == "unit-readiness" and c.get("returncode") == 1
+        for c in by_seq[bad_readiness_debug.seq]["checks"]
+    )
+    assert any(
+        c.get("name") == "prerequisite:suite-prereq" and c.get("returncode") == 1
+        for c in by_seq[bad_prereq_debug.seq]["checks"]
+    )
+
+    # 5. Advancing `origin/main` on an unrelated file carries the fingerprinted
+    #    configured `records` check (`origin_run == attempt3.seq`) with 0 prerequisite
+    #    or configured starts while still running the built-in validator; an unchanged
+    #    repeat preserves both entries with 0 new configured starts.
+    advanced_target = _advance_origin_and_merge(tmp_path, "unrelated/notes.txt", "note\n")
+    attempt4 = verify.run_for_merge(state.load(tmp_path, "demo"), target=advanced_target)
+    assert attempt4.passed and attempt4.final_result == "passed"
+    assert _starts(tmp_path, "final-readiness") == 3
+    assert _starts(tmp_path, "records-cmd") == 6  # built-in validator #5 only
+    assert _starts(tmp_path, "cfg-tests") == 1
+    attempt4_records = [c for c in attempt4.checks if c.name == "records"]
+    assert len(attempt4_records) == 2
+    assert any(c.execution_fingerprint is None and c.origin_run is None for c in attempt4_records)
+    carried_cfg_records = next(
+        c for c in attempt4_records if c.execution_fingerprint is not None
+    )
+    assert carried_cfg_records.origin_run == attempt3.seq
+    assert carried_cfg_records.seconds is None
+
+    attempt5 = verify.run_for_merge(state.load(tmp_path, "demo"), target=advanced_target)
+    assert attempt5.passed and attempt5.final_result == "passed"
+    assert _starts(tmp_path, "final-readiness") == 3
+    assert _starts(tmp_path, "records-cmd") == 7  # built-in validator #6 only
+    assert _starts(tmp_path, "cfg-tests") == 1
+    attempt5_records = [c for c in attempt5.checks if c.name == "records"]
+    assert len(attempt5_records) == 2
+    assert any(c.execution_fingerprint is None and c.origin_run is None for c in attempt5_records)
+    assert (
+        next(
+            c for c in attempt5_records if c.execution_fingerprint is not None
+        ).origin_run
+        == attempt3.seq
+    )
+
+    # 6. Historical bare-command `[pytest]` final pass (no `execution_fingerprint`)
+    #    and a chained carry pointing to it still pass `_covered_checks` with the
+    #    executing final run as `origin_run`, and generated `final` readiness/prereq
+    #    failures still do not invalidate unrelated configured static checks.
+    runs, tree, decision = _delivery_facts(tmp_path, advanced_target)
+    legacy_final_run = json.loads(json.dumps(runs[-1]))
+    legacy_final_run["seq"] = runs[-1]["seq"] + 1
+    legacy_final_run["checks"] = [
+        {
+            "name": "tests",
+            "command": "pytest",
+            "returncode": 0,
+            "skipped": None,
+            "seconds": 1,
+            "summaries": [],
+            "decision": [],
+        }
+    ]
+    chained_carry = json.loads(json.dumps(legacy_final_run))
+    chained_carry["seq"] = legacy_final_run["seq"] + 1
+    chained_carry["checks"] = [
+        {
+            **legacy_final_run["checks"][0],
+            "origin_run": legacy_final_run["seq"],
+        }
+    ]
+    covered_legacy = verify._covered_checks(
+        tmp_path,
+        [*runs, legacy_final_run, chained_carry],
+        tree,
+        decision,
+        slug="demo",
+    )
+    assert covered_legacy["tests"].origin_run == legacy_final_run["seq"]
+
+    final_probe_fail = json.loads(json.dumps(runs[-1]))
+    final_probe_fail["seq"] = runs[-1]["seq"] + 1
+    final_probe_fail["passed"] = False
+    final_probe_fail["final_result"] = "incomplete"
+    final_probe_fail["checks"] = [
+        *by_seq[bad_readiness_debug.seq]["checks"],
+        *by_seq[bad_prereq_debug.seq]["checks"],
+    ]
+    covered_after_final_probes = verify._covered_checks(
+        tmp_path, [*runs, final_probe_fail], tree, decision, slug="demo"
+    )
+    assert covered_after_final_probes["unit-readiness"].origin_run == close_static.seq
+    assert (
+        covered_after_final_probes["prerequisite:suite-prereq"].origin_run
+        == close_static.seq
+    )
+
+    # 7. Refusal proof (F7 historical base-writer static & full skips): an
+    #    un-fingerprinted configured `tests` prerequisite skip (`returncode: 0`)
+    #    in either a static run or a `--full` (`scope: final`) run alongside the
+    #    synthetic blocked `tests` entry (`returncode: None`) invalidates the
+    #    earlier pass, forces `tests-prereq` to run, and blocks delivery while
+    #    it fails; recovering executes `tests` fresh.
+    prereq_skip_reason = f"{' '.join(_counting('tests-prereq'))} failed"
+    legacy_static_skip = json.loads(json.dumps(runs[0]))
+    legacy_static_skip["seq"] = runs[-1]["seq"] + 1
+    legacy_static_skip["passed"] = False
+    legacy_static_skip["checks"] = [
+        {
+            "name": "tests",
+            "command": "pytest",
+            "returncode": 0,
+            "skipped": prereq_skip_reason,
+            "summaries": [],
+            "decision": [],
+        }
+    ]
+    assert "tests" not in verify._covered_checks(
+        tmp_path, [*runs, legacy_static_skip], tree, decision, slug="demo"
+    )
+
+    legacy_full_skip = json.loads(json.dumps(runs[-1]))
+    legacy_full_skip["seq"] = runs[-1]["seq"] + 1
+    legacy_full_skip["selection_mode"] = "full"
+    legacy_full_skip["passed"] = False
+    legacy_full_skip["final_result"] = "incomplete"
+    legacy_full_skip["checks"] = [
+        {
+            "name": "tests",
+            "command": "pytest",
+            "returncode": 0,
+            "skipped": prereq_skip_reason,
+            "summaries": [],
+            "decision": [],
+        },
+        {
+            "name": "tests",
+            "command": "pytest",
+            "returncode": None,
+            "skipped": f"{' '.join(_counting('tests-prereq'))} failed",
+            "summaries": [],
+            "decision": [],
+        },
+    ]
+    verify._save_records(records_path, [*runs, legacy_full_skip])
+    fail_tests_prereq = tmp_path / "report" / "fail-tests-prereq"
+    fail_tests_prereq.write_text("1", encoding="utf-8")
+    blocked_delivery = verify.run_for_merge(
+        state.load(tmp_path, "demo"), target=advanced_target
+    )
+    assert not blocked_delivery.passed and blocked_delivery.final_result == "incomplete"
+    assert _starts(tmp_path, "tests-prereq") == 2
+    assert _starts(tmp_path, "cfg-tests") == 1
+    fail_tests_prereq.unlink()
+
+    recovered_delivery = verify.run_for_merge(
+        state.load(tmp_path, "demo"), target=advanced_target
+    )
+    assert recovered_delivery.passed and recovered_delivery.final_result == "passed"
+    assert _starts(tmp_path, "tests-prereq") == 3
+    assert _starts(tmp_path, "cfg-tests") == 2
+    assert (
+        next(
+            c
+            for c in recovered_delivery.checks
+            if c.name == "tests" and c.execution_fingerprint is not None
+        ).origin_run
+        is None
+    )
+
+    # 8. Refusal proof (F8 real configured failure): failing the configured
+    #    `unit-readiness` static check itself invalidates carry and forces re-execution.
+    fail_cfg_readiness = tmp_path / "report" / "fail-cfg-readiness"
+    fail_cfg_readiness.write_text("1", encoding="utf-8")
+    failed_static_cfg = verify.run_with_wait(
+        _set_open_stage(state.load(tmp_path, "demo"), "close", 3)
+    )
+    assert not failed_static_cfg.passed
+    assert _starts(tmp_path, "cfg-readiness") == 2
+    fail_cfg_readiness.unlink()
+
+    after_cfg_fail = verify.run_for_merge(
+        state.load(tmp_path, "demo"), target=advanced_target
+    )
+    assert after_cfg_fail.passed
+    assert _starts(tmp_path, "cfg-readiness") == 3
+    assert (
+        next(
+            c
+            for c in after_cfg_fail.checks
+            if c.name == "unit-readiness" and c.execution_fingerprint is not None
+        ).origin_run
+        is None
+    )
+
+
+def test_restoring_check_scope_does_not_hide_intervening_failure(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list items 1, 6: temporarily changing a configured
+    check's `scope` (`final` -> `static`), recording a failure, and restoring
+    `.adlc/config.yml` byte-for-byte must still invalidate the earlier `debug`
+    pass (control: unchanged repeat carries the first pass)."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
+    )
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.delenv("DEBUG", raising=False)
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "scope": "final",
+                "paths": ["web/"],
+            }
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "web edit")
+
+    # 1. Implement derived debug runs `web-lint` once; unchanged repeat carries it.
+    impl_ws = _set_open_stage(ws, "implement", 1)
+    first = verify.run_debug_cases(impl_ws, [], feature=False)
+    assert first is not None and first.passed
+    assert _starts(tmp_path, "lint") == 1
+
+    control = verify.run_debug_cases(impl_ws, [], feature=False)
+    assert control is not None and control.passed
+    assert _starts(tmp_path, "lint") == 1
+    assert next(c for c in control.checks if c.name == "web-lint").origin_run == first.seq
+
+    # 2. Switch scope to `static`, fail static verification, then restore config byte-for-byte.
+    cfg_path = tmp_path / ".adlc" / "config.yml"
+    original_cfg = cfg_path.read_text(encoding="utf-8")
+    assert "scope: final" in original_cfg
+    cfg_path.write_text(original_cfg.replace("scope: final", "scope: static", 1), encoding="utf-8")
+    fail_lint = tmp_path / "report" / "fail-lint"
+    fail_lint.write_text("1", encoding="utf-8")
+
+    failed_static = verify.run_with_wait(state.load(tmp_path, "demo"))
+    assert not failed_static.passed and failed_static.scope == "static"
+    assert _starts(tmp_path, "lint") == 2
+
+    cfg_path.write_text(original_cfg, encoding="utf-8")
+
+    # 3. With the failure marker still present, next derived debug must re-execute and fail.
+    after_restore = verify.run_debug_cases(state.load(tmp_path, "demo"), [], feature=False)
+    assert after_restore is not None and not after_restore.passed
+    assert _starts(tmp_path, "lint") == 3
+    assert next(c for c in after_restore.checks if c.name == "web-lint").origin_run is None

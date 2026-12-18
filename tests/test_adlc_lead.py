@@ -2712,6 +2712,52 @@ def test_finding_id_subheadings_outside_findings_are_ignored(
     assert len(control_entry["finding_records"]) == 1
     assert control_entry["finding_records"][0]["source_id"] == "F1"
     assert control_entry["verdict"] == "ship with fixes"
+    # `check-exclusion-patterns` / 2026-12-17 simplicity study: `Meets the request: partly`
+    # with complete structured findings preserves `ship with fixes` (and `security-approved`
+    # on a non-`act` security closure) instead of escalating to a blocking verdict.
+    partly_with_fixes = (
+        "## Request check\n\nMeets the request: partly\n\nDefects: F1\nCan be removed: nothing\n\n"
+        + control.replace("## Verdict\n\nship\n", "## Verdict\n\nship with fixes\n")
+    )
+    partly_entry = review_import.review_entry(
+        feature, {**child, "report": "partly-fixes.md"}, binding, partly_with_fixes
+    )
+    assert partly_entry["verdict"] == "ship with fixes"
+    assert "critic_verdict" not in partly_entry
+    sec_ws = state.Workspace(
+        root=feature.root,
+        slug=feature.slug,
+        path=feature.path,
+        state={
+            "lead": feature.state["lead"],
+            "history": [
+                {
+                    "seq": 1,
+                    "stage": "plan-security-review",
+                    "review": "plan-sec-1.md",
+                    "verdict": "security-approved",
+                    "findings": ["S1"],
+                    "finding_records": [{"id": "S1", "severity": "", "title": "attend item", "action": "attend"}],
+                }
+            ],
+        },
+    )
+    sec_report = (
+        "## Earlier finding checks\n\n"
+        "| Finding | Report | Decision | Result | Evidence | Blocks | Scope |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| S1 | plan-sec-1.md | attend | remaining-defect | still open | no | plan |\n\n"
+        "## Request check\n\nMeets the request: partly\n\nDefects: S1\nCan be removed: nothing\n\n"
+        "## Findings\n\nNone.\n\n## Verdict\n\nsecurity-approved\n"
+    )
+    sec_entry = review_import.review_entry(
+        sec_ws,
+        {**child, "stage": "plan-security-review", "phases": [], "report": "plan-sec-2.md"},
+        binding,
+        sec_report,
+    )
+    assert sec_entry["closure_findings"] == ["S1"]
+    assert sec_entry["verdict"] == "security-approved"
     doc_findings = documents.read_findings(control)
     assert [f.id for f in doc_findings] == ["F1"]
     assert set(documents.finding_bodies(control)) == {"F1"}

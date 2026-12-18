@@ -31,7 +31,9 @@ Method
    You can accept the defect and decline the proposed mechanism.
    Choose the smallest correction that meets the obligation, including removing an earlier repair or reusing the implementation that already owns the behavior.
    If the obligation already holds and no simplification is needed, reject the finding with the reason in its decision row.
-   If a defect remains, fix it directly or defer it where the workflow permits.
+   If a finding depends on a synthetic collision or an unlikely state, compare its repair cost with the likely harm on a supported caller path.
+   When the proposed repair adds disproportionate heuristics, branching, or permanent test scaffolding, reject that mechanism in the decision row (or defer the work where the workflow permits).
+   If a real defect remains, fix it directly at its source or defer it where the workflow permits.
    Record your decision as `default` only where the workflow permits that decision.
    Keep the classified security action and any operator decision in force.
    For an `F` or `K` finding titled `What will fail:` after its severity word, record a plan change, a cited decision, or a check with its command and output; if the specification requires the failing behavior, or the author has no repair left and only the operator can decide, use the applicable bound question below or the question of step 1a before, and in place of, any ordinary dialog for the finding.
@@ -58,14 +60,13 @@ Method
    After each finding's substantive answer the **same** run continues — a finding decision never abandons the cycle waiting on it (`references/commands.md`, p1-start and p4-explicit-waits) — and the user may reject findings, reprioritize them, or add context the reviewer lacked, including on findings the agent already applied.
    Why the workflow decides rather than this page: the rule then has one owner that both the instruction and `resolve-pass` read, so a change moves them together. Why it reserves anything at all: a severe finding is too costly to get wrong, a product or structural finding is not the agent's to decide, and dropping a finding is a different act from fixing one.
    🔴 A security finding is the severity standard's, not the workflow's (`references/security-severity.md`): it arrives with `attacker`, `impact`, and `action`, and one missing them is returned to the review for classification rather than decided. Its classified action is the default finding decision and executing it needs no acceptance, except for an `S` addition, which waits for its bound `security` answer. The user may raise any action; lowering one — an `act` not fixed, an `attend` not fixed inside this feature — requires their explicit written acceptance, recorded as a `security` decision with the residual risk stated.
-1a. **Before a pass leaves a finding open or defers it, name who can finish it.**
-   Each finding that the pass does not close is in one of four cases, and each case has its own evidence and its own record.
+1a. **Before a pass leaves an agreed fix open (`partial`) or defers work reserved for merge preparation, name who can finish it.**
+   Step 1 decides whether to fix, reject, or defer a finding.
+   This step applies only when an agreed fix remains unfinished or waits on merge preparation.
    The reason: a finding that no worker can finish stayed open through four `partial` passes in 13 minutes on an unchanged tree, and another needed three dispatches before one deferral closed it; each pass repeated work that could not change the result.
-   - **A fix that a worker can make, however long.**
-     Fix it now, in this pass.
-     A long fix is not a reason to defer it or to ask the operator, because only a finding that no worker can finish has another owner.
-     A pass that leaves the finding open states in its summary the next repair it has, and a worker that has one continues; no number of passes decides.
-     When you cannot tell which case a finding is in, it is this one.
+   - **An agreed fix with a concrete next repair that a worker can complete.**
+     Finish it in this pass rather than recording an unnecessary `partial` pass.
+     If an interruption leaves the finding open, state the next repair in the pass summary so the continuation finishes it.
    - **A repair that this pass tried and for which it has no further repair.**
      The pass summary states, for each finding the pass leaves open, its next repair or that it has none.
      With none, the operator decides, because a new pass would repeat work that already failed: in one feature, six more `partial` passes on one finding followed a first summary that said three repairs had failed.
@@ -83,7 +84,7 @@ Method
    - **A result that only merge preparation can produce**, such as a check that runs only on the merge candidate or on the primary stack.
      Defer it in this pass under step 2: the follow-up issue states the required result, the rule or fact that reserves it for merge preparation, and merge preparation as the owner.
      The effective stops entry decides who takes the deferral: you, or the operator where the entry reserves it.
-   The decision row of a finding closed or deferred in the last three cases states that its result was not produced, and no row, pass summary, or note calls it passed, because a missing result recorded as a pass hides it from the later reader.
+   The decision row of a finding closed or deferred in the last three cases above states that its result was not produced, and no row, pass summary, or note calls it passed, because a missing result recorded as a pass hides it from the later reader.
    An `S` finding keeps the severity standard: lowering its classified action needs the operator's written acceptance.
    `Missing test evidence` findings (step 3), `Scope revision` findings (step 1), and paid-work stops (step 3) keep their own routes.
 2. Execute only the agreed finding decisions.

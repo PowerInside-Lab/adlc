@@ -411,7 +411,7 @@ def review_entry(
         originals = documents.review_findings(ws.root, ws.state, {"closure_findings": closures})
         blocking_closure = any(f.action == "act" for f in originals)
     if (
-        verdict in NEGATIVE or not verdict or gap or blocking_closure or incomplete
+        verdict in NEGATIVE or not verdict or blocking_closure or incomplete
         or any(i["action"] == "act" for i in items)
         or (stage in ("code-review", "plan-review", "spec-review") and any(
             i["severity"] == "Blocking" and i.get("origin_request_id") for i in items
