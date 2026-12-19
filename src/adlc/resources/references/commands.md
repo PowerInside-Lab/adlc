@@ -258,6 +258,8 @@ A path outside the ordinary tiers, a module of the acceptance tier, and a bare m
 A selection of node IDs only runs serially and takes no heavy-run lock, so one reproducer never waits behind a whole suite.
 A named selection that holds a module path, a dotted name, or a directory runs with the pytest workers, executes every suite after a failed one, and takes the heavy-run lock as the paragraph below states.
 `lock` in `.adlc/config.yml` states whether a pytest suite or a `scope: final` command check needs the heavy-run lock: `machine`, the default, or `none`; a suite without settings keeps the lock.
+`enabled: false` on a `checks.commands` entry skips that configured check in verification while keeping its path declarations intact for repository audits.
+`selection` on a `checks.pytest` suite (`reach`, the default; `changed-tests`; or `none`) controls automatic feature and delivery selection: `changed-tests` runs only changed or added test modules of that suite without falling back to the full tier or adding smoke/reader modules, and `none` skips the suite outside explicit named runs, `--full`, and `./adlc regression run`.
 A debugging run or a final run that starts only suites and final checks that state `lock: none` starts beside a lock holder with the same process ownership and records no `waited_seconds`, because such a part shares no machine resource with another run.
 One started part that needs the lock keeps the whole run in the queue, and a run that starts no suite and no final check keeps the admission it had before.
 A large module therefore runs faster as its path than as a list of its node IDs.

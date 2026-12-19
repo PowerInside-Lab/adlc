@@ -4,6 +4,15 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.43 — 2026-12-19
+
+### New
+
+- `checks.commands[].enabled` in `.adlc/config.yml` accepts `false` to skip a configured static or final check in `./adlc verify` and `./adlc merge` while keeping its path declarations intact for repository audits.
+- `checks.pytest.<suite>.selection` in `.adlc/config.yml` accepts `reach` (default), `changed-tests`, or `none`.
+  With `changed-tests`, automatic feature and delivery runs execute only changed or added test modules of that suite without falling back to the full tier or adding smoke and reader modules.
+  With `none`, automatic runs skip that suite while keeping explicit `--debug <module>` selections, unresolved delivery failures, `--full`, and `./adlc regression run` intact.
+
 ## 0.2.42 — 2026-12-18
 
 ### Changed

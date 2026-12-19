@@ -858,6 +858,20 @@ def _path_matches_check(path: str, cfg_check: config.CheckConfig) -> bool:
     )
 
 
+def _suite_selection(root: Path, suite: str) -> str:
+    """Configured selection mode for `suite` (`reach`, `changed-tests`, or `none`)."""
+    suite_cfg = config.load_config(root).pytest_suites.get(suite)
+    return (
+        suite_cfg.selection
+        if suite_cfg is not None
+        else config.SUITE_SELECTION_REACH
+    )
+
+
+def _suite_uses_reach(root: Path, suite: str) -> bool:
+    return _suite_selection(root, suite) == config.SUITE_SELECTION_REACH
+
+
 def _check_selected(
     cfg_check: config.CheckConfig,
     decision: affected.Decision,
@@ -866,6 +880,8 @@ def _check_selected(
     selection_base: str = "",
 ) -> bool:
     """True when `cfg_check` must run for `decision` under `selection_mode`."""
+    if not cfg_check.enabled:
+        return False
     if cfg_check.name in _carried_checks.get():
         return False
     if (
@@ -881,7 +897,9 @@ def _check_selected(
 def deferred_check_names(root: Path) -> tuple[str, ...]:
     """Configured check names that defer when prerequisites are unsatisfied."""
     return tuple(
-        c.name for c in config.load_config(root).checks if bool(c.requires)
+        c.name
+        for c in config.load_config(root).checks
+        if c.enabled and bool(c.requires)
     )
 
 
@@ -2069,7 +2087,7 @@ def run_all(
             predict=scope != "static",
         )
     # Build static check plan from `.adlc/config.yml` plus the built-in `records` check.
-    static_configs = [c for c in cfg.checks if c.scope == "static"]
+    static_configs = [c for c in cfg.checks if c.enabled and c.scope == "static"]
     selected_final_non_deferred = (
         _selected_final_checks(
             root,
@@ -3531,7 +3549,11 @@ def _delivery_selection(
             for suite, value in resolve_suite_scopes(root, decision, "reach").items()
         },
         "qualified_readers": sorted(decision.qualified_readers),
-        "missing_map_units": list(reach.missing_map_unit_modules(root)),
+        "missing_map_units": (
+            list(reach.missing_map_unit_modules(root))
+            if _suite_uses_reach(root, "unit")
+            else []
+        ),
     }
 
 
@@ -4070,8 +4092,10 @@ def _covered_checks(
     changed_since: dict[str, list[str] | None] = {}
     covered: dict[str, Check] = {}
     for cfg_check in config.load_config(root).checks:
-        if cfg_check.scope not in scopes or (
-            not include_deferred and bool(cfg_check.requires)
+        if (
+            not cfg_check.enabled
+            or cfg_check.scope not in scopes
+            or (not include_deferred and bool(cfg_check.requires))
         ):
             continue
         if not cfg_check.paths or not any(
@@ -4463,7 +4487,8 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
     selected_static_with_paths = [
         cfg_check
         for cfg_check in config.load_config(root).checks
-        if cfg_check.scope == "static"
+        if cfg_check.enabled
+        and cfg_check.scope == "static"
         and cfg_check.paths
         and any(_path_matches_check(path, cfg_check) for path in decision.changed)
     ]
@@ -5247,9 +5272,24 @@ def _reusable_feature_run(
     if previous is None:
         return None
     safe_audits = _safe_input_audits(root, decision)
-    if safe_audits and not _audit_cases_present(previous["suites"], safe_audits, root):
+    required_safe_audits = (
+        tuple(
+            node
+            for node in safe_audits
+            if _suite_uses_reach(root, _module_suite(node.split("::", 1)[0], root))
+        )
+        if safe_audits
+        else ()
+    )
+    if required_safe_audits and not _audit_cases_present(
+        previous["suites"], required_safe_audits, root
+    ):
         return None
-    missing_map_units = () if safe_audits is not None else reach.missing_map_unit_modules(root)
+    missing_map_units = (
+        ()
+        if safe_audits is not None or not _suite_uses_reach(root, "unit")
+        else reach.missing_map_unit_modules(root)
+    )
     if missing_map_units:
         unit_subjects = (
             (previous.get("suites") or {}).get("unit", {}).get("required_subjects")
@@ -5989,7 +6029,9 @@ def _base_input_scope(root: Path, suite: str, commit: str, base: str) -> BaseInp
                             filename=path,
                         )
                 decision, _ = _bounded_readers_of_paths(endpoint, paths)
-                scope = resolve_suite_scopes(endpoint, decision, "reach")[suite]
+                scope = resolve_suite_scopes(
+                    endpoint, decision, "reach", respect_config=False
+                )[suite]
                 if scope["status"] != "bounded":
                     return BaseInputScope(
                         problem=f"{scope['reason']} ({', '.join(paths)})"
@@ -6907,7 +6949,7 @@ def _without_non_pytest_final_deferrals(
     final_checks = [
         c
         for c in config.load_config(root).checks
-        if c.scope == "final" and not bool(c.requires) and c.paths
+        if c.enabled and c.scope == "final" and not bool(c.requires) and c.paths
     ]
     if not final_checks:
         return decision
@@ -6997,27 +7039,24 @@ def derive_change_selection(root: Path, base: str, tree: str) -> ChangeSelection
     # audits. The changed test modules and the additions of the change set
     # differ from change to change, so the finish check compares those.
     fixed = affected.delivery_additions(decision.changed, root=root)
-    return ChangeSelection(
-        "selected",
-        decision,
-        {
-            suite: [
-                module
-                for module in dict.fromkeys(
-                    [
-                        *(
-                            path
-                            for path in decision.changed
-                            if path in set(affected.suite_test_modules(root, suite))
-                        ),
-                        *fixed.get(suite, ()),
-                    ]
-                )
-                if not affected.is_slow_case(root, module)
-            ]
-            for suite in scopes
-        },
-    )
+    selected_by_suite: dict[str, list[str]] = {}
+    for suite in scopes:
+        suite_selection = _suite_selection(root, suite)
+        if suite_selection == "none":
+            selected_by_suite[suite] = []
+            continue
+        changed_members = [
+            path
+            for path in decision.changed
+            if path in set(affected.suite_test_modules(root, suite))
+        ]
+        extras = () if suite_selection == "changed-tests" else fixed.get(suite, ())
+        selected_by_suite[suite] = [
+            module
+            for module in dict.fromkeys([*changed_members, *extras])
+            if not affected.is_slow_case(root, module)
+        ]
+    return ChangeSelection("selected", decision, selected_by_suite)
 
 
 def _merge_base(root: Path, slug: str) -> str:
@@ -7216,7 +7255,18 @@ def phase_test_problems(
         root=root,
     )
     safe_audits = _safe_input_audits(root, selection.decision)
-    if safe_audits and not _audit_cases_present(entry.get("suites") or {}, safe_audits, root):
+    required_safe_audits = (
+        tuple(
+            node
+            for node in safe_audits
+            if _suite_uses_reach(root, _module_suite(node.split("::", 1)[0], root))
+        )
+        if safe_audits
+        else ()
+    )
+    if required_safe_audits and not _audit_cases_present(
+        entry.get("suites") or {}, required_safe_audits, root
+    ):
         coverage.append(f"derived debug run {entry['seq']} omitted required source audits")
     if coverage:
         return PhaseTestCheck(
@@ -7820,6 +7870,13 @@ def _audits_hold(
     expected = list(settings.source_audits["all"] if safe_audits is None else safe_audits)
     if run.get("test_group") in ("adlc", "mixed"):
         expected += list(settings.source_audits["adlc"])
+    expected = [
+        node
+        for node in expected
+        if _suite_uses_reach(
+            resolved_root, _module_suite(node.split("::", 1)[0], resolved_root)
+        )
+    ]
     suites = run.get("suites") or {}
     return (
         isinstance(suites, dict)
@@ -7860,7 +7917,11 @@ def has_delivery_policy(
             return False
     resolved_root = root or affected.repository_root()
     safe_audits = _safe_input_audits(resolved_root, decision)
-    missing_map_units = () if safe_audits is not None else reach.missing_map_unit_modules(resolved_root)
+    missing_map_units = (
+        ()
+        if safe_audits is not None or not _suite_uses_reach(resolved_root, "unit")
+        else reach.missing_map_unit_modules(resolved_root)
+    )
     if missing_map_units:
         proof_selection = (run.get("delivery_proof") or {}).get("selection") or {}
         if run.get("delivery_proof") and proof_selection.get("missing_map_units") != list(missing_map_units):
@@ -7879,6 +7940,7 @@ def has_delivery_policy(
             module in value.get("required_subjects", [])
             and any(_is_case_of(node, module) for node in value.get("required_ids", []))
             for module in (decision.qualified_readers if decision is not None else ())
+            if _suite_uses_reach(resolved_root, _module_suite(module, resolved_root))
             for value in [suites.get(_module_suite(module, root), {})]
         )
         and has_complete_suite_results(
@@ -8031,7 +8093,11 @@ def _unsuccessful_reason(report: Report) -> str | None:
 
 
 def resolve_suite_scopes(
-    root: Path, decision: affected.Decision, mode: str
+    root: Path,
+    decision: affected.Decision,
+    mode: str,
+    *,
+    respect_config: bool = True,
 ) -> dict[str, Any]:
     """Freeze one selection before collection or case-result subtraction."""
     selected = {
@@ -8042,6 +8108,41 @@ def resolve_suite_scopes(
     scopes: dict[str, Any] = {}
     integ_suite = affected.full_suite(root)
     for suite in SUITES:
+        suite_selection = (
+            _suite_selection(root, suite)
+            if respect_config and mode != "full" and decision.selector != "named cases"
+            else config.SUITE_SELECTION_REACH
+        )
+        if suite_selection == "none":
+            scopes[suite] = {
+                "status": "bounded",
+                "reason": f"configured {suite} selection: none",
+                "modules": [],
+                "ids": [],
+                "collection": "pending",
+                "execution": "pending",
+                "cases": {},
+                "pending": [],
+            }
+            continue
+        if suite_selection == "changed-tests":
+            members = set(affected.suite_test_modules(root, suite))
+            changed_modules = sorted(
+                path
+                for path in dict.fromkeys(decision.changed)
+                if path in members and not affected.is_slow_case(root, path)
+            )
+            scopes[suite] = {
+                "status": "bounded",
+                "reason": f"configured {suite} selection: changed-tests",
+                "modules": changed_modules,
+                "ids": [],
+                "collection": "pending",
+                "execution": "pending",
+                "cases": {},
+                "pending": [],
+            }
+            continue
         answer = selected[suite]
         whole = (
             (suite == "unit" and not decision.narrows_unit)
@@ -8834,7 +8935,9 @@ class GitChangeFacts:
         paths: tuple[str, ...],
         origin: str,
     ) -> bool:
-        suite_scope = resolve_suite_scopes(self.root, decision, "reach")[suite]
+        suite_scope = resolve_suite_scopes(
+            self.root, decision, "reach", respect_config=False
+        )[suite]
         if suite_scope["status"] != "bounded":
             return True
         module = node.split("::", 1)[0]
@@ -9131,6 +9234,22 @@ def prepare_selected_cases(
         fixed = affected.delivery_additions(decision.changed, root=root)
         for suite, scope in scopes.items():
             members = set(affected.suite_test_modules(root, suite))
+            suite_selection = _suite_selection(root, suite)
+            if suite_selection == "none":
+                additions[suite] = list(dict.fromkeys(readers.get(suite, ())))
+                scope["modules"] = list(additions[suite])
+                continue
+            if suite_selection == "changed-tests":
+                additions[suite] = list(
+                    dict.fromkeys(
+                        [
+                            *(path for path in decision.changed if path in members),
+                            *readers.get(suite, ()),
+                        ]
+                    )
+                )
+                scope["modules"] = list(additions[suite])
+                continue
             smoke = (
                 settings.smoke.get(suite, ())
                 if safe_audits is None and suite in SMOKE_SUITES[decision.test_group]
@@ -10009,18 +10128,33 @@ def _required_delivery_subjects(
     required = {suite: list(additions[suite]) for suite in SUITES}
     if retain_from == "final":
         for module in decision.qualified_readers:
-            required[_module_suite(module, root)].append(module)
+            suite = _module_suite(module, root)
+            if _suite_selection(root, suite) == config.SUITE_SELECTION_REACH:
+                required[suite].append(module)
     for node in audits["all"]:
-        required[_module_suite(node.split("::", 1)[0], root)].append(node)
+        suite = _module_suite(node.split("::", 1)[0], root)
+        if _suite_selection(root, suite) == config.SUITE_SELECTION_REACH:
+            required[suite].append(node)
     if decision.test_group in ("adlc", "mixed"):
         for node in audits["adlc"]:
-            required[_module_suite(node.split("::", 1)[0], root)].append(node)
+            suite = _module_suite(node.split("::", 1)[0], root)
+            if _suite_selection(root, suite) == config.SUITE_SELECTION_REACH:
+                required[suite].append(node)
     # The modules that the selection names. The check runs none of them for
     # that reason alone, but a case that failed in one of them stays required.
     named = {
-        "adlc": set(decision.adlc_selection),
-        "unit": set(decision.unit_selection),
-        "integration": set(decision.selection),
+        suite: (
+            set(
+                decision.adlc_selection
+                if suite == "adlc"
+                else decision.unit_selection
+                if suite == "unit"
+                else decision.selection
+            )
+            if _suite_selection(root, suite) == config.SUITE_SELECTION_REACH
+            else set(scopes[suite]["modules"])
+        )
+        for suite in SUITES
     }
     # A latest observed failure stays required even when its module is not
     # required. Partial phase failures carry the same obligation.

@@ -7196,3 +7196,305 @@ def test_explicit_check_provenance_separates_generated_and_configured_checks(
     assert "tests" not in verify._covered_checks(
         tmp_path, [*plugin_runs, plugin_full_skip], plugin_tree, plugin_decision, slug="demo"
     )
+
+
+def test_disabled_command_check_is_skipped_everywhere(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`enabled: false` skips a configured static or final check in verification
+    and avoids acquiring the heavy-run lock while keeping its path declarations."""
+    ws, _ = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, unit_lock="none"
+    )
+    target = subprocess.check_output(
+        ["git", "rev-parse", "main"], cwd=tmp_path, text=True
+    ).strip()
+    cfg_path = tmp_path / ".adlc" / "config.yml"
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    for entry in raw["checks"]["commands"]:
+        if entry["name"] == "browser-e2e":
+            entry["enabled"] = False
+    raw["checks"]["commands"].append(
+        {
+            "name": "disabled-static",
+            "command": [sys.executable, "-c", "raise SystemExit(1)"],
+            "scope": "static",
+            "enabled": False,
+            "paths": ["web/"],
+        }
+    )
+    cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    subprocess.run(["git", "add", ".adlc/config.yml"], cwd=tmp_path, check=True)
+    _commit_change(tmp_path, "web/app.ts", "export const x = 9;\n", "web edit")
+    held_calls = _spy_heavy_run_held(monkeypatch)
+
+    assert not affected.is_static_check_input("web/app.ts", root=tmp_path)
+
+    static_report = verify.run_with_wait(ws)
+    assert static_report.passed
+    assert all(c.name != "disabled-static" for c in static_report.checks)
+
+    debug_report = verify.run_debug_cases(ws, [], feature=False)
+    assert debug_report is not None and debug_report.passed
+    assert all(c.name != "browser-e2e" for c in debug_report.checks)
+    assert _starts(tmp_path, "browser") == 0
+    assert len(held_calls) == 0
+
+    merge_report = verify.run_for_merge(ws, target=target)
+    assert merge_report.passed
+    assert all(c.name not in ("browser-e2e", "disabled-static") for c in merge_report.checks)
+    assert _starts(tmp_path, "browser") == 0
+
+
+def test_pytest_suite_selection_changed_tests_and_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`checks.pytest.<suite>.selection: changed-tests` limits automatic and
+    delivery selection to changed test modules of that suite without falling
+    back to the whole suite or adding smoke/qualified readers, preserves full
+    reach invalidation for retention, and keeps `--full` whole-suite; `none`
+    skips the suite outside explicit named runs and `--full`."""
+    (tmp_path / ".adlc").mkdir()
+    (tmp_path / "backend" / "services").mkdir(parents=True)
+    (tmp_path / "backend" / "tests" / "integration").mkdir(parents=True)
+    (tmp_path / "backend" / "services" / "billing.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "backend" / "tests" / "test_unit.py").write_text("def test_u(): pass\n", encoding="utf-8")
+    (tmp_path / "backend" / "tests" / "integration" / "test_changed.py").write_text(
+        "def test_c(): pass\n", encoding="utf-8"
+    )
+    (tmp_path / "backend" / "tests" / "integration" / "test_other.py").write_text(
+        "def test_o(): pass\n", encoding="utf-8"
+    )
+    (tmp_path / ".adlc" / "test-map.yml").write_text(
+        "version: 1\n"
+        "source_trees: [backend/]\n"
+        "test_trees: [backend/tests/]\n"
+        "integration_tree: backend/tests/integration/\n"
+        "smoke:\n"
+        "  application: [backend/tests/test_unit.py]\n",
+        encoding="utf-8",
+    )
+
+    def _write_cfg(integration_selection: str) -> None:
+        (tmp_path / ".adlc" / "config.yml").write_text(
+            "version: 1\n"
+            "checks:\n"
+            "  pytest:\n"
+            "    unit:\n"
+            "      lock: none\n"
+            "    integration:\n"
+            f"      selection: {integration_selection}\n",
+            encoding="utf-8",
+        )
+
+    decision_with_test = affected.Decision(
+        selection=("backend/tests/integration",),
+        reason="uncovered backend/services/billing.py",
+        test_group="application",
+        changed=(
+            "backend/services/billing.py",
+            "backend/tests/integration/test_changed.py",
+        ),
+        baseline="abc123",
+        unit_selection=("backend/tests/test_unit.py",),
+        unit_narrowed=True,
+        integration_narrowed=False,
+        suite_problems={"integration": "unresolved: backend/services/billing.py"},
+        qualified_readers=("backend/tests/integration/test_other.py",),
+    )
+
+    _write_cfg("changed-tests")
+    scopes = verify.resolve_suite_scopes(tmp_path, decision_with_test, "reach")
+    assert scopes["integration"]["status"] == "bounded"
+    assert scopes["integration"]["modules"] == ["backend/tests/integration/test_changed.py"]
+
+    # Retention check still ignores suite selection override so a source edit
+    # invalidates an earlier pass of the changed integration test.
+    raw_scopes = verify.resolve_suite_scopes(
+        tmp_path, decision_with_test, "reach", respect_config=False
+    )
+    assert raw_scopes["integration"]["status"] == "unresolved"
+
+    # Explicit `--full` expands integration to all modules.
+    full_scopes = verify.resolve_suite_scopes(tmp_path, decision_with_test, "full")
+    assert set(full_scopes["integration"]["modules"]) == {
+        "backend/tests/integration/test_changed.py",
+        "backend/tests/integration/test_other.py",
+    }
+
+    # Delivery preparation and required subjects skip smoke and qualified readers.
+    monkeypatch.setattr(affected, "tree_hash", lambda _r, _s=None: "tree1")
+    prepared = verify.prepare_selected_cases(
+        tmp_path, "demo", decision_with_test, [], "reach", retain_from="final"
+    )
+    assert prepared.scopes["integration"]["status"] == "bounded"
+    assert prepared.scopes["integration"]["modules"] == [
+        "backend/tests/integration/test_changed.py"
+    ]
+    assert prepared.additions["integration"] == [
+        "backend/tests/integration/test_changed.py"
+    ]
+    required, _ = verify._required_delivery_subjects(
+        tmp_path,
+        decision_with_test,
+        prepared.scopes,
+        prepared.additions,
+        {"all": (), "adlc": ()},
+        [],
+        "final",
+    )
+    assert required["integration"] == ["backend/tests/integration/test_changed.py"]
+
+    # Source-only change selects 0 integration tests and stays bounded.
+    from dataclasses import replace
+
+    source_only = replace(decision_with_test, changed=("backend/services/billing.py",))
+    scopes_empty = verify.resolve_suite_scopes(tmp_path, source_only, "reach")
+    assert scopes_empty["integration"]["status"] == "bounded"
+    assert scopes_empty["integration"]["modules"] == []
+
+    # `selection: none` skips even changed integration test modules outside `--full`,
+    # while explicit named runs and explicit `--feature` readers still execute.
+    _write_cfg("none")
+    scopes_none = verify.resolve_suite_scopes(tmp_path, decision_with_test, "reach")
+    assert scopes_none["integration"]["status"] == "bounded"
+    assert scopes_none["integration"]["modules"] == []
+    full_none = verify.resolve_suite_scopes(tmp_path, decision_with_test, "full")
+    assert len(full_none["integration"]["modules"]) == 2
+    named_decision = verify._select_named_cases(
+        {"integration": ["backend/tests/integration/test_other.py"]}, "abc123"
+    )
+    for mode_name in ("changed-tests", "none"):
+        _write_cfg(mode_name)
+        named_scopes = verify.resolve_suite_scopes(tmp_path, named_decision, "reach")
+        assert named_scopes["integration"]["modules"] == [
+            "backend/tests/integration/test_other.py"
+        ]
+    prepared_reader = verify.prepare_selected_cases(
+        tmp_path,
+        "demo",
+        decision_with_test,
+        [],
+        "reach",
+        retain_from="debug",
+        delivery_shape=True,
+        readers={"integration": ["backend/tests/integration/test_other.py"]},
+    )
+    assert prepared_reader.scopes["integration"]["modules"] == [
+        "backend/tests/integration/test_other.py"
+    ]
+    # Unresolved delivery failures stay owed even under `selection: none`.
+    owed_node = "backend/tests/integration/test_other.py::test_o"
+    owed_runs = [
+        {
+            "seq": 1,
+            "scope": "final",
+            "suites": {"integration": {"cases": {owed_node: {"outcome": "failed"}}}},
+        }
+    ]
+    owed_required, _ = verify._required_delivery_subjects(
+        tmp_path,
+        decision_with_test,
+        verify.resolve_suite_scopes(tmp_path, decision_with_test, "reach"),
+        {s: [] for s in verify.SUITES},
+        {"all": (), "adlc": ()},
+        owed_runs,
+        "final",
+    )
+    assert owed_required["integration"] == [owed_node]
+
+    # Delivery policy accepts final evidence when `integration` uses `changed-tests`
+    # and deliberately omits `qualified_readers` from `integration`.
+    _write_cfg("changed-tests")
+    passing_phases = {
+        "setup": {"outcome": "passed", "xfail": False, "seconds": 0.0},
+        "call": {"outcome": "passed", "xfail": False, "seconds": 0.0},
+        "teardown": {"outcome": "passed", "xfail": False, "seconds": 0.0},
+    }
+    passing_run = {
+        "seq": 1,
+        "test_group": "application",
+        "suites": {
+            "adlc": {
+                "status": "bounded",
+                "collection": "complete",
+                "execution": "complete",
+                "modules": [],
+                "ids": [],
+                "required_ids": [],
+                "required_subjects": [],
+                "missing_required": [],
+                "uncollected": [],
+                "unfinished": [],
+                "pending": [],
+                "failures": {},
+                "started": {},
+                "cases": {},
+            },
+            "unit": {
+                "status": "bounded",
+                "collection": "complete",
+                "execution": "complete",
+                "modules": ["backend/tests/test_unit.py"],
+                "ids": ["backend/tests/test_unit.py::test_u"],
+                "required_ids": ["backend/tests/test_unit.py::test_u"],
+                "required_subjects": ["backend/tests/test_unit.py"],
+                "missing_required": [],
+                "uncollected": [],
+                "unfinished": [],
+                "pending": [],
+                "failures": {},
+                "started": {},
+                "cases": {
+                    "backend/tests/test_unit.py::test_u": {
+                        "outcome": "passed",
+                        "phases": passing_phases,
+                    }
+                },
+            },
+            "integration": {
+                "status": "bounded",
+                "collection": "complete",
+                "execution": "complete",
+                "modules": ["backend/tests/integration/test_changed.py"],
+                "ids": ["backend/tests/integration/test_changed.py::test_c"],
+                "required_ids": ["backend/tests/integration/test_changed.py::test_c"],
+                "required_subjects": ["backend/tests/integration/test_changed.py"],
+                "missing_required": [],
+                "uncollected": [],
+                "unfinished": [],
+                "pending": [],
+                "failures": {},
+                "started": {},
+                "cases": {
+                    "backend/tests/integration/test_changed.py::test_c": {
+                        "outcome": "passed",
+                        "phases": passing_phases,
+                    }
+                },
+            },
+        },
+    }
+    assert verify.has_delivery_policy(passing_run, tmp_path, decision=decision_with_test)
+    _write_cfg("reach")
+    assert not verify.has_delivery_policy(passing_run, tmp_path, decision=decision_with_test)
+
+    # Disabled deferred checks are excluded from `deferred_check_names`.
+    (tmp_path / ".adlc" / "config.yml").write_text(
+        "version: 1\n"
+        "checks:\n"
+        "  commands:\n"
+        "    - name: browser-e2e\n"
+        "      command: [echo, ok]\n"
+        "      scope: final\n"
+        "      enabled: false\n"
+        "      requires:\n"
+        "        urls: [http://localhost:8100/health]\n",
+        encoding="utf-8",
+    )
+    assert verify.deferred_check_names(tmp_path) == ()
+

@@ -267,3 +267,55 @@ def test_check_exclude_paths_refuses_invalid_and_escaping_patterns(
     assert config.load_config(tmp_path).checks[0].exclude_paths == valid
 
 
+def test_check_enabled_and_pytest_suite_selection_config(tmp_path: Path) -> None:
+    """Verify `checks.commands[].enabled` and `checks.pytest.<suite>.selection`
+    defaults, accepted values, and fail-closed validation."""
+    config_file = tmp_path / ".adlc" / "config.yml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        "version: 1\n"
+        "checks:\n"
+        "  commands:\n"
+        "    - name: browser-e2e\n"
+        "      command: [echo, ok]\n"
+        "      scope: final\n"
+        "      enabled: false\n"
+        "      paths: [frontend/src/]\n"
+        "      invalidate_on: [backend/api/]\n"
+        "    - name: lint\n"
+        "      command: [echo, lint]\n"
+        "  pytest:\n"
+        "    unit:\n"
+        "      lock: none\n"
+        "    integration:\n"
+        "      selection: changed-tests\n",
+        encoding="utf-8",
+    )
+    loaded = config.load_config(tmp_path)
+    assert loaded.checks[0].enabled is False
+    assert loaded.checks[0].paths == ("frontend/src/",)
+    assert loaded.checks[0].invalidate_on == ("backend/api/",)
+    assert loaded.checks[1].enabled is True
+    assert loaded.pytest_suites["unit"].selection == "reach"
+    assert loaded.pytest_suites["integration"].selection == "changed-tests"
+
+    config_file.write_text(
+        "version: 1\n"
+        "checks:\n"
+        "  pytest:\n"
+        "    integration:\n"
+        "      selection: none\n",
+        encoding="utf-8",
+    )
+    assert config.load_config(tmp_path).pytest_suites["integration"].selection == "none"
+
+    for bad_yaml in (
+        "version: 1\nchecks:\n  commands:\n    - name: a\n      command: [echo]\n      enabled: 'no'\n",
+        "version: 1\nchecks:\n  pytest:\n    integration:\n      selection: partial\n",
+    ):
+        config_file.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(StateError):
+            config.load_config(tmp_path)
+
+
+

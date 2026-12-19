@@ -476,6 +476,7 @@ def is_static_check_input(path: str, *, root: Path | None = None) -> bool:
     return any(
         path_matches_check_inputs(path, check, include_invalidate_on=False)
         for check in cfg.checks
+        if check.enabled
     )
 
 
@@ -495,7 +496,7 @@ def inert_checker(
         )
     )
     adlc_trees = tm.adlc_code_trees
-    checks = cfg.checks
+    checks = tuple(c for c in cfg.checks if c.enabled)
     reverse_map = tm.reverse_map
     reverse_trees = tuple(
         sorted(

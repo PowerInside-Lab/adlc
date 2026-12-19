@@ -39,6 +39,13 @@ _VALID_CHECK_SCOPES = frozenset({"static", "final"})
 MACHINE_LOCK = "machine"
 _VALID_LOCKS = (MACHINE_LOCK, "none")
 
+#: The values of `selection` on a pytest suite: `reach` uses the reachability
+#: map and delivery reader rules, `changed-tests` runs only changed or added
+#: test modules of that suite, and `none` skips that suite outside explicit
+#: named runs, `--full`, and batch regression.
+SUITE_SELECTION_REACH = "reach"
+_VALID_SUITE_SELECTIONS = (SUITE_SELECTION_REACH, "changed-tests", "none")
+
 _CONFIG_TOP_KEYS = frozenset(
     {
         "version",
@@ -134,6 +141,7 @@ class CheckConfig:
     results_json: str = ""
     selection: bool = False
     lock: str = MACHINE_LOCK
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -146,6 +154,7 @@ class PytestSuiteConfig:
     readiness_hint: str = ""
     env: dict[str, str] = field(default_factory=dict)
     lock: str = MACHINE_LOCK
+    selection: str = SUITE_SELECTION_REACH
 
 
 @dataclass(frozen=True)
@@ -602,6 +611,18 @@ def _parse_lock(data: dict[str, Any], source: str, field_name: str) -> str:
     return lock
 
 
+def _parse_suite_selection(data: dict[str, Any], source: str, field_name: str) -> str:
+    selection = data.get("selection")
+    if selection is None:
+        return SUITE_SELECTION_REACH
+    if not isinstance(selection, str) or selection not in _VALID_SUITE_SELECTIONS:
+        raise _fail(
+            source,
+            f"`{field_name}.selection` must be one of {list(_VALID_SUITE_SELECTIONS)}, got {selection!r}",
+        )
+    return selection
+
+
 def _parse_check_item(
     raw: Any, source: str, index: int, root: Path | None
 ) -> CheckConfig:
@@ -625,6 +646,7 @@ def _parse_check_item(
         "results_json",
         "selection",
         "lock",
+        "enabled",
     }
     unknown = sorted(set(data) - allowed)
     if unknown:
@@ -715,6 +737,11 @@ def _parse_check_item(
             source,
             f"`{field_name}.selection: true` requires `{field_name}.results_json`",
         )
+    enabled = (
+        _require_bool(data["enabled"], source, f"{field_name}.enabled")
+        if "enabled" in data
+        else True
+    )
     return CheckConfig(
         name=name,
         command=command,
@@ -728,6 +755,7 @@ def _parse_check_item(
         results_json=results_json,
         selection=selection,
         lock=_parse_lock(data, source, field_name),
+        enabled=enabled,
     )
 
 
@@ -746,6 +774,7 @@ def _parse_pytest_suite(
         "readiness_hint",
         "env",
         "lock",
+        "selection",
     }
     # `paths` is retired (`retired_keys`).
     unknown = sorted(set(data) - allowed - {"paths"})
@@ -814,6 +843,7 @@ def _parse_pytest_suite(
         readiness_hint=readiness_hint,
         env=env,
         lock=_parse_lock(data, source, field_name),
+        selection=_parse_suite_selection(data, source, field_name),
     )
 
 
