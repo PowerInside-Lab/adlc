@@ -377,7 +377,10 @@ Legacy missing-mode coordinator records remain coordinator work; explicit conver
 
 In the original Lead session, run `./adlc lead resume <slug>` before more work.
 After compaction, use the same command to reconstruct the pending action from the record rather than from conversation memory.
-If the session moved to a new account or terminal, run `./adlc lead resume <slug>` there in the same worktree to continue the open run after the old writer exits.
+After a change of model, effort, account or terminal, run `./adlc lead resume <slug>` in the same worktree once the previous writer and its children exit.
+A new session on the same harness can continue the open run with a different supported model or effort once ADLC can measure both.
+If a measurement is missing, retry in that session when the evidence is available.
+A pending launch still requires its selected model, effort and reserved terminal.
 If you lost the session, run `./adlc orca start <slug>` with the saved slug.
 Startup preserves the mode and model selection and opens a replacement only after exact evidence proves release of the previous writer and its children.
 A reused PID with a different start time identifies a different process, so it does not hold the feature.

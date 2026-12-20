@@ -4871,6 +4871,19 @@ def _run_hook(
         }[name]
     code, message = handler(payload, root)
     if (
+        code == 0
+        and name == "operator-question"
+        and tool == "claude-code"
+        and payload.get("hook_event_name") == "PreToolUse"
+        and payload.get("tool_name") == operator_record.CLAUDE_QUESTION_TOOL
+    ):
+        # A note beside a choice can be missing from the result by PostToolUse.
+        reminder = (
+            "To add details, choose Other and type your choice and details together. "
+            "A note beside an option may not reach the agent."
+        )
+        print(json.dumps({"systemMessage": reminder}))
+    if (
         tool == "codex"
         and name == "coordinator-stop"
         and code == 2
@@ -4879,8 +4892,6 @@ def _run_hook(
         print(json.dumps({"decision": "block", "reason": message}))
         return 0
     if message:
-        # Claude Code reads the JSON of a successful `PostToolUse` hook from
-        # standard output; every other hook speaks to the agent on standard error.
         print(message, file=sys.stderr)
     return code
 

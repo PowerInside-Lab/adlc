@@ -472,6 +472,13 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         answer["pending_action"] = "launch the outstanding review"
         answer["next_command"] = f"./adlc critic launch {ws.slug}"
     elif (
+        derived.stage == "specification"
+        and answer["next_command"]
+        and not ws.state.get("history")
+        and not str(ws.state.get("title") or "").strip()
+    ):
+        answer["next_command"] += " --title '<feature name in your own words>'"
+    elif (
         not run
         and not questions
         and not owed
@@ -629,44 +636,64 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
                     **saved_checkpoint,
                     "delivery_hold": delivery_hold.read(ws.root, ws.slug),
                 }
-        # A replacement Lead can use another harness than the first selection,
-        # so a moved session is measured against the owner that it continues.
+        # A released owner identifies the harness to inspect. Only an unclaimed
+        # launch still binds the caller to a particular model and effort.
+        previous = local(ws)
         owner_now = (ws.state.get("lead") or {}).get("owner") or {}
-        selection = (
-            local(ws).get("reservation")
-            or {key: owner_now[key] for key in ("tool", "model", "effort") if owner_now}
-            or (ws.state.get("lead") or {}).get("selection")
-            or saved.start["lead"]
+        reservation = previous.get("reservation")
+        selection = reservation or owner_now or saved.start["lead"]
+        claiming_launch = not owner_now or bool(
+            reservation or previous.get("launch_pending")
         )
         tool = selection["tool"]
-        identity = runtime_identity.resolve(root, tool)
+        digest, pid, started = caller(tool)
+        retry = f"retry `./adlc lead resume {slug}` in this session"
+        if not digest:
+            raise state.StateError(
+                f"the {tool} session ID is missing or invalid",
+                f"once {tool} exposes its session ID, {retry}",
+            )
+        if not pid or not started:
+            raise state.StateError(
+                f"cannot identify one native {tool} writer process and its start time",
+                f"run directly from the native {tool} process and {retry}",
+            )
+        identity = runtime_identity.resolve(root, tool).identity
         observed, _, supplied = runtime_identity._measured(
             root, tool, os.environ, codex_root=None, home=None
         )
-        digest, pid, started = caller(tool)
         if (
             not supplied
-            or observed.model == "unknown"
-            or observed.model != identity.identity.model
-            or observed.model != selection["model"]
-            or (
-                selection.get("effort")
-                and identity.identity.effort != selection["effort"]
-            )
-            or not digest
-            or not pid
+            or observed.model == policy.UNKNOWN
+            or observed.model != identity.model
         ):
             raise state.StateError(
-                "Lead resume requires a measured session and exact native writer"
+                f"no consistent model measurement for this {tool} session",
+                f"once the session records its model, {retry}",
+            )
+        if identity.effort == policy.UNKNOWN or (
+            not claiming_launch and observed.effort != identity.effort
+        ):
+            raise state.StateError(
+                f"no consistent effort measurement for this {tool} session",
+                f"once the session reports its effort, {retry}",
+            )
+        if claiming_launch and (
+            identity.model != selection["model"]
+            or (selection.get("effort") and identity.effort != selection["effort"])
+        ):
+            raise state.StateError(
+                "the measured model or effort differs from the pending Lead launch",
+                f"use the selected model and effort in the launch terminal and {retry}",
             )
         table = policy.load(root)
         if tool in policy.runners_of(ws.state).excluded:
             raise state.StateError(f"The Lead harness {tool} is excluded.")
-        old_id = str(((ws.state.get("lead") or {}).get("owner") or {}).get("id") or "")
+        old_id = str(owner_now.get("id") or "")
         owner = {
             "id": orca_cli.new_request_id(),
             "tool": tool,
-            **asdict(identity.identity),
+            **asdict(identity),
             "session_digest": digest,
         }
         if not table.harness(tool) or not table.harness(tool).supports(
@@ -675,7 +702,6 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
             raise state.StateError(
                 "the measured Lead identity is outside the current policy"
             )
-        previous = local(ws)
         if (
             old_id
             and previous.get("native_session")

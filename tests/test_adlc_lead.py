@@ -47,8 +47,7 @@ SAME_IN_ANOTHER_LANGUAGE = "mar. 15 déc. 10:00:00 2026"
 ANOTHER_START = "Tue Dec 15 10:07:11 2026"
 
 
-@pytest.fixture
-def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
+def _prepare_lead(tmp_path: Path, selection: dict[str, str]) -> None:
     subprocess.run(["git", "init", "-q", "-b", "demo", str(tmp_path)], check=True)
     subprocess.run(
         [
@@ -74,9 +73,14 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
         "title": "Demo",
         "description": "Trial",
         "execution_mode": "lead",
-        "lead": {"tool": "codex", "model": "gpt-6.1-sol", "effort": "xhigh"},
+        "lead": selection,
     }
     saved.save(directory / coordination.STATE_FILE)
+
+
+@pytest.fixture
+def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
+    _prepare_lead(tmp_path, {"tool": "codex", "model": "gpt-6.1-sol", "effort": "xhigh"})
     monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, "start-a"))
     monkeypatch.setattr(
         worker_observation, "_processes", lambda: {100: (1, "start-a", "codex")}
@@ -312,6 +316,132 @@ def test_resume_open_run_after_writer_exit(
     assert lifecycle.open_run(current.state) == run
     assert edit.read_text() == "in progress"
     lead.checkpoint(current)
+
+
+def _record_model(path: Path, model: str) -> None:
+    turn = {"type": "assistant", "sessionId": path.stem, "message": {"model": model}}
+    path.write_text(json.dumps(turn) + "\n")
+
+
+@pytest.fixture
+def released_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[state.Workspace, Path]:
+    """An open implementation phase and a new session before its first assistant row."""
+    choice = dict(tool="claude-code", model="claude-fable-5-2", effort="high")
+    _prepare_lead(tmp_path, choice)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_EFFORT", choice["effort"])
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+
+    def session(pid: int) -> Path:
+        session_id = f"00000000-0000-4000-8000-{pid:012d}"
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session_id)
+        monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, f"term_{pid}")
+        monkeypatch.setattr(
+            worker_observation, "manual_identity", lambda tool: (pid, SAVED_START)
+        )
+        monkeypatch.setattr(
+            worker_observation, "_processes", lambda: {pid: (1, SAVED_START, "claude")}
+        )
+        path = runtime_identity.claude_transcript(
+            tmp_path, {"CLAUDE_CODE_SESSION_ID": session_id}
+        )
+        assert path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    _record_model(session(100), choice["model"])
+    lead.resume(tmp_path, "demo")
+    ws = state.load(tmp_path, "demo")
+    ws.state.update(risk="low", workflow={"route": "plan", "stops": "no-stops"})
+    instant = state.now()
+    ws.state["history"].append(
+        {
+            **choice,
+            "seq": 52,  # Resume implementation run 53 as reported in AD-702.
+            "stage": "specification",
+            "started": instant,
+            "finished": instant,
+            "provider": "anthropic",
+            "base_commit": state.head(tmp_path),
+            "verdict": "done",
+            "notes": "Build.",
+        }
+    )
+    control.start(ws, "implement", choice["tool"], instant, phases=("ph5-build",))
+    control.start_phase(ws, "ph5-build", instant)
+    control.decide(
+        ws,
+        instant,
+        question="Keep the draft?",
+        decision="yes",
+        by="user",
+        klass="product",
+    )
+    state.save(ws)
+    return ws, session(200)
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-fable-5-2"])
+def test_resume_implementation_after_model_or_effort_change(
+    released_claude: tuple[state.Workspace, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+) -> None:
+    """AD-702: a released writer's model and effort blocked an open phase."""
+    ws, path = released_claude
+    draft = ws.root / "draft.md"
+    draft.write_text("unfinished")
+    monkeypatch.setenv("CLAUDE_EFFORT", "xhigh")
+    _record_model(path, model)
+    result = lead.resume(ws.root, ws.slug)
+    current = state.load(ws.root, ws.slug)
+    owner = current.state["lead"]["owner"]
+    assert (owner["model"], owner["effort"], owner["session_digest"]) == (
+        model,
+        "xhigh",
+        collector.session_digest("claude-code", path.stem),
+    )
+    assert current.state["lead"]["selection"] == ws.state["lead"]["selection"]
+    assert current.state["lead"]["sessions"][:-1] == ws.state["lead"]["sessions"]
+    assert current.state["lead"]["sessions"][-1]["phase_ids"] == ["ph5-build"]
+    run = lifecycle.open_run(ws.state)
+    assert run and result["run_seq"] == run["seq"]
+    assert lifecycle.open_run(current.state) == run
+    assert control._open_row(current.state["execution"], "phase") == ws.state["execution"][-1]
+    assert current.state["decisions"] == ws.state["decisions"]
+    assert draft.read_text() == "unfinished"
+    control.end_phase(current, "ph5-build", state.now())
+    state.save(current)
+
+
+@pytest.mark.parametrize("first_model", [None, "claude-fable-5-2"])
+def test_pending_replacement_needs_its_measured_model(
+    released_claude: tuple[state.Workspace, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    first_model: str | None,
+) -> None:
+    """A launch value alone or another model must not consume the reservation."""
+    ws, path = released_claude
+    choice = dict(tool="claude-code", model="claude-opus-5-5", effort="high")
+    runtime = lead.local(ws)
+    runtime.update(launch_pending=True, terminal="term_200", reservation=choice)
+    lead.save_local(ws, runtime)
+    monkeypatch.setenv(runtime_identity.LAUNCH_TOOL, choice["tool"])
+    monkeypatch.setenv(runtime_identity.LAUNCH_MODEL, choice["model"])
+    monkeypatch.setenv(runtime_identity.LAUNCH_EFFORT, choice["effort"])
+    if first_model:
+        _record_model(path, first_model)
+    before = pair(ws)
+    with pytest.raises(state.StateError):
+        lead.resume(ws.root, ws.slug)
+    assert pair(ws) == before and lead.local(ws) == runtime
+    _record_model(path, choice["model"])
+    result = lead.resume(ws.root, ws.slug)
+    assert result["owner"]["model"] == choice["model"]
+    run = lifecycle.open_run(ws.state)
+    assert run and result["run_seq"] == run["seq"]
 
 
 @pytest.mark.parametrize("seen", [SAME_IN_ANOTHER_ZONE, SAME_IN_ANOTHER_LANGUAGE])

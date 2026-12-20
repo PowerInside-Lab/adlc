@@ -1074,10 +1074,11 @@ def process_note_lines(slug: str) -> list[str]:
     return [
         "Process notes: record one line in your own words when something blocks "
         "you, an instruction or a document is unclear, you repeat or repair work, "
-        f"a tool fails (add `--subject {'|'.join(observations.SUBJECTS)}`), a "
-        "test fails for a reason outside the change, or the operator complains, "
-        "corrects you, or comments on the process.",
+        "a tool fails, a test fails for a reason outside the change, or the "
+        "operator complains, corrects you, or comments on the process.",
         f"  ./adlc observe {slug} --kind {kinds} --note '<one line>' [--from operator]",
+        f"  Use the optional `--subject {'|'.join(observations.SUBJECTS)}` "
+        f"only with `--kind {observations.TOOL_FAILURE}`.",
     ]
 
 

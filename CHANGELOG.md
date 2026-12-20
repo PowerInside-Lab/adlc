@@ -4,6 +4,20 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.45 — 2026-12-20
+
+### Fixed
+
+- After the previous Lead and its children exit, `./adlc lead resume <slug>` can continue the open run with a different supported model or effort in the same tool and worktree.
+  ADLC keeps the earlier session’s attribution, decisions and merge authority.
+- The first `begin specification` command shown by `./adlc lead resume` includes a `--title` placeholder when the feature has no title.
+- Stage instructions show that the optional `./adlc observe --subject` argument applies only to `--kind tool-failure`.
+
+### Known issues
+
+- Claude Code can omit a note entered beside a selected answer.
+  The question hook now reminds you to choose **Other** and type the choice and its conditions together.
+
 ## 0.2.44 — 2026-12-20
 
 ### Changed

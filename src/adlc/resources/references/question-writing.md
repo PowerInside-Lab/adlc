@@ -85,10 +85,17 @@ Write options that answer the question:
   The label of the option you recommend ends with ` (Recommended)`.
 - A description says what happens next for the operator and the product, in one or two sentences.
   It also carries the reason for a recommendation when the question does not: the suffix alone explains nothing.
+  In Claude Code, use one description to explain how to add details.
+  For example, “To add details, choose Other and type your choice and details together.”
+  Other is the dialog's built-in free-text answer.
+  Claude Code can return the selected label with empty annotations even when the operator typed a note beside the option.
 - Offer only choices that the operator could want.
 - `Explain` says "Tell me what is unclear. Nothing is decided until you answer.", or the same in the operator's language.
   When three real choices fill the options, leave `Explain` out: the operator can ask in the free-text field of the dialog.
-- When a command needs a fixed answer word such as `go`, `stop`, or `explain`, you record that word from the option the operator chose; the operator does not have to read it.
+- Read the choice together with any free text or supplied annotation (`annotations[question].notes`).
+  A condition can limit what the operator authorized.
+  When a command needs a fixed answer word such as `go`, `stop`, or `explain`, record the word that matches the complete answer.
+  The operator does not have to read that word.
 
 Read the question once as the operator before you show it:
 

@@ -1401,9 +1401,12 @@ Actual child launch refreshes quota and prefers an eligible independent provider
 The record save checks the current disk owner under the record lock, so a superseded session cannot write even after its earlier command lock is released.
 Verification records, completion commits, question checkpoints, timeline refresh, and archive preparation retain this ownership requirement.
 A live or unresolved Lead retains the runtime lease between stages; only its own `./adlc sync` switches the release during the feature ([Release activation](#release-activation)).
-After a session moves to another account or terminal, run `./adlc lead resume <slug>` there in the same worktree.
-When the previous writer and its children have exited, resume records the new terminal and continues the open run.
-The saved terminal reserves only a pending launch; after the claim it routes messages.
+After a change of model, effort, account or terminal, run `./adlc lead resume <slug>` in the same worktree.
+When the previous writer and its children have exited, a new session on the same harness can continue the open run with any supported measured model and effort.
+ADLC records the new session and keeps the previous session's attribution.
+An outstanding launch still requires its selected model, effort and reserved terminal because the launched session has yet to claim the work.
+After the claim the terminal only routes messages.
+If the session has yet to record its model or effort, repeat the command in that session when the missing measurement is available.
 A process number that shows another start time belongs to another process, so it holds nothing and receives no signal.
 `ps` prints a start time in the time zone and the language of its caller, so a start time that differs only as one instant differs between two time zones, or that cannot be read, proves neither process.
 That start time, an unreadable process table, a missing child exit report, or a lost local runtime file still leaves ownership unresolved, because none proves an exit.
