@@ -73,11 +73,34 @@ SUITE_STATES = ("finished", "unfinished")
 _BROWSER_SUITE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
 
+def _final_suite_entries(root: Path) -> tuple[tuple[str, str], ...]:
+    """`(configured_check_name, note_suite_name)` for each `scope: final` check,
+    preserving distinct note keys that match `_BROWSER_SUITE_NAME`."""
+    entries: list[tuple[str, str]] = []
+    used: set[str] = set()
+    for raw_name in verify.final_check_names(root, include_disabled=True):
+        stripped = raw_name.removeprefix("browser-")
+        candidate = re.sub(r"[^a-z0-9_-]+", "-", stripped.lower()).strip("-_") or "suite"
+        if not candidate[0].isalnum():
+            candidate = f"s-{candidate}"
+        if candidate in used:
+            full = re.sub(r"[^a-z0-9_-]+", "-", raw_name.lower()).strip("-_") or "suite"
+            if not full[0].isalnum():
+                full = f"s-{full}"
+            candidate = full
+        base = candidate
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used.add(candidate)
+        entries.append((raw_name, candidate))
+    return tuple(entries)
+
+
 def browser_suites(root: Path) -> tuple[str, ...]:
-    """The configured deferred check suites for `root`, without any `browser-` prefix."""
-    return tuple(
-        name.removeprefix("browser-") for name in verify.deferred_check_names(root)
-    )
+    """The configured `scope: final` command check suite note keys for `root`."""
+    return tuple(suite_key for _, suite_key in _final_suite_entries(root))
 #: A browser suite either started and ended (`finished`, with its counts) or
 #: stopped on a prerequisite before it started (`not-run`, with its reason).
 BROWSER_STATES = ("finished", "not-run")
@@ -1153,6 +1176,14 @@ def run(root: Path) -> tuple[int, list[str]]:
     does. Remote publication runs only after the test lock is released.
     """
     commit = _clean_head(root)
+    overrides = config.non_default_check_overrides(config.load_config(root))
+    if overrides and (guarded_branch := _commit_requires_full_check_config(root, commit)):
+        raise StateError(
+            f"batch regression on {guarded_branch} requires full check configuration in "
+            f"{config.CONFIG_PATH.as_posix()} (found {'; '.join(overrides)})",
+            "restore `enabled: true` and `selection: reach` in `.adlc/config.yml` "
+            "before running batch regression on this branch",
+        )
     if (root / ".adlc" / "lock").is_file() and (
         root / ".adlc" / "bootstrap.py"
     ).is_file():
@@ -1228,7 +1259,7 @@ def run(root: Path) -> tuple[int, list[str]]:
             )
             scopes |= slow
             checks += slow_checks
-            browser = _run_browser_suites(root, commit)
+            browser = _run_browser_suites(root, commit, out_checks=checks)
             if (
                 _rev(root, "HEAD") != commit
                 or tree == "unknown"
@@ -1436,12 +1467,35 @@ def _run_slow_suites(
     return {"adlc-slow": scopes["unit"], "integration-slow": scopes["integration"]}, checks
 
 
-def _run_browser_suites(root: Path, commit: str) -> dict[str, BrowserResult] | None:
-    """Run configured deferred/browser checks after pytest suites, or return None
-    when none are configured."""
-    names = browser_suites(root)
-    if not names:
+def _commit_requires_full_check_config(root: Path, commit: str) -> str:
+    """Return the default or protected branch name governing `commit`, or `""`
+    when `commit` belongs only to a non-default, non-protected branch."""
+    head_branch = _git(root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    if head_branch and config.requires_full_check_config(root, head_branch):
+        return head_branch
+    default_head = workspace.default_branch_head(root)
+    if default_head is None:
+        return head_branch or "HEAD"
+    guarded = dict.fromkeys((default_head[0], *config.load_config(root).protected_branches))
+    for branch_name in guarded:
+        for ref in (f"refs/remotes/origin/{branch_name}", f"refs/heads/{branch_name}"):
+            if _git(root, "merge-base", "--is-ancestor", commit, ref).returncode == 0:
+                return branch_name
+    return ""
+
+
+def _run_browser_suites(
+    root: Path,
+    commit: str,
+    *,
+    out_checks: list[verify.Check] | None = None,
+) -> dict[str, BrowserResult] | None:
+    """Run configured `scope: final` checks after pytest suites, or return
+    None when none are configured."""
+    entries = _final_suite_entries(root)
+    if not entries:
         return None
+    names = tuple(suite_key for _, suite_key in entries)
     if heavy_run.stopping():
         return {
             name: BrowserResult(
@@ -1449,19 +1503,23 @@ def _run_browser_suites(root: Path, commit: str) -> dict[str, BrowserResult] | N
             )
             for name in names
         }
-    checks = {
-        check.name: check
-        for check in verify.run_browser_suites(
-            root,
-            _whole_suites(commit, root),
-            "full",
-            selection_base=commit,
-            tree=affected.tree_hash(root, "", revision=commit),
-        )
-    }
+    print(f"browser suites: {', '.join(names)}", flush=True)
+    executed = verify.run_browser_suites(
+        root,
+        _whole_suites(commit, root),
+        "full",
+        owned=True,
+        selection_base=commit,
+        tree=affected.tree_hash(root, "", revision=commit),
+        deferred=None,
+        include_disabled=True,
+    )
+    if out_checks is not None:
+        out_checks.extend(executed)
+    checks = {check.name: check for check in executed}
     return {
-        name: _browser_result(checks.get(f"browser-{name}") or checks.get(name))
-        for name in names
+        suite_key: _browser_result(checks.get(raw_name))
+        for raw_name, suite_key in entries
     }
 
 
@@ -1472,6 +1530,10 @@ def _browser_result(check: verify.Check | None) -> BrowserResult:
         # A prerequisite stop: the reason is ADLC's own text or one of the
         # suite's fixed prerequisite texts, collapsed to one line.
         return BrowserResult("not-run", {}, " ".join(check.skipped.split()))
+    if check.stopped:
+        return BrowserResult(
+            "not-run", {}, "the run was stopped during the browser suites"
+        )
     counts = {
         word: count
         for word in COUNT_WORDS

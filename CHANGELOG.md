@@ -4,6 +4,20 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.44 — 2026-12-20
+
+### Changed
+
+- `./adlc merge` and `./adlc regression run` refuse `checks.commands[].enabled: false` and any `checks.pytest.<suite>.selection` value other than `reach` when targeting or certifying the repository's default branch or `protected_branches`.
+  Non-default batch branches continue to accept those settings.
+- With `checks.pytest.<suite>.selection: changed-tests`, `./adlc verify` and `./adlc merge` continue to run configured `schema_trees.migration_check` modules on migration edits and named `source_audits` cases of that suite, while omitting smoke modules, content readers, and whole-tier fallback.
+  See the [configuration guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md).
+
+### Fixed
+
+- `./adlc regression run` executes all configured `scope: final` command checks (including checks without `requires` and `scope: final` checks deferred from per-feature verification on a non-default batch branch) and records each result under `browser`.
+  An interrupted `scope: final` check records `not-run` instead of concluding the commit as `failed`.
+
 ## 0.2.43 — 2026-12-19
 
 ### New

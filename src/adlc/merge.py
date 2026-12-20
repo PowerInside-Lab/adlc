@@ -54,6 +54,7 @@ from adlc import (
     affected,
     clock,
     commit,
+    config,
     delivery_hold,
     delivery_lease,
     execution,
@@ -1995,6 +1996,61 @@ def _post_close_review_problems(ws: Workspace, *, source: str) -> list[str]:
     return problems
 
 
+def _target_check_config_problems(
+    root: Path, *, source: str, target: str, target_ref: str
+) -> list[str]:
+    """Delivery problems when merging into the default or a protected branch
+    leaves `.adlc/config.yml` with narrowed or disabled checks."""
+    tree_ref = source
+    if target:
+        merged = _git(root, "merge-tree", "--write-tree", target, source)
+        if merged.returncode == 0 and merged.stdout.strip():
+            tree_ref = merged.stdout.splitlines()[0].strip()
+    config_rel = config.CONFIG_PATH.as_posix()
+    if _git(root, "cat-file", "-e", f"{tree_ref}:{config_rel}").returncode != 0:
+        return []
+    shown = _git(root, "show", f"{tree_ref}:{config_rel}")
+    if shown.returncode != 0:
+        if config.requires_full_check_config(root, target_ref):
+            return [
+                f"delivery to {target_ref} could not read {config_rel} from candidate tree"
+            ]
+        return []
+    try:
+        candidate_cfg = config.parse_config_text(shown.stdout)
+    except StateError as error:
+        return [str(error)]
+    target_protected: tuple[str, ...] = ()
+    if (
+        target
+        and _git(root, "cat-file", "-e", f"{target}:{config_rel}").returncode == 0
+    ):
+        target_shown = _git(root, "show", f"{target}:{config_rel}")
+        if target_shown.returncode == 0:
+            try:
+                target_protected = config.parse_config_text(
+                    target_shown.stdout
+                ).protected_branches
+            except StateError:
+                target_protected = (target_ref,)
+        else:
+            target_protected = (target_ref,)
+    if not (
+        config.requires_full_check_config(root, target_ref)
+        or target_ref in candidate_cfg.protected_branches
+        or target_ref in target_protected
+    ):
+        return []
+    overrides = config.non_default_check_overrides(candidate_cfg)
+    if not overrides:
+        return []
+    return [
+        f"delivery to {target_ref} requires full check configuration in {config_rel} "
+        f"(found {'; '.join(overrides)}); restore enabled: true and selection: reach "
+        f"before merging into {target_ref}"
+    ]
+
+
 def _resolve(ws: Workspace) -> _Found:
     """Fetch both branches, resolve the commits and the feature checkout, and
     check them; write nothing but the two remote-tracking refs."""
@@ -2024,6 +2080,9 @@ def _resolve(ws: Workspace) -> _Found:
         if hold is not None:
             problems.append(delivery_hold.format_problem(ws.slug, hold))
         problems += _post_close_review_problems(ws, source=source)
+        problems += _target_check_config_problems(
+            root, source=source, target=target, target_ref=target_ref
+        )
     counted = (
         _git(root, "rev-list", "--count", f"{target}..refs/heads/{target_ref}")
         if target

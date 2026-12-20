@@ -1269,6 +1269,44 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     )
 
 
+def parse_config_text(text: str) -> ProjectConfig:
+    """Parse `.adlc/config.yml` YAML text without filesystem checks."""
+    return _parse_config_text(text, "")
+
+
+def non_default_check_overrides(cfg: ProjectConfig) -> list[str]:
+    """Configured check overrides (`enabled: false` or `selection != 'reach'`)
+    that narrow verification below full repository coverage."""
+    overrides: list[str] = []
+    for check in cfg.checks:
+        if not check.enabled:
+            overrides.append(f"checks.commands[{check.name}].enabled is false")
+    for suite_name, suite_cfg in sorted(cfg.pytest_suites.items()):
+        if suite_cfg.selection != SUITE_SELECTION_REACH:
+            overrides.append(
+                f"checks.pytest.{suite_name}.selection is {suite_cfg.selection!r}"
+            )
+    return overrides
+
+
+def requires_full_check_config(root: Path, branch: str) -> bool:
+    """True when `branch` is a protected branch or the repository's default
+    branch (`origin/HEAD`), or when the default branch cannot be resolved."""
+    from adlc import workspace
+
+    cfg = load_config(root)
+    try:
+        normalized = workspace.normalize_branch(branch) if branch else ""
+    except ValueError:
+        return True
+    if not normalized or normalized in cfg.protected_branches:
+        return True
+    default_head = workspace.default_branch_head(root)
+    if default_head is None:
+        return True
+    return normalized == default_head[0]
+
+
 _CONFIG_STAT_CACHE: dict[tuple[str, int, int, int, int], ProjectConfig] = {}
 _TEST_MAP_STAT_CACHE: dict[tuple[str, int, int, int, int], TestMapConfig] = {}
 

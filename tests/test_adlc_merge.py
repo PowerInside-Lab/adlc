@@ -4155,3 +4155,119 @@ def test_ad642_queue_expiry_and_external_non_fast_forward_refresh(
     assert not _lock_is_held()
     assert delivered.merge_commit == _remote(primary, "main")
     assert merge._is_ancestor(primary, raced["moved"], delivered.merge_commit)
+
+
+def test_merge_refuses_narrowed_check_config_into_default_or_protected_branch(
+    checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`./adlc merge` refuses delivering `enabled: false` or `selection != 'reach'`
+    into the default branch or `protected_branches`, while permitting non-default
+    batch branches and permitting delivery once full check settings are restored."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+
+    # Create non-default `batch/new-pricing` and protected `prod` on origin
+    # (recording `protected_branches: [prod]` on `origin/prod` itself too).
+    main_sha = _git(primary, "rev-parse", "main")
+    _git(primary, "push", "-q", "origin", f"{main_sha}:refs/heads/batch/new-pricing")
+    _git(primary, "switch", "-q", "-c", "prod")
+    primary_cfg = (primary / ".adlc/config.yml").read_text(encoding="utf-8")
+    _write(
+        primary,
+        ".adlc/config.yml",
+        primary_cfg.rstrip() + "\nprotected_branches:\n  - prod\n",
+    )
+    _git(primary, "add", ".adlc/config.yml")
+    _git(primary, "commit", "-qm", "protect prod on prod")
+    _git(primary, "push", "-q", "origin", "prod")
+    _git(primary, "switch", "-q", "main")
+
+    cfg_path = feature / ".adlc/config.yml"
+    original_cfg = cfg_path.read_text(encoding="utf-8")
+    narrowed_cfg = (
+        original_cfg.rstrip()
+        + "\nprotected_branches:\n  - prod\n"
+        + "checks:\n"
+        + "  commands:\n"
+        + "    - name: browser-e2e\n"
+        + "      command: ['true']\n"
+        + "      scope: final\n"
+        + "      enabled: false\n"
+        + "  pytest:\n"
+        + "    integration:\n"
+        + "      selection: changed-tests\n"
+    )
+    _write(feature, ".adlc/config.yml", narrowed_cfg)
+    _git(feature, "add", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "chore: narrow checks for batch experiment")
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-config.md",
+    )
+
+    # 1. Targeting default branch `main` refuses narrowed config.
+    prepared_main = merge.prepare(state.load(feature, SLUG))
+    assert not prepared_main.eligible
+    assert any(
+        "delivery to main requires full check configuration in .adlc/config.yml" in p
+        for p in prepared_main.problems
+    )
+
+    # 2. Targeting protected branch `prod` also refuses narrowed config.
+    ws_prod = state.load(feature, SLUG)
+    ws_prod.state["base_branch"] = "prod"
+    state.save(ws_prod)
+    _git(feature, "add", f"docs/features/{SLUG}/adlc.yml")
+    _git(feature, "commit", "-qm", "chore: target prod")
+    prepared_prod = merge.prepare(state.load(feature, SLUG))
+    assert not prepared_prod.eligible
+    assert any(
+        "delivery to prod requires full check configuration in .adlc/config.yml" in p
+        for p in prepared_prod.problems
+    )
+
+    # 3. Targeting non-default `batch/new-pricing` allows narrowed config.
+    ws_batch = state.load(feature, SLUG)
+    ws_batch.state["base_branch"] = "batch/new-pricing"
+    state.save(ws_batch)
+    _git(feature, "add", f"docs/features/{SLUG}/adlc.yml")
+    _git(feature, "commit", "-qm", "chore: target batch branch")
+    prepared_batch = merge.prepare(state.load(feature, SLUG))
+    assert prepared_batch.eligible is True
+
+    # 4. Restoring `enabled: true` and `selection: reach` re-enables delivery to `main`.
+    restored_cfg = (
+        original_cfg.rstrip()
+        + "\nprotected_branches:\n  - prod\n"
+        + "checks:\n"
+        + "  commands:\n"
+        + "    - name: browser-e2e\n"
+        + "      command: ['true']\n"
+        + "      scope: final\n"
+        + "      enabled: true\n"
+        + "  pytest:\n"
+        + "    integration:\n"
+        + "      selection: reach\n"
+    )
+    ws_main = state.load(feature, SLUG)
+    ws_main.state.pop("base_branch", None)
+    state.save(ws_main)
+    _write(feature, ".adlc/config.yml", restored_cfg)
+    _git(feature, "add", ".adlc/config.yml", f"docs/features/{SLUG}/adlc.yml")
+    _git(feature, "commit", "-qm", "chore: restore full checks for main")
+    _run_post_close_critic(
+        feature,
+        monkeypatch,
+        stage="code-review",
+        tool="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        report_path=f"docs/features/{SLUG}/code-review-restored.md",
+    )
+    prepared_restored = merge.prepare(state.load(feature, SLUG))
+    assert prepared_restored.eligible is True

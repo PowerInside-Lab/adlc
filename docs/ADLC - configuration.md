@@ -197,6 +197,7 @@ ADLC runs `command` as a list of arguments from the repository root, without a s
 | `results_json` | none | A file with `{"cases": [{"status": ...}]}` that the command writes; ADLC deletes it before the run and reads the counts from it. Required when `selection: true`. |
 | `selection` | `false` | Opt in to ADLC project test selection: ADLC passes changed paths and request mode via `ADLC_CHECK_INPUT`, validates extended `results_json` selection and execution evidence, and records redacted outcomes. Checks without `selection: true` keep their existing execution, count reading, and pass/fail behavior unchanged. |
 | `lock` | `machine` | For a `scope: final` check: `machine` queues the run under the machine-wide test lock; `none` states that the check shares no database, server, or other machine resource with another run ([The machine-wide test lock](#the-machine-wide-test-lock)). |
+| `enabled` | `true` | `false` skips the check in feature and delivery verification on non-default batch branches while keeping its path declarations intact; `./adlc regression run` still executes configured `scope: final` checks, and `./adlc merge` and `./adlc regression run` refuse `enabled: false` on the default branch and `protected_branches`. |
 
 A `requires` block has optional `primary_checkout` (boolean), `urls` (HTTP(S) URLs), and `env` (nonempty environment variable names).
 ADLC defers the check when a declared condition is missing, without a separate defer switch.
@@ -455,6 +456,7 @@ The suite names are `unit` and `integration`: `test-map.yml` `integration_tree` 
 | `readiness_hint` | `""` | The text that ADLC shows when the readiness command fails, for example how to start the database. |
 | `env` | `{}` | Environment variables for pytest and for the readiness command. `{root}` in a value becomes the absolute repository root. |
 | `lock` | `machine` | `machine` queues the run under the machine-wide test lock; `none` states that the suite's tests share no database, server, or other machine resource with another run ([The machine-wide test lock](#the-machine-wide-test-lock)). |
+| `selection` | `reach` | Automatic feature and delivery selection on non-default batch branches: `reach` runs full reach/reader selection; `changed-tests` runs changed or added test modules of the suite plus configured delivery additions (`schema_trees.migration_check`) and named source audits without whole-tier fallback or smoke/reader modules; `none` skips automatic selection outside named runs, `--full`, and `./adlc regression run`. `./adlc merge` and `./adlc regression run` refuse values other than `reach` on the default branch and `protected_branches`. |
 
 `./adlc verify` starts pytest with the ADLC plugin (`-p adlc_pytest_plugin`); the pytest configuration of the repository needs no change for it.
 

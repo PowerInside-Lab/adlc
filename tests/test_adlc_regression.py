@@ -62,7 +62,7 @@ from adlc import control, regression, verify
 regression._test_server_problem = lambda root: ""
 verify.run_browser_suites = lambda root, decision, mode, **kwargs: [
     verify.Check(name, "fake", summaries=[{"passed": 1}])
-    for name in verify.deferred_check_names(root)
+    for name in verify.final_check_names(root, include_disabled=True)
 ]
 raise SystemExit(control.main(["regression", "run"], root=Path(sys.argv[1])))
 """
@@ -181,7 +181,7 @@ def _browser_checks(
         return [
             checks.get(name.removeprefix("browser-"))
             or verify.Check(name, "fake", summaries=[{"passed": 1}])
-            for name in verify.deferred_check_names(root)
+            for name in verify.final_check_names(root, include_disabled=True)
         ]
 
     fake.calls = calls  # type: ignore[attr-defined]
@@ -1126,3 +1126,145 @@ def test_regression_run_records_and_prunes_reach_map_across_all_test_trees(
         "tools/cli/helper.py"
         in published.modules["tools/persona_harness_tests/test_harness_fixture.py"]
     )
+
+
+def test_regression_runs_non_deferred_final_checks_and_guards_default_branch(
+    batch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`./adlc regression run` executes non-deferred `scope: final` browser checks
+    (even when deferred from per-feature verification on a batch branch), records
+    stopped browser checks as `not-run` (`incomplete`), and refuses narrowed check
+    configuration on the default branch or `protected_branches`."""
+    # Restore the real `verify.run_browser_suites` so the configured command executes.
+    import importlib
+
+    real_run_browser_suites = importlib.reload(verify).run_browser_suites
+    monkeypatch.setattr(verify, "run_browser_suites", real_run_browser_suites)
+
+    marker_path = batch.parent / "browser-ran.txt"
+    cfg = yaml.safe_load((batch / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["protected_branches"] = ["prod"]
+    cfg["checks"] = {
+        "commands": [
+            {
+                "name": "browser-e2e",
+                "command": [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import json, pathlib; "
+                        f"pathlib.Path({str(marker_path)!r}).write_text('ran', encoding='utf-8'); "
+                        "pathlib.Path('results.json').write_text("
+                        "json.dumps({'cases': [{'status': 'passed'}, {'status': 'passed'}]}), "
+                        "encoding='utf-8')"
+                    ),
+                ],
+                "scope": "final",
+                "results_json": "results.json",
+                "redact_output": True,
+            }
+        ]
+    }
+    _write(
+        batch,
+        {
+            ".gitignore": "__pycache__/\n.pytest_cache/\n.adlc-cache/\n.venv/\nresults.json\n",
+            ".adlc/config.yml": yaml.safe_dump(cfg, sort_keys=False),
+        },
+    )
+    main_head = _commit(batch, {}, "non-deferred browser-e2e on main")
+    _push(batch)
+
+    assert verify.deferred_check_names(batch) == ()
+    assert regression.browser_suites(batch) == ("e2e",)
+    code, out, err = _command(batch, capsys, "run")
+    assert code == 0, out + err
+    assert marker_path.read_text(encoding="utf-8") == "ran"
+    recorded = regression._result(batch, main_head)
+    assert recorded is not None
+    assert recorded.result == "passed"
+    assert recorded.browser is not None
+    assert recorded.browser["e2e"].state == "finished"
+    assert recorded.browser["e2e"].counts == {"passed": 2}
+
+    # Stopped browser check records `not-run` (`incomplete`), not `failed`, while
+    # an already-finished failure stays `finished` even if `heavy_run.stopping()` is true.
+    stopped_res = regression._browser_result(
+        verify.Check("browser-e2e", "fake", returncode=143, stopped="terminated")
+    )
+    assert stopped_res.state == "not-run"
+    monkeypatch.setattr(heavy_run, "stopping", lambda: True)
+    failed_res = regression._browser_result(
+        verify.Check("browser-e2e", "fake", returncode=1, summaries=[{"failed": 1}])
+    )
+    assert failed_res.state == "finished"
+    assert failed_res.counts == {"failed": 1}
+    monkeypatch.setattr(heavy_run, "stopping", lambda: False)
+
+    # Distinct final checks `e2e`, `browser-e2e`, and `API.smoke` produce distinct
+    # valid `_BROWSER_SUITE_NAME` note keys without shadowing.
+    cfg_multi = copy_multi = yaml.safe_load(
+        (batch / ".adlc/config.yml").read_text(encoding="utf-8")
+    )
+    copy_multi["checks"]["commands"] = [
+        {"name": "e2e", "command": ["true"], "scope": "final"},
+        {"name": "browser-e2e", "command": ["true"], "scope": "final"},
+        {"name": "API.smoke", "command": ["true"], "scope": "final"},
+    ]
+    _write(batch, {".adlc/config.yml": yaml.safe_dump(cfg_multi, sort_keys=False)})
+    assert regression.browser_suites(batch) == ("e2e", "browser-e2e", "api-smoke")
+    _git(batch, "checkout", "-q", "--", ".adlc/config.yml")
+
+    # Narrowing checks on `main` (and detached HEAD at `origin/main`) is refused.
+    cfg["checks"]["commands"][0]["enabled"] = False
+    cfg["checks"]["pytest"] = {"integration": {"selection": "changed-tests"}}
+    narrowed_main = _commit(
+        batch,
+        {".adlc/config.yml": yaml.safe_dump(cfg, sort_keys=False)},
+        "accidentally narrow config on main",
+    )
+    _push(batch)
+    code, out, err = _command(batch, capsys, "run")
+    assert code != 0
+    assert "requires full check configuration" in (out + err)
+    _git(batch, "checkout", "-q", "--detach", narrowed_main)
+    code, out, err = _command(batch, capsys, "run")
+    assert code != 0
+    assert "requires full check configuration" in (out + err)
+
+    # Restore `main`, then create non-default `batch/new-pricing` with narrowed
+    # feature verification: batch regression is permitted and still runs `browser-e2e`!
+    _git(batch, "switch", "-q", "main")
+    cfg_full = copy_cfg = yaml.safe_load(
+        (batch / ".adlc/config.yml").read_text(encoding="utf-8")
+    )
+    copy_cfg["checks"]["commands"][0]["enabled"] = True
+    copy_cfg["checks"]["pytest"] = {"integration": {"selection": "reach"}}
+    _commit(
+        batch,
+        {".adlc/config.yml": yaml.safe_dump(cfg_full, sort_keys=False)},
+        "restore full config on main",
+    )
+    _push(batch)
+
+    _git(batch, "switch", "-q", "-c", "batch/new-pricing")
+    cfg["checks"]["commands"][0]["enabled"] = False
+    cfg["checks"]["pytest"] = {"integration": {"selection": "changed-tests"}}
+    batch_head = _commit(
+        batch,
+        {".adlc/config.yml": yaml.safe_dump(cfg, sort_keys=False)},
+        "narrow per-feature checks on batch branch",
+    )
+    _git(batch, "push", "-q", "origin", "batch/new-pricing")
+    marker_path.unlink(missing_ok=True)
+    _git(batch, "checkout", "-q", "--detach", batch_head)
+    code, out, err = _command(batch, capsys, "run")
+    assert code == 0, out + err
+    assert marker_path.read_text(encoding="utf-8") == "ran"
+    batch_recorded = regression._result(batch, batch_head)
+    assert batch_recorded is not None
+    assert batch_recorded.result == "passed"
+    assert batch_recorded.browser is not None
+    assert batch_recorded.browser["e2e"].counts == {"passed": 2}

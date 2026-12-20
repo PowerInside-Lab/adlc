@@ -7269,13 +7269,25 @@ def test_pytest_suite_selection_changed_tests_and_none(
     (tmp_path / "backend" / "tests" / "integration" / "test_other.py").write_text(
         "def test_o(): pass\n", encoding="utf-8"
     )
+    (tmp_path / "backend" / "tests" / "integration" / "test_migrations.py").write_text(
+        "def test_mig(): pass\n", encoding="utf-8"
+    )
+    (tmp_path / "backend" / "tests" / "integration" / "test_audit.py").write_text(
+        "def test_integ_audit(): pass\n", encoding="utf-8"
+    )
     (tmp_path / ".adlc" / "test-map.yml").write_text(
         "version: 1\n"
         "source_trees: [backend/]\n"
         "test_trees: [backend/tests/]\n"
         "integration_tree: backend/tests/integration/\n"
+        "schema_trees:\n"
+        "  migrations: backend/alembic/versions/\n"
+        "  migration_check: backend/tests/integration/test_migrations.py\n"
         "smoke:\n"
-        "  application: [backend/tests/test_unit.py]\n",
+        "  application: [backend/tests/test_unit.py]\n"
+        "source_audits:\n"
+        "  all:\n"
+        "    - backend/tests/integration/test_audit.py::test_integ_audit\n",
         encoding="utf-8",
     )
 
@@ -7324,9 +7336,12 @@ def test_pytest_suite_selection_changed_tests_and_none(
     assert set(full_scopes["integration"]["modules"]) == {
         "backend/tests/integration/test_changed.py",
         "backend/tests/integration/test_other.py",
+        "backend/tests/integration/test_migrations.py",
+        "backend/tests/integration/test_audit.py",
     }
 
-    # Delivery preparation and required subjects skip smoke and qualified readers.
+    # Delivery preparation and required subjects skip smoke and qualified readers,
+    # while keeping configured source_audits and migration delivery_additions.
     monkeypatch.setattr(affected, "tree_hash", lambda _r, _s=None: "tree1")
     prepared = verify.prepare_selected_cases(
         tmp_path, "demo", decision_with_test, [], "reach", retain_from="final"
@@ -7338,18 +7353,23 @@ def test_pytest_suite_selection_changed_tests_and_none(
     assert prepared.additions["integration"] == [
         "backend/tests/integration/test_changed.py"
     ]
+    assert prepared.settings is not None
     required, _ = verify._required_delivery_subjects(
         tmp_path,
         decision_with_test,
         prepared.scopes,
         prepared.additions,
-        {"all": (), "adlc": ()},
+        prepared.settings.source_audits,
         [],
         "final",
     )
-    assert required["integration"] == ["backend/tests/integration/test_changed.py"]
+    assert required["integration"] == [
+        "backend/tests/integration/test_changed.py",
+        "backend/tests/integration/test_audit.py::test_integ_audit",
+    ]
 
-    # Source-only change selects 0 integration tests and stays bounded.
+    # Source-only change selects 0 integration tests and stays bounded, while
+    # a migration change under `schema_trees.migrations` still selects `migration_check`.
     from dataclasses import replace
 
     source_only = replace(decision_with_test, changed=("backend/services/billing.py",))
@@ -7357,14 +7377,31 @@ def test_pytest_suite_selection_changed_tests_and_none(
     assert scopes_empty["integration"]["status"] == "bounded"
     assert scopes_empty["integration"]["modules"] == []
 
-    # `selection: none` skips even changed integration test modules outside `--full`,
-    # while explicit named runs and explicit `--feature` readers still execute.
+    migration_change = replace(
+        decision_with_test,
+        changed=("backend/alembic/versions/0001_init.py",),
+    )
+    scopes_mig = verify.resolve_suite_scopes(tmp_path, migration_change, "reach")
+    assert scopes_mig["integration"]["modules"] == [
+        "backend/tests/integration/test_migrations.py"
+    ]
+    prepared_mig = verify.prepare_selected_cases(
+        tmp_path, "demo", migration_change, [], "reach", retain_from="final"
+    )
+    assert prepared_mig.additions["integration"] == [
+        "backend/tests/integration/test_migrations.py"
+    ]
+
+    # `selection: none` skips changed integration test modules, migration_check, and
+    # source_audits outside `--full`, while explicit named runs and `--feature` readers execute.
     _write_cfg("none")
     scopes_none = verify.resolve_suite_scopes(tmp_path, decision_with_test, "reach")
     assert scopes_none["integration"]["status"] == "bounded"
     assert scopes_none["integration"]["modules"] == []
+    scopes_none_mig = verify.resolve_suite_scopes(tmp_path, migration_change, "reach")
+    assert scopes_none_mig["integration"]["modules"] == []
     full_none = verify.resolve_suite_scopes(tmp_path, decision_with_test, "full")
-    assert len(full_none["integration"]["modules"]) == 2
+    assert len(full_none["integration"]["modules"]) == 4
     named_decision = verify._select_named_cases(
         {"integration": ["backend/tests/integration/test_other.py"]}, "abc123"
     )
@@ -7460,10 +7497,22 @@ def test_pytest_suite_selection_changed_tests_and_none(
                 "status": "bounded",
                 "collection": "complete",
                 "execution": "complete",
-                "modules": ["backend/tests/integration/test_changed.py"],
-                "ids": ["backend/tests/integration/test_changed.py::test_c"],
-                "required_ids": ["backend/tests/integration/test_changed.py::test_c"],
-                "required_subjects": ["backend/tests/integration/test_changed.py"],
+                "modules": [
+                    "backend/tests/integration/test_changed.py",
+                    "backend/tests/integration/test_audit.py",
+                ],
+                "ids": [
+                    "backend/tests/integration/test_changed.py::test_c",
+                    "backend/tests/integration/test_audit.py::test_integ_audit",
+                ],
+                "required_ids": [
+                    "backend/tests/integration/test_changed.py::test_c",
+                    "backend/tests/integration/test_audit.py::test_integ_audit",
+                ],
+                "required_subjects": [
+                    "backend/tests/integration/test_changed.py",
+                    "backend/tests/integration/test_audit.py::test_integ_audit",
+                ],
                 "missing_required": [],
                 "uncollected": [],
                 "unfinished": [],
@@ -7474,16 +7523,47 @@ def test_pytest_suite_selection_changed_tests_and_none(
                     "backend/tests/integration/test_changed.py::test_c": {
                         "outcome": "passed",
                         "phases": passing_phases,
-                    }
+                    },
+                    "backend/tests/integration/test_audit.py::test_integ_audit": {
+                        "outcome": "passed",
+                        "phases": passing_phases,
+                    },
                 },
             },
         },
     }
     assert verify.has_delivery_policy(passing_run, tmp_path, decision=decision_with_test)
+    # Omitting `schema_trees.migration_check` on a migration edit fails delivery policy
+    # under `changed-tests` and passes only under `selection: none`.
+    assert not verify.has_delivery_policy(passing_run, tmp_path, decision=migration_change)
+    # Under `changed-tests`, omitting the integration source audit fails delivery policy,
+    # whereas `selection: none` does not require it.
+    import copy
+
+    run_without_audit = copy.deepcopy(passing_run)
+    integ_no_audit = run_without_audit["suites"]["integration"]
+    integ_no_audit["modules"] = ["backend/tests/integration/test_changed.py"]
+    integ_no_audit["ids"] = ["backend/tests/integration/test_changed.py::test_c"]
+    integ_no_audit["required_ids"] = ["backend/tests/integration/test_changed.py::test_c"]
+    integ_no_audit["required_subjects"] = ["backend/tests/integration/test_changed.py"]
+    integ_no_audit["cases"].pop(
+        "backend/tests/integration/test_audit.py::test_integ_audit"
+    )
+    assert not verify.has_delivery_policy(
+        run_without_audit, tmp_path, decision=decision_with_test
+    )
+    _write_cfg("none")
+    assert verify.has_delivery_policy(
+        run_without_audit, tmp_path, decision=decision_with_test
+    )
+    assert verify.has_delivery_policy(
+        run_without_audit, tmp_path, decision=migration_change
+    )
     _write_cfg("reach")
     assert not verify.has_delivery_policy(passing_run, tmp_path, decision=decision_with_test)
 
-    # Disabled deferred checks are excluded from `deferred_check_names`.
+    # Disabled deferred checks are excluded from `deferred_check_names` and default
+    # `final_check_names`, while `include_disabled=True` retains them for batch regression.
     (tmp_path / ".adlc" / "config.yml").write_text(
         "version: 1\n"
         "checks:\n"
@@ -7497,4 +7577,6 @@ def test_pytest_suite_selection_changed_tests_and_none(
         encoding="utf-8",
     )
     assert verify.deferred_check_names(tmp_path) == ()
+    assert verify.final_check_names(tmp_path) == ()
+    assert verify.final_check_names(tmp_path, include_disabled=True) == ("browser-e2e",)
 
