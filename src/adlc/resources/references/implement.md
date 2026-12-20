@@ -115,7 +115,7 @@ Execution rules
   A plan-declared approval stop inside the open run is a recorded `product` question, because no completion marks that the run reached its stop: run `./adlc question add {{feature_slug}} 'approval: continue the implement run past its approval stop: <stop>' --class product --default stop`, show it with the question tool, and record the operator's answer with `./adlc question answer {{feature_slug}} <Q> --by user --decision '<the answer>' --default-accepted true|false`.
   After `go` the **same** run continues with no `begin` and no completion; after `stop`, finish the run as blocked with the reason.
   `./adlc approve` records only a completion's approval and refuses inside an open run.
-- Keep changes minimal: no unrelated refactoring while implementing (the `scope-discipline` rule).
+- Apply `SKILL.md` (`scope-discipline`) and `references/simplicity.md` ("Necessity proof") while implementing, and record each nearby fix with its reason in `operator-note.md`.
 - For a limit, threshold, or target that implementation needs and the specification leaves unset, cite the measured data, chosen value, and how the data supports it in the operator note.
   Without measured support, record the value and its reason through `./adlc decide {{feature_slug}} --question 'unmeasured implementation value: <name>' --decision '<value>; not measured; <reason>'`, with the actor and class that `question-policy` requires, and cite its decision ID in the operator note.
   The end report reads that question prefix so the operator can see values chosen without measurements; a count of decisions hid these choices.

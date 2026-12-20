@@ -97,10 +97,13 @@ A test can show a supported path before the first incident.
 For a state constructed by editing internals, check whether a caller can produce it at a real boundary or a current reader must handle it.
 
 Weigh the likelihood and severity of the loss and the ease of recovery against the whole repair, including routine interruptions, complexity, maintenance and tests.
+The Lead or author may decline a proposed guarantee when its cost exceeds the likely harm and recovery cost, and should first check whether deleting the mechanism or reusing existing code removes the cause of repeated exceptions.
+Keep credible risks to money, data, and access in scope (`security-severity.md`): never dismiss a credible risk to money, data, or access as disproportionate without its classified security assessment or required operator risk acceptance.
+Keep a settled choice unless new evidence — such as repeated repair exceptions, a disproved premise, or an expanding redesign — changes the decision; when new evidence changes it, revisit the choice explicitly by updating an agent default with its reason or bringing an operator decision or scope constraint back to the operator with the new evidence.
 Correct even a minor error at its source when possible.
 When behavior depends on distinguishing internal and caller-supplied entries in one collection or record, distinguish them where they are created rather than inferring provenance downstream from command text or naming heuristics.
 Guessing provenance from untagged strings produced cascading multi-round heuristics and hundreds of lines of synthetic collision tests.
-When the current scope excludes changing that representation and no real caller hits the collision, reject or defer the heuristic instead of layering string-matching fallbacks.
+When the current scope excludes changing that representation and no real caller hits the collision, reject or defer the heuristic instead of layering string-matching fallbacks, or revisit the settled constraint with the operator if repeated exceptions show that explicit provenance is the cleaner fix.
 If an earlier repair caused the failure, first try removing it or reusing the existing implementation.
 
 ## Safeguards
@@ -216,7 +219,7 @@ Check, in this order:
 8. Source comments — when reviewing changed ADLC comments, apply the rule in `.agents/skills/adlc/scripts/adlc/__init__.py`'s docstring.
 9. Cost — rough production and test line counts, cyclomatic-complexity hot spots, and the dominant defect class (for example, triple enforcement: application code, database trigger, and CLI check).
 
-Reopen a mechanism justified in the plan only when the implementation disproves its necessity.
+Reopen a mechanism justified in the plan only when new evidence or the implementation disproves its necessity or shows repeated exceptions that deleting or reusing existing code would remove.
 Compare the combined change with the smallest solution that meets the same obligations, even when the route skips the plan.
 A repair can meet the functional requirement and still duplicate a mechanism.
 For example, when import and export implement the same section boundaries, check whether both can use one reader while retaining their different selection rules.

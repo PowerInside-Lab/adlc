@@ -7,9 +7,7 @@ security_gate: true
 
 # code-security-review — Security-focused implementation review 🔴 HIGH RISK ONLY
 
-Apply `SKILL.md`, "Repeat reviews", and the shared review template before examining new concerns.
-Use the brief's per-scope rounds, verify earlier decisions first, and preserve the first full review of new scope.
-Required-result failures and security actions remain blocking at every round; optional returning-scope concerns use `Author fixes` notes, because another full critique would repeat already reviewed work.
+Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared review template before examining new concerns.
 
 Purpose: verify in code every mitigation the plan security review approved. Runs after the code review and is the last review of the feature: nothing changes the code after its verdict except the code's `resolve` cycle, which covers both code reviews and re-applies these criteria. Skip only with an explicit risk-acceptance note from the user, recorded as a decision.
 
@@ -36,10 +34,10 @@ Review criteria (address each explicitly)
 1. AuthZ enforcement — trace every externally reachable entry point and background task. Is authZ checked BEFORE business logic, through the repository's standard auth chain? Is ownership enforced at the persistence layer, not only at the API layer? Are inaccessible private resources shielded against existence leaks?
 2. Injection vectors — every path where external input reaches: SQL (parameterized statements only; confirm any configured SQL checks pass), shell commands (avoided), file paths (validated, not user-controlled), and logs (no user input interpolated into log format strings).
 3. Sensitive-data exposure — scan for secrets or tokens in logs, PII in error messages, credentials in URLs, internal stack traces returned to clients, and undeclared response fields.
-4. Common vulnerability classes — IDOR (can one tenant reach another tenant's resource by changing an identifier?), mass assignment (do update schemas expose fields the caller must not set?), missing rate limiting on auth or sensitive endpoints, CSRF on state-changing endpoints where relevant, open redirect.
+4. Common vulnerability classes — IDOR (can one tenant reach another tenant's resource by changing an identifier?), mass assignment (do update schemas expose fields the caller must not set?), missing rate limiting on auth or sensitive endpoints, CSRF on state-changing endpoints where relevant, open redirect, and any credible risk under `references/security-severity.md` ("Loop rules"). On returning scope — including after a repair or post-close delivery repair — inspect wider callers, sibling entry points, and affected trust boundaries when needed (`SKILL.md`, "Repeat reviews").
 5. Dependency and supply chain — note any configured dependency scanner results (or record when none is configured), and flag any new dependency that the plan security review did not list, with its lockfile or manifest pin.
 6. Mitigation verification — for every mitigation in the threat model, verify it exists in code (`file:line`). Classify an unimplemented mitigation by the standard, from the attacker and impact of the threat it was meant to mitigate.
-7. Security simplicity — DIY cryptography or home-grown auth instead of the established dependency chain; redundant authZ layers that create confusion; security through obscurity; posture that adds friction without reducing risk. A second control is justified only when it protects a different boundary or independently contains failure of the primary control. Avoidable complexity found here is a simplicity finding (`K<n>`: a severity word and the ordinary finding decision rules, the criteria `references/simplicity.md` owns); a credible threat or a missing mitigation found here is a security finding (`S<n>`), classified by the standard.
+7. Security simplicity — DIY cryptography or home-grown auth instead of the established dependency chain; redundant authZ layers that create confusion; security through obscurity; posture that adds friction without reducing risk. Apply `references/simplicity.md` ("Necessity proof") and `references/security-severity.md` (Step 0 and "Loop rules"). A second control is justified only when it protects a different boundary or independently contains failure of the primary control. Avoidable complexity found here is a simplicity finding (`K<n>`: a severity word and the ordinary finding decision rules, the criteria `references/simplicity.md` owns); a credible threat or a missing mitigation found here is a security finding (`S<n>`), classified by the standard.
 
 Verification
 

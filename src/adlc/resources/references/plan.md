@@ -25,6 +25,7 @@ Inputs
 Method (in order)
 
 1. Deep code analysis FIRST, unless greenfield. Inventory the current implementation relevant to the change (`file:line`). The plan is only as good as its picture of the code today. If greenfield, state that explicitly and proceed from the spec.
+   Apply `SKILL.md` (`scope-discipline`) when code analysis uncovers adjacent issues, and list any included nearby fixes in the phase Scope.
 2. Phase the work.
    Each phase states its Scope, Files, and Tests; the feature-wide impact lines are stated once (`templates/plan.md`, "Feature impact"), and a phase repeats one only when it changes it.
    A phase that changes an ADLC instruction states the evaluation size and its reason in its Tests (`spec-review.md`, criterion 10).
@@ -64,7 +65,7 @@ Method (in order)
    For a feature that produces a report, list the facts that are already known from a real run and that the report must show, each with the form it must take; a "none" or a "not available" in place of such a fact is a finding at the trial. The reason: the first real retrospective printed "none" for the incidents of a run that had three, and nothing compared it with what was known.
 7. Apply the simple-design review criteria after the first draft.
    Add the required `Simplicity proof` section.
-   Remove every abstraction, safeguard, state item, configuration option, fallback, or other mechanism that has no complete current necessity proof.
+   Remove every abstraction, safeguard, state item, configuration option, fallback, or other mechanism that has no complete current necessity proof (`references/simplicity.md`, "Necessity proof").
    Apply YAGNI and the Rule of Three as defined in the simplicity reference.
 8. 🔴 State the security impact once for the feature: the trust boundaries it adds or changes, and the phase that changes each.
    For medium+ risk, list only credible threats at each actual boundary, the smallest established mitigations, and the tests that prove them.

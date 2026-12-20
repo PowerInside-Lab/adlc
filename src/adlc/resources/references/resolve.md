@@ -27,15 +27,10 @@ Method
 1. **Read the evidence, decide each finding by the workflow, then report.** Read the effective finding-decision rules and structural triggers printed in the brief (`references/stops.yml` remains the command's owner, with workspace `stops` overrides).
    Before presenting a default or asking, read each relevant finding and enough supporting material to explain its behavior, consequences, and any earlier decision that changes the choice.
    Read [question-writing.md](question-writing.md) in full, and apply it and [Operator questions](commands.md#operator-questions) to the question itself; the brief's compact titles point to evidence, but asking from titles alone made the operator reconstruct facts the worker had not read.
-   For decisions the workflow assigns to you, apply [Simplicity](simplicity.md#necessity-proof) to the whole proposal or the combined change since implementation began.
-   You can accept the defect and decline the proposed mechanism.
-   Choose the smallest correction that meets the obligation, including removing an earlier repair or reusing the implementation that already owns the behavior.
-   If the obligation already holds and no simplification is needed, reject the finding with the reason in its decision row.
-   If a finding depends on a synthetic collision or an unlikely state, compare its repair cost with the likely harm on a supported caller path.
-   When the proposed repair adds disproportionate heuristics, branching, or permanent test scaffolding, reject that mechanism in the decision row (or defer the work where the workflow permits).
-   If a real defect remains, fix it directly at its source or defer it where the workflow permits.
-   Record your decision as `default` only where the workflow permits that decision.
-   Keep the classified security action and any operator decision in force.
+   For decisions the workflow assigns to you across specification, plan, and code resolves, apply `SKILL.md` (`scope-discipline`), [Simplicity](simplicity.md#necessity-proof), and `references/security-severity.md` ("Loop rules") to the whole proposal or combined change.
+   You can accept a defect and decline the proposed mechanism, or reject an unnecessary or speculative finding in its decision row with the reason (creating no follow-up issue by default).
+   When new evidence warrants revisiting an operator decision or agreed scope constraint, raise it through a bound question or `respecify` instead of layering workarounds.
+   Record your decision as `default` only where the workflow permits that decision, and keep the classified security action and any required operator acceptance in force.
    For an `F` or `K` finding titled `What will fail:` after its severity word, record a plan change, a cited decision, or a check with its command and output; if the specification requires the failing behavior, or the author has no repair left and only the operator can decide, use the applicable bound question below or the question of step 1a before, and in place of, any ordinary dialog for the finding.
    Collect the rest — a finding whose severity is in `ask_severity`, one whose stated `Class:` is in `ask_classes`, and any defer or reject at or above `ask_on_defer_or_reject_from` — and decide each separately.
    For each ordinary reserved finding, show one native dialog and record its substantive answer before the next finding; the question hook records each display and answer as its own wait.
@@ -90,14 +85,15 @@ Method
 2. Execute only the agreed finding decisions.
    When fixing an `F<n>` or `S<n>` code finding, inspect all files and functions added or modified in `base_commit...HEAD` and fix every matching occurrence of the root cause within that feature diff as part of the same finding's fix, even when the critic reviewed a smaller phase target.
    A repair of only the cited location can leave identical defects for a later cycle.
-   Do not extend this occurrence repair to matching patterns in unchanged repository code outside the feature diff, so the repair does not include unrelated changes.
-   If a matching pre-existing defect appears outside the feature diff, leave that code untouched here and note it in the pass summary instead of expanding the fix.
-   Edit an unchanged file only when the finding's agreed fix or a required test update under step 2 or step 5 needs it.
+   Do not extend this occurrence sweep to unrelated repository code outside the feature diff.
+   If a nearby pre-existing defect appears outside the feature diff, apply `SKILL.md` (`scope-discipline`), record any nearby fix in the decision row or pass summary, and leave unrelated files untouched.
+   Edit an unchanged file only when the finding's agreed fix, a justified nearby repair, or a required test update under step 2 or step 5 needs it.
    Before a repair changes product code, or text that a customer's assistant reads, to make a failing test pass, name in that finding's decision row — or in the pass summary when a verification run found the failure — the customer behavior that the test protects.
    When the failure exists only under a test-only configuration, or checks a detail that protects no customer behavior, change the test instead;
    when you cannot tell whether the test protects a customer behavior, open a `product` question with `./adlc question add`, show it in your terminal, record the operator's answer with `./adlc question answer --by user`, and continue the pass after the answer.
    The reason: changing customer-guide steps to pass 13 reduced-registry test cases put server-publication wording into assistant-read text and required a follow-up feature to remove the wording and test conditions.
-   A decision that defers work beyond this feature files it in the same cycle with `./adlc task follow-up {{feature_slug}} --title <text> --body-file <path|-> --priority <urgent|high|medium|low> --area <area> --kind <kind>` (`references/linear.md`, "The classification"), with the `ADLC` area when the deferred work changes ADLC, and the decision names the issue key the command printed: file the issue before recording the decision, or record a second decision naming the key when the deferral is already recorded.
+   A decision that defers real work beyond this feature (such as a separated redesign, an operator-deferred product change, or a real pre-existing defect outside this feature) files it in the same cycle with `./adlc task follow-up {{feature_slug}} --title <text> --body-file <path|-> --priority <urgent|high|medium|low> --area <area> --kind <kind>` (`references/linear.md`, "The classification"), with the `ADLC` area when the deferred work changes ADLC, and the decision names the issue key the command printed: file the issue before recording the decision, or record a second decision naming the key when the deferral is already recorded.
+   Do not create a follow-up issue by default for a rejected speculative preference or declined disproportionate guarantee.
    A later feature reads its request only from its own Linear issue, so a deferral recorded only in this workspace is archived with it and has no owner.
    A feature whose `task` is empty files the follow-up without a parent, and the decision names its key the same way.
    A pass whose findings all proposed defer or reject runs at the `light` class (`references/model-policy.md`, "Stage classes"); when the operator turns one of them into a fix, continue in the same pass, remediate under these rules, and state in the pass summary that the fix ran below the author's class, because the audit classifies the pass by the review's proposed decisions and cannot see the conversion.
@@ -151,8 +147,7 @@ Method
    The decision names a review the cycle covers; it needs no additional plan review.
    The phase stays in the inventory with its new status and decision id, so deleting its heading cannot silently cancel work.
    The implemented-phase, amendment-completion, and transfer-destination checks remain in `references/commands.md` and the phase commands.
-7. Keep the change minimal; no unrelated refactoring (the `scope-discipline` rule).
-   Do not touch findings marked out-of-scope.
+7. Apply `SKILL.md` (`scope-discipline`), recording any nearby fix in the decision row or pass summary, and do not touch findings rejected as out-of-scope or speculative.
 8. If a fix changes the plan's approach, update the plan document to match. If the review proved the operator note or the plan inaccurate, correct them now — documentation stays true continuously, never "at the end" (the `continuous-documentation` rule).
    A code resolve opens the specification, the plan, or the operator note only for a finding that cites one, also to record its own changes.
    It states each change beyond a finding's proposal, with its reason, in that finding's row of the decision table, and `close` verifies that the operator note describes the as-shipped state (`references/close.md`, step 2).

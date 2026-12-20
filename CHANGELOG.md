@@ -4,6 +4,16 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.46 — 2026-12-20
+
+### Changed
+
+- The Lead and reviewers now distinguish straightforward nearby repairs from separate redesigns and product decisions.
+  They can dismiss speculative concerns without filing a follow-up and remove unnecessary safeguards while addressing credible risks to money, data and access.
+- On repeat reviews, `./adlc brief` directs reviewers to the requested outcome, prior findings and decisions, and the changes since the last review.
+  It provides commands to inspect the repair when the recorded commits are available.
+  Reviewers check for regressions, review new work in full and reopen settled decisions only when the evidence changes.
+
 ## 0.2.45 — 2026-12-20
 
 ### Fixed

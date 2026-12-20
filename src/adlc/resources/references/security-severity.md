@@ -38,9 +38,10 @@ The resolve cycle reads the three sections below; the originating review has alr
 Check in order and stop at the first match.
 
 1. **Accepted decision.**
-   If the exploit path lies inside a recorded risk acceptance (a decision in `<decisions_dir>` when configured, or in the feature's `adlc.yml`), the item is not a finding.
-   Report it in a "Residual risks" appendix of the review with the decision ID.
+   If the exploit path lies inside a recorded risk acceptance (a decision in `<decisions_dir>` when configured, or in the feature's `adlc.yml`), the item is not a finding unless new evidence changes the exploit path, precondition, or impact.
+   When unchanged, report it in a "Residual risks" appendix of the review with the decision ID.
    It gets no finding number and no finding decision, because a finding there re-opens a decision the user already took and the review re-litigates it.
+   When new evidence changes the threat, precondition, or impact, report it with that evidence so the operator can revisit the accepted decision.
 2. **Deployment state.**
    Apply the repository's deployment state (in its agent instructions):
    - If the exploit needs an environment that is not yet deployed (for example, a production-only setting before the first production deployment), the action is **track-with-trigger** with that deployment trigger.
@@ -129,6 +130,8 @@ The resolve asks the user one bound `security` question with the default "do not
 3. Further remediation follows confirmed finding decision, not a fixed cycle count.
    Repeated reviews can be costly, but that cost does not establish a universal limit of two cycles.
    A cycle count cannot change a finding's required action or supply the user's written acceptance.
+4. Assess credible risks to money, data, and access even if a checklist or earlier threat-model table missed them.
+   Do not invent speculative threats without a reachable exploit path, and when a repair exposes a substantial independent redesign with security risk, classify the risk explicitly and separate the redesign with the operator's decision rather than silently dropping the risk or expanding a narrow repair into a broad redesign.
 
 ## Worked examples
 

@@ -7,9 +7,7 @@ security_gate: false
 
 # plan-review — Review an implementation plan
 
-Apply `SKILL.md`, "Repeat reviews", and the shared review template before examining new concerns.
-Use the brief's per-scope rounds, verify earlier decisions first, and preserve the first full review of new scope.
-Required-result failures and security actions remain blocking at every round; optional returning-scope concerns use `Author fixes` notes, because another full critique would repeat already reviewed work.
+Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared review template before examining new concerns.
 
 Purpose: catch false premises, coverage gaps, and sequencing faults before implementation.
 
@@ -32,8 +30,8 @@ Inputs
 
 What will fail (examine this part before the review criteria)
 
-- On returning scope, apply this part only to new findings admitted by `SKILL.md`, "Repeat reviews".
-- Look for what can make the planned result fail: existing tests, other users of the changed code, existing rows, cost that grows with the data, and a simpler option that the plan does not consider.
+- On returning scope, apply this part from the original required outcome, earlier finding decisions, and the repair diff, inspecting wider context when needed (`SKILL.md`, "Repeat reviews").
+- Look for what can make the planned result fail: existing tests, other users of the changed code, existing rows, cost that grows with the data, and simpler or better-scoped options under `references/simplicity.md` and `SKILL.md` (`scope-discipline`).
 - When a plan decision depends on a statement about behavior, such as "always", "never", "bounded", "every row", or "already works correctly", ask two questions.
   Was the behavior run, or was the code only read?
   Could the check fail if the statement were false?
@@ -81,8 +79,8 @@ Review criteria (address each explicitly)
    For ADLC instructions, check the stated evaluation size and its reason under the separate sizing rule.
    Check proposed ADLC evaluation artifacts against [ADLC evaluation evidence](spec-review.md#adlc-evaluation-evidence).
    See [Verification checks](commands.md#verification-checks) for lint, formatting, type checks, architecture checks, and test selection.
-9. Simplicity — apply the approval criteria in the simplicity file: independently challenge every planned complexity-bearing mechanism, verify its necessity source, and try deletion, reuse, and direct code before accepting it. State both what must be removed and what necessary complexity must remain.
-10. 🔴 Threat-model completeness (medium+ risk) — are all trust boundaries covered? Are the threats and mitigations credible? Is the authZ model consistent across phases? Are security tests named and testable? Classify every gap found here with the security severity standard (`references/security-severity.md`, the `security-classification` rule), from the worst plausible attacker and impact it permits.
+9. Simplicity — apply `references/simplicity.md` ("Plan evidence" and "Reviewer result") to independently challenge every planned complexity-bearing mechanism and verify its necessity source; report only removable or simplifiable mechanisms as `K<n>` findings.
+10. 🔴 Threat-model completeness (medium+ risk) — are all trust boundaries covered? Are the threats and mitigations credible? Is the authZ model consistent across phases? Are security tests named and testable? Classify every gap found here with the security severity standard (`references/security-severity.md`, including "Loop rules"; the `security-classification` rule), from the worst plausible attacker and impact it permits.
 11. User-path coverage — each user path the feature changes has its required end-to-end coverage named in the plan (see `.adlc/rules/plan-review.md` when present), or the plan states a reason for none.
 
 Output
@@ -100,6 +98,7 @@ Boundaries
 - Do NOT implement.
 - Edit the plan document ONLY inside the `resolve` cycle, after the user confirms the finding decisions.
 - If the plan contradicts a decided spec point, that is a Blocking finding; do not re-decide the spec inside the plan.
+  When new evidence shows the spec point is wrong, state it in that finding with `Scope revision: wrong-requirement`, so resolve brings it to the operator.
 - Do not return `approve` while a simplicity finding is unresolved.
 
 Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`"). No review may be open before `implement` starts.

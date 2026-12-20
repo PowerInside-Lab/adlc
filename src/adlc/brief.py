@@ -1369,6 +1369,72 @@ DOCUMENT_REASONS = {
 }
 #: The critics that review code and run its tests.
 CODE_CRITIC_STAGES = ("code-review", "code-security-review")
+_COMMIT_SHA = re.compile(r"^[0-9a-f]{7,40}$", re.I)
+
+
+def _repair_diff_commands(
+    root: Path,
+    parsed: dict[str, Any],
+    stage: str,
+    context: workflow_rules.ReviewContext,
+) -> list[tuple[str, str]]:
+    """Repair-diff starting commands from prior reviewed commits of this object."""
+    same_stage_older = [
+        entry for entry in context.older if entry.get("stage") == stage
+    ]
+    prior = sorted(
+        (*context.previous, *same_stage_older),
+        key=lambda e: int(e.get("seq") or 0),
+    )
+
+    def latest_sha(entries: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
+        for entry in reversed(entries):
+            sha = str(
+                entry.get("reviewed_sha") or entry.get("base_commit") or ""
+            ).strip()
+            if _COMMIT_SHA.fullmatch(sha):
+                return sha
+        return ""
+
+    def diff_cmd(sha: str) -> str:
+        if context.object == "code":
+            slug = str(parsed.get("slug") or "")
+            if slug:
+                outside = (
+                    f":(exclude){workspace.relative_workspace_dir(root, slug).as_posix()}"
+                )
+                return shlex.join(("git", "diff", f"{sha}..HEAD", "--", ".", outside))
+            return shlex.join(("git", "diff", f"{sha}..HEAD"))
+        declared = parsed.get("documents") or {}
+        if context.object == "plan":
+            docs = [p for p in (str(declared.get("plan") or ""),) if p]
+        elif context.object == "specification":
+            docs = list(
+                dict.fromkeys(
+                    p
+                    for p in (
+                        str(declared.get("spec") or ""),
+                        str(declared.get("feature_spec") or ""),
+                    )
+                    if p
+                )
+            )
+        else:
+            docs = []
+        if docs:
+            return shlex.join(("git", "diff", f"{sha}..HEAD", "--", *docs))
+        return shlex.join(("git", "diff", f"{sha}..HEAD"))
+
+    latest = latest_sha(prior)
+    preceding = latest_sha(
+        sorted(context.previous, key=lambda e: int(e.get("seq") or 0))
+    )
+    commands: list[tuple[str, str]] = []
+    if latest:
+        commands.append(("Repair diff", diff_cmd(latest)))
+    if preceding and preceding != latest:
+        commands.append(("Since preceding finding round", diff_cmd(preceding)))
+    return commands
 
 
 def review_context_lines(
@@ -1376,13 +1442,15 @@ def review_context_lines(
 ) -> list[str]:
     """The closure inventory and repair boundaries the reviewer must check."""
     context = workflow_rules.review_context(parsed, stage, phases)
+    returning = any(number > 1 for number in context.rounds.values()) or bool(
+        context.previous
+    )
     lines = [
         f"Review context: {context.object}",
         *(
             f"  {scope}: round {number}; {'first full review' if number == 1 else 'returning scope'}"
             for scope, number in context.rounds.items()
         ),
-        "  Identify new requirements separately; they receive their first full examination.",
     ]
     lines += [
         "  Prior reports: "
@@ -1403,6 +1471,9 @@ def review_context_lines(
         ),
         "  Note receiver: " + workflow_rules.note_receiver(parsed, stage),
     ]
+    if returning:
+        for label, cmd in _repair_diff_commands(root, parsed, stage, context):
+            lines.append(f"  {label}: `{cmd}`")
     for label, entries in (
         ("Preceding round", context.previous),
         ("Older decision index", context.older),
@@ -1426,9 +1497,14 @@ def review_context_lines(
                 lines.append(
                     f"    resolve {result.get('seq')} {result.get('outcome')}: {result.get('base_commit') or result.get('summary')}"
                 )
-    lines.append(
-        "  Check preceding-round IDs first; cite original reports and actual decisions. State which older closures the repair affects."
-    )
+    if returning:
+        lines += [
+            "  Returning scope: start from the original required outcome, preceding-round finding IDs and decisions, and the repair diff.",
+            "  Inspect wider context when needed (callers, sibling paths, full feature diff, or surrounding contracts) so repair and delivery regressions outside the repair diff are caught.",
+            "  Give newly added phases or requirements their first full review without resetting returning scope.",
+            "  Check preceding-round IDs first; cite original reports and actual decisions; state which older closures the repair affects.",
+            "  Check whether deleting a mechanism or reusing existing code removes the cause of repeated exceptions; keep settled decisions unless new evidence changes them; keep credible money, data, and access risks in scope; put optional preferences in `Author fixes` notes.",
+        ]
     return lines
 
 
@@ -1777,7 +1853,7 @@ def _finding_decision_lines(
         "Finding decisions (the effective workflow decides who takes each):",
         "  The operator's:",
         *(reserved + answered or ["    none"]),
-        "  Yours to decide under resolve.md. Evaluate each proposed fix and retain required security actions.",
+        '  Yours to decide under resolve.md (`SKILL.md`, `scope-discipline`; `simplicity.md`, "Necessity proof"). Evaluate each proposed fix and retain required security actions.',
         *(defaults or ["    none"]),
         "  Preparation: these compact titles are an index, not supporting evidence. "
         "Read each relevant finding and enough supporting material to explain its "

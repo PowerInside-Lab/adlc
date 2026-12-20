@@ -119,6 +119,7 @@ Method (in order)
    This exception only discards an additional specification value; other product and security questions and scope-adding review findings keep their existing policy.
    Require an edge case only when the operator requested it, it changes the required outcome, or an existing repository invariant or applicable classified threat requires it.
    Limit the check to that obligation, because a check the author adds becomes a requirement for every later repair.
+   Apply `SKILL.md` (`scope-discipline`) and `references/simplicity.md` when setting boundaries, avoiding rigid implementation constraints that force downstream workarounds.
    For example, if a failed save must prevent a launch, check that the command never starts.
    Restoring every file to its previous contents is a separate guarantee that needs its own justification.
    Add the template's `### Route answers` section with one line for each of the two route questions; the reviews before the code follow the two answers (`references/workflow.md`, "Route").

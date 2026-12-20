@@ -9,9 +9,7 @@ security_gate: false
 
 For ADLC changes, use the [design principles](requirements.yml) to compare the loss a check prevents with the work it interrupts.
 
-Apply `SKILL.md`, "Repeat reviews", and the shared review template before examining new concerns.
-Use the brief's per-scope rounds, verify earlier decisions first, and preserve the first full review of new scope.
-Required-result failures and security actions remain blocking at every round; optional returning-scope concerns use `Author fixes` notes, because another full critique would repeat already reviewed work.
+Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared review template before examining new concerns.
 
 Purpose: independent review of the implemented work against the plan. Assume another agent implemented it; assume nothing about its quality. This is the one general review of the code; at high risk the `code-security-review` follows it as the last review.
 
@@ -34,7 +32,7 @@ Inputs
 
 Review criteria (address each explicitly)
 
-1. Plan and request alignment — map plan item → code (`file:line`). Flag implemented-but-not-in-plan and in-plan-but-not-implemented.
+1. Plan and request alignment — map plan item → code (`file:line`). Flag in-plan-but-not-implemented items and unplanned scope expansion; treat a nearby defect fix recorded in `operator-note.md` under `SKILL.md` (`scope-discipline`) as justified scope, and review it for correctness and regressions.
    Then map the specification's `## Feature outcome` and each of its `## Done when` items to the code (`file:line`), in addition to the plan: an item that the code does not deliver is a finding with `Scope revision` `none`.
    Apply recorded operator decisions before inferring a conflict.
    Omit a proposed precaution that has no current justification.
@@ -53,7 +51,8 @@ Review criteria (address each explicitly)
    It goes through the existing resolve, not back to the plan, because the code exists and this review examined it.
 2. Architecture conformance — verify adherence to the repository's layering, module boundaries, transport thinness, schema naming, identifier rules, exception handling, and structured logging (see `.adlc/rules/code-review.md` when present).
 3. Correctness — verify in code the invariants the plan promised. Flag any invariant enforced in code but not in persistence, or vice versa, where the plan required both.
-4. Regression — search the repository for readers of each value the change altered: a constant, a version, a message, a workflow or command string, guidance text.
+4. Regression — search the repository for readers and callers of each value, helper, query, or contract the change altered: a constant, a version, a message, a shared query or helper, a workflow or command string, or guidance text.
+   On returning scope — including after a repair or post-close delivery repair — inspect wider context (unchanged callers, sibling paths, full feature diff, or surrounding contracts) when needed per `SKILL.md`, "Repeat reviews".
    Then run `./adlc verify {{feature_slug}} --debug --feature <reader test module> ...` once, also when the tree did not change after a passed implement run: it runs the changed tests of the feature's own change, applicable smoke cases and source audits, and the reader modules you name, and retains every case that an earlier run of the unchanged tree passed; configured safe paths with established absence of Python readers add no unrelated Python work (`commands.md`, "Verification checks").
    When the selection adds nothing, it executes no case.
    Read the run's `result` and its `required_selection complete|incomplete` line (the recorded `required_selection_complete`): `./adlc finish` refuses a `Missing test evidence` finding that cites a run whose required selection is complete.
@@ -80,9 +79,8 @@ Review criteria (address each explicitly)
    keep public tool and field names, accepted values, permissions, costs, evidence limits, and recovery instructions.
 
 6. Performance — N+1 queries, unbounded collections, missing pagination on list endpoints, synchronous blocking on external calls, eager loading that fetches unused data.
-7. Simplicity — apply the code evidence criteria to the reviewed change and your proposed repairs on every round.
-   State what can be removed and what complexity must remain.
-8. 🔴 Security correctness — authZ enforced on every externally reachable entry point, not only the happy path; no injection vectors; no sensitive data in logs, errors, or responses; no mass assignment; prevent existence leaks on inaccessible private resources; for a new entry point whose class relies on unchanged mechanisms (`references/specification.md`, step 9), verify that it uses the existing authentication, authorization, and tenant scoping unchanged, because a specification classified it below high on that reuse. Classify any gap here with the security severity standard (`references/security-severity.md`, the `security-classification` rule); for high risk, `code-security-review` examines it in depth.
+7. Simplicity — apply `references/simplicity.md` ("Code evidence" and "Reviewer result") to the reviewed change and your proposed repairs on every round; report only removable or simplifiable mechanisms as `K<n>` findings.
+8. 🔴 Security correctness — authZ enforced on every externally reachable entry point, not only the happy path; no injection vectors; no sensitive data in logs, errors, or responses; no mass assignment; prevent existence leaks on inaccessible private resources; for a new entry point whose class relies on unchanged mechanisms (`references/specification.md`, step 9), verify that it uses the existing authentication, authorization, and tenant scoping unchanged, because a specification classified it below high on that reuse. Classify any gap here with the security severity standard (`references/security-severity.md`, including "Loop rules"; the `security-classification` rule); for high risk, `code-security-review` examines it in depth.
 9. Docs — does the operator note accurately describe what shipped, including anything it claims that is not there? Are all project-required impact lines (`.adlc/config.yml` `operator_note.required_lines`) present and supported by recorded evidence?
 10. UI ownership rules — only for a change with a UI input: check changed UI code against the project's frontend rules (`.adlc/rules/code-review.md` when present).
     Report each violation as a finding with its `file:line`, the rule it breaks, and the owner that should hold the code.

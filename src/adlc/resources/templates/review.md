@@ -20,7 +20,8 @@ Prior reports: <comma-separated preceding-round report paths, or none>
 Resolve references: <comma-separated preceding-round resolve sequence numbers, or none>
 Affected older closures: <comma-separated original IDs checked below, or none>
 
-<Identify prior reports, resolve sequence references, before/after target commits or documents, and older closures affected by the repair.>
+<Identify prior reports, resolve sequence references, before/after target commits or documents, and older closures affected by the repair.
+Follow `SKILL.md`, "Repeat reviews", for returning and newly added scope.>
 
 ## Earlier finding checks
 
@@ -72,9 +73,9 @@ Use the heading forms below, including the `—` delimiter after the ID, so comp
 `Scope`, `Basis`, `Class`, `Scope revision`, `Pre-filter`, `Attacker`, `Impact`, and `Action` start with the object or phase ID or one listed value; completion reads that value.
 Report every failure of a current obligation and every concrete simplification in scope.
 No limit applies to the number of findings.
-In first and returning reviews, apply [Simplicity](../references/simplicity.md#necessity-proof) to your proposed repair as well as the submitted change.
+In first and returning reviews, apply `SKILL.md` (`scope-discipline`, "Repeat reviews"), [Simplicity](../references/simplicity.md#necessity-proof), and `references/security-severity.md` ("Loop rules") to your proposed repair as well as the submitted change.
 If you propose a restriction, explain in the finding what proceeding could cost and why a direct correction would leave that risk.
-Omit speculation that would change no decision.
+Omit speculation that would change no decision; put optional returning-scope preferences in `Author fixes` notes.
 Every finding states `Scope revision` against the approved scope: the Linear issue for the review of the specification, and the specification for every later review (with the plan for the code review), plus the authoritative specifications, the repository invariants in `AGENTS.md`, and the recorded operator decisions.
 `none` is a defect inside that scope, including a control that one of these already requires, such as authorization or tenant isolation.
 `addition` is a requirement, a limit, a cap, a time limit, a guard, a refusal, or a new area that the scope does not contain.

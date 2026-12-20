@@ -7,9 +7,7 @@ security_gate: true
 
 # plan-security-review — Security-focused plan review 🔴 HIGH RISK ONLY
 
-Apply `SKILL.md`, "Repeat reviews", and the shared review template before examining new concerns.
-Use the brief's per-scope rounds, verify earlier decisions first, and preserve the first full review of new scope.
-Required-result failures and security actions remain blocking at every round; optional returning-scope concerns use `Author fixes` notes, because another full critique would repeat already reviewed work.
+Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared review template before examining new concerns.
 
 Purpose: prove the plan's security posture before implementation begins. Runs after the plan review; `implement` must not start until this stage passes. Skip only with an explicit risk-acceptance note from the user, recorded as a decision.
 
@@ -32,7 +30,7 @@ Inputs
 
 Review criteria (address each explicitly)
 
-1. Threat model — for every actual trust boundary the feature crosses, use STRIDE (Spoofing, Tampering, Repudiation, Information disclosure, DoS, Elevation of privilege) as a discovery checklist.
+1. Threat model — for every actual trust boundary the feature crosses, use STRIDE (Spoofing, Tampering, Repudiation, Information disclosure, DoS, Elevation of privilege) as a discovery checklist, and apply `references/security-severity.md` (Step 0 and "Loop rules").
    Record only credible threats for the actors, inputs, data, and deployments in the current plan.
    `Not applicable`, with a reason, is valid for an irrelevant category.
    Do not invent a threat or mitigation to fill the table.
@@ -45,7 +43,7 @@ Review criteria (address each explicitly)
 6. Security testing — does each planned mitigation at a real trust boundary have a negative test?
    AuthZ bypass, cross-account access, injection, rate limit, secret-in-logs, and mass assignment are examples, not mandatory tests when no matching threat exists.
    A gap for an applicable mitigation is a finding.
-7. Security simplicity — apply the safeguards section of the simplicity file: each mitigation maps to a credible threat at an actual boundary, uses an established project or library control where available, and names one primary enforcement point; a mitigation at a trust boundary has a test. A second control is justified only when it protects a different boundary or independently contains failure of the primary control. A mitigation missing from the plan's `Simplicity proof` is a finding; propose the exact row that the resolve cycle must add.
+7. Security simplicity — apply the safeguards section of the simplicity file: each mitigation maps to a credible threat at an actual boundary, uses an established project or library control where available, and names one primary enforcement point; a mitigation at a trust boundary has a test. Apply `SKILL.md` (`scope-discipline`) and `references/simplicity.md` ("Necessity proof") when a mitigation or repair repeats exceptions or widens scope. A second control is justified only when it protects a different boundary or independently contains failure of the primary control. A mitigation missing from the plan's `Simplicity proof` is a finding; propose the exact row that the resolve cycle must add.
 
 Output
 
