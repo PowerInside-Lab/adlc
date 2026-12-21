@@ -169,7 +169,7 @@ When no group reaches 3 features, the report says so and has no proposal.
 Stop when the report is written.
 When the report has no proposal, or the repository has no configured Linear team (`.adlc/config.yml` `linear.team`), end here and tell the operator where the report is.
 
-Otherwise ask the operator one question, as [Operator questions](commands.md#operator-questions) and [question-writing.md](question-writing.md) state.
+Otherwise ask the operator one question, as [Operator questions](operator-questions.md) and [question-writing.md](question-writing.md) state.
 The question lists the proposals by number, each with its kind and its pattern in a few words.
 Offer `File all`, `File none`, and `Specify numbers`; after `Specify numbers` the operator writes the numbers in the next message.
 An empty answer, an explanation request, or a number that the report does not have selects nothing: ask again, and file nothing.

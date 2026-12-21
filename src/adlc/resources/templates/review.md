@@ -57,10 +57,13 @@ With neither trigger, omit Screen comparison and check the requested behavior. -
 
 ## Screen comparison
 
-<Implementation revision and dependencies; approved prototype path and revision (or approved working-mockup fixture when no prototype exists); operator approval and recorded departure list.
+<Open both views independently.
+Start with the main blocks in each first viewport, their order and prominence, what moved and the effect on reaching the main action.
+Record the implementation revision and dependencies, approved prototype path and revision (or approved working-mockup fixture when no prototype exists), operator approval and recorded departures.
 An approved prototype stays the comparison reference until close, with working-candidate approvals recorded as explicit departures beside it.
 Name the compared page states, themes, viewports, and explicit permitted real-data differences.
-Record DOM values on both pages, observed interactions and results, supporting screenshots, rubric scores, and checks not run with reasons.
+Check the observation with relevant DOM values on both pages.
+Record those values, observed interactions and results, supporting screenshots, rubric scores, and checks not run with reasons.
 Each failed conformance criterion has a finding; missing live evidence supplies no pass.
 For a replacement visual baseline, identify the candidate, compare source values and interactions with the approved prototype or approved mockup, and name the required operator visual acceptance before adoption in this change.>
 

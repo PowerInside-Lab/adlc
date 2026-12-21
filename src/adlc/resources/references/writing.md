@@ -9,7 +9,7 @@ Do not add or rewrite prose outside the task scope.
 Questions, progress updates, replies, and delivery reports use natural, complete sentences.
 Lead with the concrete result and what it means, then explain the decision when one is needed.
 Be concise by removing repetition while keeping the explanation the operator needs to understand the result and its consequences.
-Use English by default and reply in the language the operator uses.
+Use English by default and reply in the language the human operator has used; an English launch prompt or issue does not override it.
 Preserve exact commands, identifiers, API names, quoted errors, and technical names that the operator needs in order to act.
 Explain internal terms through the actor, action, object, and result rather than leaving the operator to decode a process label.
 A message that needs no decision introduces no unnecessary question.
@@ -17,7 +17,7 @@ Quoted conversation examples follow this conversation rule even inside a documen
 
 Before writing a question in any session, read `question-writing.md` in full: it alone holds the question rules and examples.
 Its part "Use the words the operator uses" applies to every message to the operator, because the operator did not see your work.
-ADLC question preparation, decision ownership, waits, and display procedure live in `commands.md`, section "Operator questions".
+ADLC question preparation, decision ownership, waits, and display procedure live in `operator-questions.md`.
 
 ## Durable writing
 

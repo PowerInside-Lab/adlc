@@ -1,4 +1,4 @@
-# The lifecycle flow and its workflow entries; the catalog: commands.md, Stop catalog.
+# The lifecycle flow and its workflow entries; the catalog: stops-and-next.md, Stop catalog.
 # `flow` orders the stages; `objects` names each object's author stage, its
 # critics in order, and the operator's acceptance stage where it has one; a
 # security critic applies at high risk only, and there no workflow can remove it.

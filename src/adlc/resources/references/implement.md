@@ -32,7 +32,7 @@ Execution rules
   Collect and inspect the bound result, reconcile partial edits, then accept it once before more coding.
   The Lead verifies the accepted edits and completes the implementation; delegate acceptance alone completes no phase.
   A required critic runs through `critic launch`, and the Lead imports its report with `child accept` rather than assigning a new stage owner.
-  See `commands.md`, "Default Lead ownership", for the commands and terminal-loss recovery.
+  See `lead-ownership.md` for the commands and terminal-loss recovery.
 - Apply the plan review's remaining `Fix:` items in `## Author fixes` to the plan and code they name; decide `Note:` items addressed to implement.
 - Before writing code, read and apply `.adlc/local/share/adlc/references/simplicity.md` so design choices meet the shared simplicity criteria while they are made (the `simplicity-criteria` rule).
 - Follow the plan's phase order; each implement run covers one phase and ends in its own completion commit.
@@ -46,12 +46,12 @@ Execution rules
   Each phase ends in its completion commit after `./adlc verify {{feature_slug}}` runs static and record checks.
   The last phase of the frozen inventory without a `done` implement entry, and the last phase of the saved assignment, also run `./adlc verify {{feature_slug}} --debug`, the derived cases of the change since the merge base with the feature's selected origin branch, which covers every earlier phase.
   An earlier phase of a multi-phase assignment runs none; `finish` prints the phase at which the run is owed, and a one-phase assignment runs at its phase.
-  The derived run executes changed tests and applicable smoke cases and source audits to completion; configured safe paths with established absence of Python readers add no unrelated Python work (`commands.md`, "Verification checks").
+  The derived run executes changed tests and applicable smoke cases and source audits to completion; configured safe paths with established absence of Python readers add no unrelated Python work (`verification.md`).
   It runs no other reader of the change and has no time limit.
-  `finish` refuses the owing phase without a derived run of the current tree whose required selection completed, or with a failed case that no valid base proof matches, because implement phases that ran no test left their broken tests to a later stage: one resolve found 4 failing cases and spent 0:33:40 on them.
+  `finish` refuses the owing phase without a derived run of the current tree whose required selection completed, or with a failed case that no valid base proof matches, because implement phases that ran no test left their broken tests to a later stage, which spent 0:33:40 on them.
   When the derived selection is empty, unresolved, or whole-tier, `finish` requires no derived run and prints that the delivery check owns those suites; named cases stay available for the phase's changed tests.
   Final selected tests remain pending until merge preparation after close, because a whole suite at each phase repeated unchanged cases after repairs; the derived run is bounded and retains valid outcomes.
-  Other debugging runs named cases or modules through `./adlc verify {{feature_slug}} --debug <selection> ...`, and a stage worker's other ordinary-tier pytest start runs as that call; `references/commands.md`, section "Verification checks", owns the derived run, the finish check, the selection forms, and the pytest argument contract.
+  Other debugging runs named cases or modules through `./adlc verify {{feature_slug}} --debug <selection> ...`, and a stage worker's other ordinary-tier pytest start runs as that call; `references/verification.md` owns the derived run, the finish check, the selection forms, and the pytest argument contract.
   No stage invokes a whole suite or `./adlc verify --full` automatically.
   The delivery check of merge preparation runs the changed tests, the bounded selection, and applicable smoke cases, and defers a suite with a path that no rule can read to the batch run of `./adlc regression` after delivery, while that suite still runs the readers of its other paths; only an unresolved baseline or target needs its missing input repaired.
   Configured safe paths with established absence of Python readers add no unrelated Python smoke or global source-audit cases and skip lock admission when preparation finds no required pytest work or applicable final command check.
@@ -63,7 +63,7 @@ Execution rules
 - A model-output evaluation that does not pass every clause of its pass rule asks no operator question: record the result in the operator note and finish the phase as `done`.
   `code-review` criterion 5(d) turns the recorded result into a finding, which the stops entry decides like any other finding.
   The reason: a failed-clause question on an ADLC instruction evaluation caused most of one feature's 8.5-hour operator wait.
-- When a phase fails any other check that its plan declares, ask the operator before `finish` and keep the run open: `./adlc question add {{feature_slug}} '<the failed check and its evidence>' --class engineering-structural --default '<accept the phase as done with the failed check>'`, then one native question under the `risk-acceptance` key that states the failed check and its evidence, written as [question-writing.md](question-writing.md) states ([Operator questions](commands.md#operator-questions)).
+- When a phase fails any other check that its plan declares, ask the operator before `finish` and keep the run open: `./adlc question add {{feature_slug}} '<the failed check and its evidence>' --class engineering-structural --default '<accept the phase as done with the failed check>'`, then one native question under the `risk-acceptance` key that states the failed check and its evidence, written as [question-writing.md](question-writing.md) states ([Operator questions](operator-questions.md)).
   Record an acceptance with `./adlc question answer {{feature_slug}} <Q> --by user --default-accepted true` and the operator's own words; then state the failed check in the operator note and run `finish --verdict done` with the decision ID in `--notes`, in the same run.
   The same worker finishes because a later worker started only to write `done` cost one worker start and one stage reset.
   Record a refusal or a postponement with `--default-accepted false` and the operator's words, and follow the existing failure path: `finish --verdict blocked` with the reason.
@@ -100,7 +100,7 @@ Execution rules
 - A phase that needs a person, unmerged work, or spending beyond the feature budget declares `Precondition:` directly after its estimate.
   Use `Precondition: branch <name> merged`, `Precondition: issue <KEY> done`, or `Precondition: operator approval`; state the reason, decision, and required action in Scope.
   A branch or issue precondition ends the assignment before its phase, because the coordinator checks that external work before it dispatches the phase; an operator precondition stays inside the assignment, because operator approval belongs to the worker through the existing question, its display, and the user decision before that phase's `phase start`.
-  Paid work within the feature budget needs no plan-declared spending stop; only a needed increase opens the paid-run question ([Feature spending budget](commands.md#feature-spending-budget)).
+  Paid work within the feature budget needs no plan-declared spending stop; only a needed increase opens the paid-run question ([Feature spending budget](record-protocol.md#feature-spending-budget)).
   Reuse the latest substantive phase answer on resume, including changed scope, because default-only reuse discarded the answer and repeated approval questions.
   Record `phase_action: proceed` with true default acceptance for the proposed scope, or `complete-changed` with false for directed completion of changed scope.
   An existing answer with no action is normalized only after reading its words, through `decide --phase-answer <D-id> --phase-action <action>`; cite the ID, words, and action in the operator note.
@@ -144,10 +144,10 @@ Verification (run and report exact counts for each)
   Cite the base run that the derived run's label names.
   Implement and resolve use the same proof-validity and failure-identity decision; unrelated main changes keep proof when historical tree and reader checks establish unchanged relevant inputs.
   When the label names no valid proof, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once; `finish` then reads the new proof without another derived run.
-  Without the recorded proof, one feature reproduced one base failure in four stages, by four methods, and none was a recorded run.
+  Without the recorded proof, each stage reproduces the base failure again.
 - Migrations: verify reversibility against the local development database and test migrations on a database holding rows when required by project rules.
 - For a paid evaluation or acceptance command, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
-  Record the cost with `./adlc spend end` as described in [Feature spending budget](commands.md#feature-spending-budget).
+  Record the cost with `./adlc spend end` as described in [Feature spending budget](record-protocol.md#feature-spending-budget).
   Only an open `implement`, `accept`, or `resolve` stage may spend.
   Record exact pass/fail counts and spent amounts in the operator note; a failing suite is a finding for the next `resolve` cycle, never a silent skip.
 

@@ -22,7 +22,7 @@ content fingerprints, and unchanged-evidence reasons.
 Operator words stay in ordinary decisions; no snapshot stores trial output. The validator enforces
 shape and size; it cannot tell a model name from a secret, so the writer of a
 row is responsible for what the row says (`p6-safe-metadata`, stated in
-`.agents/skills/adlc/references/commands.md`).
+`references/record-protocol.md`).
 """
 
 from __future__ import annotations

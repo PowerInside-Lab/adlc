@@ -2294,6 +2294,9 @@ def sync_checkout(
                 "kept_pin": _current_materialized_pin(root),
                 "next": _staged_next_action(root, requested),
             }
+    elif requested:
+        # Project rules and templates can change without a change to the pin.
+        resources.materialize_share(local_share_dir(root), checkout_root=root)
     plugin_dir = local_share_dir(root) / "pytest_plugin"
     if (plugin_dir / "adlc_pytest_plugin.py").is_file():
         _write_venv_pth(root, plugin_dir)

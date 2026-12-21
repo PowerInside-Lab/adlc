@@ -4,6 +4,26 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.48 — 2026-12-21
+
+### Action needed
+
+- If your project links to sections of `references/commands.md`, update links to moved sections using the contents table in that file.
+
+### Changed
+
+- Each stage brief points to the command reference for that stage.
+- Lead and coordinator sessions now ask one decision at a time and explain the practical consequences in the operator’s language.
+- When a specification includes a screen contract, the `implement` and `code-review` briefs list the saved views and their recorded states.
+  The review template starts with the order of elements, their prominence and access to the main action.
+
+### Fixed
+
+- A clean merge from the target branch can change which files the tests use.
+  ADLC reruns affected checks as needed and keeps the completed review, acceptance answers and merge approval for an unchanged feature.
+- `./adlc sync` refreshes project rules and templates in existing checkouts even when the pinned version stays the same.
+  Removing an override restores the bundled text.
+
 ## 0.2.47 — 2026-12-20
 
 ### New

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from test_adlc_control import (
     _ACCEPTED,
     _FIXED_FINDING,
@@ -901,6 +902,40 @@ def test_a_merge_that_changes_a_feature_path_reopens_the_parts(
     )
     with pytest.raises(StateError):
         _rerun(feature_repo, record)
+
+
+def _listed_check(listed: bool) -> str:
+    """Settings with one check; `listed` adds two files that no test reads."""
+    return yaml.safe_dump({"version": 1, "checks": {"commands": [dict(
+        name="browser", command=["true"], scope="final",
+        paths=["shared_py", *(["boot.sh"] if listed else [])],
+        invalidate_on=["runtime.txt"] if listed else [],
+    )]}})
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_ad707_target_settings_change_keeps_the_answers(
+    feature_repo: Path, listed: bool
+) -> None:
+    """AD-707: a clean target merge that changed a check's inputs lost the whole-feature answers."""
+    _merge_main(feature_repo, **{
+        ".adlc__config.yml": _listed_check(listed),
+        ".adlc__test-map.yml": "version: 1\nreverse_map:\n  boot.sh: []\n  runtime.txt: []\n",
+        "boot.sh": "echo one\n", "runtime.txt": "3.13\n",
+    })
+    _commit(feature_repo, **{"boot.sh": "echo two\n"})
+    record = _answered_nine(feature_repo)
+    _merge_main(feature_repo, **{".adlc__config.yml": _listed_check(not listed)})
+    trial = _rerun(feature_repo, record)
+    assert all(part.get("retained") for part in trial["parts"])
+    _commit(feature_repo, shared_py="first = 3\nmiddle = 0\nmiddle2 = 0\nmiddle3 = 0\nlast = 1\n")
+    run, before = {"seq": 21}, copy.deepcopy(record)
+    with pytest.raises(StateError):
+        acceptance.prepare(
+            feature_repo, record, run, FEATURE_RERUN,
+            tuple(f"{part}=The promise and the feature files are unchanged" for part in NINE),
+        )
+    assert "trial" not in run and record == before
 
 
 def test_an_uncommitted_change_to_a_feature_path_reopens_the_parts(

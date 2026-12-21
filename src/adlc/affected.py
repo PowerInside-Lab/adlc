@@ -536,6 +536,30 @@ def inert_checker(
     return _is_inert
 
 
+def inert_checker_of(root: Path, tree: str) -> Callable[[str], bool]:
+    """The `inert_checker` predicate for the check settings that `tree` holds.
+
+    A saved tree identity keeps the settings it was made with: the two settings
+    files are never inert, so every commit and every saved tree holds them. Read
+    with the settings of today's checkout, an unchanged commit got another
+    identity after the target branch changed a check's inputs, and a completed
+    review and the operator's acceptance answers ended with it (AD-707).
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        for path in (config.CONFIG_PATH, config.TEST_MAP_PATH):
+            blob = subprocess.run(
+                ["git", "show", f"{tree}:{path.as_posix()}"],
+                cwd=root,
+                capture_output=True,
+                check=False,
+            )
+            if blob.returncode == 0:
+                copy = Path(scratch) / path
+                copy.parent.mkdir(exist_ok=True)
+                copy.write_bytes(blob.stdout)
+        return inert_checker(Path(scratch))
+
+
 def is_inert(
     path: str, *, root: Path | None = None, include_invalidate_on: bool = True
 ) -> bool:
@@ -1017,6 +1041,10 @@ def tree_hash(root: Path, slug: str, *, revision: str = "", tracked_only: bool =
     still makes a result stale without turning `invalidate_on` paths into
     check or Python-test triggers.
 
+    The working tree takes the settings on disk. A `revision` takes its own
+    settings (`inert_checker_of`), so its identity does not depend on the
+    checkout that calculates it.
+
     Computed against a throwaway index (`GIT_INDEX_FILE`), so the real index
     is never touched. `unknown` on any failure — outside a checkout, a
     repository with no commit yet, or any other git error — and `unknown`
@@ -1045,7 +1073,7 @@ def tree_hash(root: Path, slug: str, *, revision: str = "", tracked_only: bool =
             git("read-tree", revision or "HEAD")
             if revision:
                 # A delivery command may run outside the feature checkout.
-                inert = inert_checker(root)
+                inert = inert_checker_of(root, revision)
                 remove = [path for path in git("ls-files", "-z").split("\0")
                           if path and (inert(path) or (excluded and (path == excluded or path.startswith(excluded + "/"))))]
                 if remove:

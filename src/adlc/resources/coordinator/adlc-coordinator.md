@@ -2,7 +2,7 @@
 
 Load `orca skills get orchestration`.
 Use `.adlc/local/share/adlc/references/writing.md` for operator conversation and durable writing.
-The Coordinator contract is `.adlc/local/share/adlc/references/commands.md`, section "Coordinator contract".
+The Coordinator contract is `.adlc/local/share/adlc/references/coordinator-contract.md`.
 `./adlc orca plan <slug>` supplies the next action.
 When plan answers `assess`, the first specification has no model yet: judge the specification need from the printed `criteria` and `evidence` alone, and read no file, comment, or media for it, because the judgment is one bounded step and the specification author studies the code.
 Answer `insufficient-evidence` when the evidence establishes no need or could not be read.

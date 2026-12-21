@@ -8,8 +8,8 @@ The `adlc` skill ([SKILL.md](../src/adlc/resources/SKILL.md)) owns the lifecycle
 [ADLC setup](ADLC%20-%20setup.md) states the one-time Orca settings, and the [ADLC guide](ADLC%20-%20guide.md) states what the Product Owner says and answers.
 Most of these steps run automatically: the Product Owner asks in plain words, and the selected coordinator or Lead Author runs the commands.
 
-For an ADLC browser trial and worker continuation, follow [Retain and check a browser trial page](../src/adlc/resources/references/commands.md#retain-and-check-a-browser-trial-page).
-For a command that remains active, follow [Wait for the process that was started](../src/adlc/resources/references/commands.md#wait-for-the-process-that-was-started).
+For an ADLC browser trial and worker continuation, follow [Retain and check a browser trial page](../src/adlc/resources/references/tool-invocation.md#retain-and-check-a-browser-trial-page).
+For a command that remains active, follow [Wait for the process that was started](../src/adlc/resources/references/tool-invocation.md#wait-for-the-process-that-was-started).
 
 ## Start a feature
 
@@ -286,7 +286,7 @@ Answer in that worker's native question dialog or input line; your answer closes
 A dialog that closes with no answer keeps the record open, and a message that Orca or ADLC sends to the terminal closes nothing.
 A decision that no agent has shown is not a wait for you, and a Grok question has no record.
 A running session keeps the hooks it loaded, so a session started before this rule took effect records no question: start a new session to try it.
-Each dialog follows [Operator questions](../src/adlc/resources/references/commands.md#operator-questions), with one decision explained under the shared conversation rule.
+Each dialog follows [Operator questions](../src/adlc/resources/references/operator-questions.md), with one decision explained under the shared conversation rule.
 Managed Codex workers start in an explicit terminal and load the worker hooks (`.codex/adlc-worker.hooks.json`: `record-event`, `operator-answer`, and `operator-turn-end`), with the hook trust bypassed for that launch or resume, so they start without a hook review.
 [Harness hooks](#harness-hooks-and-manual-codex-sessions) states why and how a manual session starts.
 A Codex worker asks in natural plain text: the question is its last output, its turn has ended, and you type the answer in its input line.
@@ -350,7 +350,7 @@ The saved native session identity determines recovery and accounting; a policy e
 Read the [model policy](../src/adlc/resources/references/model-policy.md#coordinator-session) for the instruction files and exact usage sources.
 After close, the close worker asks the merge question in its own terminal before any merge check, with the exact remaining writes; after `go` it runs the reach verification of the merge candidate and delivers when it passes, and in `no-stops` an eligible delivery runs without the question.
 A failed merge verification does not permit the merge.
-The ADLC command reference owns the detailed [coordinator contract](../src/adlc/resources/references/commands.md#coordinator-contract).
+The ADLC command reference owns the detailed [coordinator contract](../src/adlc/resources/references/coordinator-contract.md).
 
 Manual procedure:
 
@@ -498,7 +498,7 @@ For coordinator mode, the close worker retains the delivery assignment described
 A new coordinator launch loads the committed invocation settings; do not claim that a file edit activated an older session.
 
 - **A native question closes with no answer.** Codex closes its `request_user_input` form after 120 seconds outside Plan mode, so ADLC turns that form off and a Codex worker asks as the final message of its turn ([openai/codex#28969](https://github.com/openai/codex/issues/28969) requests a setting).
-A Claude Code presenter follows the [bounded presentation procedure](../src/adlc/resources/references/commands.md#operator-questions).
+A Claude Code presenter follows the [bounded presentation procedure](../src/adlc/resources/references/operator-questions.md).
 Its saved decision remains pending, and the coordinator sends no terminal input on the installed transport.
 Operator waits are tracked solely through `.operator-question.json`, written by the Claude Code `AskUserQuestion` hook or the Codex `Stop` hook.
 

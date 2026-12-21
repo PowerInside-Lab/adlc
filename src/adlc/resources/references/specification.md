@@ -40,11 +40,11 @@ Method (in order)
    Establish the issue's origin from its text and the filing feature's repository record; write it under `**Origin:**`.
    Read Linear text only through `./adlc task read`, not a parent issue.
    When the issue came from a failed test or a failed evaluation case, compare the failed case with the product rule that it checks.
-   If they contradict, ask one `product` question as your first action: `./adlc question add {{feature_slug}} '<the contradiction>' --class product --default 'write no specification'`, open its question wait, and ask under [Operator questions](commands.md#operator-questions).
+   If they contradict, ask one `product` question as your first action: `./adlc question add {{feature_slug}} '<the contradiction>' --class product --default 'write no specification'`, open its question wait, and ask under [Operator questions](operator-questions.md).
    The question names the contradiction and offers three answers: correct the test, change the product rule, or stop the feature.
    It also states the origin, because no outcome exists yet to hold the `**Origin:**` part: that ADLC filed the issue from a failed test or a failed evaluation case, and the feature the case came from.
    Write no amendment and no outcome before the answer.
-   The reason: a feature once changed a product rule to make a failed evaluation case pass, and its first cycle ran 9 hours 30 minutes before the acceptance returned it as a wrong requirement.
+   The reason: a product rule changed to make a failed evaluation case pass cost one feature a cycle of 9 hours 30 minutes.
    If the failed case agrees with the product rule, name that rule in the specification and ask nothing about the rule.
    When a direction check is owed, it shows the before and after and asks whether that result is wanted; the author opens no second question and widens the comparison to no case that the issue does not require, so step 4's question for an additional value does not apply to it.
    An issue from another origin, such as the operator's request or a research finding, needs the stated origin and no question.
@@ -58,7 +58,7 @@ Method (in order)
 2. **The direction check, before anything is written — when the brief says `Direction check: yes`.**
    The first `begin` calculates stops from the request (`references/workflow.md`); the brief states whether a direction check is owed.
    `end-only` and `no-stops` skip it for exact requests or bookkeeping.
-   Read [question-writing.md](question-writing.md) in full and [Operator questions](commands.md#operator-questions), and ask the operator one question in your terminal through its native question tool: the feature outcome as one decision, with the two route answers (step 4), the risk class, complexity, and workflow as supporting facts (`references/workflow.md`).
+   Read [question-writing.md](question-writing.md) in full and [Operator questions](operator-questions.md), and ask the operator one question in your terminal through its native question tool: the feature outcome as one decision, with the two route answers (step 4), the risk class, complexity, and workflow as supporting facts (`references/workflow.md`).
    In the question, say the outcome as you would tell it to a colleague: who gets what, and what is left out.
    Give the two route answers with the thing that each "yes" names, the risk class, the complexity, and the workflow in one sentence of ordinary words; the list of every output, rule, and file belongs in the specification, because a direction question that carried it had 2,800 characters.
    Show the literal result of `## Feature outcome`, under `Steps`, and, for a feature that a model evaluation checks, each case of `## Evaluation cases` with what a good reply does in it, and ask if this is the wanted result.
@@ -112,7 +112,7 @@ Method (in order)
    When the request gives a measured example of the problem, name that example and its retained baseline in a done-when check, and require the result after the change on the same example.
    A synthetic trial can add evidence but cannot replace that comparison, because it can pass while the request's example stays unchanged.
    Treat an additional value the author proposes as a `product` question with the default `do not add`; keep it out of required outcomes and done-when checks pending a substantive operator answer.
-   When the feature has stops, open it with `./adlc question add {{feature_slug}} '<the proposed value and its reason>' --class product --default 'do not add'`, and ask with the question tool under [Operator questions](commands.md#operator-questions).
+   When the feature has stops, open it with `./adlc question add {{feature_slug}} '<the proposed value and its reason>' --class product --default 'do not add'`, and ask with the question tool under [Operator questions](operator-questions.md).
    An answer that adds the value becomes its source.
    Under `no-stops`, omit the value and use the same `question add`, then `./adlc question answer {{feature_slug}} <Q-id> --decision 'do not add' --by default --default-accepted true` to record the applied product default without asking the operator or opening a human wait.
    That default records no operator approval.
@@ -180,12 +180,12 @@ Method (in order)
      **Medium** — neither holds, and the change edits code or a rule that a security mechanism depends on, so that a defect in the change could produce a security effect.
      **Low** — neither holds, and no mechanism depends on the changed code or rule.
    - **Not evidence by themselves:** the name of a file, module, test, or error; a changed response of an existing API entry point; a new or stronger test of an unchanged mechanism; the diff size; and the number of files.
-     A feature that replaced one wrong existing error with the existing `input_validation` error was once classified high only because "an existing external error response changed", and it then waited for two approvals and five reviews although it modified no mechanism; this list prevents that classification from a file name or a response alone.
+     This list prevents a high class from a file name or a response alone: one such class cost two approvals and five reviews for a change that modified no mechanism.
      A changed error is assessed with the four effects, because an error can disclose information or accept refused input.
      A small diff that modifies a mechanism is high.
    - **Incomplete evidence:** when the evidence does not establish the class, read the code until the classes decide; when it still does not, take the class that the established evidence supports and name each point the request leaves open that could change the class in the class line, for example what a read returns for a state the request does not mention.
      A critic corrects the class with `./adlc risk`.
-     The reason: the higher class by default made 33 of 60 October product features high, and each ran both security critics, while a critic already reads the class line and corrects it.
+     The reason: the higher class by default made 33 of 60 product features high, while a critic already reads the class line and corrects it.
    - **Class line:** the `Security risk class` section is one line: the class, and the mechanism of this list that the change modifies or depends on with its `file:line`, or "none", and nothing after it.
      "Touches the API" and "no security impact" name no mechanism; write the mechanism or "none", so that a critic can check the line.
    - **Restoration:** a change that restores an existing approved contract is not low risk by itself; this step applies to it.
@@ -215,7 +215,7 @@ The brief names a fixed selection's source without inventing an unobserved calcu
 The confirmation gives the two route answers, with the thing that each "yes" names, beside the risk class and the three settings.
 After an answered direction check they apply without a question, because that answer already confirmed the expected values; the completion prints them, and the operator corrects one at any time with `./adlc complexity`, `./adlc workflow`, or `./adlc risk`.
 Only when the stops entry has the confirmation (`every-stop`, `start-and-end`, `start-only`) and no direction check of this specification answered first is the confirmation owed: the completion opens no wait, and `begin` refuses every next stage until `./adlc confirm` records the answer.
-After `./adlc commit`, present the three values through the native question tool under [Operator questions](commands.md#operator-questions), record each correction, record the operator's substantive confirmation answer with `./adlc confirm {{feature_slug}}`, and commit it.
+After `./adlc commit`, present the three values through the native question tool under [Operator questions](operator-questions.md), record each correction, record the operator's substantive confirmation answer with `./adlc confirm {{feature_slug}}`, and commit it.
 In `end-only` and `no-stops` the values apply without a question, and the end report lists them.
 
 When the completion moves the stops entry from one without the direction check into `every-stop` or `start-and-end` — an open product question, a start-time judgment the specification contradicts, or a high-risk bookkeeping change that is not an exact request, whose start-time `no-stops` entry moves to `start-and-end` because the bookkeeping row does not match at high risk — the direction check is owed inside the confirmation.
@@ -231,7 +231,7 @@ The pass ended the delivery cycle like a `close`, so the next plan states its ow
 Either way:
 
 - The workspace already exists, so the state file is **not** created from the template. `created`, `base_commit`, `task`, `history`, `decisions`, and `execution` are carried forward untouched; the branch already exists and is not recreated.
-- p1-start applies its ordinary transition (`references/commands.md`): an open `run` row for another stage — such as an interrupted `close` — becomes `abandoned`, and this run appends the next `run` row. The history entry it writes takes **the next `seq`**, never `seq: 1`.
+- p1-start applies its ordinary transition (`references/record-protocol.md`): an open `run` row for another stage — such as an interrupted `close` — becomes `abandoned`, and this run appends the next `run` row. The history entry it writes takes **the next `seq`**, never `seq: 1`.
 - The deliverable is the current feature specification and the amendment set: rewrite `spec.md` to state the new boundary, and add or update `spec_amendments`. Re-confirm `risk` and correct it when the new boundary changes it.
 - Everything else on this page applies unchanged, including the direction check and the security classification.
 

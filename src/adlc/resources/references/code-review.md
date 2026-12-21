@@ -53,7 +53,7 @@ Review criteria (address each explicitly)
 3. Correctness — verify in code the invariants the plan promised. Flag any invariant enforced in code but not in persistence, or vice versa, where the plan required both.
 4. Regression — search the repository for readers and callers of each value, helper, query, or contract the change altered: a constant, a version, a message, a shared query or helper, a workflow or command string, or guidance text.
    On returning scope — including after a repair or post-close delivery repair — inspect wider context (unchanged callers, sibling paths, full feature diff, or surrounding contracts) when needed per `SKILL.md`, "Repeat reviews".
-   Then run `./adlc verify {{feature_slug}} --debug --feature <reader test module> ...` once, also when the tree did not change after a passed implement run: it runs the changed tests of the feature's own change, applicable smoke cases and source audits, any reader modules you name, and (at the last code review before acceptance) whole-feature qualified content readers, and retains every case that an earlier run of the unchanged tree passed; configured safe paths with established absence of Python readers add no unrelated Python work (`commands.md`, "Verification checks").
+   Then run `./adlc verify {{feature_slug}} --debug --feature <reader test module> ...` once, also when the tree did not change after a passed implement run: it runs the changed tests of the feature's own change, applicable smoke cases and source audits, any reader modules you name, and (at the last code review before acceptance) whole-feature qualified content readers, and retains every case that an earlier run of the unchanged tree passed; configured safe paths with established absence of Python readers add no unrelated Python work (`verification.md`).
    When the selection adds nothing, it executes no case.
    Read the run's `result` and its `required_selection complete|incomplete` line (the recorded `required_selection_complete`): `./adlc finish` refuses a `Missing test evidence` finding that cites a run whose required selection is complete.
    The run has no time limit. When its `result` is `incomplete` and its `next action` prints a repeat, an interruption stopped it, so invoke the printed command again in this same review assignment and judge the latest attempt.
@@ -113,11 +113,11 @@ Output
 Boundaries
 
 - In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
+  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
 - Do NOT fix anything in this stage. Report only; the `resolve` cycle remediates.
 - Do not trust the operator note's verification claims (the `verify-dont-trust` rule).
 - Run `./adlc verify {{feature_slug}}` for applicable static and record checks and cite its run number, and cite the run number of criterion 4.
   Start no whole tier: merge preparation runs the final selected check after close.
 - Do not return `ship` while a simplicity finding is unresolved.
 
-Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`").
+Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`").

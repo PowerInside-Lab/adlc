@@ -78,7 +78,7 @@ Review criteria (address each explicitly)
    Report a plan case or criterion that `## Evaluation cases` of the specification does not hold.
    For ADLC instructions, check the stated evaluation size and its reason under the separate sizing rule.
    Check proposed ADLC evaluation artifacts against [ADLC evaluation evidence](spec-review.md#adlc-evaluation-evidence).
-   See [Verification checks](commands.md#verification-checks) for lint, formatting, type checks, architecture checks, and test selection.
+   See [Verification checks](verification.md) for lint, formatting, type checks, architecture checks, and test selection.
 9. Simplicity — apply `references/simplicity.md` ("Plan evidence" and "Reviewer result") to independently challenge every planned complexity-bearing mechanism and verify its necessity source; report only removable or simplifiable mechanisms as `K<n>` findings.
 10. 🔴 Threat-model completeness (medium+ risk) — are all trust boundaries covered? Are the threats and mitigations credible? Is the authZ model consistent across phases? Are security tests named and testable? Classify every gap found here with the security severity standard (`references/security-severity.md`, including "Loop rules"; the `security-classification` rule), from the worst plausible attacker and impact it permits.
 11. User-path coverage — each user path the feature changes has its required end-to-end coverage named in the plan (see `.adlc/rules/plan-review.md` when present), or the plan states a reason for none.
@@ -94,11 +94,11 @@ Output
 Boundaries
 
 - In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
+  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
 - Do NOT implement.
 - Edit the plan document ONLY inside the `resolve` cycle, after the user confirms the finding decisions.
 - If the plan contradicts a decided spec point, that is a Blocking finding; do not re-decide the spec inside the plan.
   When new evidence shows the spec point is wrong, state it in that finding with `Scope revision: wrong-requirement`, so resolve brings it to the operator.
 - Do not return `approve` while a simplicity finding is unresolved.
 
-Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`"). No review may be open before `implement` starts.
+Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`"). No review may be open before `implement` starts.

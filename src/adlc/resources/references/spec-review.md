@@ -106,8 +106,8 @@ Output
 Boundaries
 
 - In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
+  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
 - Write the assigned review artifacts only; analysis does not authorize changes to the specification or product files.
 - If the question is spec-vs-code alignment, state exactly where they diverge.
 
-Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`"). No review is open before `plan` starts.
+Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`"). No review is open before `plan` starts.

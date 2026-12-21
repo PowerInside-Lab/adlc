@@ -370,6 +370,11 @@ def _feature_paths_differ(
     of now, outside its record folder; a file that main changed alone is not
     among them. The content is that of the two saved implementation trees, so
     the old side is what the operator judged, not what the old commit holds.
+
+    The saved tree lacks each path that no check read at the old trial. Such a
+    path is no uncommitted change of that trial, and its judged content is the
+    old commit's: read as absent, a file that the target branch later made a
+    check input ended every whole-feature answer (AD-707).
     """
     from adlc import affected, workspace
 
@@ -378,6 +383,7 @@ def _feature_paths_differ(
     if not affected.is_tree(root, then):
         raise ValueError("the implementation tree that the operator judged is gone")
     folder = workspace.relative_workspace_dir(root, str(record["slug"])).as_posix()
+    left_out = affected.inert_checker_of(root, then)
     paths = sorted(
         {
             path
@@ -392,15 +398,19 @@ def _feature_paths_differ(
                     commit,
                     "--",
                 ),
-                *affected._git(
-                    root,
-                    "diff",
-                    "--name-only",
-                    "--no-renames",
-                    "-z",
-                    commit,
-                    then,
-                    "--",
+                *(
+                    path
+                    for path in affected._git(
+                        root,
+                        "diff",
+                        "--name-only",
+                        "--no-renames",
+                        "-z",
+                        commit,
+                        then,
+                        "--",
+                    )
+                    if not left_out(path)
                 ),
                 *affected.change_set(root, current_base),
             )
@@ -408,9 +418,16 @@ def _feature_paths_differ(
             and not affected.is_inert(path, root=root)
         }
     )
-    return _contents(root, then, paths) != _contents(
-        root, current["implementation"]["tree"], paths
-    )
+    judged = [
+        committed if left_out(path) else saved
+        for path, saved, committed in zip(
+            paths,
+            _contents(root, then, paths),
+            _contents(root, commit, paths),
+            strict=True,
+        )
+    ]
+    return judged != _contents(root, current["implementation"]["tree"], paths)
 
 
 def _not_kept(

@@ -24,15 +24,11 @@ import pytest
 from adlc import install, resources, state
 
 
-def test_sync_attaches_the_plugin_when_the_project_environment_is_created_later(
+@pytest.fixture
+def synced_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     git_template: Path, clone_repository: Callable[[Path, Path], None],
-) -> None:
-    """ADLC item 6: late environment creation must not omit the verification recorder.
-
-    ADLC had been materialized before the project virtual environment existed.
-    Record: docs/features/adlc-agent-driven-setup/evidence.md, ph4 incomplete setup.
-    """
+) -> Path:
     repo = tmp_path / "repo"
     clone_repository(git_template, repo)
     (repo / ".adlc").mkdir()
@@ -45,6 +41,41 @@ def test_sync_attaches_the_plugin_when_the_project_environment_is_created_later(
     launcher.write_text(f'#!/bin/sh\nexec {selected}/bin/python -m adlc "$@"\n')
     install.pin_stamp_path(repo).write_text(hashlib.sha256(lock.read_bytes()).hexdigest())
     monkeypatch.setattr(install, "install_pin", lambda root: selected)
+    return repo
+
+
+def test_explicit_sync_refreshes_project_overrides_on_the_same_pin(synced_checkout: Path) -> None:
+    """AD-706: a successful sync left old project rules and templates in existing checkouts."""
+    repo = synced_checkout
+    share = install.local_share_dir(repo)
+    rule = repo / ".adlc/rules/implement.md"
+    template = repo / ".adlc/templates/review.md"
+    rule.parent.mkdir()
+    template.parent.mkdir()
+
+    for revision in ("first", "second"):
+        rule.write_text(f"Project rule {revision}.\n")
+        template.write_text(f"Project template {revision}.\n")
+        install.sync_checkout(repo, requested=True)
+        assert (share / "references/implement.md").read_text() == resources.read_reference(rule.name, root=repo)
+        assert (share / "templates/review.md").read_text() == template.read_text()
+
+    rule.unlink()
+    template.unlink()
+    install.sync_checkout(repo, requested=True)
+    assert (share / "references/implement.md").read_text() == resources.read_reference(rule.name)
+    assert (share / "templates/review.md").read_text() == resources.read_template(template.name)
+
+
+def test_sync_attaches_the_plugin_when_the_project_environment_is_created_later(
+    synced_checkout: Path,
+) -> None:
+    """ADLC item 6: late environment creation must not omit the verification recorder.
+
+    ADLC had been materialized before the project virtual environment existed.
+    Record: docs/features/adlc-agent-driven-setup/evidence.md, ph4 incomplete setup.
+    """
+    repo = synced_checkout
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(repo / ".venv")],
                    check=True, capture_output=True)
     probe = [str(repo / ".venv/bin/python"), "-I", "-c",

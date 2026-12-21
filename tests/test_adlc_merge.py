@@ -3701,6 +3701,72 @@ def test_reviewed_target_advance_keeps_only_clean_merge_coverage(checkouts: tupl
     assert merge._post_close_review_problems(ws, source=_git(feature, "rev-parse", "HEAD"))
 
 
+def _one_check(root: Path, listed: bool) -> str:
+    """The fixture configuration with one final check; `listed` adds two files that no test reads."""
+    cfg = yaml.safe_load((root / ".adlc/config.yml").read_text(encoding="utf-8"))
+    cfg["checks"] = {"commands": [dict(
+        name="browser", command=["true"], scope="final",
+        paths=["src/", *(["scripts/db-reset.sh"] if listed else [])],
+        invalidate_on=["frontend/index.html"] if listed else [],
+    )]}
+    return yaml.safe_dump(cfg, sort_keys=False)
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_ad707_target_settings_change_keeps_the_saved_review(
+    checkouts: tuple[Path, Path], listed: bool
+) -> None:
+    """AD-707: a clean target merge that changed a check's inputs asked for another code review."""
+    primary, feature = checkouts
+    _move_target(primary, {
+        "scripts/db-reset.sh": "echo reset\n", "frontend/index.html": "<html></html>\n",
+        ".adlc/config.yml": _one_check(primary, listed),
+    })
+    _git(feature, "merge", "--no-edit", "origin/main")
+    assert _prepare_after_go(feature).eligible
+    ws = state.load(feature, SLUG)
+    head = _git(feature, "rev-parse", "HEAD")
+    ws.state["execution_mode"] = "lead"
+    ws.state["history"].insert(-1, dict(
+        stage="code-review", seq=ws.state["history"][-1]["seq"] - 1, findings=[],
+        reviewed_sha=head, reviewed_tree=affected.tree_hash(feature, SLUG),
+    ))
+    ws.path.write_text(yaml.safe_dump(ws.state, sort_keys=False), encoding="utf-8")
+    _git(feature, "add", "-A")
+    _git(feature, "commit", "-qm", "record the review")
+    _write(feature, "src/app.py", "print('uncommitted')\n")
+    uncommitted = affected.tree_hash(feature, SLUG)
+    _git(feature, "checkout", "--", "src/app.py")
+    assert not merge._post_close_review_problems(ws, source=_git(feature, "rev-parse", "HEAD"))
+
+    _move_target(primary, {".adlc/config.yml": _one_check(primary, not listed)})
+    _git(feature, "merge", "--no-edit", "origin/main")
+    merged = _git(feature, "rev-parse", "HEAD")
+    ws = state.load(feature, SLUG)
+    # The tested tree follows the current settings; the review does not end with them.
+    tested = _git(feature, "ls-tree", "-r", "--name-only", affected.tree_hash(feature, SLUG)).splitlines()
+    assert ("scripts/db-reset.sh" in tested) is (not listed)
+    assert not merge.uncovered_reviews(ws)
+    assert not merge._post_close_review_problems(ws, source=merged)
+    assert not control._effective_next_stage(ws).stage
+    _write(feature, "docs/guide.md", "no test reads this\n")
+    assert not merge.uncovered_reviews(ws)
+    (feature / "docs/guide.md").unlink()
+    prepared = merge.prepare(ws)
+    assert prepared.eligible and prepared.approval == "valid for this refresh"
+
+    ws = state.load(feature, SLUG)
+    review = next(e for e in ws.state["history"] if "reviewed_tree" in e)
+    saved, review["reviewed_tree"] = review["reviewed_tree"], uncommitted
+    assert merge.uncovered_reviews(ws) == ["code-review"]
+    review["reviewed_tree"] = saved
+    _write(feature, "src/app.py", "print('later')\n")
+    assert merge.uncovered_reviews(ws) == ["code-review"]
+    _git(feature, "commit", "-qam", "unreviewed edit")
+    assert merge._post_close_review_problems(ws, source=_git(feature, "rev-parse", "HEAD"))
+    assert not merge.prepare(state.load(feature, SLUG)).eligible
+
+
 @pytest.mark.parametrize("known", [True, False])
 def test_lead_repair_review_covers_only_its_product_tree(
     checkouts: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, known: bool,

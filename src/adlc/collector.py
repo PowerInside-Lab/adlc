@@ -3,7 +3,7 @@
 An `agent` execution row carries the usage of one agent invocation, and only
 this module states it: usage comes from the measured runtime boundary, so a
 count a command argument declared would be a claim, not a measurement
-(`SKILL.md`, "Record"; `references/commands.md`, p7-agent-usage).
+(`SKILL.md`, "Record"; `references/record-protocol.md`, p7-agent-usage).
 
 Each reader accepts only its own session's evidence, in `runtime_identity`'s
 fail-closed style, and never selects a file by directory, time, or recency:

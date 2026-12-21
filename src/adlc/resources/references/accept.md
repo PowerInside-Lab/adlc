@@ -22,12 +22,12 @@ Method (in order)
    Choose the least application state that proves the requirement: supply synthetic DOM content, fixtures, or seeds when persistence and the real workflow are not under test.
    Use the real application write when the assertion concerns that workflow; synthetic content cannot prove it.
    Prepare sufficient inputs yourself instead of asking the operator to populate the application, because routine data entry proves no feature behavior and spends the operator's attention.
-   For a browser trial, follow [Retain and check a browser trial page](commands.md#retain-and-check-a-browser-trial-page), including its technical recovery procedure.
+   For a browser trial, follow [Retain and check a browser trial page](tool-invocation.md#retain-and-check-a-browser-trial-page), including its technical recovery procedure.
    Record each step in the trial log of `accept.md` as you take it.
    The operator's only part is the decision, because a chore handed to them costs their attention and proves nothing about the feature; a lasting setting of the operator's own account that you cannot change is the one exception, named in the trial table with the reason.
    Before the trial, list every paid provider call, evaluation run, and outside account that the main result needs (see `.adlc/rules/accept.md` when present).
    For a paid trial command, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
-   Record the cost with `./adlc spend end` as described in [Feature spending budget](commands.md#feature-spending-budget).
+   Record the cost with `./adlc spend end` as described in [Feature spending budget](record-protocol.md#feature-spending-budget).
    Only an open `implement`, `accept`, or `resolve` stage may spend.
    Real-money payments, outside-service actions, and remote runs retain their separate authority requirements.
 
@@ -81,7 +81,7 @@ Method (in order)
    Keep the inventory and evidence unchanged after presentation; a changed implementation belongs in findings and remediation.
    On restart, reuse the same trial and resume its first pending part; the brief and timeline show each part's status.
    An unfinished older run must prepare this inventory and bind its existing wait with the same command; when no part is pending, the same command without `--part` ends that wait instead, because a wait whose parts all hold answers has nothing left to ask.
-4. Read [question-writing.md](question-writing.md) in full and write each question as it states; read [Operator questions](commands.md#operator-questions), and apply its preparation, presentation, channel, and clarification requirements.
+4. Read [question-writing.md](question-writing.md) in full and write each question as it states; read [Operator questions](operator-questions.md), and apply its preparation, presentation, channel, and clarification requirements.
    Ask one part at a time, with its main result first and any agreed-before versus delivered-after comparison or its gap, and keep passed checks in Supporting evidence.
    For a gap part, `accepted` means the feature can be accepted without the check, and `defects` means it cannot: the missing check is then its finding.
    Give the part's number and the count of parts, such as "Part 2 of 9", so the operator can see progress; the names of the other parts stay in `accept.md`.

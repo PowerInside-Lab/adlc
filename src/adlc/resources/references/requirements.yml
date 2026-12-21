@@ -11,6 +11,14 @@ principles:
   operator-authority:
     aim: Respect explicit limits and let the Lead repair technical failures.
     ask: What decision requires the operator’s judgment or permission?
+  when-to-repeat-work:
+    aim: >-
+      A test result depends on the code it exercises, its environment and its configuration.
+      A review stands while the reviewed implementation stays the same.
+      An operator decision stands while the subject of that decision stays the same, unless the operator revises it.
+      Keep both when only test settings change.
+      Mistaking newly selected files for edits can trigger a needless review or discard a valid answer.
+    ask: What changed for the test, the reviewer or the operator?
   recoverable-work:
     aim: Keep results, objections, edits, and known costs without granting approval.
     ask: What remains useful after a failure?
@@ -29,7 +37,7 @@ requirements:
     condition: required_checks_missing
     response: stop
     actor: lead
-    recovery: Run the required checks on the candidate.
+    recovery: Run the required checks on the candidate, reusing passing results whose inputs still match.
     continue:
     - collect_report
     - accept_report
@@ -44,7 +52,7 @@ requirements:
     condition: required_review_missing_for_tree
     response: stop
     actor: lead
-    recovery: Resolve open findings and review the changed tree.
+    recovery: Resolve open findings and review changes to the implementation that the earlier review did not cover.
     continue:
     - collect_report
     - accept_report
@@ -59,7 +67,10 @@ requirements:
     condition: target_or_consent_missing
     response: stop
     actor: lead
-    recovery: Check the target and obtain the required approval.
+    recovery: >-
+      Check the target and honor any explicit stop.
+      Reuse permission that still applies.
+      Ask for approval only if it is required and the operator has yet to decide.
   spending-authorized:
     principle: operator-authority
     source: An ineligible paid run

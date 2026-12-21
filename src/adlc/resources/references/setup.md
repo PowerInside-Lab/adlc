@@ -3,7 +3,7 @@
 Use this procedure when the repository owner asks to install or configure ADLC.
 The owner supplies the released wheel URL and makes unresolved choices; the agent discovers facts, writes the draft, and runs the checks.
 This is installation work, not a new lifecycle stage or a reason to create a feature record.
-Use [Operator questions](commands.md#operator-questions) and read [question-writing.md](question-writing.md) before asking.
+Use [Operator questions](operator-questions.md) and read [question-writing.md](question-writing.md) before asking.
 
 ## Discover before changing files
 

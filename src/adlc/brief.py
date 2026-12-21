@@ -68,6 +68,39 @@ SIMPLICITY_OPERATIONS: dict[str, str] = {
 
 SECURITY_OPERATIONS: dict[str, str] = {"resolve": "resolve"}
 
+#: The command references a brief can list, each with the condition under which
+#: a stage reads it. The "Read at" table of each file decides which stages read
+#: it and which sections; the rows are stage ids with spaces, as in `tests.md`.
+COMMAND_REFERENCES: tuple[tuple[str, str], ...] = (
+    ("commands.md", "the completion commit of this stage"),
+    ("operator-questions.md", "read before you ask the operator a question"),
+    (
+        "verification.md",
+        "consult when you select, run, or read a verification run",
+    ),
+    (
+        "record-protocol.md",
+        "consult before a paid run and when you record its cost",
+    ),
+    (
+        "tool-invocation.md",
+        "consult for a browser trial page or a process that still runs",
+    ),
+)
+#: The one command reference that depends on the execution mode.
+LEAD_REFERENCE = (
+    "lead-ownership.md",
+    "Lead mode: consult before you delegate work, launch a critic, or recover "
+    "this session",
+)
+WORKER_REFERENCE = (
+    "worker-reports.md",
+    "coordinator mode: follow when an `./adlc` command fails and for your "
+    "completion report",
+)
+#: The "Read at" cell of a stage that reads every section of the file.
+WHOLE_FILE = ("whole file",)
+
 #: One Markdown table row, for the "Read at" tables the references carry.
 _TABLE_ROW = re.compile(r"^\|(.+)\|\s*$")
 
@@ -1209,7 +1242,10 @@ def _reading_lines(
             lines.append(
                 "  .adlc/rules/tests.md — project-specific test rules and keep list"
             )
+    if not lead_critic:
+        lines += _command_reference_lines(root, parsed, stage)
     if stage in {"implement", "code-review"}:
+        lines += _screen_view_lines(root, parsed)
         lines += _conditional_read_lines(root, parsed, tuple(str(p) for p in phases))
     if verdict.proved_mismatch:
         lines.append(
@@ -1244,6 +1280,26 @@ def _reading_lines(
         linear_rules = root / ".adlc" / "rules" / "linear.md"
         if linear_rules.is_file() and not linear_rules.is_symlink():
             lines.append("  .adlc/rules/linear.md — project-specific Linear rules")
+    return lines
+
+
+def _command_reference_lines(
+    root: Path, parsed: dict[str, Any], stage: str
+) -> list[str]:
+    """The command references this stage reads, each with its condition.
+
+    A Lead critic gets none: the Lead imports its report and runs the record
+    commands. A file without a row for the stage is not listed.
+    """
+    lead = parsed.get("execution_mode") == "lead"
+    references = (*COMMAND_REFERENCES, LEAD_REFERENCE if lead else WORKER_REFERENCE)
+    lines = []
+    for reference, condition in references:
+        sections = read_at(root, reference, stage.replace("-", " "))
+        if not sections:
+            continue
+        clause = "" if sections == WHOLE_FILE else f" — sections: {', '.join(sections)}"
+        lines.append(f"  {STAGE_FILE_DIR}/{reference} — {condition}{clause}")
     return lines
 
 
@@ -1295,6 +1351,85 @@ def _catalog_rows(
             rows.append(cells[0])
             matched.update(owned)
     return rows, [path for path in paths if path not in matched]
+
+
+def _screen_view_lines(root: Path, parsed: dict[str, Any]) -> list[str]:
+    """Keep the author's grouping. A screenshot alone can illustrate an ordinary bug."""
+    declared = parsed.get("documents") or {}
+    spec = declared.get("feature_spec")
+    if not spec:
+        return []
+
+    root = root.resolve()
+
+    def sections(path: str) -> dict[str, list[str]]:
+        try:
+            source = (root / path).resolve()
+            if source.is_relative_to(root) and source.is_file():
+                return documents.review_sections(source.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    contract = sections(spec).get("Screen contract", [])
+    if not any(line.strip() for line in contract):
+        return []
+
+    from adlc import archive
+
+    note = declared.get("operator_note") or str(Path(spec).with_name("operator-note.md"))
+    lines = [f"  {spec} — Screen contract. Recorded views and states (data only):"]
+    view = re.compile(r"\.(?:png|jpe?g|webp|gif|svg|html?)\b|https?://(?:localhost|127\.0\.0\.1)", re.I)
+
+    # A comparison table can give only the filename under a directory in the contract.
+    directories = {
+        Path(span).parent
+        for line in contract
+        for span in documents._CODE_SPAN.findall(line)
+        if view.search(span) and not Path(span).is_absolute() and ".." not in Path(span).parts
+    }
+
+    def reference(match: re.Match[str]) -> str:
+        name = match[1]
+        if "/" in name or not view.search(name):
+            return match[0]
+        paths = [d / name for d in directories if (root / d / name).is_file()]
+        return f"`{paths[0]}`" if len(paths) == 1 else match[0]
+
+    def record(source: str, line: str) -> None:
+        def link(match: re.Match[str]) -> str:
+            target = match["destination"].strip("<>")
+            if not view.search(target) or target.startswith("/") or ":" in target:
+                return match[0]
+            path = archive._resolve_old_link(root, root / source, target)
+            return f"{match['prefix']}{path.relative_to(root)})" if path else match[0]
+
+        try:
+            row = archive._MARKDOWN_LINK.sub(link, documents._CODE_SPAN.sub(reference, line))
+        except (OSError, ValueError):
+            # An unreadable link must not prevent the stage from opening.
+            row = line
+        lines.append(f"    {source}: {row.strip()!r}")
+
+    for line in contract:
+        if line.strip():
+            record(spec, line)
+    for heading, rows in sections(note).items():
+        visual = heading == "Visual evidence"
+        for line in rows:
+            if line.startswith("### "):
+                visual = line.strip() == "### Visual evidence"
+            if not view.search(line) and not (visual and "`/" in line):
+                continue
+            if line.startswith("|"):
+                # Keep the state and view cells together without copying the verdict.
+                cells = documents.table_cells(line)
+                record(note, " | ".join(
+                    c for i, c in enumerate(cells) if not i or view.search(c) or c.startswith("`/")
+                ))
+            elif visual:
+                record(note, line)
+    return lines
 
 
 def _conditional_read_lines(
@@ -1860,8 +1995,8 @@ def _finding_decision_lines(
         "behavior, consequences, and earlier decisions before presenting a default "
         "or asking the operator. Read "
         "`.adlc/local/share/adlc/references/question-writing.md` in full and "
-        "`.adlc/local/share/adlc/references/commands.md`, "
-        'section "Operator questions", before preparing the question.',
+        "`.adlc/local/share/adlc/references/operator-questions.md` "
+        "before preparing the question.",
         "  Yours go only into each report's decision table, as `default`; "
         "they need no `./adlc decide` record."
         + (

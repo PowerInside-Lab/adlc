@@ -56,7 +56,7 @@ Output
 Boundaries
 
 - In coordinator or manual mode, a critic reports and never converses: it writes the review report, the threat model, and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/commands.md`, "Coordinator contract").
+  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
 - Do NOT implement. Do NOT edit the plan outside the `resolve` cycle.
 - Do not run general application checks solely to complete this review.
   The planned implementation does not exist, so tests of the current code cannot prove a planned mitigation.
@@ -65,5 +65,5 @@ Boundaries
   “Worst plausible” means reachable with the actors, inputs, data, and deployments in the current plan;
   do not assume a future integration, role, data set, scale, or environment.
 
-Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/commands.md`, "Deriving `next`"). No review may be open, and the verdict must be security-approved, before `implement` starts. Write the threat model and authZ matrix to the workspace's `threat-model.md` and, in coordinator or manual mode, record it in `documents.threat_model`.
+Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`"). No review may be open, and the verdict must be security-approved, before `implement` starts. Write the threat model and authZ matrix to the workspace's `threat-model.md` and, in coordinator or manual mode, record it in `documents.threat_model`.
 In Lead mode, return that path for the Lead to import with the report.

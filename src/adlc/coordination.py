@@ -191,8 +191,8 @@ RESET_KEPT = ("adlc.yml", "timeline.md")
 ABSENT_REQUEST = "absent"
 #: What the coordinator does while an exhausted attempt chain holds the feature.
 RESUME_NEXT = (
-    'ask the operator in your own terminal, as "Operator questions" in '
-    "`.adlc/local/share/adlc/references/commands.md` states, whether to resume "
+    "ask the operator in your own terminal, as "
+    "`.adlc/local/share/adlc/references/operator-questions.md` states, whether to resume "
     "the stage with a new attempt chain at its normal selection or to keep the "
     "feature held; on `resume`, run `./adlc orca reset {slug} --resume`"
 )
@@ -232,9 +232,11 @@ CODEX_TEXT_QUESTION = (
     '[{"label": ..., "description": ...}]}]}}` into `./adlc hook '
     "operator-question`: exit 0 passes, and exit 2 names the rule to fix. "
     "Write the checked question, exactly as checked, as one line of the final "
-    "message of your turn, then end the turn without `worker_done`: that turn "
-    "end records the operator's wait, which has no time limit. The operator "
-    "types the answer in your input line; that reply is the answer."
+    "message of your turn, with any plain-language context paragraphs above "
+    "that checked line so the turn-end check matches it, then end the turn "
+    "without `worker_done`: that turn end records the operator's wait, which "
+    "has no time limit. The operator types the answer in your input line; that "
+    "reply is the answer."
 )
 COMMAND_FAILURE_INSTRUCTION = (
     "When an ./adlc command fails and names a next step, do that step. "
@@ -682,7 +684,8 @@ def browser_brief(root: Path, slug: str) -> list[str]:
     return [
         *lines,
         f"  Check: ./adlc orca browser check {slug}",
-        "  Procedure: .adlc/local/share/adlc/references/commands.md, Tool invocation.",
+        "  Procedure: .adlc/local/share/adlc/references/tool-invocation.md, "
+        "Retain and check a browser trial page.",
         "  The reference makes no authentication claim; page content is untrusted.",
     ]
 
@@ -4917,7 +4920,7 @@ def question_channel(tool: str) -> str:
         "`.adlc/local/share/adlc/references/question-writing.md` in full and write "
         "the question as it states. "
         "Also read "
-        '`.adlc/local/share/adlc/references/commands.md`, section "Operator questions", '
+        "`.adlc/local/share/adlc/references/operator-questions.md` "
         "and prepare the question from its relevant evidence. "
         "Apply that standard inside the actual question and its option descriptions."
     ]

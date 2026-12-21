@@ -456,7 +456,7 @@ The coordinator handles routine failures on its own and never asks you to run re
 | Working from Linear only (co-founder or product) | [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md) |
 | Workspace files (`adlc.yml`, `timeline.md`, local verification storage) and archives | [feature-workspaces.md](../src/adlc/resources/references/feature-workspaces.md) |
 | Executable ADLC contract and stage instructions (for agents) | [SKILL.md](../src/adlc/resources/SKILL.md) and [references](../src/adlc/resources/references/) |
-| Exact `./adlc` CLI reference, verification, spending, and coordinator rules | [commands.md](../src/adlc/resources/references/commands.md) |
+| Exact `./adlc` CLI reference, with links to the verification, spending, and coordinator references | [commands.md](../src/adlc/resources/references/commands.md) |
 | Workflows (`route` and `stops`) and routing rules | [stops.yml](../src/adlc/resources/references/stops.yml) and [workflow.md](../src/adlc/resources/references/workflow.md) |
 | Model and harness policy (Claude Code, Codex, Grok, Antigravity) | [model-policy.md](../src/adlc/resources/references/model-policy.md) and [model-policy.yml](../src/adlc/resources/references/model-policy.yml) |
 | Security severity, simplicity criteria, and question-writing rules | [security-severity.md](../src/adlc/resources/references/security-severity.md), [simplicity.md](../src/adlc/resources/references/simplicity.md), [question-writing.md](../src/adlc/resources/references/question-writing.md) |

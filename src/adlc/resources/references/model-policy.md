@@ -58,7 +58,7 @@ Two kinds of routine work run at the `light` class instead, because the source f
   When that terminal is gone, it starts at the light cell of the author's harness in a new terminal, resumed by the author's session id when one is recorded.
   A saved session resumes only on the selected eligible harness, with the selected model and effort.
 
-The measured evidence for these rules and for the cells is in each feature's `timeline.md`: the run table's elapsed time per stage, and the `Agent (runtime)` section's usage per run with its cell, written by the verified collector (`references/commands.md`, p7-agent-usage).
+The measured evidence for these rules and for the cells is in each feature's `timeline.md`: the run table's elapsed time per stage, and the `Agent (runtime)` section's usage per run with its cell, written by the verified collector (`references/record-protocol.md`, p7-agent-usage).
 
 `brief.resolve_class` is the one classifier: the brief, the completion advice, the driver's launch, the model audit (which reads every resolve pass as well as every stage run), and the per-run token rows all call it, so one pass is classified the same way before it runs and after it is recorded.
 
@@ -617,7 +617,7 @@ Codex loads the bundled coordinator prompt rendered from `adlc.resources` as inv
 Its launch enables hooks and bypasses hook trust only for that invocation, because the coordinator must execute the repository's vetted registration and continuation hooks.
 Codex coordinator and stage-worker launches pass `features.default_mode_request_user_input=false` and `include_collaboration_mode_instructions=false` through `-c`;
 worker resume passes them again.
-The first turns the `request_user_input` form off, because outside Plan mode Codex 0.164.0 closes it after 120 seconds with an empty answer; a Codex presenter asks in its final message instead ([Operator questions](commands.md#operator-questions)).
+The first turns the `request_user_input` form off, because outside Plan mode Codex 0.164.0 closes it after 120 seconds with an empty answer; a Codex presenter asks in its final message instead ([Operator questions](operator-questions.md)).
 The second removes the built-in block that tells the agent to continue on an empty answer.
 These invocation overrides do not depend on keys in the user configuration file, and they override a user file that turns the form on.
 Grok loads gitignored `.adlc/local/share/adlc/coordinator/grok.md` (materialized by `./adlc sync`), including that selected agent's hook frontmatter.
@@ -630,7 +630,7 @@ Codex has no `{session}` launch argument because it assigns its thread id after 
 SessionStart replaces the pending empty native ID with the actual Codex thread ID; collection reads only the actual ID.
 The saved session retains its tool, requested model, effort, actual ID, launch token, and registration time.
 A live saved terminal is reused, and a lost creation reply adopts the one matching new terminal.
-The exception is a live terminal whose latest session's tool, model, or effort differs from the operator's choice (the feature's `runners.coordinator` or the project key): `./adlc orca coordinator` and `./adlc orca start` open a session with the choice on the same Run, and then close the earlier terminal ([Coordinator contract](commands.md#coordinator-contract)).
+The exception is a live terminal whose latest session's tool, model, or effort differs from the operator's choice (the feature's `runners.coordinator` or the project key): `./adlc orca coordinator` and `./adlc orca start` open a session with the choice on the same Run, and then close the earlier terminal ([Coordinator contract](coordinator-contract.md)).
 A policy edit applies to the next new session; it does not relabel earlier sessions and replaces no live terminal.
 
 Between settled assignments and before close, collection reads exact Claude transcripts, Codex cumulative counts, or persisted `grok usage <actual-session>` JSON.

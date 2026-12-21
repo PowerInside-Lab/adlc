@@ -91,7 +91,7 @@ Close-out checklist (verify; fix only the record)
     Report the timeline's elapsed, active, human wait, system wait, paused, and unclassified summary as measured cost; identify `unavailable` values.
     At `close`, `finish` tries to release the retained browser page.
     If Orca cannot confirm cleanup, `finish` warns and continues closing the feature.
-    Follow [Retained browser commands](commands.md#retained-browser-commands) to check the saved page and clear the reference even if the run has ended.
+    Follow [Retained browser commands](tool-invocation.md#retained-browser-commands) to check the saved page and clear the reference even if the run has ended.
     During close-out, record the last confirmed state in the operator note and report any unresolved cleanup.
     Leave operator-owned pages open.
 
@@ -125,7 +125,7 @@ The end of the run, in order:
    Before `finish close`, in every stops entry, file each follow-up and ask nobody: run `./adlc task follow-up {{feature_slug}} --title <text> --body-file <path|-> --priority <priority> --area <area> --kind <kind>`, and write the printed key in the follow-up's item as `issue: <KEY>`.
    The body holds the problem, its cost, and the request in the words the next feature's specification reads.
    The operator triages in Linear: they change the priority, Area, or Kind, merge a duplicate, or close the issue.
-   A question for each proposal cost the operator one wait each, and `no-stops` filed none, so two proposals were lost on 2026-11-03.
+   A question for each proposal cost the operator one wait each, and `no-stops` filed none, so two proposals were lost.
    A feature without a Linear issue files its follow-up without a parent, in the one connected team.
    A Linear failure is a technical failure of this run: recover a lost response by the message the command prints, and when you cannot, record `Deferred` or note why no issue key is present (`finish` on `close` prints an informational note for unfiled follow-up items instead of refusing completion).
    No follow-ups means no filing: write "None." or omit the section.
@@ -137,7 +137,7 @@ The end of the run, in order:
    The push is never forced, because a forced push rewrites history other checkouts hold: a failure or a rejection is reported, shows in the merge question, and the approved delivery publishes the branch again, stopping before the merge when origin still refuses it.
 3. Run `./adlc merge {{feature_slug}}`: it fetches the feature branch and the selected target branch from origin, takes the feature's selected origin branch as the target commit, and reports the conflicts `git merge-tree` finds.
    When the effective workflow requires merge approval for the remaining writes, and without a valid saved merge answer, it then records the delivery proposal and stops before any check: it names the source commit, the remote state of both branches, the delivery writes that remain, origin's batch regression state at the target, and the proposed operation, and it prints the command that records the answer.
-   It builds no candidate, runs no check, and takes no test lock, because a check result that waited for the answer was out of date when another feature merged first: one delivery needed four merge checks and two answers in 1 hour 57 minutes.
+   It builds no candidate, runs no check, and takes no test lock, because a check result that waited for the answer was out of date when another feature merged first, which cost one delivery four merge checks.
    With a valid saved `go`, or when the effective workflow requires no merge approval for the remaining writes, the same command acquires the machine-wide heavy-run lock before building a candidate whenever `merge` or `push-main` remains, re-fetches and re-checks eligibility, conflicts, regression state, and approval upon acquisition, builds the merge candidate (the target merged into the feature branch), validates the candidate's records with the candidate's own `./adlc validate` and stops before the delivery check when one is invalid, runs the delivery check of the candidate against that target commit, commits the run's evidence, delivers through `push-main` while holding the lock, and releases the lock before Linear completion and any full batch run.
    It reads and writes no checkout of the selected target branch, so an unrelated file in the primary checkout never stops a delivery.
    It writes to the feature branch only — the candidate's merge commit and the evidence commit — so the candidate commits are published by the delivery's first write.
@@ -149,7 +149,7 @@ The end of the run, in order:
    Publication pending before the completion comment or blocked by a read failure remains separate from delivery completion.
    Retry saved notes with `./adlc orca after-wake {{feature_slug}} --json` after clearing the blocker the result's `cause` and `next` name; its `saved` line names the ignored `.driver.json` that holds the notes, and repeating `observe` records another occurrence.
    Publication requires no later record commit; coordinator usage after the cutoff is excluded.
-   Run the delivery check under [Verification checks](commands.md#verification-checks), which owns required work, retained results, deferrals, and the printed next action.
+   Run the delivery check under [Verification checks](verification.md#the-delivery-check), which owns required work, retained results, deferrals, and the printed next action.
    The check has no time limit and runs its required work to completion.
    When an interruption stops it with no failed case and its `next action` prints a repeat, run `./adlc merge {{feature_slug}}` again in this same close assignment, including `no-stops`; the saved merge answer stays valid, so the repeat asks no question.
    Valid completed cases remain available, and the repeat is a new outer invocation within the existing three-candidate limit.
@@ -168,7 +168,7 @@ The end of the run, in order:
    Before a repair changes product code, or text that a customer's assistant reads, to make a failing test pass, name in the `delivery-repair` note the customer behavior that the test protects.
    When the failure exists only under a test-only configuration, or checks a detail that protects no customer behavior, change the test instead and record `test repair` in the `delivery-repair` note;
    when you cannot tell whether the test protects a customer behavior, ask the operator a `product` question in your terminal before changing product code or assistant-read text, and continue after the answer.
-   The reason: a close repair added server-publication wording to two customer-guide steps to pass 13 reduced-registry test cases, which added 0:18:09 of recovery and extra delivery checks after the passing rerun and required a follow-up feature to remove the wording.
+   The reason: customer-guide steps changed to pass test cases cost 0:18:09 of recovery and a follow-up feature to remove the wording.
    Make a repair with a known cause yourself instead of reporting failure, because a failure report only hands the same repair to the coordinator;
    ask a product or security question the repair needs in your terminal, and continue the repair after the answer.
    When the effective workflow requires no merge approval for the remaining writes, the outer merge command continues delivery after eligible preparation, without a separate execute invocation.
@@ -180,7 +180,7 @@ The end of the run, in order:
    The operator reads the delivery in the end report.
    A failed verification, a conflict, unreadable batch results, or any other problem stops an unattended delivery exactly as it stops every other: the delivery does not run until the repair above succeeds, and the worker reports `worker_done --outcome failed` only for a blocked check it cannot repair, naming it, so the coordinator repairs it or tells the operator.
    An open batch-regression failure on the selected target branch is printed in the prepared output and does not block an unattended delivery.
-   When the effective workflow requires merge approval for the remaining writes, read [question-writing.md](question-writing.md) in full and [Operator questions](commands.md#operator-questions), and ask the merge question in your terminal after the command printed the proposal, before any merge check.
+   When the effective workflow requires merge approval for the remaining writes, read [question-writing.md](question-writing.md) in full and [Operator questions](operator-questions.md), and ask the merge question in your terminal after the command printed the proposal, before any merge check.
    In the merge question, the change is what the feature gives the customer, the action is the merge with its four writes, and the details line is the path of the retrospective.
    A conflict, a refused push, and a retrospective problem that is not repaired are such failures: say each one in a plain sentence.
    The commits, the run numbers, the counts of passed cases, the remote state, and the costs that the retrospective lists stay in the prepare output and the retrospective.
@@ -197,7 +197,7 @@ The end of the run, in order:
    Recommend for or against the merge in the question as usual, but mark neither merge option as recommended and do not say that the operator must start the run: the reminder starts nothing and stops no merge, because the operator decides when the full run starts.
    Without a `reminder:` line, offer the options below and name no full run.
    Use the native question tool to ask for approval and wait for the operator's answer.
-   Under the coordinator, the question hook records the merge question's display, so the coordinator sees that you wait for the operator ([Coordinator contract](commands.md#coordinator-contract)).
+   Under the coordinator, the question hook records the merge question's display, so the coordinator sees that you wait for the operator ([Coordinator contract](coordinator-contract.md)).
    Request `go` to authorize the proposed writes, `stop` to hold them, or `explain` to repair missing context while the same approval stays pending; the one question covers the whole delivery: publish the feature branch, merge it into the selected target branch, push the selected target branch to origin, and post the Linear completion.
    Label the three options in plain words, such as `Merge`, `Do not merge yet`, and `Explain`, and record the chosen one as `go`, `stop`, or `explain`; with the reminder, record `Merge, then start the full run` as `go` with `--full-run`.
    The merge question decides only the proposed delivery; the follow-ups were filed before close completion.
