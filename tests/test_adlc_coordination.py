@@ -1926,7 +1926,7 @@ def test_coordinator_recovery_refuses_a_caller_from_another_worktree(
 #: The two shipped coordinator candidates, in the policy's order.
 CLAUDE_COORDINATOR = {
     "tool": "claude-code",
-    "model": "claude-sonnet-5-5",
+    "model": "claude-sonnet-5-6",
     "effort": "medium",
 }
 CODEX_COORDINATOR = {"tool": "codex", "model": "gpt-6.2-sol", "effort": "medium"}

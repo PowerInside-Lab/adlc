@@ -2010,7 +2010,15 @@ class WorkerCoordinator:
         if terminal and harness:
             model = str(author.get("model") or "")
             effort = str(author.get("effort") or "")
-            if _session_meets(
+            # The selection judged the quota of its own model. An open session
+            # on another one can use a further window, such as Fable's.
+            over = (
+                self.reading().at_cutoff(chosen.tool, model)
+                if quota.windows_of(chosen.tool, model)
+                != quota.windows_of(chosen.tool, chosen.model)
+                else ""
+            )
+            if not over and _session_meets(
                 harness,
                 model,
                 effort,
@@ -2024,6 +2032,7 @@ class WorkerCoordinator:
                 detail = (
                     f": {model} effort {effort}; "
                     f"requires {chosen.model} effort {chosen.effort}"
+                    + (f"; {over}" if over else "")
                 )
         elif session and harness:
             argv = harness.resume_argv(chosen.model, chosen.effort, session)
@@ -10679,9 +10688,12 @@ def _stronger(
     """The next stronger executor on the same harness, or None.
 
     It is the lowest-ranked concrete model that a cell of the harness names
-    above `model`, at the same effort when that model supports it; else the
-    next effort of `model`. A family name is a prefix, not a launchable id,
-    so only a cell names a model to launch.
+    above `model` in the same quota windows, at the same effort when that
+    model supports it; else the next effort of `model`. A model with a window
+    of its own, such as Fable, is no promotion target: the selection judged
+    the quota of `model`, and each command must name the same executor. A
+    family name is a prefix, not a launchable id, so only a cell names a
+    model to launch.
     """
     harness = table.harness(tool)
     if harness is None:
@@ -10706,6 +10718,7 @@ def _stronger(
             and table.provider_of(tool, m)
             == table.provider_of(tool, model)
             != policy.UNKNOWN
+            and quota.windows_of(tool, m) == quota.windows_of(tool, model)
         ),
         key=lambda m: (harness.model_rank(m), m),
     )

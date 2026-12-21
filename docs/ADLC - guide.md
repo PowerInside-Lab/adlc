@@ -103,7 +103,7 @@ For example, a spelling correction with an existing check can be `bounded`.
 A short request to retry a payment without a second charge requires `substantial` reasoning about recovery.
 The [Lead criteria](../src/adlc/resources/references/model-policy.md#lead-need) define all four levels.
 
-For this choice, ADLC tries Codex GPT-6.2 Sol medium, then Claude Sonnet 5.5 medium, then Jev if available.
+For this choice, ADLC tries Codex GPT-6.2 Sol medium, then Claude Sonnet 5.6 medium, then Jev if available.
 It skips excluded or unavailable candidates and stops at the first valid answer within the shared time limit.
 If the request gives too little evidence or no assessor answers, ADLC uses the policy fallback (currently `ordinary`) and records why.
 Startup shows the assessor separately from the selected Lead.
@@ -335,8 +335,8 @@ ADLC treats an agent as **Model + Harness**, resolves effective model and effort
 
 - **Codex** uses GPT-6.3 Astra for Lead, delegated coding, and reviews.
   GPT-6.2 Sol handles light work and is the second coordinator candidate.
-- **Claude Code** uses Fable 5.2 for Lead and Opus 5.5 for code reviews.
-  Sonnet 5.5 handles light work and is the first coordinator candidate.
+- **Claude Code** uses Opus 5.6 for Lead and reviews, and Fable 5.2 for the Lead of an exceptional request.
+  Sonnet 5.6 handles light work, reviews trivial plans, and is the first coordinator candidate.
 - **Antigravity** uses Gemini 4 Neon for Lead, delegated coding, code reviews, and complex document reviews.
   Gemini 4 Carbon reviews trivial and standard specifications and plans.
   When the Gemini pool reaches its cutoff and the third-party pool has room, automatic selection can route a Gemini candidate to Claude Sonnet 5.5.
@@ -434,7 +434,7 @@ The coordinator handles routine failures on its own and never asks you to run re
 
 | Symptom | What ADLC does automatically | What you do |
 | --- | --- | --- |
-| A worker is silent or seems stuck | Nudges the worker, inspects its state, and restarts a stuck or crashed session. A stage gets up to 3 attempts; the third runs on a stronger model, and uncommitted work is saved. | Nothing — unless all 3 attempts fail, or a worker tab says ` · waiting for you`. |
+| A worker is silent or seems stuck | Nudges the worker, inspects its state, and restarts a stuck or crashed session. A stage gets up to 3 attempts; the third runs on a stronger model or a higher effort, and uncommitted work is saved. | Nothing — unless all 3 attempts fail, or a worker tab says ` · waiting for you`. |
 | A worker hits a provider usage/quota limit | Stops the blocked worker of any build harness, also one that stopped working at the 98% quota cutoff, and switches its stage, a repair included, onto the build harness with the most quota left while preserving completed work. | Nothing — unless every configured build harness is exhausted or at the cutoff at once. |
 | The coordinator tab was closed or lost | Keeps all feature state on disk so a replacement coordinator resumes cleanly from where it left off. | Ask any agent *"recover the ADLC coordinator for `<slug>`"* (if it reports an unverified old tab, close that tab and ask again). |
 | The coordinator reports `held` | Pauses cleanly and states the exact human item it is waiting on (for example, an external service outage, exhausted retries, or an ADLC runner defect that needs a newer pinned release). | Resolve or answer the stated item (or upgrade ADLC on the default branch), then tell the coordinator in its tab to continue. |

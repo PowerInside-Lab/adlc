@@ -339,12 +339,12 @@ No timeout or missing liveness evidence opens a second editor.
 
 The agent coordinator is the one driver; `./adlc orca coordinator <slug>` opens or recovers it.
 The selected coordinator can be Claude Code, Grok, or Codex, through each harness's `coordinator_launch` arguments.
-The `coordinator` list of the model policy names the default candidates in order: Claude Code `claude-sonnet-5-5`, then Codex `gpt-6.2-sol`.
+The `coordinator` list of the model policy names the default candidates in order: Claude Code `claude-sonnet-5-6`, then Codex `gpt-6.2-sol`.
 A new coordinator session opens on the first candidate whose quota is below the 98% cutoff, else on the first candidate; a live coordinator is never replaced because of its quota.
 You choose another for a feature with `./adlc runners <slug> --coordinator TOOL` or `./adlc orca start <slug> --coordinator TOOL`, with optional `--coordinator-model` and `--coordinator-effort`, or for the project with the `coordinator` key of `.adlc/config.yml`; the feature's choice wins over the key, and the key over the policy list, also when the chosen harness is at the cutoff.
 `./adlc runners` changes no terminal; the next `./adlc orca coordinator <slug>` or `./adlc orca start <slug>` replaces a live coordinator that differs from your choice, on the same Run, and closes the earlier terminal after the new one opens.
 The replacement closes no worker terminal.
-A policy edit replaces no live coordinator.
+A policy edit replaces no live coordinator, unless your choice omits the model or the effort and the edit changes the value that ADLC fills in.
 Coordinator hooks are loaded only for that invocation; Codex enables native hooks and bypasses their trust prompt for the vetted definitions, and Grok loads its selected agent's hook frontmatter.
 The saved native session identity determines recovery and accounting; a policy edit does not change an earlier session's identity.
 Read the [model policy](../src/adlc/resources/references/model-policy.md#coordinator-session) for the instruction files and exact usage sources.

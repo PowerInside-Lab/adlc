@@ -4,6 +4,30 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.50 — 2026-12-21
+
+### Action needed
+
+- Update Claude Code on each machine to a version that runs Claude Opus 5.6 and Claude Sonnet 5.6 before you upgrade.
+- Claude Opus 5.6 requires 30-day data retention.
+  If your organization has zero data retention without an authorization from Anthropic, run `./adlc quota cutoff claude-code 0` on each machine, so that ADLC selects no Claude Code Lead, author, or reviewer by itself.
+
+### Changed
+
+- Claude Code uses Claude Opus 5.6 as Lead for bounded, ordinary, and substantial requests, and for plans and implementation in coordinator mode.
+  Claude Fable 5.2 stays the Lead of an exceptional request.
+- Claude Code reviews specifications, plans, and code with Claude Opus 5.6, except a trivial plan, which Claude Sonnet 5.6 reviews.
+- Claude Sonnet 5.6 is the first coordinator candidate and does the light work on Claude Code.
+  If your `coordinator` setting names Claude Code without a model, the next `./adlc orca start` or `./adlc orca coordinator` replaces a live coordinator that runs on Claude Sonnet 5.5, unless that coordinator itself runs the command.
+- The model audit ranks Claude Opus 5.6 and Claude Sonnet 5.6 above their 5.5 versions.
+  An earlier run on a 5.5 model can read as deviated in a new audit; its record does not change, and accepted reviews stay valid.
+- The third attempt after two stage resets uses a stronger model only from the same quota pools, and otherwise a higher effort.
+  For a Claude Code stage on Claude Opus, this promotion does not select Claude Fable 5.2.
+
+### Fixed
+
+- A stage that selects another Claude model no longer continues an open author session on Claude Fable 5.2 after the Fable quota reaches its cutoff or after you block that pool.
+
 ## 0.2.49 — 2026-12-21
 
 ### Changed

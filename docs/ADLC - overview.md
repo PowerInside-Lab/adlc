@@ -278,7 +278,7 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   When selecting critics, ADLC checks quota and prefers a provider that did not contribute to the work.
 
   - **Codex** uses GPT-6.3 Astra for authors and critics, and GPT-6.2 Sol for light work.
-  - **Claude Code** uses Fable 5.2 for authors, Opus 5.5 for code reviews, and Sonnet 5.5 for light work.
+  - **Claude Code** uses Opus 5.6 for authors and reviews, Fable 5.2 for exceptional requests, and Sonnet 5.6 for light work and trivial plan reviews.
   - **Antigravity** uses Gemini 4 Neon for authors, code reviews, and complex document reviews.
     Gemini 4 Carbon reviews trivial and standard specifications and plans.
     Claude through Antigravity counts as Anthropic for provider independence.

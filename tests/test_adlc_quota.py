@@ -21,7 +21,16 @@ import pytest
 from _coordination_double import SLUG, _adlc
 from _orca_double import Fake
 
-from adlc import control, coordination, lead, policy, quota, stage_selection, state
+from adlc import (
+    collector,
+    control,
+    coordination,
+    lead,
+    policy,
+    quota,
+    stage_selection,
+    state,
+)
 
 #: A reset instant in the year 2100 and one in 1970, in epoch milliseconds.
 FUTURE = 4_102_444_800_000
@@ -620,3 +629,60 @@ def test_ad634_unreadable_operator_cutoffs_refuse_the_reading(
     path.write_text("cutoffs:\n  antigravity:gemini: 0\n", encoding="utf-8")
     monkeypatch.setenv("PATH", str(tmp_path / "no-orca"))
     assert quota.read().at_cutoff("antigravity", "gemini-4-neon")
+
+
+def test_the_stronger_executor_uses_no_further_quota_window(repo: Path) -> None:
+    """Keep-list 3: the selection judged the windows of the Opus cell only, so
+    a promotion to Fable would spend a pool that the operator can have blocked."""
+    table = policy.load(repo)
+    for model, effort, stronger in (
+        ("claude-opus-5-5", "medium", ("claude-opus-5-6", "medium")),
+        ("claude-opus-5-6", "medium", ("claude-opus-5-6", "high")),
+        ("claude-opus-5-6", "max", None),
+    ):
+        assert coordination._stronger(table, "claude-code", model, effort) == stronger
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_an_open_fable_session_yields_when_its_own_pool_is_blocked(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    """Keep-list 3: the resolve cell names Opus, whose windows are free, while
+    the saved author's open session spends the Fable pool."""
+    from test_adlc_coordination import context
+
+    session = "0b0f7c1e-5d0a-4c57-9d6e-2f8f6f1c9a11"
+    ctx = context(repo)
+    monkeypatch.setattr(
+        ctx,
+        "_reading",
+        quota.Reading(cutoffs={"claude-code:fable": 0} if blocked else {}),
+    )
+    monkeypatch.setattr(ctx, "open_author_terminal", lambda author: "term_author")
+    monkeypatch.setattr(
+        collector, "context_log", lambda *args, **kwargs: collector.ContextLog((), 0)
+    )
+    monkeypatch.setattr(
+        collector, "context_check", lambda *args: {"decision": collector.CONTINUE}
+    )
+    monkeypatch.setattr(collector, "context_text", lambda check: "")
+    ctx.driver.authors["plan"] = {
+        "tool": "claude-code",
+        "model": "claude-fable-5-2",
+        "effort": "medium",
+        "session": session,
+        "terminal": "term_author",
+    }
+    chosen = stage_selection.Selection(
+        stage="resolve",
+        stage_class="build",
+        tool="claude-code",
+        model="claude-opus-5-6",
+        effort="medium",
+    )
+    selected, _argv, terminal, _reason = ctx.author_launch(
+        state.load(repo, SLUG), "plan", resolve=(chosen, "resolve-key")
+    )
+    assert (selected.model, terminal) == (
+        ("claude-opus-5-6", "") if blocked else ("claude-fable-5-2", "term_author")
+    )

@@ -24,7 +24,7 @@
 # opens on the first candidate below the quota cutoff, else on the first
 # candidate; a live coordinator is never replaced for quota.
 coordinator:
-  - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
+  - {tool: claude-code, model: claude-sonnet-5-6, effort: medium}
   - {tool: codex, model: gpt-6.2-sol, effort: medium}
 
 build_harness: [codex, claude-code, antigravity]
@@ -45,7 +45,7 @@ specification_fallback: ordinary
 # Only the initial assessment of the work one Lead will deliver.
 lead_assessors:
   - {tool: codex, model: gpt-6.2-sol, effort: medium}
-  - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
+  - {tool: claude-code, model: claude-sonnet-5-6, effort: medium}
   - {tool: jev, model: jev-1.13.0}
 
 # The models that propose a feature's complexity when its specification
@@ -67,6 +67,8 @@ lead_assessors:
 # Codex differs below two frozen worker assessments; these disagreements do
 # not prove model errors. The operator accepted the completed evidence and
 # its limits for this order; the original numerical conditions did not pass.
+# Sonnet 5.5 stays here: on the same 58 specifications Sonnet 5.6 matched 40
+# labels against 44, with more answers above the label.
 chooser:
   - {tool: claude-code, model: claude-sonnet-5-5, effort: medium}
   - {tool: codex, model: gpt-6.2-sol, effort: medium}
@@ -88,7 +90,7 @@ harnesses:
     # without a model or an effort takes the first `coordinator` candidate of
     # the same harness, else this default; a harness with neither needs both
     # values.
-    coordinator_default: {model: claude-sonnet-5-5, effort: medium}
+    coordinator_default: {model: claude-sonnet-5-6, effort: medium}
     command: claude
     orca_agent: claude
     launch: ["--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]
@@ -98,40 +100,42 @@ harnesses:
       - {family: claude-haiku-5-5, provider: anthropic}
       - {family: claude-sonnet-5, provider: anthropic}
       - {family: claude-sonnet-5-5, provider: anthropic, efforts: [low, medium, high, xhigh, max], default_effort: medium}
+      - {family: claude-sonnet-5-6, provider: anthropic, efforts: [low, medium, high, xhigh, max], default_effort: medium}
       - {family: claude-opus-5, provider: anthropic}
       - {family: claude-opus-5-5, provider: anthropic}
+      - {family: claude-opus-5-6, provider: anthropic, efforts: [low, medium, high, xhigh, max], default_effort: medium}
       - {family: claude-fable-5, provider: anthropic}
     efforts: [low, medium, high, xhigh, max]
     specification:
-      bounded: {model: claude-fable-5-2, effort: medium}
-      ordinary: {model: claude-fable-5-2, effort: medium}
-      substantial: {model: claude-fable-5-2, effort: high}
+      bounded: {model: claude-opus-5-6, effort: medium}
+      ordinary: {model: claude-opus-5-6, effort: medium}
+      substantial: {model: claude-opus-5-6, effort: high}
       exceptional: {model: claude-fable-5-2, effort: xhigh}
     plan:
-      trivial: {model: claude-fable-5-2, effort: medium}
-      standard: {model: claude-fable-5-2, effort: medium}
-      complex: {model: claude-fable-5-2, effort: high}
+      trivial: {model: claude-opus-5-6, effort: medium}
+      standard: {model: claude-opus-5-6, effort: medium}
+      complex: {model: claude-opus-5-6, effort: high}
     candidates:
       light:
-        trivial: {model: claude-sonnet-5-5, effort: medium}
-        standard: {model: claude-sonnet-5-5, effort: medium}
-        complex: {model: claude-sonnet-5-5, effort: medium}
+        trivial: {model: claude-sonnet-5-6, effort: medium}
+        standard: {model: claude-sonnet-5-6, effort: medium}
+        complex: {model: claude-sonnet-5-6, effort: medium}
       build:
-        trivial: {model: claude-fable-5-2, effort: medium}
-        standard: {model: claude-fable-5-2, effort: medium}
-        complex: {model: claude-fable-5-2, effort: high}
+        trivial: {model: claude-opus-5-6, effort: medium}
+        standard: {model: claude-opus-5-6, effort: medium}
+        complex: {model: claude-opus-5-6, effort: high}
       review:
-        trivial: {model: claude-opus-5-5, effort: medium}
-        standard: {model: claude-opus-5-5, effort: high}
-        complex: {model: claude-opus-5-5, effort: xhigh}
+        trivial: {model: claude-opus-5-6, effort: medium}
+        standard: {model: claude-opus-5-6, effort: high}
+        complex: {model: claude-opus-5-6, effort: xhigh}
     spec_review:
-      trivial: {model: claude-opus-5-5, effort: low}
-      standard: {model: claude-opus-5-5, effort: medium}
-      complex: {model: claude-opus-5-5, effort: xhigh}
+      trivial: {model: claude-opus-5-6, effort: low}
+      standard: {model: claude-opus-5-6, effort: medium}
+      complex: {model: claude-opus-5-6, effort: xhigh}
     plan_review:
-      trivial: {model: claude-sonnet-5-5, effort: medium}
-      standard: {model: claude-opus-5-5, effort: medium}
-      complex: {model: claude-opus-5-5, effort: xhigh}
+      trivial: {model: claude-sonnet-5-6, effort: medium}
+      standard: {model: claude-opus-5-6, effort: medium}
+      complex: {model: claude-opus-5-6, effort: xhigh}
   codex:
     specification_default_effort: xhigh
     coordinator_launch: ["-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]

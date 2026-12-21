@@ -128,7 +128,7 @@ Specification critics read `spec_review`.
 Plan-review and plan-security-review read `plan_review` when the harness states it, and ordinary `review` candidates otherwise.
 Code-review and code-security-review read ordinary `review` candidates.
 The YAML file specifies the model and effort for each role.
-For standard code reviews, the candidates are Opus 5.5, GPT-6.3 Astra, and Gemini 4 Neon at high effort.
+For standard code reviews, the candidates are Opus 5.6, GPT-6.3 Astra, and Gemini 4 Neon at high effort.
 For complex work these three models review specifications, plans, and code at xhigh effort.
 Gemini 4 Carbon reviews trivial and standard specifications and plans at high effort.
 Equal effort labels across providers do not establish equal quality or speed.
@@ -363,7 +363,7 @@ Automatic selection assesses [Lead need](#lead-need) once from the initial reque
 The Lead owns the work through delivery, so the assessment covers that whole task.
 The coordinator uses [Specification need](#specification-need) only for the author who writes the specification.
 
-For this Lead decision alone, `lead_assessors` in `model-policy.yml` lists Codex GPT-6.2 Sol medium, Claude Sonnet 5.5 medium, then Jev.
+For this Lead decision alone, `lead_assessors` in `model-policy.yml` lists Codex GPT-6.2 Sol medium, Claude Sonnet 5.6 medium, then Jev.
 The [chooser](#recording-the-complexity) applies the same exclusions, quota checks and shared deadline to this list.
 The first valid answer ends the assessment.
 If the answer is `insufficient-evidence`, the request is unavailable or no assessor can answer, ADLC records `specification_fallback` and the cause.
@@ -374,12 +374,12 @@ ADLC uses the level to read `specification.<need>` once for each eligible harnes
 The saved Lead keeps the selected model and effort through planning, implementation, and resolution.
 For replacement, follow the [provider-pairing rule](#the-provider-pairing-rule).
 
-| Request need | Claude Code · Fable 5.2 | Codex · GPT-6.3 Astra | Antigravity · Gemini 4 Neon | Initial child complexity |
+| Request need | Claude Code · Opus 5.6 | Codex · GPT-6.3 Astra | Antigravity · Gemini 4 Neon | Initial child complexity |
 | --- | --- | --- | --- | --- |
 | bounded | medium | medium | medium | trivial |
 | ordinary | medium | high | high | standard |
 | substantial | high | xhigh | xhigh | complex |
-| exceptional | xhigh | ultra | xhigh | complex |
+| exceptional | xhigh (Fable 5.2) | ultra | xhigh | complex |
 
 For a final tie, bounded and ordinary requests use `build_harness` order (Codex, Claude Code, Antigravity).
 The `lead_tiebreak` map puts Antigravity first for substantial requests, then Claude Code and Codex.
@@ -437,7 +437,7 @@ Start also accepts `--spec-model MODEL [--spec-effort EFFORT]`.
 `runners` accepts those options, `--plan-model MODEL [--plan-effort EFFORT]`, `--light-model MODEL [--light-effort EFFORT]`, `--review-model MODEL [--review-effort EFFORT] [--review-reason TEXT]`, and `--clear-review-model`.
 Each override stores `{tool, model, effort}`.
 The longest matching policy family across harnesses determines the tool; an unknown or ambiguous match is refused.
-Unqualified Claude Opus 5.5 and Sonnet 5.5 select Claude Code, including when exclusions or the reviewer list make that harness ineligible.
+Unqualified Claude models select Claude Code, including when exclusions or the reviewer list make that harness ineligible.
 They never infer an Antigravity subscription choice.
 For the specification model, harnesses that tie at that family yield to the one `build_harness` entry among them.
 An explicit specification model reads `specification_default_effort` when set; Codex and Claude retain xhigh independently of critic defaults.
@@ -591,7 +591,7 @@ A driver-managed completion must suppress only that model-switch wait: the drive
 The `coordinator` list in `model-policy.yml` holds the ordered coordinator candidates, each a `{tool, model, effort}` separate from stage workers.
 Each eligible harness has `coordinator_launch` arguments with `{session}`.
 The selected model must match that harness's model families, and the effort must belong to its effort scale.
-The shipped list is Claude Code `claude-sonnet-5-5` at `medium`, then Codex `gpt-6.2-sol` at `medium`.
+The shipped list is Claude Code `claude-sonnet-5-6` at `medium`, then Codex `gpt-6.2-sol` at `medium`.
 Build order and light-stage defaults do not change with this coordinator choice.
 
 The operator can select a coordinator for one feature or for the project.
@@ -626,7 +626,8 @@ SessionStart replaces the pending empty native ID with the actual Codex thread I
 The saved session retains its tool, requested model, effort, actual ID, launch token, and registration time.
 A live saved terminal is reused, and a lost creation reply adopts the one matching new terminal.
 The exception is a live terminal whose latest session's tool, model, or effort differs from the operator's choice (the feature's `runners.coordinator` or the project key): `./adlc orca coordinator` and `./adlc orca start` open a session with the choice on the same Run, and then close the earlier terminal ([Coordinator contract](coordinator-contract.md)).
-A policy edit applies to the next new session; it does not relabel earlier sessions and replaces no live terminal.
+A policy edit applies to the next new session; it does not relabel earlier sessions.
+It replaces a live terminal only when the operator's choice omits the model or the effort, because the choice then takes the changed value from the policy.
 
 Between settled assignments and before close, collection reads exact Claude transcripts, Codex cumulative counts, or persisted `grok usage <actual-session>` JSON.
 Repeated collection replaces that session's total.
