@@ -690,7 +690,12 @@ class Coverage:
     repair_pending: bool = False
 
 
-def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
+def coverage(
+    state: dict[str, Any],
+    before_seq: int | None = None,
+    *,
+    freshly_frozen: bool = False,
+) -> Coverage:
     """Derive phase completion and review coverage from one state snapshot.
 
     When `before_seq` is present, only history entries and resolution passes
@@ -702,6 +707,10 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
     that its requirement is wrong. Without this, a re-specified plan that
     reuses an implemented phase id would read as implemented, and the old
     cycle's pending phases would send `plan` to `implement`.
+
+    When `freshly_frozen` is True, `control.begin` has already replaced the
+    settled inventory in memory from the new plan before appending the new
+    freeze-stage run row, so `state["phases"]` is the new cycle's inventory.
     """
     from adlc import lifecycle  # lifecycle imports this module
 
@@ -718,7 +727,8 @@ def coverage(state: dict[str, Any], before_seq: int | None = None) -> Coverage:
     ]
     inventory = state.get("phases")
     if (
-        before_seq is None
+        not freshly_frozen
+        and before_seq is None
         and floor is not None
         and floor == lifecycle.last_cycle_end_seq(state)
         and lifecycle.settled_inventory(state)
@@ -1007,10 +1017,8 @@ def acceptance_satisfied(state: dict[str, Any]) -> bool:
     """An included acceptance trial must accept the latest completed code work.
 
     A resolve pass whose recorded `tree` equals the latest valid accepted
-    trial's implementation tree changed no code, so it keeps that trial: a
-    pass that only deferred the trial's findings once forced a second trial
-    of an unchanged implementation. A missing, `unknown`, or different tree
-    counts as code work.
+    trial's implementation tree keeps that trial. A missing, `unknown`, or
+    different tree counts as code work.
     """
     from adlc import acceptance, stops
 

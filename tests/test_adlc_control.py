@@ -1349,3 +1349,176 @@ def test_ad645_interrupted_verifier_preserves_both_wait_and_remaining_phases(
     saved = next(r for r in rows(repo, "system-wait") if r["seq"] == wait["seq"])
     assert saved["ended"] and saved["started"] == wait["started"]
     assert not workflow_rules.coverage(read(repo)).implemented
+
+
+def test_ad684_begin_implement_resolves_freshly_frozen_phases_after_respecify(
+    repo: Path,
+) -> None:
+    """ADLC keep-list item 7 (AD-684): after `respecify` -> `specification` ->
+    `plan`, default `begin implement` without `--target` resolves pending phases
+    against the freshly frozen inventory instead of reading it as settled."""
+    wrong_req_review = (
+        "# code-review — demo\n\n## Findings\n\n"
+        "### F1 — High — Wrong requirement\n\n"
+        "- Scope revision: wrong-requirement\n"
+        "- Proposed decision: fix now\n\n"
+        "## Verdict\n\n**Do not ship.**\n"
+    )
+    _code_reviewed(repo, report=wrong_req_review)
+    approve_owed(repo)
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    assert (
+        run(
+            repo,
+            "question",
+            "add",
+            "demo",
+            "Decision for F1 in docs/features/demo/code-review.md: wrong requirement",
+            "--class",
+            "product",
+            "--default",
+            "respecify",
+        )
+        == 0
+    )
+    req_question_id = read(repo)["open_questions"][-1]["id"]
+    assert (
+        run(
+            repo,
+            "question",
+            "answer",
+            "demo",
+            req_question_id,
+            "--decision",
+            "Re-specify the requirement",
+            "--by",
+            "user",
+            "--review",
+            "docs/features/demo/code-review.md",
+            "--default-accepted",
+            "true",
+        )
+        == 0
+    )
+    decision_id = read(repo)["decisions"][-1]["id"]
+    _write(
+        repo,
+        "docs/features/demo/code-review.md",
+        wrong_req_review
+        + "\n## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by | Notes |\n"
+        "| --- | --- | --- | --- |\n"
+        f"| F1 | respecify ({decision_id}) | user | Re-specify the requirement |\n",
+    )
+    assert (
+        run(
+            repo,
+            "resolve-pass",
+            "demo",
+            "--reviews",
+            "docs/features/demo/code-review.md",
+            "--outcome",
+            "respecify",
+            "--summary",
+            "Confirmed wrong requirement.",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    assert run(repo, "begin", "specification", "demo", *AUDIT_ARGUMENTS) == 0
+    complete_scope(repo)
+    new_plan = _PLAN_TWO.replace("ph1-first-thing", "ph1-rebuilt-thing").replace(
+        "ph2-second-thing", "ph2-follow-on"
+    )
+    _write(repo, "docs/features/demo/plan.md", new_plan)
+    approve_owed(repo)
+    assert run(repo, "begin", "plan", "demo", *AUDIT_ARGUMENTS) == 0
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "drafted",
+            "--notes",
+            "Re-planned.",
+            "--document",
+            "plan=docs/features/demo/plan.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    _write(repo, "docs/features/demo/plan-review-2.md", _REVIEW_WITHOUT_FINDINGS)
+    approve_owed(repo)
+    assert run(repo, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "approve",
+            "--notes",
+            "Clean.",
+            "--review",
+            "docs/features/demo/plan-review-2.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    approve_owed(repo)
+
+    # Before begin implement, the discarded cycle's inventory stays settled.
+    assert lifecycle.settled_inventory(read(repo))
+
+    # An independent refusal leaves the settled record unchanged on disk.
+    assert (
+        run(
+            repo,
+            "question",
+            "add",
+            "demo",
+            "Confirm new behavior before implementation",
+            "--class",
+            "product",
+            "--default",
+            "proceed",
+        )
+        == 0
+    )
+    question_id = read(repo)["open_questions"][-1]["id"]
+    before_refusal = (repo / "docs/features/demo/adlc.yml").read_bytes()
+    assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 1
+    assert (repo / "docs/features/demo/adlc.yml").read_bytes() == before_refusal
+    assert lifecycle.settled_inventory(read(repo))
+    assert (
+        run(
+            repo,
+            "question",
+            "answer",
+            "demo",
+            question_id,
+            "--decision",
+            "proceed",
+            "--by",
+            "user",
+            "--default-accepted",
+            "true",
+        )
+        == 0
+    )
+
+    # Default begin implement without --target freezes and derives both new phases.
+    assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 0
+    reloaded = read(repo)
+    assert [p["id"] for p in reloaded["phases"]] == [
+        "ph1-rebuilt-thing",
+        "ph2-follow-on",
+    ]
+    assert rows(repo, "run")[-1]["phases"] == [
+        "ph1-rebuilt-thing",
+        "ph2-follow-on",
+    ]
+    assert not lifecycle.settled_inventory(reloaded)
+    assert lifecycle.validate(reloaded) == []
+

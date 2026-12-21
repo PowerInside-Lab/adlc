@@ -5,14 +5,9 @@ parsed state alone. This module answers the other half, which needs a filesystem
 a slug selects, whether every declared document sits at the one location the
 workspace README states for it, and whether the repository actually holds it.
 
-Two failures make this the place for a validator rather than a later test.
-A slug arrives as a command argument and is joined to a path, so `../` or a
-symlink can select a file outside the feature's own directory; the resolved
-target is compared against the allowed location, which is the one comparison
-those two cannot pass. And a declared document that exists only on one machine
-is not a record: a retained check log was once declared as evidence while
-`.gitignore` matched every `*.log`, so a new clone had the state file pointing
-at nothing.
+Compare the resolved target with the allowed location so neither `../` nor a
+symlink can redirect a slug outside the workspace. An ignored document
+cannot supply evidence to another clone.
 
 The rules here are prospective and location-only. Whether a repeated review's
 filename suffix names the first phase it covered needs the plan's phase map,
@@ -189,10 +184,8 @@ def verification_path(root: Path, slug: str) -> Path:
 def parse_yaml(text: str) -> Any:
     """The data one YAML text states, read through libyaml when it is present.
 
-    The pure-Python `SafeLoader` spent 56 of 58 profiled seconds of one
-    `./adlc validate` run, which every commit repeats; `CSafeLoader` is its
-    libyaml counterpart and constructs the same safe types. The fallback keeps
-    the command working on an interpreter whose PyYAML wheel lacks libyaml.
+    Prefer the faster `CSafeLoader`. Wheels without libyaml use `SafeLoader`,
+    which constructs the same safe types.
     """
     return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 

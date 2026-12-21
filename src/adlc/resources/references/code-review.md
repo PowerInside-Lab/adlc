@@ -64,7 +64,8 @@ Review criteria (address each explicitly)
    Propose rerunning the same feature command with those readers in the covered resolve; the author retains the other completed review criteria.
    An expired queue wait or an incomplete run whose `next action` prints no retry supplies no passing regression evidence, so do not restart the review or start a retry that the printed action does not name.
    A test that passes at the base commit and fails now is Blocking.
-   A failure called pre-existing cites the valid base proof that the debug run labels it with; only when the label names no valid proof, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once and cite that run, because stages that each reproduced the same base failure by their own method spent four reproductions on one failure and left no record.
+   A failure called pre-existing cites the valid base proof that the debug run labels it with; only when the label names no valid proof, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once and cite that run.
+   A recorded base run lets later stages cite the same proof.
 5. Tests — do they check REAL cases? (a) Do they exercise the production code path, or hand-built fakes the code never hits? (b) Do they assert the actual invariant, not just a side effect?
    Check each new or changed test against [tests.md](tests.md), which owns the keep lists, the refusal proof, and the form of the finding.
    (c) For each defect you find, name the test that would have caught it and state whether it exists; for a defect that no keep-list item covers, name a command check instead. Where the feature declares live-stack acceptance tests, verify they assert invariants rather than generated text.
@@ -89,7 +90,8 @@ Review criteria (address each explicitly)
 11. Screen conformance — apply this criterion only when the request or linked issue names a design reference, or repository rules explicitly require a mockup phase.
     With neither trigger, check the requested behavior without requiring a screen contract, mockup approval, or `Screen comparison` solely for a screen change.
     In the triggered branch, open the implemented screen in the local environment and compare its corresponding states with the specification's approved prototype and recorded departures (or the approved working-mockup fixture when no approved prototype exists).
-    Apply the project's design critic rubric for measurements, scores, and thresholds; keep an approved prototype as the comparison reference until close and treat working-candidate approval as explicit recorded departures rather than replacing the prototype, because letting a working mockup supersede an approved prototype hid unresolved visual regressions at code review.
+    Apply the project's design critic rubric for measurements, scores, and thresholds; keep an approved prototype as the comparison reference until close and treat working-candidate approval as explicit recorded departures rather than replacing the prototype.
+    A replacement reference can hide unresolved visual differences.
     Record the template's `Screen comparison`: implementation and reference revisions, approval and recorded departures, states, themes, viewports, DOM measurements on both pages, observed action results, supporting screenshots, and checks not run.
     List permitted real-data differences explicitly; real data alone excuses no title, spacing, control, or interaction change.
     Each failed conformance criterion becomes a finding with the measured candidate and reference values and a concrete correction at the existing owner.

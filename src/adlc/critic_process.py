@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,85 @@ SEND_ATTEMPTS = 2
 SEND_TIMEOUT = 10.0
 SEND_DEADLINE = 20.0
 GROUP_OBSERVATION_SECONDS = 2.0
+#: The widest difference between two time zones, UTC-12 and UTC+14, in seconds.
+ZONE_SPAN_SECONDS = 26 * 3600
+#: Each time zone differs from UTC by a whole number of quarter hours.
+ZONE_STEP_SECONDS = 900
+
+
+def ps_env() -> dict[str, str]:
+    """Environment for `ps` so `lstart` never depends on caller TZ or locale."""
+    return {**os.environ, "TZ": "UTC", "LC_ALL": "C"}
+
+
+def format_start(text: str) -> str:
+    """Normalize a UTC `ps -o lstart` value and mark it as UTC."""
+    normalized = " ".join(text.split())
+    if not normalized:
+        return ""
+    return normalized if normalized.endswith(" UTC") else f"{normalized} UTC"
+
+
+def _parse_start(started: str) -> tuple[datetime, bool] | None:
+    """A `ps -o lstart` value as `(clock_time, is_utc)`, or None when unreadable."""
+    if not isinstance(started, str):
+        return None
+    normalized = " ".join(started.split())
+    is_utc = normalized.endswith(" UTC")
+    raw = normalized[:-4] if is_utc else normalized
+    try:
+        return datetime.strptime(raw, "%a %b %d %H:%M:%S %Y"), is_utc
+    except ValueError:
+        return None
+
+
+def ps_instant(started: str) -> datetime | None:
+    """A `ps -o lstart` value as an aware instant, or None when it is not one."""
+    parsed = _parse_start(started)
+    if parsed is None:
+        return None
+    clock, is_utc = parsed
+    return clock.replace(tzinfo=UTC) if is_utc else clock.astimezone()
+
+
+def zone_shift(saved: str, observed: str) -> bool:
+    """Whether two start texts can be one instant printed across time zones.
+
+    Two UTC-marked texts cannot differ by a time zone offset, so only a pair
+    with at least one legacy bare-local text can match as a zone shift."""
+    first, second = _parse_start(saved), _parse_start(observed)
+    if first is None or second is None:
+        return False
+    (clock1, utc1), (clock2, utc2) = first, second
+    if utc1 and utc2:
+        return False
+    apart = abs((clock1 - clock2).total_seconds())
+    return apart <= ZONE_SPAN_SECONDS and apart % ZONE_STEP_SECONDS == 0
+
+
+def start_matches(saved: str, observed: str) -> bool | None:
+    """Whether the process that now has a number is the one with the saved start.
+
+    True is the same process, and False is another process: the system
+    reassigned the number. None proves neither. Two UTC-marked texts compare
+    directly; a legacy bare-local text that differs only as one instant differs
+    between two time zones, or an empty or unreadable text, proves neither."""
+    if not saved or not observed:
+        return None
+    if saved == observed:
+        return True
+    first, second = _parse_start(saved), _parse_start(observed)
+    if first is None or second is None:
+        return None
+    (clock1, utc1), (clock2, utc2) = first, second
+    if utc1 and utc2:
+        return clock1 == clock2
+    return None if zone_shift(saved, observed) else False
+
+
+def same_or_zone_shift(saved: str, observed: str) -> bool:
+    """Whether an identity binding matches the same process or a legacy zone shift."""
+    return start_matches(saved, observed) is True or zone_shift(saved, observed)
 
 
 def group_runs(pid: int, *, reaped: bool = False) -> bool | None:
@@ -49,15 +129,20 @@ def group_runs(pid: int, *, reaped: bool = False) -> bool | None:
     return True
 
 
-def started(pid: int) -> str:
-    result = subprocess.run(
-        ["ps", "-o", "lstart=", "-p", str(pid)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=2,
-    )
-    return " ".join(result.stdout.split()) if result.returncode == 0 else ""
+def started(pid: int, *, timeout: float | None = 2) -> str | None:
+    """The UTC start time `ps` reports for `pid`, "" when absent, or None on error."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+            env=ps_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return format_start(result.stdout) if result.returncode == 0 else ""
 
 
 def save(path: Path, value: dict[str, Any]) -> None:
@@ -147,9 +232,9 @@ def main() -> int:
             "run_id": args.run,
             "request_id": args.request,
             "pid": os.getpid(),
-            "pid_started": started(os.getpid()),
+            "pid_started": started(os.getpid()) or "",
             "runner_pid": os.getppid(),
-            "runner_started": started(os.getppid()),
+            "runner_started": started(os.getppid()) or "",
             "notification_request": str(uuid.uuid4()),
             **({"lead_terminal": args.lead_terminal} if args.lead_terminal else {}),
         }

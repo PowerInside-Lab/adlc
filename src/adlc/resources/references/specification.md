@@ -44,7 +44,7 @@ Method (in order)
    The question names the contradiction and offers three answers: correct the test, change the product rule, or stop the feature.
    It also states the origin, because no outcome exists yet to hold the `**Origin:**` part: that ADLC filed the issue from a failed test or a failed evaluation case, and the feature the case came from.
    Write no amendment and no outcome before the answer.
-   The reason: a product rule changed to make a failed evaluation case pass cost one feature a cycle of 9 hours 30 minutes.
+   A failing case alone cannot establish which rule the product should follow.
    If the failed case agrees with the product rule, name that rule in the specification and ask nothing about the rule.
    When a direction check is owed, it shows the before and after and asks whether that result is wanted; the author opens no second question and widens the comparison to no case that the issue does not require, so step 4's question for an additional value does not apply to it.
    An issue from another origin, such as the operator's request or a research finding, needs the stated origin and no question.
@@ -54,18 +54,18 @@ Method (in order)
    Invent no other result of your own, and do not continue with the requested result before the answer.
    When the request depends on a prerequisite that is not built, write the result as it will be with the prerequisite, and show that result in the first question.
    A question about the prerequisite comes in that question or after it, and states what the prerequisite changes in the result.
-   The reason: a question about a prerequisite that came before the result left the operator to decide without the thing the decision changes.
+   The operator needs to see what the prerequisite changes before deciding.
 2. **The direction check, before anything is written — when the brief says `Direction check: yes`.**
    The first `begin` calculates stops from the request (`references/workflow.md`); the brief states whether a direction check is owed.
    `end-only` and `no-stops` skip it for exact requests or bookkeeping.
    Read [question-writing.md](question-writing.md) in full and [Operator questions](operator-questions.md), and ask the operator one question in your terminal through its native question tool: the feature outcome as one decision, with the two route answers (step 4), the risk class, complexity, and workflow as supporting facts (`references/workflow.md`).
    In the question, say the outcome as you would tell it to a colleague: who gets what, and what is left out.
-   Give the two route answers with the thing that each "yes" names, the risk class, the complexity, and the workflow in one sentence of ordinary words; the list of every output, rule, and file belongs in the specification, because a direction question that carried it had 2,800 characters.
+   Give the two route answers with the thing that each "yes" names, the risk class, the complexity, and the workflow in one sentence of ordinary words.
+   Keep the list of outputs, rules and files in the specification.
    Show the literal result of `## Feature outcome`, under `Steps`, and, for a feature that a model evaluation checks, each case of `## Evaluation cases` with what a good reply does in it, and ask if this is the wanted result.
    This text is the exception to "When the question is long, remove a fact" in [question-writing.md](question-writing.md): that guidance removes other facts, not this text, because a question that describes the result leaves the result only in the specification, and the operator then sees it first at the acceptance.
    Ask each independent question that changes the outcome in a separate dialog, with the answer you would take; record each substantive answer before proceeding.
    Write the outcome first, from the words of the request, and keep the request's purpose: it is the `## Feature outcome` section of `templates/spec.md`, which a feature without a direction check writes the same way, and only the direction check shows it to the operator.
-   The reason: a specification once turned the request's purpose into mechanisms and lost it, and the operator could not say what the user gets.
    This answer also confirms complexity and workflow; completion applies them without another question.
    Ask an engineering question here only when its default would change the design, because a wrong direction costs one question here and a rewritten specification after it; take every other engineering default yourself and list it in the specification.
    The question hook records the display and the answer, so the time the question cost is measured with no wait command.
@@ -88,7 +88,7 @@ Method (in order)
    Add `## Current state` with `file:line` citations only when the outcome needs evidence the reader otherwise cannot judge.
    Keep evidence for one Out item or done-when check in that item or the plan; excluded code needs no inventory.
    Omit an inventory that only repeats `## Feature outcome`, and optional sections that say "None.".
-   The plan owns code analysis (`references/plan.md`, step 1): specification inventories occupied 27–45% of the text and repeated the plan.
+   The plan owns code analysis (`references/plan.md`, step 1).
    Read code needed for done-when checks, route answers, and the class line without copying it into the specification.
    Find relevant current repository guidance with targeted lookup: use the affected domain's catalog entries when a catalog exists; otherwise use existing agent instructions, skills, and owning documentation.
    Search with `rg` first and `ck --sem` for concepts when the `code-search` skill is available.
@@ -149,9 +149,10 @@ Method (in order)
    In the triggered branch, write the template's `Screen contract`: the approved prototype path and revision (when one exists), any approved working-mockup fixture path and revision, the operator approval and recorded departure list, the implemented states, and the explicit differences that real data requires.
    Require conformance to the approved prototype (plus recorded operator departures) under the project's UI review rubric in `Done when`.
    Real data alone does not justify a different title, spacing, control, or interaction: these are parts of the approved design.
-   An approved prototype stays the comparison reference across specification, plan, implementation, code review, and acceptance until the feature closes; approving a working candidate records explicit departures beside the prototype rather than replacing it, because letting a working candidate supersede an approved prototype hid unresolved visual differences after mockup approval.
+   An approved prototype stays the comparison reference across specification, plan, implementation, code review, and acceptance until the feature closes; approving a working candidate records explicit departures beside the prototype rather than replacing it.
+   Keeping the original reference makes unresolved differences visible.
    Every operator look-approval question lists each open difference from the approved prototype with both pictures (prototype and candidate); when no approved prototype exists, the approved working mockup fixture and its decision list serve as the comparison reference instead.
-   When neither an approved prototype nor an approved mockup exists, name its owner and require a workflow with `plan` before implementation, because connecting data first made the operator the first reviewer of an already built screen.
+   When neither an approved prototype nor an approved mockup exists, name its owner and require a workflow with `plan` before implementation so the operator can judge the design before data integration.
    If another issue supplies it, name that issue and require `Precondition: issue <KEY> done` on the dependent plan phase; completion must supply the approved reference and recorded departures, since issue status alone proves no design approval.
    If this feature supplies it, require a first mockup phase using the project's mockup proposal and critic loop, a plan-declared operator approval stop, and only then phases that connect data.
    These existing prerequisites and approval stops apply under `no-stops` too; keep the plan requirement when selecting the workflow at completion (`./adlc workflow`).
@@ -172,7 +173,7 @@ Method (in order)
      A new entry point that reuses the existing authentication, authorization, and tenant scoping unchanged depends on them and does not by itself modify one, so it is medium unless another fact makes it high.
      Non-secret fields, projections, and aggregates within the caller's existing grant and tenant scope are not security effects by themselves.
      Establish that grant from code: the change is low when no security mechanism is modified or depended on, or medium when it depends on the unchanged authorization mechanism.
-     The reason: every new API route or tool was high and ran both security critics although it added no mechanism, and code review criterion 8 verifies the reuse, so the lower class leaves the check in place.
+     Code review criterion 8 verifies that the entry point reuses the existing mechanism.
    - **Effect:** does the change have a security effect without modifying a mechanism?
      The four effects are: information crosses an authorization or tenant boundary, or exposes credentials, secrets, or another party's PII, including in an error; input that was refused is accepted, or input reaches a new destination; who can read or do something changes; and what is charged or granted changes.
    - **Classes:**
@@ -180,12 +181,10 @@ Method (in order)
      **Medium** — neither holds, and the change edits code or a rule that a security mechanism depends on, so that a defect in the change could produce a security effect.
      **Low** — neither holds, and no mechanism depends on the changed code or rule.
    - **Not evidence by themselves:** the name of a file, module, test, or error; a changed response of an existing API entry point; a new or stronger test of an unchanged mechanism; the diff size; and the number of files.
-     This list prevents a high class from a file name or a response alone: one such class cost two approvals and five reviews for a change that modified no mechanism.
      A changed error is assessed with the four effects, because an error can disclose information or accept refused input.
      A small diff that modifies a mechanism is high.
    - **Incomplete evidence:** when the evidence does not establish the class, read the code until the classes decide; when it still does not, take the class that the established evidence supports and name each point the request leaves open that could change the class in the class line, for example what a read returns for a state the request does not mention.
      A critic corrects the class with `./adlc risk`.
-     The reason: the higher class by default made 33 of 60 product features high, while a critic already reads the class line and corrects it.
    - **Class line:** the `Security risk class` section is one line: the class, and the mechanism of this list that the change modifies or depends on with its `file:line`, or "none", and nothing after it.
      "Touches the API" and "no security impact" name no mechanism; write the mechanism or "none", so that a critic can check the line.
    - **Restoration:** a change that restores an existing approved contract is not low risk by itself; this step applies to it.

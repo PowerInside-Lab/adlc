@@ -1766,7 +1766,7 @@ def _activation_hold(
     local = read_local_state(root)
     slug = slug or str(local.get("slug") or "")
     if not slug and local.get("active_pin"):
-        # A busy command also records the current launcher pin (AD-675).
+        # A busy command also records the current launcher pin.
         # Once the lock is free, that pin alone does not identify a worker.
         if local["active_pin"] != _current_materialized_pin(root) or any(
             key == "adlc_bin" or key.startswith(("assigned_", "manual_", "open_"))
@@ -1860,7 +1860,7 @@ def activate_pin_if_idle(
         override = str(previous.get("adlc_bin") or "")
         override_pin = _launcher_pin(Path(override)) if override else ""
         # The Lead writer's own switch replaces the override of its own session:
-        # no command ends that hold while the Lead lives (AD-637).
+        # no command ends that hold while the Lead lives.
         if (
             override
             and not override_pin
@@ -1975,8 +1975,8 @@ def _lead_writer_hold_reasons(
     """What holds a release switch that the current Lead writer requests itself.
 
     `None` when the caller is not the current Lead writer of `ws`. The writer's
-    own live session, open stage run, and questions do not hold its switch
-    (AD-637): the writer runs `./adlc sync` between its own commands, and the
+    own live session, open stage run, and questions do not hold its switch.
+    The writer runs `./adlc sync` between its own commands, and the
     runtime lock already excludes every other command. A child loaded the old
     release, so its result belongs to that release and it holds the switch.
     """

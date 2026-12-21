@@ -10,7 +10,10 @@ Every tool reads this skill from the repository and runs the same commands; no p
   The recorder retains no prompt, result, notification, or environment content.
   `./adlc hook pre-tool-use` denies `Edit`, `Write`, and `MultiEdit` on a workspace's `adlc.yml` or `timeline.md`, because these tools skip the validated `./adlc` writer.
   `./adlc hook operator-question` checks a question and records its display, and `./adlc hook operator-answer` records the operator's answer, under [Operator questions](operator-questions.md).
-  `./adlc hook stop` checks only the records that the ending session wrote last through `./adlc`, under the record lock, because a block for another session's record made the blocked agent edit a record that another agent was writing; `./adlc verify` and `./adlc merge` validate every record (commit hooks run no record validation, because a validation at every commit cost 2.4 seconds of a commit that must stay under 2 seconds).
+  `./adlc hook stop` checks only the records that the ending session wrote last through `./adlc`, under the record lock.
+  This keeps one session from repairing another session's active record.
+  `./adlc verify` and `./adlc merge` validate every record.
+  Commit hooks skip record validation.
 - **Codex CLI:** `/adlc` is plain chat text, not a native skill invocation; use `$adlc <stage-id> <slug> [target]` (type `$` or run `/skills`), or name the stage and slug in words; Codex custom prompts are deprecated.
   On a runner that reports restricted command-network access, start an automated check that uses the database through its sanctioned escalation on the **first** attempt: `sandbox_permissions: "require_escalated"` with a justification naming that check and `prefix_rule: ["./adlc", "verify"]` or `prefix_rule: ["make", "test-slow"]`.
   Never approve broad `prefix_rule` values such as `["make"]`, a shell, or Python.
@@ -170,17 +173,15 @@ env PYTHONPATH=.agents/skills/adlc/scripts .venv/bin/python - "$target_pid" "$ta
 import re
 import sys
 import time
-from datetime import datetime
 
-from adlc.worker_observation import _processes
+from adlc.critic_process import ps_instant
+from adlc.worker_observation import _processes, start_matches
 
 if len(sys.argv) != 3 or not re.fullmatch(r"[1-9][0-9]*", sys.argv[1]):
     print("unknown: missing or invalid launch identity")
     raise SystemExit(2)
 pid, started = int(sys.argv[1]), sys.argv[2]
-try:
-    datetime.strptime(started, "%a %b %d %H:%M:%S %Y")
-except ValueError:
+if ps_instant(started) is None:
     print("unknown: missing or invalid launch identity")
     raise SystemExit(2)
 deadline = time.monotonic() + 28
@@ -193,7 +194,7 @@ while True:
         print("unknown: process observation unavailable; recover access")
         raise SystemExit(2)
     observed = processes.get(pid)
-    if observed is None or observed[1] != started:
+    if observed is None or start_matches(started, observed[1]) is False:
         print("original process ended; read its launch result separately")
         raise SystemExit(0)
     remaining = deadline - time.monotonic()

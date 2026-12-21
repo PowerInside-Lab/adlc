@@ -4,6 +4,21 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.49 — 2026-12-21
+
+### Changed
+
+- The skill and stage guides explain how to preserve a running stage during a hold and how to resume repairs before and after `close`.
+  The guidance now focuses on the current procedure and its consequences.
+
+### Fixed
+
+- After `respecify` and a new plan, `./adlc begin implement` selects the pending phases of the new plan without requiring `--target`.
+- When a reviewer quotes a table row inside inline code, `code-review` keeps the verified finding closed even if the quote contains unescaped pipes.
+- Process checks now record start times in UTC with a consistent date format.
+  Changing a terminal’s time zone or language no longer makes a running worker or test appear to have exited.
+  ADLC can still compare start times recorded by earlier releases.
+
 ## 0.2.48 — 2026-12-21
 
 ### Action needed

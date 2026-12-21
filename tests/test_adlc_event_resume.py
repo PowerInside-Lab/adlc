@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -527,3 +528,145 @@ def test_drop_assignment_drops_failed_delivery_worker_after_wait_clears_or_termi
     assert coordination.drop_assignment(repo, SLUG, orca=ctx.orca) == {"dropped": True}
     assert coordination.DriverState.load(ctx.state_path, SLUG, str(repo)).assignment is None
     assert ("worker_release", "ctx_deliv") in ctx.orca.calls
+
+
+@pytest.mark.parametrize("kind", ["manual", "critic"])
+@pytest.mark.parametrize(
+    "observed",
+    [
+        "Tue Dec 15 15:00:00 2026 UTC",
+        "Tue Dec 15 15:00:00 2026",
+        "mar. 15 déc. 10:00:00 2026",
+    ],
+    ids=["legacy-to-utc", "another-zone", "unreadable"],
+)
+def test_exit_evidence_holds_on_uncertain_start_and_releases_on_reassigned_pid(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    observed: str,
+) -> None:
+    """ADLC item 5 (AD-685): `_exit_evidence` never reports a live headless
+    critic or manual worker as completed when its observed start time differs
+    only by a time zone offset or cannot be parsed."""
+    ctx, assignment = _hook_worker(repo, monkeypatch, tool="codex")
+    assignment.kind = kind
+    assignment.terminal = ""
+    assignment.pid = 400
+    assignment.pid_started = "Tue Dec 15 10:00:00 2026"
+    inventory = {400: (1, observed, "codex")}
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    assert worker_observation._exit_evidence(ctx, assignment).status == "unavailable"
+
+    # Control: only the PID's start changes to an unrelated process.
+    inventory[400] = (1, "Tue Dec 15 15:07:11 2026 UTC", "other")
+    assert worker_observation._exit_evidence(ctx, assignment).status == "completed"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["legacy-to-utc-live", "unknown-zone-bare", "unreadable", "legacy-to-utc-early"],
+)
+def test_live_child_handles_utc_legacy_and_unknown_zone_starts(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """ADLC item 5 (AD-685): `_live_child` keeps a live child across time zone
+    and legacy-to-UTC changes, filters a UTC session service started before
+    `since`, and releases when the PID is reassigned to another process."""
+    since = "2026-12-15T15:00:00Z"
+    saved = "Tue Dec 15 10:01:00 2026"
+    observed = {
+        "legacy-to-utc-live": "Tue Dec 15 15:01:00 2026 UTC",
+        # Earlier clock time (UTC-10) while the test process may run in UTC-5.
+        "unknown-zone-bare": "Tue Dec 15 05:01:00 2026",
+        "unreadable": "mar. 15 déc. 10:01:00 2026",
+        # Started 1 hour before `since` (14:00:00Z), saved in UTC-5 as 09:00:00.
+        "legacy-to-utc-early": "Tue Dec 15 14:00:00 2026 UTC",
+    }[case]
+    if case == "legacy-to-utc-early":
+        saved = "Tue Dec 15 09:00:00 2026"
+    assignment = coordination.Assignment(
+        "plan",
+        tool="codex",
+        pid=400,
+        pid_started="Tue Dec 15 15:00:00 2026 UTC",
+        writer_children=[{"pid": 500, "started": saved}],
+    )
+    processes = {500: (1, observed, "python writer.py")}
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    live = worker_observation._live_child(assignment, processes, since)
+    if case == "legacy-to-utc-early":
+        assert live == ""
+    else:
+        assert live == "500"
+        # Control: only the PID's start changes to an unrelated process.
+        processes[500] = (1, "Tue Dec 15 15:07:11 2026 UTC", "other")
+        assert worker_observation._live_child(assignment, processes, since) == ""
+
+
+def test_remember_children_and_bind_execution_handle_legacy_to_utc_shift(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADLC item 5 (AD-685): `remember_children` tracks descendants without
+    duplicating entries across a legacy-to-UTC shift (and skips reassigned or
+    unbound parents), and `bind_execution` accepts a legacy-to-UTC shift while
+    refusing an unrelated start."""
+    saved_parent = "Tue Dec 15 10:00:00 2026"
+    utc_parent = "Tue Dec 15 15:00:00 2026 UTC"
+    saved_child = "Tue Dec 15 10:01:00 2026"
+    utc_child = "Tue Dec 15 15:01:00 2026 UTC"
+    assignment = coordination.Assignment(
+        "plan",
+        tool="codex",
+        pid=400,
+        pid_started=saved_parent,
+        writer_children=[{"pid": 401, "started": saved_child}],
+    )
+    processes = {
+        400: (1, utc_parent, "codex"),
+        401: (400, utc_child, "python existing.py"),
+        402: (400, "Tue Dec 15 15:02:00 2026 UTC", "python new.py"),
+    }
+    worker_observation.remember_children(assignment, processes)
+    assert [c["pid"] for c in assignment.writer_children] == [401, 402]
+
+    # Control: reassigned parent PID does not adopt descendants.
+    reassigned = coordination.Assignment(
+        "plan", tool="codex", pid=400, pid_started=saved_parent
+    )
+    worker_observation.remember_children(
+        reassigned,
+        {
+            400: (1, "Tue Dec 15 15:07:11 2026 UTC", "other"),
+            403: (400, "Tue Dec 15 15:08:00 2026 UTC", "python unrelated.py"),
+        },
+    )
+    assert reassigned.writer_children == []
+
+    # `bind_execution`: legacy-to-UTC rebind succeeds; unrelated start raises.
+    ctx, bound = _hook_worker(repo, monkeypatch, tool="codex")
+    bound.pid = 400
+    bound.pid_started = saved_parent
+    bound.source_identity = "src_1"
+    shown = ctx.orca.worker_show(bound.dispatch_id)
+    monkeypatch.setenv("CODEX_THREAD_ID", bound.native_session)
+    monkeypatch.setattr("os.getppid", lambda: 400)
+    monkeypatch.setattr(
+        ctx.orca,
+        "worker_read",
+        lambda _dispatch: SimpleNamespace(exact=True, source_identity="src_1"),
+    )
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {400: (1, utc_parent, "codex")},
+    )
+    worker_observation.bind_execution(repo, bound, shown, ctx.orca)
+
+    monkeypatch.setattr(
+        worker_observation,
+        "_processes",
+        lambda: {400: (1, "Tue Dec 15 15:07:11 2026 UTC", "codex")},
+    )
+    with pytest.raises(state.StateError):
+        worker_observation.bind_execution(repo, bound, shown, ctx.orca)

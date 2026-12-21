@@ -491,8 +491,7 @@ def session_digest(tool: str, identity: str) -> str:
     own format, so its identity is hashed exactly as its stream states it: a
     change of letter case can join two sessions.
     Sixteen hexadecimal characters hold 64 bits: among 5,000 sessions, the
-    probability that any two share a digest is below one in a billion. All
-    records together held 4,201 agent rows on 2026-12-01.
+    probability that any two share a digest is below one in a billion.
     """
     if tool in SESSION_VARIABLES:
         if not SESSION_ID.fullmatch(identity):

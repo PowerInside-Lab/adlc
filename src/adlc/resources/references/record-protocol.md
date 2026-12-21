@@ -6,7 +6,8 @@ This reference owns how `./adlc` changes the feature record: the state and decis
 ## State and decision protocol
 
 `SKILL.md`, section "Record", owns lifecycle writes and their necessity; `p7-agent-usage` below owns the verified-collector exception.
-When no command expresses a repair the record needs, edit `adlc.yml` by hand, then run `./adlc validate`: a refusal with no way past it would leave a run nobody can record.
+For a repair no command supports, follow the mode-specific procedure in [Feature workspaces](feature-workspaces.md).
+In Lead mode, return the repair to the bound Lead because a hand edit bypasses the writer check.
 
 - **Before the stage** (`./adlc begin`)**:** the command reads `<features_dir>/<slug>/adlc.yml` (`schema: 4`) and prints the brief.
   `specification` creates it from the state template; every later stage requires it — if it is missing, stop and ask.
@@ -29,10 +30,10 @@ When no command expresses a repair the record needs, edit `adlc.yml` by hand, th
   For a missing interval, record `./adlc phase start <slug> <phase-id>` and `./adlc phase end <slug> <phase-id>` around the work.
   A blocked single phase needs the blocking answer to omit its interval.
   For a blocked or failed multi-phase run, close any started intervals and leave unstarted phases pending.
-  A failed implement entry (`--verdict failed`) may name its targeted phase after a closed `phase` row or before `phase start` when no `phase` row opened (an unclosed `phase` row still refuses), requires no derived test run, keeps the phase pending on planned and unplanned records alike, authorizes no `code-review` or `close`, and opens no operator `stop-or-resume` hold so `./adlc commit` preserves selected diagnostic reports and evidence instead of losing them to a reset (`AD-405`).
+  A failed implement entry (`--verdict failed`) may name its targeted phase after a closed `phase` row or before `phase start` when no `phase` row opened (an unclosed `phase` row still refuses), requires no derived test run, keeps the phase pending on planned and unplanned records alike, authorizes no `code-review` or `close`, and opens no operator `stop-or-resume` hold so `./adlc commit` preserves selected diagnostic reports and evidence on the feature branch.
   A failed or abandoned run satisfies no obligation, because only a `done` implement entry does.
   A post-acceptance repair (`begin implement <slug> --repair`) writes `repair: true` without `phases` on its `run` row and `history` entry (together with its implementation `tree` digest on the history entry), keeps `stage` and existing confirmations or approvals unchanged, and requires `--verdict done` or `--verdict failed`.
-  A `repair: true` entry with `verdict: failed` keeps `repair_pending` true so `derive_next_stage` and `./adlc orca plan` derive `implement (repair)` and refuse every non-repair stage and `close` until a later `repair: true`, `verdict: done` run completes its derived `--debug` check (`AD-90`).
+  A `repair: true` entry with `verdict: failed` keeps `repair_pending` true so `derive_next_stage` and `./adlc orca plan` derive `implement (repair)` and refuse every non-repair stage and `close` until a later `repair: true`, `verdict: done` run completes its derived `--debug` check.
   Every `repair: true` entry (failed or done) above `respecify_floor` counts as a code producer for provider-independent `code-review` and `code-security-review`, and a completed repair marks code review (plus `accept` when applicable and `tree` changed) due before `close`.
 - **After the stage** (`./adlc finish`, or `./adlc resolve-pass` for a resolve cycle)**:** the `history` entry states — `seq` (the next event number), `stage` (a stage id, never `resolve`), `phases` when the stage covered plan phases, `started` (the instant the run's `run` row carries) and `finished` (now), `tool` (`claude-code`, `codex`, `grok`, or `antigravity`), `model`, `provider`, `effort`, `base_commit` (`git rev-parse HEAD`), `verdict`, and one line of notes.
   A review entry also carries `review` (its report path), `findings` (the ids the command read out of that report, `[]` when none), and `simplicity` (`pass` or `fail`, read from the report's `Result:` line).
@@ -40,7 +41,7 @@ When no command expresses a repair the record needs, edit `adlc.yml` by hand, th
   That `tool` + `model` + `finished` + `base_commit` quadruple is also the index into the tool's own session history: it is the documented way back to the transcript that produced a document, which is why the entry is written even when the stage found nothing.
 - **Decisions:** append every `question-policy` answer and every recorded default to `decisions` with `at` (the instant it was taken), the question, the decision, who decided, and the `class`.
   `decide` is the only writer, so `approve`, `stops`, `runners`, `phase cancel`, `phase transfer`, and a risk acceptance are classified there too; a check in the argument parser would leave them unclassified.
-  An answer that the operator gave is recorded `--by user` with the class the decision has under `question-policy`, `engineering-local` included, because the record states who decided: a refusal of that class left an operator's answer recorded as a default or under a class it did not have.
+  Record the operator's answer with `--by user` and its actual `question-policy` class, including `engineering-local`, so the record preserves who decided.
   The agent still asks no `engineering-local` question: it answers and reports it, because asking routes work to a person who has nothing to decide.
   A decision or question written before the class existed carries none, stays valid, and reads as unknown.
   A decision taken in a resolve cycle records `stage: resolve` and `review: <the review report path>`.

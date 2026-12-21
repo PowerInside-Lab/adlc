@@ -23,9 +23,8 @@ reach writes. Candidate code owns work after a merge. Git and Linear
 decide which writes remain after partial success, and uncertain responses
 are read back first.
 
-No checkout of the selected target branch is read or written before the push: the
-operator's primary checkout holds unrelated work, and an untracked file there
-once stopped a delivery for eighteen minutes. The merge commit needs no
+Before pushing, leave the target checkout alone so unrelated local files
+cannot block delivery. The merge commit needs no
 working tree, because the candidate already holds the target, so its tree is
 the merge result that the delivery check tested. After the push, the local
 selected target branch is fast-forwarded only where Git can do that without changing
@@ -3085,13 +3084,9 @@ def _prepare_in_candidate(
     """The prepare of the candidate this process just built, run by the
     candidate's own `./adlc`.
 
-    This process loaded its modules from the feature branch before the
-    merge, and the merge can change the files they read: a feature branch
-    from before a change of `references/stops.yml` refused the merged file
-    after a passing verification run, and left the run uncommitted (LT-118).
-    A new process loads the candidate's code; the candidate is built, so its
-    prepare merges nothing and runs every later step. This process counted
-    the delivery attempt, so that one counts none.
+    Modules loaded before the merge can misread the candidate's settings.
+    A new process loads the candidate's own code and runs the remaining
+    steps without merging again or counting a second delivery attempt.
 
     The candidate's verification run holds the machine-wide heavy-run lock in
     the candidate's process, so this process must never kill it: `run_holder`

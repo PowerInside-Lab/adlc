@@ -1,10 +1,8 @@
 """One machine-wide lock that queues the heavy test runs.
 
-Two or three heavy runs (an ADLC suite, an application suite, a merge full run)
-started on one workstation at the same time each took several times as long as
-one alone, so a heavy run takes this lock and waits for the one before it. A
-verification run that starts only suites and final checks whose configuration
-states `lock: none` takes no lock (`verify._prepared_lock`).
+Concurrent heavy runs compete for the same machine resources. Queue them
+unless every selected suite and final check specifies `lock: none`
+(`verify._prepared_lock`).
 The lock is a `flock` on a file in the operator's state directory: the kernel
 releases a dead holder's lock. A holder retains it until its owned test
 processes have exited.
@@ -218,13 +216,16 @@ def _progress_description(record: dict[str, Any]) -> str:
     valid_limit = limit is None or (
         type(limit) in (float, int) and math.isfinite(limit) and limit > 0
     )
-    # The process number and start time identify the holder; its recorded machine
-    # name does not, because macOS renames a machine while it runs (AD-652).
+    # Trust progress only for a matching PID and start time. The host name
+    # can change while the holder is running.
     if (
         record.get("monotonic_clock") != get_clock_info("monotonic").implementation
         or type(record.get("pid")) is not int
         or not record.get("process_start")
-        or record["process_start"] != _process_start(record["pid"])
+        or critic_process.start_matches(
+            record["process_start"], _process_start(record["pid"])
+        )
+        is not True
         or not all(
             type(n) in (float, int) and math.isfinite(n) for n in (age, sampled)
         )
@@ -323,7 +324,11 @@ def _nested_holder_record() -> dict[str, Any] | None:
     if record is None or record.get("pid") != holder_pid:
         return None
     recorded_start = record.get("process_start")
-    if not recorded_start or recorded_start != _process_start(holder_pid):
+    if (
+        not recorded_start
+        or critic_process.start_matches(recorded_start, _process_start(holder_pid))
+        is not True
+    ):
         return None
     return record
 
@@ -539,17 +544,7 @@ def owned_processes() -> Iterator[None]:
 
 
 def _process_start(pid: int | None = None) -> str:
-    try:
-        result = subprocess.run(
-            ["ps", "-p", str(os.getpid() if pid is None else pid), "-o", "lstart="],
-            capture_output=True,
-            text=True,
-            timeout=0.5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    return result.stdout.strip() if result.returncode == 0 else ""
+    return critic_process.started(os.getpid() if pid is None else pid, timeout=0.5) or ""
 
 
 def _nested_progress_target() -> tuple[int, str, str, Path] | None:

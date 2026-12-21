@@ -49,7 +49,7 @@ An outstanding launch still requires its selected model, effort and reserved ter
 After the claim the terminal only routes messages.
 If the session has yet to record its model or effort, repeat the command in that session when the missing measurement is available.
 A process number that shows another start time belongs to another process, so it holds nothing and receives no signal.
-`ps` prints a start time in the time zone and the language of its caller, so a start time that differs only as one instant differs between two time zones, or that cannot be read, proves neither process.
+ADLC captures `ps` start times in UTC and the `C` locale (`TZ=UTC`, `LC_ALL=C`); an earlier saved or unreadable start time that differs only as one instant differs between two time zones, or that cannot be read, proves neither process.
 That start time, an unreadable process table, a missing child exit report, or a lost local runtime file still leaves ownership unresolved, because none proves an exit.
 The Lead uses `begin`, `finish`, `resolve-pass`, `verify`, `approve`, `confirm`, `commit`, and the existing close and merge procedure.
 For a browser trial, the Lead uses [the retained browser commands](tool-invocation.md#retained-browser-commands).

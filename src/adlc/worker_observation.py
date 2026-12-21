@@ -11,12 +11,12 @@ import re
 import shlex
 import subprocess
 from dataclasses import asdict, dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from adlc import (
     coordination,
+    critic_process,
     events,
     orca_cli,
     runtime_identity,
@@ -31,6 +31,7 @@ def _processes() -> dict[int, tuple[int, str, str]] | None:
             capture_output=True,
             text=True,
             check=False,
+            env=critic_process.ps_env(),
             # On a loaded machine `ps` took up to 2.5 seconds, and a shorter
             # limit refused each stop and drop that needs the process table.
             timeout=10,
@@ -43,7 +44,11 @@ def _processes() -> dict[int, tuple[int, str, str]] | None:
     for line in result.stdout.splitlines():
         parts = line.split(None, 7)
         if len(parts) == 8 and parts[0].isdigit() and parts[1].isdigit():
-            found[int(parts[0])] = (int(parts[1]), " ".join(parts[2:7]), parts[7])
+            found[int(parts[0])] = (
+                int(parts[1]),
+                critic_process.format_start(" ".join(parts[2:7])),
+                parts[7],
+            )
         elif line.strip():
             return None
     return found
@@ -89,8 +94,10 @@ def remember_children(
     assignment: coordination.Assignment, processes: dict[int, tuple[int, str, str]]
 ) -> None:
     """Keep PID/start pairs so a reparented child cannot disappear from proof."""
+    if not assignment.pid or not assignment.pid_started:
+        return
     parent = processes.get(assignment.pid)
-    if not parent or parent[1] != assignment.pid_started:
+    if not parent or start_matches(assignment.pid_started, parent[1]) is False:
         return
     descendants = {assignment.pid}
     changed = True
@@ -100,10 +107,12 @@ def remember_children(
             if ppid in descendants and pid not in descendants:
                 descendants.add(pid)
                 changed = True
-    known = {(c["pid"], c["started"]) for c in assignment.writer_children}
     for pid in descendants - {assignment.pid}:
         started = processes[pid][1]
-        if (pid, started) not in known:
+        if not any(
+            c["pid"] == pid and start_matches(c["started"], started) is not False
+            for c in assignment.writer_children
+        ):
             assignment.writer_children.append({"pid": pid, "started": started})
 
 
@@ -148,10 +157,10 @@ def bind_execution(
         )
     pid, started = found[0]
     if assignment.native_session:
-        if (assignment.native_session, assignment.pid, assignment.pid_started) != (
-            session,
-            pid,
-            started,
+        if (
+            assignment.native_session != session
+            or assignment.pid != pid
+            or not same_or_zone_shift(assignment.pid_started, started)
         ):
             raise state.StateError(
                 "the assigned execution binding conflicts",
@@ -226,47 +235,8 @@ def bind_execution(
     remember_children(assignment, processes)
 
 
-def _ps_clock(started: str) -> datetime | None:
-    """A `ps -o lstart` value as its printed clock time, or None when it is not one."""
-    try:
-        return datetime.strptime(started, "%a %b %d %H:%M:%S %Y")
-    except (TypeError, ValueError):
-        return None
-
-
-def _ps_instant(started: str) -> datetime | None:
-    """A `ps -o lstart` value in local time, or None when it is not one."""
-    clock = _ps_clock(started)
-    return clock.astimezone() if clock else None
-
-
-#: The widest difference between two time zones, UTC-12 and UTC+14, in seconds.
-ZONE_SPAN_SECONDS = 26 * 3600
-#: Each time zone differs from UTC by a whole number of quarter hours.
-ZONE_STEP_SECONDS = 900
-
-
-def zone_shift(saved: str, observed: str) -> bool:
-    """Whether two start texts can be one instant that `ps` printed in two time zones."""
-    first, second = _ps_clock(saved), _ps_clock(observed)
-    if first is None or second is None:
-        return False
-    apart = abs((first - second).total_seconds())
-    return apart <= ZONE_SPAN_SECONDS and apart % ZONE_STEP_SECONDS == 0
-
-
-def start_matches(saved: str, observed: str) -> bool | None:
-    """Whether the process that now has a number is the one with the saved start.
-
-    True is the same process, and False is another process: the system
-    reassigned the number. None proves neither. `ps` prints a start in the time
-    zone and the language of its caller, so the same process shows another text
-    after the time zone changed, and a text that is not readable here can be one."""
-    if saved == observed:
-        return True
-    if _ps_clock(saved) is None or _ps_clock(observed) is None:
-        return None
-    return None if zone_shift(saved, observed) else False
+same_or_zone_shift = critic_process.same_or_zone_shift
+start_matches = critic_process.start_matches
 
 
 #: Executables that a harness keeps for the whole session to run its tools.
@@ -434,17 +404,18 @@ def _live_child(
         if switching_pid and candidate == switching_pid:
             continue
         current = processes.get(child["pid"])
-        started = _ps_instant(child["started"])
-        if (
-            current
-            and current[1] == child["started"]
-            and not _harness_service(current[2])
-            and work_began
-            and started
+        if not current or _harness_service(current[2]) or not work_began:
+            continue
+        same = start_matches(child["started"], current[1])
+        if same is False:
+            continue
+        parsed = critic_process._parse_start(current[1])
+        if same is True or (parsed is not None and parsed[1]):
+            started = critic_process.ps_instant(current[1])
             # `ps` gives whole seconds.
-            and started.timestamp() + 1 >= work_began.timestamp()
-        ):
-            return str(child["pid"])
+            if started is not None and started.timestamp() + 1 < work_began.timestamp():
+                continue
+        return str(child["pid"])
     return ""
 
 
@@ -519,7 +490,10 @@ def _exit_evidence(
             gone = bool(
                 assignment.pid
                 and assignment.pid_started
-                and (not current or current[1] != assignment.pid_started)
+                and (
+                    not current
+                    or start_matches(assignment.pid_started, current[1]) is False
+                )
             )
         else:
             shown = ctx.orca.worker_show(assignment.dispatch_id)

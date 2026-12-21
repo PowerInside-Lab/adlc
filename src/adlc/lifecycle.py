@@ -15,11 +15,8 @@ The path-aware half of the rules — which file a slug selects, and whether a
 declared document exists in the repository tree — is `workspace.py`, because
 those questions need a filesystem.
 
-These rules previously ran only in the workspace-state test suite after a file
-was already written. A writer needs them before the write: a state
-that reaches disk with an invalid record is also rendered into a timeline, and
-both then have to be repaired by hand. That test module now imports this one and
-keeps its own fixtures and mutations as the proof.
+Validate before writing because an invalid record would also produce an
+invalid timeline.
 
 Schema 1, 2, and 3 workspaces are frozen history. Nothing here reads
 them: `execution.is_live` is the discriminator, and a caller skips a state it
@@ -56,10 +53,8 @@ REQUIRED_DECISION_KEYS: tuple[str, ...] = (
     "decision",
     "decided_by",
 )
-#: A key that belongs only to the other list. Finding one names the exact
-#: defect: a history entry filed under `decisions`, or the reverse. Three stage
-#: runs were once written under `decisions`, where nothing looked for them, and
-#: they stayed valid YAML in the wrong list until a reader noticed by eye.
+#: A history entry under `decisions`, or the reverse, is valid YAML.
+#: Keys unique to each list expose the misplaced entry.
 HISTORY_ONLY_KEYS: tuple[str, ...] = ("tool", "model", "provider", "effort")
 DECISION_ONLY_KEYS: tuple[str, ...] = ("id", "question", "decision", "decided_by")
 

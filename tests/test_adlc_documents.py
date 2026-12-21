@@ -309,6 +309,18 @@ def test_a_report_in_a_form_that_a_note_names_is_recorded_class_line(
     assert documents.finding_problems(findings, {"F": 0, "S": 0, "K": 0}) == []
 
 
+@pytest.mark.parametrize("evidence", [
+    "Probe records ``Overview dark | `/overview` `` instead of ``| Overview dark | `/overview` | pass 4/5 |``.",
+    "Probe omits the ``| API | `/api/report` | 200 |`` row under `### Verification`.",
+])
+def test_earlier_check_keeps_quoted_table_rows_in_evidence(evidence: str) -> None:
+    """AD-708: quoting a table row reopened a verified finding at import."""
+    report = _CLOSURE_REPORT.replace("plan.md:7 current algorithm", evidence)
+    assert documents.closure_rows(report) == [
+        ["F1", "prior.md", "fix now", "verified-fix", evidence, "no", "plan"]
+    ]
+
+
 def test_a_report_in_a_form_that_a_note_names_is_recorded_check_row(
     tmp_path: Path,
 ) -> None:

@@ -59,7 +59,7 @@ def _first_stage(state: dict[str, Any]) -> str:
 
 
 #: Code critics permitted after a terminal `close` entry without reopening
-#: the closed feature (`AD-90`).
+#: the closed feature.
 POST_CLOSE_STAGES: frozenset[str] = frozenset({"code-review", "code-security-review"})
 
 
@@ -379,13 +379,9 @@ PHASED_RUN_STAGES = frozenset({"implement", "code-review", "code-security-review
 
 #: A plan phase identifier: `ph<number>-<meaningful-kebab-name>` or the
 #: remediation form `ph<number>r-<meaningful-kebab-name>`, no leading zero,
-#: at most 64 characters. The plan validator, the target resolver, and
-#: the execution row read this one grammar, so a phase the plan accepts is a
-#: phase the record accepts: two bounds on one identifier once let `phase
-#: start` refuse an id the plan and the brief had already taken. The bound is
-#: the one every record token keeps, and it is not decorative: the identifier
-#: becomes a review filename, and an unbounded one produced a 318-byte name on
-#: a filesystem that allows 255.
+#: at most 64 characters. Share the grammar across the plan, phase targets
+#: and execution rows so a valid plan ID also works at phase start. The
+#: length bound leaves room for the rest of the review filename.
 PHASE_ID = re.compile(
     r"^(?=.{1,64}$)ph(?P<number>[1-9][0-9]*)(?P<remediation>r?)" r"(?:-[a-z0-9]+)+$"
 )

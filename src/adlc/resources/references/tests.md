@@ -29,11 +29,7 @@ These protect nothing: text (printed sentences, messages, instruction prose, com
 
 A defect that a review found before the merge is not by itself a real failure (ADLC item 7, product item 8).
 
-The reason: LT-1043 removed 2,471 of 3,111 ADLC tests that protected no item (other behavior 1,785, imagined mistakes 278, text 225, values 110, dead code 34, and 39 formerly classified as critical, mostly duplicates).
-Their main source was the process: a review finding led to a fix, and the fix led to a new test.
-In October, 662 test functions pinned wording, counts, sizes, or snapshots; such tests caused 44 of 65 non-ADLC batch failures, and a rule in `AGENTS.md` against them did not stop their growth.
-The product tests show the same signs (LT-1058): 795 assertions against a string literal of 25 or more characters, 525 `pytest.raises(..., match=...)`, and 75 `len(...) == <number>`.
-A test that protects nothing costs time in each run and blocks correct changes: the size test of `SKILL.md` caused a "do not ship" code review and one more resolve pass (LT-1035).
+A test that fixes wording or size can block a correct change without detecting a defect.
 
 ## ADLC keep list
 
@@ -68,7 +64,7 @@ A new refusal test, or one whose refusal check changed, also shows that its own 
 - a control step in the test passes the same input with only the protected condition changed, and the action happens;
 - a recorded run in the operator note (invocation, exit status, and result) shows that the test fails when only the protected check is disabled.
 
-The reason: in LT-1043, kept tests that lost their message check passed on an earlier, different refusal (an invalid fixture, an active status, or a pending approval), and only such runs found it.
+An unrelated refusal can make a test pass before it reaches the check under test.
 
 ## Instead of a test
 

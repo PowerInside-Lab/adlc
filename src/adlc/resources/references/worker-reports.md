@@ -16,7 +16,7 @@ A matching live worker continues; uncertain ownership holds the feature instead 
 When the current Task, Dispatch, and terminal match, fleet or exact host-process liveness without conflicting exit proof permits `await`.
 A listed tab alone proves no live worker.
 Without a shown-question record or a native Antigravity wait, await the live worker without claiming an operator wait; retain independent stops and completion refusals.
-A presentation or a specification, plan, or code resolve goes to the author's saved terminal while Orca lists it with the author's agent and that session meets the cell, at the author's own model and effort, because the session is open there: Codex refuses to open one conversation in a second terminal while another terminal holds it, and that refusal stopped four resolves for one to two and a half hours each.
+A presentation or a specification, plan, or code resolve goes to the author's saved terminal while Orca lists it with the author's agent and that session meets the cell, at the author's own model and effort, because the session is open there: Codex refuses to open one conversation in a second terminal while another terminal holds it.
 The prompt waits while that terminal has an open or held turn since the author's last assignment started, because the operator can be in that conversation; after the turn ends, the prompt can reach the conversation, and the operator sees it there.
 An open session that does not meet the cell, or a resolve whose context check fails, gets no work and is not resumed elsewhere: a new worker starts.
 When the author's terminal is gone, the presentation or resolve resumes the saved session in a new terminal where the harness can.
@@ -41,7 +41,6 @@ A resolve that cannot continue the author reports its concrete eligibility failu
 Only code resolves use the narrow reading list; document resolves retain their ordinary inputs.
 The implementation assignment covers the pending phases in plan order, for every complexity and risk, up to the next phase with a branch or issue precondition; an open question, or a workflow stop between implement runs, keeps it at one phase.
 The final merge approval lies outside that scope.
-One session keeps the code it wrote for the next phase, where a new session per phase read the instructions and records again, at 63.1 million input tokens for one three-phase feature.
 The same worker opens, completes, statically verifies, finishes, and commits each phase separately before opening the next run.
 At `phase end` of a phase that is not the last of its assignment, `./adlc phase end` reads the session's own log and saves its context check on the open run: `continue` when the latest context in use plus the largest phase growth of this session is at most the limit, else `hand-off` (`references/implement.md`).
 After each phase commit the worker follows the next step that `./adlc commit` prints: begin the next phase in this session, or report `worker_done` now after a hand-off or the last assigned phase.
@@ -72,11 +71,12 @@ Every path that a commit of this feature's `./adlc commit` changed, a deletion a
 A two-parent merge counts only what differs from Git's re-merge of its parents: a path that a merge of the selected target brought in unchanged is not counted, and a conflict resolution or an edit made in the merge is.
 A multi-phase assignment requires ordered done implement entries, exactly one per assigned phase, each with its own closed phase row and separate completion commit; an ordered prefix completes it when its last entry's `context_check` records `hand-off`, or when its last entry ends with `verdict: blocked` or `verdict: failed`.
 `./adlc commit` writes an `ADLC-Completion` trailer with the entry sequence, task, dispatch, terminal, and worker session, and the entry's `context_check` when it has one, on each completion commit, beside the exact-path trailers: on each phase commit of a multi-phase assignment, which it refuses without that proof, and on any other assignment's commit after its completion entry, when the commit runs in the assigned terminal and the harness states its session (`claude-code`, `codex`).
-After a `failed` phase commit, `./adlc commit` prints the immediate `worker_done` instruction and `./adlc orca plan` routes a completed assignment to `verify` (`./adlc orca after-wake <slug>`) even when the worker reports `--outcome failed`, keeping the failed phase pending for a subsequent `implement` run without opening an operator hold (`AD-405`).
+After a `failed` phase commit, `./adlc commit` prints the immediate `worker_done` instruction and `./adlc orca plan` routes a completed assignment to `verify` (`./adlc orca after-wake <slug>`) even when the worker reports `--outcome failed`, keeping the failed phase pending for a subsequent `implement` run without opening an operator hold.
 The completion check takes the session of a multi-phase assignment from the first phase's trailer, checks every other phase trailer against it and the dispatch ownership, and checks the committed record at each phase boundary.
 Partial coverage, duplicate claims, foreign ownership, missing commits, and an open run refuse acceptance; the refusal names the first missing phase, or the commit and phase of the failed proof.
 Other stages require the assigned new history entry or resolve pass, no open stage run, matching commit proof, and completed final work; an unrelated entry or prose alone cannot prove completion.
-An ordinary close also requires the delivery observer to confirm every required Git and linked-issue write before acceptance, because a committed close entry alone previously allowed delivery to pass to an unnamed actor.
+An ordinary close also requires the delivery observer to confirm every required Git and linked-issue write before acceptance.
+A close entry alone cannot prove delivery.
 An incomplete or unreadable delivery refuses success and names the same terminal and Dispatch as owner; it preserves saved approval and grants no replacement-worker or release authority.
 The accepted close result reports the verified merge commit and linked-issue outcome separately from lifecycle close and terminal settlement.
 A reportless terminal worker uses the same committed-completion checks as a reporting worker.

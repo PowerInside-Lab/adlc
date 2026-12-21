@@ -61,8 +61,7 @@ For acceptance, identify the part by its number and the count of parts.
 Identify the interface the trial checked and distinguish it from any interface that was not tried, because a command result cannot prove a native-dialog display or a browser screen.
 An explicit submitted verdict option is the operator's answer and can be recorded exactly.
 A recommendation or preselection without submission grants no acceptance.
-A preset acceptance choice previously replaced the operator's review; the replacement requires decisive evidence and an actual submitted answer for the bound part.
-This permits supported verdict recommendations while preserving operator authority.
+Require decisive evidence and a submitted answer for the bound part.
 Selecting `Report a defect` without a description keeps the same part and wait pending.
 Ask for the missing description within that decision, record the operator's substantive words, and file the finding; the label alone supplies neither a defect nor a verdict.
 

@@ -102,7 +102,7 @@ Keep credible risks to money, data, and access in scope (`security-severity.md`)
 Keep a settled choice unless new evidence — such as repeated repair exceptions, a disproved premise, or an expanding redesign — changes the decision; when new evidence changes it, revisit the choice explicitly by updating an agent default with its reason or bringing an operator decision or scope constraint back to the operator with the new evidence.
 Correct even a minor error at its source when possible.
 When behavior depends on distinguishing internal and caller-supplied entries in one collection or record, distinguish them where they are created rather than inferring provenance downstream from command text or naming heuristics.
-Guessing provenance from untagged strings produced cascading multi-round heuristics and hundreds of lines of synthetic collision tests.
+Different callers can supply identical text.
 When the current scope excludes changing that representation and no real caller hits the collision, reject or defer the heuristic instead of layering string-matching fallbacks, or revisit the settled constraint with the operator if repeated exceptions show that explicit provenance is the cleaner fix.
 If an earlier repair caused the failure, first try removing it or reusing the existing implementation.
 
@@ -140,14 +140,17 @@ Runtime transition machinery needs its own current necessity proof.
 ## Prohibitions and written rules
 
 A rule that forbids something is a mechanism, even though it adds no code.
-It costs what a mechanism costs: every future agent obeys it, and a wrong one blocks correct work silently, because nothing fails when a prohibition is too broad — the work simply does not happen, and no test reports it.
+An overly broad prohibition can silently prevent valid work.
 
 **A prohibition states its necessity in its own text, or it does not ship.**
 The necessity goes in the rule's own words, so a reader can judge the rule where they read it, without leaving the page:
 
 - a classified threat at an actual trust boundary — name the boundary and the attacker's precondition;
 - a mandatory repository invariant or an authoritative requirement — state what it protects;
-- a concrete failure the rule prevents — say what went wrong, and what it cost.
+- a concrete failure the rule prevents — name the action and what someone could lose.
+
+The practical consequence is enough to explain the rule.
+Keep the incident history and the evidence needed to understand the failure in existing feature, analysis or decision records.
 
 The decision that took the rule is recorded in `<decisions_dir>` (when configured) and points at the rule.
 The rule never cites a specific decision record as its authority, because the log is append-only: a rule that leans on one cannot be corrected where it is read.
@@ -180,9 +183,6 @@ When the name is too common for an exact search, search its qualified form: the 
 A temporary mechanism ("Plan evidence") whose removal condition lies outside the feature also carries in its comment the key of the Linear issue that owns the removal, because no later change of the feature sees the condition met.
 
 The code reviewer runs the same search for each caller, path, command option, hook, or `make` target that the diff removes or renames, because the code left without a reader lies outside the diff, and a review that reads only the diff cannot see it.
-
-The reason: LT-1043 removed about 800 lines of ADLC code and test helpers that only tests still called after a change removed their caller: `validate --read-only` after its hook went, `python -m adlc.affected` unused since 2026-10-10, and `queue_wait_assessment` without a caller since 2026-10-29.
-`LEGACY_IDENTITIES` stayed after the two features named in its removal comment had closed, because no issue owned the removal.
 
 ## Plan evidence
 
@@ -239,7 +239,8 @@ Omitting the section removes no finding; an explicit `Result: fail` without an a
 It refuses a stated result that starts with neither value or that contradicts those findings, and `approve` or `ship` on a `fail`.
 On `Result: pass` that line is the whole section.
 On `Result: fail` the section names each `K<n>` finding, and each finding names the mechanism to remove, reuse, inline, or defer, with the concrete change.
-A `K<n>` finding exists only when something can be removed or simplified: a check that finds nothing writes nothing, because lists of clear checks and kept mechanisms in every report produced pages of bookkeeping and almost no removals.
+Write a `K<n>` finding only when something can be removed or simplified.
+Omit checks that find nothing.
 Name necessary complexity only inside a finding whose removal could break required behavior.
 
 On `Result: fail` the review report's `## Verdict` line may also state `(simplicity: fail)`; this echo is optional.

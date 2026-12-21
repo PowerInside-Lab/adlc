@@ -100,10 +100,8 @@ RECORDS_CHECK: tuple[str, tuple[str, ...]] = ("records", ("./adlc", "validate"))
 def _records_command(root: Path, slug: str) -> tuple[str, ...]:
     """The record check, run by the release that runs this command.
 
-    A parent that entered with `--use-lock-pin` passes the option on: without
-    it the wrapper starts the release of the checkout, which refused records
-    that the release of the lock accepts (AD-637). Call this in the thread
-    that entered the command, because the entry marker belongs to that thread.
+    Forward `--use-lock-pin` so validation uses the same release as the parent.
+    Read the entry marker on the thread that entered the command.
     """
     from adlc import runtime as command_runtime
 
@@ -257,11 +255,8 @@ class Report:
     head: str
     finished: str
     dirty: list[str]
-    #: When this run began. A recorded run used to state only when it ended, so
-    #: the time a feature spent waiting on its own tests could not be read back
-    #: from the record at all — the `system-wait` rows that measure it exist
-    #: only while a lifecycle run is open, and a reused run opens none. A run
-    #: that predates this key reports its duration as unknown, never as zero.
+    #: A reused run has no new wait row. Use the recorded start to compute
+    #: duration and report it as unknown for older entries without a start.
     started: str = "unknown"
     #: The tested tree's identity before and after the run. Equal and not
     #: `unknown` means a complete run really tested one tree; a reuse compares
@@ -1823,10 +1818,8 @@ def _suite_readiness_problem(root: Path, suite: str) -> tuple[str, str, str] | N
 def machine() -> dict[str, Any]:
     """The host name and logical CPU count of this machine.
 
-    The same suite takes about nine times longer on one of the operator's
-    machines than on the other, so two recorded test times compare only when
-    one machine ran both; without the machine in the record, a comparison
-    across machines once read as a regression of the code.
+    Compare suite timings on the same machine. Hardware differences can
+    look like a regression.
     """
     return {"host": socket.gethostname(), "logical_cpus": os.cpu_count()}
 
@@ -5834,10 +5827,7 @@ def run_base_cases(ws: Workspace, ids: list[str]) -> Report:
     """Run named cases at the feature's base and record them as one
     `scope: base` entry, the proof that a failure existed before the feature.
 
-    Each stage that met a failure from the default branch reproduced it again
-    by its own method, and none kept a record: one feature spent four
-    reproductions in four stages on one failure. This run is the one recorded
-    reproduction that later stages cite by its run number.
+    Later stages cite this run by number while the proof remains valid.
 
     The base is the merge base of `HEAD` with the default branch, the same
     base as the `--feature` selection, because a merge of the default branch
@@ -7021,20 +7011,14 @@ def _group_named_cases(root: Path, ids: list[str], slug: str) -> dict[str, list[
 
     A selection is a node ID or a module entry: a test module path, a dotted
     module name, or a directory below a tier root, each held as the paths of
-    its modules (`_selected_modules`). Workers gave a file to `--debug` in
-    about 19 incidents, and each refusal cost a correction round.
+    its modules (`_selected_modules`).
 
-    The module part of each ID takes the spelling the case adapter gives a
-    collected case: the resolved path, relative to the repository. A name with
-    `./` before the module is a valid spelling of the same file; kept as
-    written, it put an ADLC case and an integration case in the unit suite, and
-    no collected identifier matched it. The text after the module stays as the
-    worker wrote it.
+    Resolve each module to the repository-relative path the case adapter
+    uses. A leading `./` can otherwise change suite selection or prevent a
+    match. Preserve everything after the module.
 
-    One argument that holds several node IDs is refused: an unquoted shell
-    variable reaches the command as one argument in zsh, and the module check
-    below accepted it, so the collection ran and no collected node matched. A
-    parameter ID can contain a space, so the argument is not split.
+    Reject multiple node IDs in one argument because no collected case
+    matches the combined text. Splitting on spaces can break a parameter ID.
     """
     repository = root.resolve()
     cases: dict[str, list[str]] = {}
@@ -7908,10 +7892,8 @@ def _close_wait(
 ) -> None:
     """End the tests wait on the record as it is on disk now.
 
-    The checks run for minutes, and another `./adlc` command may write the
-    record meanwhile — a close once lost four decisions and a wait row when
-    the state loaded before the checks was saved over them. Reloading applies
-    only this change to whatever is there.
+    Reload before ending the wait so this write preserves any decisions
+    or waits that another command recorded during verification.
     """
     if token is None:
         return
@@ -9976,9 +9958,8 @@ def _normalized_execution_environment(
 def _execution_settings(root: Path) -> str:
     """Identify settings outside the source tree without starting pytest.
 
-    The machine name is no setting: one process compares its own two readings,
-    and macOS renamed the machine during a queue wait, which cost the run its
-    turn (AD-652).
+    The same process compares its settings before and after queuing.
+    A host name can change during the wait without affecting execution.
     """
     python = suite_python(root)
     return _fingerprint(

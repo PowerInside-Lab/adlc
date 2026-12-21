@@ -35,7 +35,7 @@ Write "None." for the first review with no earlier findings.>
 
 ## Request check
 
-<All five critics answer three questions here, because the operator found each missed goal only at acceptance.
+<All five critics answer these three questions to check the result before acceptance.
 The review of the specification judges the specification against the Linear issue, which the brief names.
 Every later review judges the result against `spec.md`, and the code review also against `plan.md`; for a plan, judge the planned result.
 For a linked feature whose current specification cycle has no completed specification review covering the latest specification, code review also reads `./adlc task read <slug>` and compares the delivered result and completion checks with the request and comments.
@@ -83,7 +83,8 @@ Every finding states `Scope revision` against the approved scope: the Linear iss
 `none` is a defect inside that scope, including a control that one of these already requires, such as authorization or tenant isolation.
 `addition` is a requirement, a limit, a cap, a time limit, a guard, a refusal, or a new area that the scope does not contain.
 `wrong-requirement` states that the approved scope itself is wrong, for example a specification that contradicts the Linear issue (in the review of the specification), or a plan that contradicts the specification, or a specification that contradicts an authoritative specification or a recorded operator decision (in a later review).
-The resolve cycle never applies an `addition` or a `wrong-requirement` itself: each becomes one bound operator question, with the default "do not add" for an addition, because reviews added limits that no request contained and resolve applied them by default.
+The resolve cycle never applies an `addition` or a `wrong-requirement` itself: each becomes one bound operator question, with the default "do not add" for an addition.
+Only the operator can approve a change to the agreed scope.
 State a `Class:` line only on a finding that is `product` or `engineering-structural` — what the product does, or a trigger of the structural list in `references/stops.yml`. An unstated class is `engineering-local`, which the resolve cycle applies without asking, so marking a class is how a reviewer says this one is the operator's.
 
 ### F<n> — <Blocking|High|Medium|Low> — <one-line title>

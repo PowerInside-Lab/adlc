@@ -66,7 +66,7 @@ def _current(root: Path) -> bool:
 
         # The wrapper starts an explicit `ADLC_BIN` before it reads the
         # checkout, so the cached release that the variable names is the
-        # caller's selection (AD-637). A process that it does not name, such
+        # caller's selection. A process that it does not name, such
         # as a hook started through the local launcher, takes the checks below.
         explicit = os.environ.get("ADLC_BIN", "")
         if explicit and install._launcher_pin(Path(explicit)) == Path(sys.prefix).name:

@@ -15,7 +15,6 @@ Link `timeline.md`, `./adlc kpi <feature-slug>`, and `adlc.yml` for the stages, 
 <Optional: a clean run omits this section or writes "None.".
 Write a problem only when the record shows its cost: measured time, a repeated run, a hand repair, or an operator wait.
 An ordinary approval wait is not a problem, and "not measured" is not a cost.
-Clean runs invented problems to fill this form: the constraints audit counted 7 incidents with 7 repeated runs.
 An observation without a recorded cost is not a problem item: `adlc.yml` keeps it, and you write no other record of it.
 One numbered item per problem, in this form:
 1. **<the problem, in one line>** — cost: <the measured cost>; source: <the record location of that cost: an `adlc.yml` observation or wait by its instant, a verification run by its number, a held start, or a review finding>[; owner: <KEY> when an eligible open issue owns it].

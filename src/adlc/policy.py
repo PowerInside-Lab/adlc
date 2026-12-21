@@ -1,10 +1,9 @@
 """The model policy: which harness, model, and effort each stage class gets.
 
-`references/model-policy.yml` is the one owner of that data, and this module is
-its only reader. The prose in `references/model-policy.md` states the rules and
-points here; it holds no table, because a table parsed out of prose broke twice
-in ways nothing reported — a two-word effort read as one word, and a rank that
-existed only for values that happened to appear in a cell.
+`references/model-policy.yml` owns the data, and this module is its only
+reader. `references/model-policy.md` explains the rules and points here.
+Reading efforts and ranks from structured data preserves multiword names
+and ranks that no current cell uses.
 
 Each harness carries its own spellings. A recorded model id matches the longest
 `family` that prefixes it, and an effort matches its scale exactly, so the

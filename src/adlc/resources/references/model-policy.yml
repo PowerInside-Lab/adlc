@@ -215,8 +215,7 @@ harnesses:
     # candidate are at the cutoff and the route's windows have room, the
     # candidate takes Claude Sonnet 5.5 at the same effort or the nearest lower
     # one it supports; Claude Opus 5.5 stays available by explicit selection
-    # so one Lead session does not exhaust the narrow 5-hour third-party window
-    # (operator decision, 2026-12-10).
+    # so one Lead session does not exhaust the narrow 5-hour third-party window.
     command: agy
     orca_agent: antigravity
     specification_default_effort: high

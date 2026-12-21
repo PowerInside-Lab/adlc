@@ -43,8 +43,10 @@ from adlc import (
 #: zone or language reads it, and another process that received the number.
 SAVED_START = "Tue Dec 15 10:00:00 2026"
 SAME_IN_ANOTHER_ZONE = "Tue Dec 15 15:00:00 2026"
+SAME_IN_UTC = "Tue Dec 15 15:00:00 2026 UTC"
 SAME_IN_ANOTHER_LANGUAGE = "mar. 15 déc. 10:00:00 2026"
 ANOTHER_START = "Tue Dec 15 10:07:11 2026"
+ANOTHER_UTC = "Tue Dec 15 15:07:11 2026 UTC"
 
 
 def _prepare_lead(tmp_path: Path, selection: dict[str, str]) -> None:
@@ -444,13 +446,15 @@ def test_pending_replacement_needs_its_measured_model(
     assert run and result["run_seq"] == run["seq"]
 
 
-@pytest.mark.parametrize("seen", [SAME_IN_ANOTHER_ZONE, SAME_IN_ANOTHER_LANGUAGE])
+@pytest.mark.parametrize(
+    "seen", [SAME_IN_ANOTHER_ZONE, SAME_IN_UTC, SAME_IN_ANOTHER_LANGUAGE]
+)
 def test_live_lead_keeps_its_feature_in_another_time_zone(
     feature: state.Workspace, monkeypatch: pytest.MonkeyPatch, seen: str
 ) -> None:
-    """Item 5: `ps` prints a start in the time zone and the language of its
-    caller, so a second session must not take the feature of a Lead that
-    still runs when it reads another text for the same start."""
+    """Item 5: a second session must not take the feature of a Lead that
+    still runs when it reads another text (another zone, UTC after upgrade, or
+    another language) for the same start."""
     runtime = lead.local(feature)
     runtime.update(pid_started=SAVED_START)
     lead.save_local(feature, runtime)
@@ -464,12 +468,36 @@ def test_live_lead_keeps_its_feature_in_another_time_zone(
     assert pair(feature) == before and lead.local(feature) == runtime
     # Only the start of the process at the saved number changes: no time zone
     # explains it, so the number belongs to another process.
-    inventory[100] = (1, ANOTHER_START, "other")
+    inventory[100] = (1, ANOTHER_UTC if seen.endswith(" UTC") else ANOTHER_START, "other")
     lead.resume(feature.root, feature.slug)
     assert (
         state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
         == "b" * 16
     )
+
+
+def test_live_lead_keeps_writing_across_legacy_to_utc_upgrade(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 5 (AD-685): a live Lead whose `.lead.json` holds a legacy bare
+    local `pid_started` keeps writing under UTC `ps` capture, while an
+    unrelated UTC start at the same PID is refused."""
+    runtime = lead.local(feature)
+    runtime.update(pid_started=SAVED_START)
+    lead.save_local(feature, runtime)
+    monkeypatch.setattr(lead, "update_card", lambda *args, **kwargs: None)
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, SAME_IN_UTC))
+    monkeypatch.setattr(
+        worker_observation, "_processes", lambda: {100: (1, SAME_IN_UTC, "codex")}
+    )
+    lead.checkpoint(feature)
+
+    # Control: an unrelated UTC start refuses writes with unchanged record.
+    monkeypatch.setattr(lead, "caller", lambda tool: ("a" * 16, 100, ANOTHER_UTC))
+    before = pair(feature)
+    with pytest.raises(state.StateError):
+        lead.require_writer(feature)
+    assert pair(feature) == before
 
 
 def test_checkpoint_in_another_time_zone_keeps_a_live_child(

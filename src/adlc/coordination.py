@@ -172,10 +172,8 @@ FINISHED_WORKERS = ("succeeded", "failed", "stopped", "abandoned")
 def _finished_dispatch(dispatch: orca_cli.Dispatch) -> bool:
     """Whether Orca says the Dispatch ended its task.
 
-    Its agent session can stay open after the task: an idle Claude Code or
-    Codex session still reads as live. A finished Dispatch is no unexplained
-    worker; holding a launch on it stopped features for hours while their
-    coordinators waited for a wake that never came.
+    An idle agent can keep its session open after the task ends. Waiting for
+    that session to exit can block the next launch indefinitely.
     """
     return (
         dispatch.receipt.get("dispatchStatus") in SETTLED_DISPATCHES
@@ -1940,8 +1938,7 @@ class WorkerCoordinator:
         - The author's terminal still runs its agent: `terminal` names it, and
           the work goes there at the author's own model and effort, because
           the session is open in it. Codex refuses to open one conversation
-          in a second terminal while the first holds it; on 2026-11-04 that
-          refusal stopped four features for one to two and a half hours each.
+          in a second terminal while the first holds it.
           The work waits while that terminal has an open turn
           (`open_author_terminal`).
         - The open session cannot take the work (its model or effort is
@@ -3923,12 +3920,9 @@ def start_feature(
 
     A started feature resumes without its request options, because its saved
     request or record already holds the request; a first start needs them.
-    A first start from an issue reads the issues that block it, before it
-    creates a worktree or saves the request: a feature started beside the
-    unmerged work its plan needed asked a question nobody saw for 13 hours
-    (LT-162). An open blocker refuses the start until the operator's reason
-    arrives in `despite_blockers`, which the saved request keeps, so a resume
-    never asks again.
+    Check issue blockers before creating a worktree or saving a new request.
+    An open blocker requires the operator's reason in `despite_blockers`.
+    The saved request preserves that reason on resume.
     """
     from adlc import lead
 
@@ -4781,7 +4775,7 @@ def delivery_repair_producers(
     Covers `delivery-repair` observations not yet copied into `adlc.yml`, an
     active delivery assignment, and previously launched `--deliver` workers, so
     post-close critics cannot share the actual delivery repair producer's
-    provider even when it differs from the `close` entry's producer (`AD-90`).
+    provider even when it differs from the `close` entry's producer.
     Returns `()` when `stage` is non-empty and not in `POST_CLOSE_PRODUCER_STAGES`,
     or when the record has no terminal `close` entry.
     """
@@ -4963,10 +4957,9 @@ def _precondition_wait(
     """The `await` answer while `phase` waits for its precondition; {} when
     its worker may start.
 
-    A worker started into unmerged work asked a question nobody saw for 13
-    hours (LT-162), so the check runs before the dispatch, and the wait is
-    saved as an interval that the next stage completion records as a
-    `system-wait` (`copy_preconditions`): the operator is not its actor. Only
+    Check before dispatch so the worker starts with its dependencies in place.
+    The next completion records the interval as a `system-wait` through
+    `copy_preconditions` because the operator has no decision to make. Only
     a caller that passes `connect` reads git and Linear and saves the
     interval: the coordinator hooks evaluate the next action through
     `coordinator_answer`, which passes no `connect`, because a hook must not
@@ -5309,9 +5302,8 @@ def _completion_entry(
         if found is None or (wanted and not wanted <= covered):
             return None
         return found
-    # The latest matching entry completes the assignment: a worker that
-    # resumes after a blocked attempt records its completion later, and the
-    # blocked entry stays in the history (LT-735).
+    # A resumed worker can finish after a blocked entry for the same assignment.
+    # Use the latest matching entry.
     for entry in reversed(history):
         if int(entry.get("seq") or 0) <= assignment.record_position:
             continue
@@ -5728,7 +5720,7 @@ def _trailer_session(
     its ownership is exact: a commit whose trailers all name another entry,
     Task, Dispatch, or terminal is refused, and so is an owned trailer whose
     session differs from the report's. A first completion keeps the lenient
-    reading above (LT-439).
+    reading above.
     """
     session = str(reported.get("session") or "")
     oid = _git(
@@ -5779,22 +5771,23 @@ def _reported(body: str) -> dict[str, Any]:
     return reported
 
 
-def _started_at(pid: int) -> str:
-    """The start time `ps` reports for process `pid`, or "" when none runs.
+def _started_at(pid: int) -> str | None:
+    """The UTC start time `ps` reports for `pid`, "" when absent, or None on error.
 
     A process id alone can name another process after the critic exits; the
     id and its start time together name one process.
     """
-    try:
-        found = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return ""
-    return " ".join(found.stdout.split()) if found.returncode == 0 else ""
+    return critic_process.started(pid, timeout=10)
+
+
+def _observed_pid_matches(pid: int, saved: str) -> bool | None:
+    """Compare `pid`'s live start time against `saved` using `start_matches`."""
+    observed = _started_at(pid)
+    if observed is None:
+        return None
+    if not observed:
+        return False
+    return critic_process.start_matches(saved, observed)
 
 
 def _last_error(log: Path) -> str:
@@ -6136,14 +6129,10 @@ def _recovery_action(
     }
 
 
-#: The quota-stop status of each build harness as one whole screen line, read
-#: from the installed builds on 2026-12-08: Claude Code's footer with its
-#: reset clock; Codex 0.174.0's error message, whose period after the limit
-#: (or after its named limit, which can be a model name with dots) keeps a
-#: prose line such as `You've hit your usage limit is an example.` out, and
-#: its status line; Antigravity `agy`
-#: 1.5.26's limit messages. A reset notice or a provider rate-limit error
-#: does not establish that the subscription is exhausted.
+#: Match a full quota-stop line. Codex can include dots in the model name,
+#: so require the final period to distinguish its error from ordinary prose.
+#: A reset notice or provider rate-limit error alone cannot establish that
+#: the subscription is exhausted.
 _USAGE_LIMIT_STATUS = {
     "claude-code": re.compile(
         r"Usage limit reached · limit resets "
@@ -6232,9 +6221,7 @@ def _usage_limit_dispatch(
     return (shown, f"no longer works at the quota cutoff: {over}") if over else None
 
 
-#: The idle wait that answers at once: Orca refuses `--timeout-ms 0`
-#: (`invalid_argument`) and answers 1 on a busy terminal with `timeout`
-#: (2026-12-08).
+#: Orca refuses a zero timeout. A busy terminal returns `timeout` at 1 ms.
 IDLE_NOW_MS = 1
 
 
@@ -6307,10 +6294,8 @@ def _retry_locked(
     """`run`, repeated after 1, 2, and 4 seconds while Git refuses it only
     for a lock that another Git process of the repository holds.
 
-    Three `./adlc orca start` runs in one repository fetched origin at the
-    same moment, and two refused their start on the commit-graph lock
-    (2026-12-10); another refusal, such as a network failure, returns
-    at once."""
+    Concurrent fetches can contend for the commit-graph lock.
+    Return other failures, such as network errors, immediately."""
     result = run()
     for delay in (1, 2, 4):
         if not result.returncode or not any(
@@ -8483,7 +8468,9 @@ def _critic_identity(ctx: WorkerCoordinator, assignment: Assignment) -> None:
         or (
             assignment.runner_started
             and assignment.runner_started != "launch-pending"
-            and assignment.runner_started != value["runner_started"]
+            and not critic_process.same_or_zone_shift(
+                assignment.runner_started, value["runner_started"]
+            )
         )
     ):
         raise Stop("the saved critic runner identity conflicts with its child record")
@@ -8504,7 +8491,7 @@ def _critic_process_reason(ctx: WorkerCoordinator, assignment: Assignment) -> st
             return f"the {assignment.tool} critic liveness is unknown; inspect its saved process identity"
         current = processes.get(assignment.pid)
         same = (
-            worker_observation.start_matches(assignment.pid_started, current[1])
+            critic_process.start_matches(assignment.pid_started, current[1])
             if current
             else False
         )
@@ -8514,10 +8501,12 @@ def _critic_process_reason(ctx: WorkerCoordinator, assignment: Assignment) -> st
             return f"the {assignment.tool} critic process is still running"
         if same is None:
             return f"the {assignment.tool} critic liveness is unknown; inspect its saved process identity"
-    elif (
-        assignment.pid_started and _started_at(assignment.pid) == assignment.pid_started
-    ):
-        return "the headless critic process is still running"
+    elif assignment.pid and assignment.pid_started:
+        same = _observed_pid_matches(assignment.pid, assignment.pid_started)
+        if same is True:
+            return "the headless critic process is still running"
+        if same is None:
+            return f"the {assignment.tool} critic liveness is unknown; inspect its saved process identity"
     return ""
 
 
@@ -9459,7 +9448,7 @@ def _launch(ctx: WorkerCoordinator) -> dict[str, Any]:
                     pass_fds=(ready_write,),
                 )
             assignment.runner_pid = process.pid
-            assignment.runner_started = " ".join(_started_at(process.pid).split())
+            assignment.runner_started = _started_at(process.pid) or ""
         except BaseException:
             os.close(ready_read)
             raise
@@ -10502,7 +10491,7 @@ def _prior_repair_baseline_active(
     record: dict[str, Any], prior: Assignment
 ) -> bool:
     """Whether `prior` is still the active accepted baseline with no later
-    repair entry recorded after it (`AD-90`)."""
+    repair entry recorded after it."""
     if workflow_rules.coverage(record).repair_pending:
         return False
     entry = _completion_entry(record, prior)
@@ -10817,7 +10806,9 @@ def queue_wait_identity(
         seen: set[int] = set()
         while processes is not None and pid in processes and pid not in seen:
             seen.add(pid)
-            if pid == assignment.pid and processes[pid][1] == assignment.pid_started:
+            if pid == assignment.pid and critic_process.same_or_zone_shift(
+                assignment.pid_started, processes[pid][1]
+            ):
                 belongs = True
                 break
             pid = processes[pid][0]
@@ -10990,41 +10981,52 @@ def _stop_attempt(
         return _absent_start_proved(ctx, assignment), {}
     if assignment.log and not assignment.terminal:
         _critic_identity(ctx, assignment)
-        if assignment.runner_started:
-            from adlc import worker_observation
+        from adlc import worker_observation
 
+        pid, began = assignment.pid, assignment.pid_started
+        if assignment.runner_started:
             processes = worker_observation._processes()
-            current = processes.get(assignment.pid) if processes is not None else None
-            if (
-                processes is None
-                or not assignment.pid
-                or not assignment.pid_started
-                # A start time that proves neither the critic nor another
-                # process authorizes no signal and proves no exit.
-                or (
-                    current
-                    and worker_observation.start_matches(
-                        assignment.pid_started, current[1]
-                    )
-                    is None
-                )
-            ):
+            current = processes.get(pid) if processes is not None else None
+            if processes is None or not pid or not began:
                 return (
                     "the exact critic child identity is unavailable; no stop authorized",
                     {},
                 )
-        pid, began = assignment.pid, assignment.pid_started
-        if pid and began and _started_at(pid) == began:
+            same = (
+                critic_process.start_matches(began, current[1])
+                if current
+                else False
+            )
+            if same is None:
+                return (
+                    "the exact critic child identity is unavailable; no stop authorized",
+                    {},
+                )
+        elif pid and began:
+            same = _observed_pid_matches(pid, began)
+            if same is None:
+                return (
+                    "the exact critic child identity is unavailable; no stop authorized",
+                    {},
+                )
+        else:
+            same = False
+        if same is True:
             _terminate_group(pid)
             for _ in range(round(CRITIC_STOP_SECONDS / CRITIC_STOP_PAUSE_SECONDS)):
-                if (
-                    _started_at(pid) != began
-                    and critic_process.group_runs(pid) is not True
-                ):
+                same = _observed_pid_matches(pid, began)
+                if same is False and critic_process.group_runs(pid) is not True:
                     break
                 ctx.sleep(CRITIC_STOP_PAUSE_SECONDS)
-        if pid and began and _started_at(pid) == began:
-            return "the critic process still runs; no proof that it stopped", {}
+            if same is not False:
+                same = _observed_pid_matches(pid, began)
+            if same is True:
+                return "the critic process still runs; no proof that it stopped", {}
+            if same is None:
+                return (
+                    "the exact critic child identity is unavailable; no stop authorized",
+                    {},
+                )
         if assignment.runner_started:
             return _critic_survivor(assignment), {}
         return "", {}
@@ -11842,8 +11844,8 @@ def _intake_delivery(ctx: WorkerCoordinator) -> orca_cli.Delivery:
                 )
             else:
                 request = ctx.orca.request_show(pending["request_id"])
-                # AD-586: Orca holds no receipt of a request that never reached
-                # it, so the saved identity is sent again, as for `pending`.
+                # Reuse the saved request identity when Orca has no receipt
+                # and the attempt has no recorded results or effects.
                 unsent = (
                     request.status == ABSENT_REQUEST
                     and not pending["results"]
@@ -13498,12 +13500,10 @@ def _refuse_stop(
 ) -> tuple[int, str]:
     """Require an action once per turn, except an unchanged refused recovery.
 
-    A stop while the agent already continues for a stop hook
-    (`stop_hook_active`) with the digest of the saved refusal ends the turn:
-    the coordinator saw this refusal in this turn, and in LT-563 nine more
-    refusals gave it no new fact and ended only at the harness limit. Any
-    other stop saves the digest as `stop_refusal`; a busy lock or a failed
-    save still refuses, and the next stop saves again.
+    When `stop_hook_active` is set and the saved refusal digest matches,
+    the coordinator already saw the same refusal this turn. End the turn.
+    Otherwise save the digest as `stop_refusal`. A busy lock or a failed
+    save still refuses the stop so the next stop can retry.
     A command's saved recovery refusal also permits later turns to end until
     its Git, ownership, record, or worker evidence changes.
     """
@@ -13618,10 +13618,9 @@ def register_session(
 ) -> bool:
     """Register a coordinator session the saved state does not hold.
 
-    The open session closes at `instant`, and a session that follows another
-    is one `restart`. Without this a replacement session that Claude Code
-    started on its own was never measured: one feature recorded 22 minutes of
-    a coordinator that ran about 41 hours. Returns whether anything changed.
+    Close the open session at `instant` and count a replacement as a restart
+    so its time is included even when the harness initiated the replacement.
+    Return whether anything changed.
     """
     sessions = saved.coordinator.setdefault("sessions", [])
     if session_id and any(s.get("id") == session_id for s in sessions):

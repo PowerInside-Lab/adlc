@@ -34,15 +34,18 @@ Method (in order)
    If the approved trial requires lifecycle stages on disposable features, initialize separate disposable records and begin and complete only the stages that trial needs.
    The real feature stays at `accept` until its normal acceptance completion; its driver owns its successor stage.
    This permission creates no trial obligation and authorizes no unrelated feature work or helper workers.
-   The corrected trial in `adlc-claude-through-antigravity` needed the following existing setup before its disposable stages could run:
-   initialize a Git repository and commit its baseline; register the repository in Orca and create a non-primary feature worktree on the fixture's slug branch for first `begin`; initialize that fixture's separate ADLC record and open the appropriate stage run before repository-aware commands.
+   For a disposable fixture, initialize a Git repository and commit its baseline.
+   Register it in Orca and create a non-primary worktree on the fixture's slug branch for the first `begin`.
+   Initialize its separate ADLC record and open the appropriate stage run before repository-aware commands.
    Use the current stage template's required headings in each fixture report, because record validation reads them.
    Supply a usable Python environment and verification configuration that selects the intended assertions.
-   To try current ADLC product code, use the repository Python environment with `PYTHONPATH` pointing at the checkout's `src` directory, as that trial did; keep the pinned `./adlc` runner for the real feature's lifecycle record.
+   To try current ADLC product code, use the repository Python environment with `PYTHONPATH` pointing at the checkout's `src` directory.
+   Keep the pinned `./adlc` runner for the real feature's lifecycle record.
    Record validation with zero selected tests proves no Python assertion; report the selected tests and their actual results separately.
 
    Run a paid step only with dollars available.
-   Without a required increase the paid step does not run, and nothing else replaces it, because a smaller check that hides the missing result once let a feature pass acceptance with its main result never shown.
+   If the required increase is unavailable, report the gap.
+   A smaller check cannot establish the missing result.
 2. Establish evidence before you ask: reuse a code critic's live screen comparison for its covered screen parts, and try each uncovered `## Done when` item yourself with the scenario, relation, tool, command, sandbox, or demo that shows it.
    For reused evidence, check that its implementation dependencies and page states match what the operator will see, then cite the report section, measured result, and limits in the trial row.
    Changed, absent, or incomplete comparison evidence proves no conformance; state the gap and return it through the existing finding, review, and repair path rather than mark it passed.
@@ -65,7 +68,7 @@ Method (in order)
      A short list without that evidence proves no coverage.
    - When coverage cannot be established, use a bare `*` for that part and state what is unknown.
      Continue establishing the other parts independently.
-     A trial that used `*` for every part repeated ten judgments after one fixture-input repair, with 55 minutes 50 seconds of recorded waits; an unknown input for one part need not impose that uncertainty on every other part.
+     Applying `*` to every part can invalidate unrelated judgments after a single input change.
    Keep operator answers, findings, and setup logs outside the table, because they would change its evidence fingerprint.
    Produce the complete real result before you ask; when you cannot, as when the step 1 start has no available dollars, that part is a gap part that says why the main result was not shown.
    Where the feature has a screen or an API, `accept.md` also states how the operator tries it and what it should show.
@@ -73,8 +76,7 @@ Method (in order)
    For a covered part the operator-inspection cell and `How the operator tries it` name the result to read or the case to open and ask for no step that its assertions already perform; the operator tries by hand only what the stated limit leaves unproved.
    State each limit in the row: a gallery case shows presentation with synthetic data and proves no real workflow, and a browser-suite result proves only what its assertions check.
    A browser suite recorded as `deferred` or `failed` is no evidence; try the item another way, and say why the suite did not run.
-   The reason: a manual repeat of a covered part showed the operator nothing the recorded result had not, and a gallery case cited as proof of a workflow overstated what a synthetic fixture shows.
-   For a feature that produces a report, the table names each fact the plan lists as already known from a real run, and the form the report must show it in; a "none" or a "not available" for such a fact is a defect. The reason: the first real retrospective printed "none" for the incidents of a run that had three, and its trial checked the layout, not the facts.
+   For a feature that produces a report, the table names each fact the plan lists as already known from a real run, and the form the report must show it in; a "none" or a "not available" for such a fact is a defect.
 3. Freeze the finite inventory before the first presentation by opening its first part wait:
    `./adlc wait open {{feature_slug}} --kind human-wait --reason acceptance --part <part-id> --trial-report <accept.md path>`.
    The command saves the implementation tree, trial revision, ordered part IDs, evidence fingerprints, and named dependency fingerprints.
@@ -91,7 +93,7 @@ Method (in order)
    Ask for the operator's own words when no substantive verdict has arrived: accepted, defects, not tried with a reason, or ended by the operator.
    Offer clarification through `explain` and time through `still trying`; neither closes the acceptance wait.
    A supported verdict recommendation may name the result and evidence limits.
-   A preset acceptance choice previously replaced the operator's review; require decisive evidence and an actual submitted answer for the bound part rather than banning verdict choices.
+   Require decisive evidence and a submitted answer for the bound part.
    A recommendation or preselection grants no answer or proof of review.
    A bare `Report a defect` selection supplies no description: ask for it within the same part and wait, then record the operator's substantive defect report and file the finding.
    A comment, correction, empty input, cancellation, timeout, or clarification leaves this part pending.

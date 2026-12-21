@@ -13,7 +13,6 @@ A document stage (`specification`, `spec-review`, `plan`, `plan-review`, `plan-s
 An uncommitted path that an application check reads, or no open run, selects applicable static checks, so a change to code cannot escape lint and type checks; the `records` decision states which case applied.
 Every other stage selects applicable static checks.
 Intermediate stages retain this evidence and normal commit hooks; apart from the implement assignment's one bounded derived run, they repeat no test that will run on the completed merge candidate.
-Repeated intermediate tests spent 640 case executions after a repair and 322 after a small test edit.
 Configured static checks with declared `paths` and no `requires` conditions carry passing results under the shared declared-input reuse rule below unless `--rerun` is passed; built-in `records` validation always executes because feature records under `<features_dir>/<slug>/` can change while the product tree hash stays unchanged.
 The printed block names the run that the invocation recorded (`run: <n>`) or reused (`reused: run <n>`), so a stage cites the number from the output and reads no local verification file for it.
 The block's last line, `summary: run <n> — result: <result>`, states the same run and result and, for a feature-selected run, `required selection: complete|incomplete`, so `| tail -1` shows them.
@@ -72,7 +71,6 @@ An unfiltered derived run without `--feature` in `implement`, `code-review`, or 
 It runs no other reader of the change, and no time limit stops it.
 Its report records `required_selection_complete`.
 These intermediate checks grant no merge authority; final delivery still selects against the actual merge candidate and retains individual passing cases only when dependency and execution checks hold.
-The reason: at these stages a run of the other readers of the change used 65% of the stage test time and missed 24 of the 25 required cases that failed first at delivery.
 Failures, invalid recorder evidence, and unconfirmed cleanup remain unsuccessful.
 Named or filtered debugging, base checks, full regression, and other stages retain their existing behavior.
 Named debugging and derived runs outside those three stages keep their existing selection behavior.
@@ -88,7 +86,7 @@ These rules leave `--debug --feature` and delivery reader requirements unchanged
 `-k EXPR` and `-m EXPR` narrow the named or derived cases and name no case; the marker expression joins the slow-tier exclusion.
 A named case that pytest does not collect, and a narrow that leaves no case, end the run as `incomplete`.
 One argument that holds several node IDs is refused before any process starts.
-Without the refusal, no collected case matched the text, and a run of 22 named cases ended `incomplete` with none run.
+An unmatched selection can leave the run `incomplete` without executing a case.
 Pass each node ID as its own argument, because zsh does not split an unquoted `$VARIABLE`.
 The command runs no static check and makes no prediction request: the stage's own `./adlc verify` owns static checks, and the reader rules already give the bound.
 It needs an open stage run, because the entry records that run's stage and phase and the test wait belongs to a run; it opens and closes the `system-wait` row with `reason: tests`, and a derived run opens that row when it holds the lock.
@@ -149,8 +147,7 @@ When the selection is empty, unresolved, partial or requires a whole tier, `fini
 An unknown tree is refused with the checkout repair, because no recorded run ever matches it, so no later stage owns that selection.
 The refusal names the next commands in order: the repair of each failure that is the phase's own, one `--base` run of the unproved cases, the derived run, and the completion again.
 Another verdict records its entry without the check, so a worker can still report a blocked phase.
-The reason: implement phases that ran no test left their broken tests to a later stage, which spent 0:33:40 on them.
-The run is required once per assignment, because the same module selected at each of three stages cost about 18 minutes each time.
+One derived run per assignment checks the combined change before the next stage.
 
 ```bash
 ./adlc verify my-feature --debug --base .agents/skills/adlc/tests/test_adlc_verify.py::test_one_case
@@ -172,7 +169,6 @@ Missing, malformed, unknown-tree, stale, or failure-free latest debug evidence s
 Dotted names, directories, and tier roots remain refused: only the file-path form uses this shortcut, because a base run proves individual failures rather than whole-module coverage.
 Name the actual failing cases in one invocation by their node IDs, or name one ordinary-tier `.py` file to expand its current failed nodes.
 `--base` combines with none of `--feature`, `-k`, `-m`, `--full`, `--rerun`, and `--env`.
-The reason: one feature reproduced one base failure in four stages, and none was a recorded run.
 
 Every debug run, named, derived, or `--feature`, labels each failed or erroring case with its base proof: the latest base entry that completed that node.
 A proof remains valid when the relevant inputs from its tested commit to the current merge base are unchanged.
@@ -210,7 +206,6 @@ At the last code review before acceptance (when no required phases remain pendin
 Each feature-selected entry records `required_selection_complete` and prints it as `required selection: complete|incomplete`; it is true only when every required case has a recorded outcome.
 `./adlc finish` of a code review refuses a finding that cites a `passed` run, or an `incomplete` run whose field is true, because a completed required selection is not missing evidence; a critic that reads such a run records no finding.
 A code critic reads the run, the result, and the required selection from the last output line (`./adlc verify <slug> --debug --feature … 2>&1 | tail -1`) or from the saved record, and does not repeat the check only to display its output.
-The reason: a critic that cut the output lost those three facts and started a second identical run that used 0:05:02.
 A repeat in `code-review` or `code-security-review` on the same tree, merge base, reader modules, active qualified content readers, and `--keyword` and `--marker` filters as the latest earlier feature run of that request starts no test case when that run `passed` with its required selection complete and the ordinary case retention still holds for its cases: the output ends `summary: reused: run <n> — …`, and the record gains an entry with `reused_from: <n>` and no new case outcome.
 The retention check reads a later failed or unfinished outcome of those cases and compares the original execution settings with a configuration probe that starts no case.
 A changed path, a different list of reader modules or active qualified content readers or filters, a later failure of one of the cases, changed execution settings, a failed or `incomplete` earlier run, `--rerun`, and any run in `resolve` start a new run.
@@ -226,16 +221,13 @@ A feature path is a path the feature changed from the earlier run's merge base t
 A merge of the default branch changes other paths, which the run does not count; the other retention rules apply to the feature paths.
 An earlier debug run that states a known `selection_base` gives that base: a derived run and a feature run record the merge base, and a named run records its `HEAD`.
 An earlier run with no known base keeps the retention of any other debug run.
-The reason: without this rule one merge discarded 880 of 1,389 passed cases, about 431 seconds.
 The delivery decision still requires a current final report.
 Delivery can retain equivalent debug cases, but it compares all relevant original-to-candidate changes, including selected-target changes; feature-only invalidation cannot justify final retention.
 It records `scope: debug` and takes the heavy-run lock as the derived run does, except when every part it starts states `lock: none` (above), or when the configured safe-path exemption applies and preparation finds no required pytest work or applicable final command check.
-The reason: critics ran no test, and the changes they passed failed their own new tests at delivery.
 
 ## pytest starts in a worker session
 
 In a stage worker's session, every other pytest start of an ordinary tier runs as the equivalent `./adlc verify <slug> --debug ...` call, before collection, because that call records the run.
-The boundary is in pytest because the prose rule failed: complete-file runs left no record, and a refusal of every start then cost a correction round in 5 features.
 One argument contract applies:
 
 | pytest argument | What the start does |
@@ -279,14 +271,15 @@ It collects that work once and executes it in one parallel request per suite: ch
 A reader qualifies through definitions that a test body loads or calls, including named helpers and direct content reads.
 Loading a module-level factory result stops at that result; shared initialization alone establishes no content consumption.
 Prediction cannot remove a qualified reader from final required work.
-An earlier passed check omitted a guide reader that later exposed 13 failures; when required collection or execution is unfinished, use the printed repair or repeat procedure; nothing is merged.
+If required collection or execution is unfinished, use the printed repair or repeat procedure.
+Delivery waits for those results.
 When the change set includes source or another non-inert path outside test modules, every collected case of each changed test module is required in implementation-derived, critic, and delivery checks, because an unchanged case can expose a regression in the changed source.
 Only an isolated test-only change can refine the required cases to the edited tests and their collected parameter cases; shared test-input changes keep the whole module required.
 The shared-input token comparison ignores blank lines and preserves comments, encoding declarations, string contents, and statement boundaries.
 An unfinished required case or collection keeps the check incomplete.
 A case that failed or errored in a delivery check, after its one retry, is required work of every later delivery check of the feature until a later run passes it or the current collection no longer lists it, whatever the selection holds and whatever tree the check tests; the derived debug run and the critic's feature run keep their selection.
 A case that failed only in a debug run is not owed.
-The reason: one check left out the module of 48 cases that the check before it had failed, passed, and let the feature merge with them failing.
+A selection change alone cannot clear a known delivery failure.
 For the same reason, a passed delivery check is no evidence for a merge candidate once a later delivery check failed a case that the passed check did not run.
 Named audits in `.adlc/test-map.yml` run for ADLC and application changes without making their whole modules required.
 ADLC's own tests use the unit suite, and its package scans derive from `src/adlc/`.
@@ -295,10 +288,8 @@ With a reach map, the derived debug run runs the required changed modules, appli
 Configured safe paths with established absence of Python readers add no unrelated Python smoke or global source-audit cases; selected readers and required prior failures remain required.
 The batch run executes the whole configured unit and integration tiers.
 Each later change that reaches the ADLC suite ends a retained ADLC outcome, so the changed test modules run again after it.
-The reason: the import and text-read closure of almost every ADLC source names 42 of 43 modules, so a selection by readers was never narrow.
 No time limit stops a delivery check, a derived run, or a critic's feature run; only the inactivity stop below ends a command that makes no progress.
-The reason: a limit shortens only the work that a check may leave out.
-Required work must finish, so a 300-second limit divided it into repeats, and each repeat cost about seven minutes of static checks, collection, and wait.
+A time limit would interrupt required work and force another start.
 The other readers of a change reach a changed file only through imports, for example the sign-in tests for an analytics change.
 The batch run owns those tests.
 Configured final command checks (from `.adlc/config.yml` `checks.commands` with `scope: final`) run after the required pytest cases when their path filters match or `--full` is requested.
@@ -318,7 +309,7 @@ A path that no rule can read blocks only the suites that can read it.
 Migrations (by the tables they name), conftests, helper modules, and build files select readers or go to the prediction; a conftest or a pytest configuration file that every test of a suite loads has no reader list, so only the prediction narrows it.
 Only a dependency or runner input listed in `.adlc/test-map.yml` `always_full` requires the whole tier, because no module list reflects it.
 Any migration under `schema_trees.migrations` also runs the configured `schema_trees.migration_check` module when set.
-The full regression runs after delivery, in the batch run of `./adlc regression` at one commit of the default branch, because a whole tier before each push cost one delivery about 44 minutes and returned after every move of the target.
+The full regression runs after delivery, in the batch run of `./adlc regression` at one commit of the default branch.
 Only an unresolved feature baseline or target starts no pytest process; repair that input and prepare again.
 A passed delivery check prints `short checks passed; full regression pending` with each deferred suite and its reason.
 The report after the merge names these missing results; a report link or a future full run does not establish that the tests of a deferred suite passed.
@@ -384,7 +375,7 @@ An interrupted debug entry supplies no final delivery decision.
 Each failed or erroring phase also records one bounded failure report: the message from pytest's crash representation, else its report text, with repository-relative `crash`, `case-frame`, and `test-definition` locations.
 The recorder includes a validated exception type and integer errno when available; full bounded messages remain local.
 The block prints these reports above the tail for a bounded number of cases and counts the rest.
-A failing case that printed more output than the tail held cost three debug runs to find one assertion, so the report is recorded and printed on the first run.
+The first report retains the failure even when it falls outside the output tail.
 
 Final ordinary delivery retries the identified failed or erroring cases from one pytest execution in a single request before running the next group, unless a shared-failure or retry bound stops retries.
 When 5 or more failed or erroring cases in one suite execution share one failure (same failed non-xfail phase, exception type when recorded, and normalized first failure line, ignoring per-test locations), or when more than 20 cases fail in that execution, delivery skips the retry pass, leaves the run `failed` with the original failure outcomes standing, prints each shared failure once with its affected count and one sample case, and names the next actor and `./adlc merge <slug>`.
@@ -412,7 +403,6 @@ The xdist execution session, its terminal reporter, and its worker transport hoo
 Required and named invocations keep their actual profiles.
 A parallel collection certifies retention for a serial invocation and the reverse; the interpreter, installed distributions (which include the xdist version), remaining options, configuration, plugins, selection expressions, and runner variables must still match, or the case executes.
 If execution disagrees with collection, remove the attempt's uncertified retained cases, preserve new outcomes and their actual profiles, collect the affected modules again, and run the removed cases under the current settings in the same attempt; the run does not keep them as passed.
-The recorder does not stop with those cases pending: an earlier recorder did, and one delivery left 772 required cases pending for a plugin difference that a run of one module caused.
 One retention owner scans debug and final evidence chronologically; a later failure, partial phase failure, or unfinished execution in either scope blocks an older pass.
 Exact current parameter membership, complete retainable phases, original and current execution proof, selection expressions, and existing tree and reader validity must all match.
 Base runs supply no retention evidence.

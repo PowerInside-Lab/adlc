@@ -14,7 +14,8 @@ every lifecycle record carries quoted UTC instants, and one `execution` list hol
 
 **`./adlc` is the writer of every lifecycle record here.**
 It validates the proposed state, writes it once, and regenerates `timeline.md` in the same process.
-Outside Lead mode, edit `adlc.yml` by hand only to correct something the commands cannot express, and run `./adlc validate` afterwards: a hand edit separates those three acts, and a record that fails one of them is found later by a test, after the invalid file and its rendered timeline are both committed.
+Outside Lead mode, edit `adlc.yml` by hand only for a correction that no command supports.
+Run `./adlc validate` afterwards because the edit bypasses validation and timeline generation.
 In Lead mode, return an unsupported correction to the bound Lead and its documented runner-recovery procedure; a hand edit would bypass exclusive ownership and the validated record transaction.
 The `agent` usage rows are the one exception — only a verified collector writes them, because usage comes from the measured runtime boundary and no lifecycle command can declare it.
 Active `timeline.md` files carry a content fingerprint so checks can refresh changed inputs while preserving report edits.

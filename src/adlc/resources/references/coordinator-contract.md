@@ -30,7 +30,7 @@ A matching `run-current` id can still name the previous coordinator, whose inbox
 The ordinary binding moves pending mail to the new terminal and preserves the current worker and Dispatch.
 
 The coordinator has a stage worker's authority: it edits files, runs git and the checks, starts, corrects, and restarts workers, and prepares the merge again, so it repairs what blocks a feature instead of handing it to the operator.
-Its launch in `references/model-policy.yml` is a worker's launch, with every tool and permissions bypassed, because each measured block needed a command that no fixed list held.
+Its launch in `references/model-policy.yml` is a worker's launch, with every tool and permissions bypassed, because recovery can require commands outside a fixed list.
 Its invocation loads only the coordinator's registration, continuation, failed-wait, and pre-shell hooks; ordinary workers receive none of those definitions.
 The invocation-local pre-shell hook refuses direct coordinator shell calls to `orca orchestration check`, with or without wait or acknowledgement flags.
 A direct read can consume the only batch before ADLC saves a recovery identity, so use `./adlc orca after-wake <saved feature>` instead.
@@ -64,7 +64,7 @@ It names a terminal by its tab title and its handle, because the operator sees t
 Read the `summary` first: line 1 in YAML and line 2 in JSON.
 Its form is `next: <action> (actor: <actor>); operator: <decision item, wait reason, or none>; reports: <n> unknown; delivery: <saved, pending, or none>`.
 The summary is enough to choose the next permitted action; read the details of an action, a wait, or a report from the whole answer.
-Keep this instruction because a cut output lost `next`, `unknown_reports`, `acknowledged_delivery`, and `waiting_for_operator`.
+Truncation can hide `next`, `unknown_reports`, `acknowledged_delivery` or `waiting_for_operator`.
 
 Run `./adlc orca plan <slug> --json` and act on its answer:
 
@@ -106,7 +106,7 @@ The hook permits `after-wake`, whose adapter consumes only after saving the requ
 `after-wake` recovers the original caller-scoped mutation receipt before creating another consume request.
 It saves the batch and each message's processing result in ignored `.driver.json` before lifecycle effects.
 A refused completion remains pending for repair; neither Task settlement nor automatic closure proves completion.
-A pending report never waits for an inspection: it waits for its own Dispatch's verdict, and `after-wake` names that verdict's next action. Only a report that a later verdict can still judge stays pending, because one that no proof can judge held the feature with no permitted action.
+A pending report never waits for an inspection: it waits for its own Dispatch's verdict, and `after-wake` names that verdict's next action. Only a report that a later verdict can still judge stays pending.
 Inspect unknown attention with `./adlc orca intake <slug> --json`.
 After inspection, account for one non-completion message with `./adlc orca intake <slug> --message <id> --inspected`.
 This records a fixed disposition, executes no message text, and grants no completion or resource authority.
@@ -163,17 +163,18 @@ The saved cause retains identifiers, the signal kind, and its evidence (the stat
 With no build harness below the cutoff the switch holds and keeps the whole cause: `plan` derives the stopped stage again once a harness is below it, and holds `usage-limit` over a stopped repair, which the next switch run restores and launches.
 After a lost launch reply, ordinary `orca launch` recovers the saved assignment; repeating a completed switch starts nothing.
 
-The stage reset, `./adlc orca reset <slug> --reason '<one line>'`, replaces a stuck attempt without the operator, because a hold for the operator cost hours while a wrong reset costs one restart of the stage.
+The stage reset, `./adlc orca reset <slug> --reason '<one line>'`, replaces a stuck attempt without the operator.
 Run it when a held answer has no specific repair or its repair did not help (the same reason twice), when a stage or critic worker reported a failure it could not repair in place, when a headless critic exited without a completion, and when `plan` answers `reset`: Orca proves that the worker's agent exited with no report and no recorded completion, or the worker ended a turn without a report after its report requests.
 Run the printed command unchanged, because the reset recognizes its own proof by the fixed reason, checks an exit proof again under the coordination lock, and answers `held` with `plan` as the next command when it no longer holds, without a stop, a ref, a decision, or an attempt.
-Silence resets no worker, because a reset of a waiting worker repeated its wait and three repeats held a feature for the operator.
+Silence alone cannot distinguish a stuck worker from one waiting for the operator.
 It never stops a worker that waits for the operator: an open entry in the record of shown questions refuses it before any change, and an entry that the operator answered no longer does.
 After a failed report of a stage or critic attempt, the reset also runs when the completion inspection did not finish, for example on unavailable session evidence or an inspection error, and `after-wake` names the reset at its `execution-inspection` stop.
-The reason: `reset` held until `after-wake` accounted the saved report, and `after-wake` stopped at the same inspection, so each command named the other and the stage did not move.
+Otherwise, `reset` and `after-wake` could each wait for the other to complete the same inspection.
 The operator-wait refusals, the stop, and its exit proof still apply, and the decision states what the inspection could not establish.
 After a success report, an inspection that did not finish still holds the reset, because `after-wake` can still record that accepted work.
 It stops the worker and proves the exit by the existing rules: `worker-stop` and `worker-show` for a Dispatch, and for a headless critic SIGTERM to the process group of its saved process identity, then proof that the identity is gone; an assignment with no Dispatch needs Orca's proof that its requested start started no worker, which the recovery text below states.
-Orca cannot prove the exit of an agent in a terminal that it does not own, and that hold lasted until the operator closed the tab by hand, so for a terminal that ADLC created the reset closes it and takes Orca's list without that terminal as the proof; a close that leaves it listed holds the reset.
+For a terminal ADLC created, the reset closes it and checks that Orca no longer lists it.
+If it remains listed, the reset waits because exit is unproved.
 It saves the uncommitted changes under the private ref `refs/adlc/reset/<slug>/<stage>-<UTC instant>` in `git stash create`'s shape, without a stash-list entry, because the stash list is shared by every worktree and session: `<ref>` holds the working tree, untracked files included, and `<ref>^2` the staged index.
 Verified merge completion deletes only `refs/adlc/reset/<slug>/`, because stopped-attempt recovery is no longer needed after the feature merges.
 Snapshots for unmerged features and unrelated refs remain.
@@ -197,7 +198,8 @@ Report it to the operator in your own terminal and ask whether to resume, under 
   The report and terminal already establish repair ownership; the repair worker diagnoses and tests the defect.
   A source search before that command delays the assigned repair and can search a checkout that lacks the feature.
   Record the process note after that command.
-  Never ask the operator to approve or choose the repair, because that question held an accept stage after two failed Dispatches.
+  Let the assigned agent make the technical repair without asking the operator to choose or approve it.
+  The reset or repair assignment identifies who can correct the failure.
 - `plan` reports `usage-limit`: run `./adlc orca switch-after-usage-limit <slug>`.
   A shown question takes precedence: while the record holds an open entry, `plan` and the command hold, and the command answers no question.
   Without positive stop proof, inspect the reported liveness and change nothing.
@@ -219,9 +221,15 @@ Report it to the operator in your own terminal and ask whether to resume, under 
   A Dispatch that Orca reports finished (`completed`, `failed`, `stopped`, or `abandoned`) is no such worker while its idle agent session stays open, so it never holds a launch, and the coordinator sends nothing to its terminal.
 - Merging the selected branch's ADLC code conflicts: resolve the conflict on the feature branch, commit the merge, and launch again.
   In a merge whose other parent is on the selected target branch, two kinds of path are integration that the completion and accepted-stage checks account to no worker: a path that Git's own merge of the two parents (`git merge-tree`) leaves conflicted, the feature's workspace, and the decision records under `<decisions_dir>` (when configured), which a merge renumbers and relinks when `main` took the same number. The delivery check tests the merged branch; any other path that the merge commit changes, also one that Git merged cleanly, still needs an account.
-- A code defect found after an accepted non-close stage: run `./adlc orca launch <slug> --repair --reason '<one line>'` instead of editing repository files directly in the coordinator, because any unowned commit outside the feature workspace after `accepted_commit` holds `./adlc orca plan` with `the branch changed outside subsequent ADLC record commits`, and `--deliver` applies only after `close` (`AD-90`).
+- For a code defect after an accepted stage before `close`, run `./adlc orca launch <slug> --repair --reason '<one line>'`.
+  A direct code commit by the coordinator can hold `./adlc orca plan` with `the branch changed outside subsequent ADLC record commits`.
   The repair worker runs on the build cell after writer-permission and post-acceptance branch checks pass, requires no manual closure of an idle worker terminal, preserves the prior accepted assignment once as `prior_assignment` in `assignment.settlement` alongside `driver.settlements`, and commits its verified fix with its own `ADLC-Completion` trailer; if an unaccepted first repair is dropped after exit proof via `./adlc orca assignment drop <slug>`, the coordinator abandons any open repair run and restores `prior_assignment`.
-- Delivery is not finished: when a post-close repair changed non-inert repository files outside the feature workspace, run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` to complete the owed independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) while keeping `status: closed` (`AD-90`), because `./adlc merge <slug>` and `./adlc orca launch <slug> --deliver` refuse until that review completes; otherwise run `./adlc merge <slug>`, or start a delivery worker with `./adlc orca launch <slug> --deliver`, which reuses a valid saved `go` and presents the merge question only when no valid approval exists; after the operator's `stop`, do neither until the operator says so.
+- After `close`, `merge` and `launch --deliver` refuse delivery if a non-inert repair outside the feature workspace lacks independent review.
+  Use `./adlc orca plan <slug>` and `./adlc orca launch <slug>` for `code-review`, `code-security-review` at high risk unless skipped, and `resolve` for open findings.
+  Keep `status: closed`.
+  When no review or resolution is due, run `./adlc merge <slug>` or `./adlc orca launch <slug> --deliver`.
+  The delivery worker reuses a valid saved `go` and asks only when approval is required and missing.
+  After the operator's `stop`, wait for permission before either action.
 - The merge verification failed on the feature's own defect: start the delivery worker, which repairs it as `close.md`, step 3, states, and prepares again.
 
 The operator's part of that list is only a hold whose `actor` is `operator`: its `operator_item` names the decision of the closed operator list (`SKILL.md`, rule `operator-decides`).
@@ -232,7 +240,7 @@ While the hold is active, `plan` and `launch` answer `held` with the `operator_i
 The command commits `adlc.yml` and `timeline.md` when no run is open and no history entry waits for its commit; otherwise the commit of the running stage takes the decision.
 A release that an author records in an Orca terminal wakes the coordinator at the release and again at the end of the releasing turn.
 When the operator asks the coordinator to hold, pause, or not start the next stage, it runs `./adlc operator-hold <slug> --by coordinator` before other work.
-A request of the operator to stop or hold the next stage is this hold and never a stage reset, and a running worker gets no stop: a stage reset made from such a request stayed unfinished.
+A hold preserves current work, so leave the worker running and do not reset the stage.
 When the operator explicitly asks to discard running work rather than to hold the next stage, the stage reset applies.
 The coordinator runs `./adlc operator-hold <slug> --release --by coordinator` only when the operator says that the feature can continue.
 No other message records a hold or a release, because a hold that nobody asked for leaves the feature idle, and a release that nobody gave starts stages while the operator still works.
@@ -251,7 +259,7 @@ A `Stop` ends the turn and every tool call in it, because a harness sends no com
 An ended turn proves no process exit, delivery, or approval; a known child process holds it only when it started after the assignment's first tool call, because an earlier one, such as an MCP server, is a session service that lives as long as the idle session.
 Automation sends nothing to a terminal and stops nothing in it while an open turn shows an unanswered `AskUserQuestion`, a possible permission prompt (a `Notification` directly after a tool call), or a submission that the operator can have typed (one without the task mark, or a critic's turn after its first), because input or a stop there can take the operator's place.
 Until that turn ends, `plan` answers `await`; the hold needs no operator answer.
-After an accepted completion, with or without the worker's report, the next writer starts unless the hook turn is open or the operator holds it; unavailable evidence or a known child that still runs adds one process note instead of a hold, because such a hold stopped every Claude Code stage.
+After an accepted completion, with or without the worker's report, the next writer starts unless the hook turn is open or the operator holds it; unavailable evidence or a known child that still runs adds one process note instead of a hold.
 An open turn gets up to 30 seconds to end, because a worker reports before its turn ends.
 A worker's own turn that ended without a report gets one report request on its exact Dispatch, at most two for one assignment, because a worker can end its turn without `worker_done`; an operator turn gets none, the next such turn of a stage or critic attempt with an execution binding gets `reset`, and a recorded completion with its commit evidence needs no report.
 When the `await` answer carries `unclear`, the plan cannot tell the worker's state and names why, for example no usable hook events, an ended session, a child process after the turn, no execution binding after the report requests, or a refused report request: read that worker's terminal, then wait or run `./adlc orca reset <slug> --reason '<what you saw>'`, and record the decision with `./adlc orca observe <slug> --kind assessment --note '<one line>'`.
@@ -259,7 +267,7 @@ An identified active execution uses only a supported stop with current exact own
 Acceptance and its original commit remain saved during that repair, and no operator terminal-close question is needed.
 A failed execution binding at `begin` is a process note: the stage continues unbound, and the accepted completion decides.
 
-A worker that waits for the operator is shown and recorded, because a waiting worker looked like a stalled one and its wait counted as agent work.
+ADLC shows and records a worker's wait for the operator so readers can distinguish it from a stall and exclude it from active work.
 The record of shown questions, `<features_dir>/<slug>/.operator-question.json`, which Git ignores, is the one statement that the operator has a pending decision: the question hooks open an entry at the display and close it at the answer ([Operator questions](operator-questions.md)).
 An entry holds the terminal, the session, the harness, the role, the decision, and the instants of the display, the answer, and the end of the answering turn, and no text of the question or the answer, because a worker's text must not reach the coordinator through `plan`.
 A repeated display of the same question keeps the open entry and its first display instant, and an entry whose agent Orca proves exited counts as closed, because no answer can return to that agent.
@@ -275,17 +283,16 @@ A question after the close entry, such as the merge question, is shown and not w
 A phase that needs a person, unmerged work, or a paid run states the interrupt directly after its estimate: `Precondition: branch <name> merged`, `Precondition: issue <KEY> done`, or `Precondition: operator approval`.
 State the reason, decision, and required action in the phase Scope.
 A branch or issue precondition ends the implementation assignment before its phase, and that phase starts the next assignment after the coordinator's check; prose elsewhere does not declare an interrupt.
-A worker started into unmerged work asked a question nobody saw for 13 hours.
 An operator precondition stays inside the assignment, because the worker asks its question and waits before that phase's `phase start`.
 The freeze also reads the label in any letter case, one pair of backticks around the whole name or key, and a trailing period, and reads such a line as its canonical form.
 The name grammar does not change, and the inventory freeze refuses an unsupported line, so only a parsed external-work name reaches git or Orca.
-The estimate line before it is `Estimate: <n> min`; the freeze also reads any letter case, bold markers, a trailing period, and the units `mins`, `minutes`, `m`, `h`, and `hours`, and stores whole hours as minutes, because a plan author writes these by hand and each refused spelling cost a correction round.
+The estimate line before it is `Estimate: <n> min`; the freeze also reads any letter case, bold markers, a trailing period, and the units `mins`, `minutes`, `m`, `h`, and `hours`, and stores whole hours as minutes.
 Operator approval starts the phase worker without a git or Linear lookup.
 Before dependent work, that worker opens or resumes `Operator approval for <phase-id>` with the existing `question add` command and shows the decision with its question tool under [Operator questions](operator-questions.md).
 Record the operator's words and `--phase-action proceed --default-accepted true` for the proposed scope, or `--phase-action complete-changed --default-accepted false` for directed completion of changed scope.
 A substantive stop records `--phase-action block --default-accepted false` and finishes the targeted run as blocked without starting a phase interval.
 Explain and non-answers keep the same question open.
-The worker reuses the latest applicable answer, because accepting only the default discarded changed-scope answers and caused repeated approval questions.
+The worker reuses the latest applicable answer, including a change of scope, to avoid asking for the same approval again.
 When an existing substantive phase answer lacks action metadata, read its words and fill the action with `./adlc decide <slug> --phase-answer <D-id> --phase-action <action>`.
 This form preserves the original answer, accepts an identical repeat, and refuses an action replacement; cite the decision ID, words, and interpretation in the operator note.
 An unclear answer grants no execution permission.
@@ -374,7 +381,7 @@ The coordinator notes a rejected Orca message, a stalled worker, a long wait, a 
 Before dispatching `close`, the coordinator reads those current source documents (feature record, specification, plan, and operator note), referenced trial evidence, and applicable operator decisions.
 An undeclared document is `null`; it is not trial completion or a missing required trial by itself.
 It establishes whether a plan-declared trial is required before close and whether the required evidence and existing approval are present.
-For unfinished work, it shows the trial, missing evidence, document sources, existing approval, owner, and next action before launch, and keeps close undispatched: a close worker cannot perform the missing work and previously started only to discover it.
+For unfinished work, it shows the trial, missing evidence, document sources, existing approval, owner, and next action before launch, and keeps close undispatched: a close worker cannot perform the missing work.
 The coordinator establishes technical facts and repairs missing records; its coordination question serves only an operator decision, including an existing authorization or a change to scope or timing.
 A summary or absent result supplies no completion or approval.
 State which sources you actually have; missing evidence does not establish that a deployment or trial never happened, and an owner name must come from a source.
@@ -415,7 +422,7 @@ Coordinator use during close and delivery is excluded because a later commit wou
 | `./adlc orca observe <slug> --kind <kind> --note <text> [--subject <subject>] [--from operator]` | Save one coordinator note in `.driver.json` for the next commit. |
 | `./adlc orca intake <slug> [--message <id> --inspected] --json` | Inspect private saved intake, or account for one inspected attention message without accepting a completion. |
 | `./adlc orca specification-model <slug> --need <answer> --reason <text>` | Save the specification selection of the judged need in `.driver.json`, before the first specification dispatch. |
-| `./adlc orca question answer <slug> --text <text> --decision <text> [--default <text>] [--class C] --default-accepted true\|false [--phase-action proceed\|complete-changed\|block]` | Save the coordinator's shown question and the operator's answer as one decision outside the lifecycle record; scope or timing decisions use `product`. A phase approval subject requires `--phase-action`, because an unclassified keep-stopped answer previously released the dispatch hold. |
+| `./adlc orca question answer <slug> --text <text> --decision <text> [--default <text>] [--class C] --default-accepted true\|false [--phase-action proceed\|complete-changed\|block]` | Save the coordinator's shown question and the operator's answer as one decision outside the lifecycle record; scope or timing decisions use `product`. A phase approval subject requires `--phase-action` so a decision to keep work stopped cannot release the hold. |
 | `./adlc orca record <slug>` | Measure coordinator sessions, record answered questions, and commit only the feature workspace. |
 | `./adlc retrospective <slug>` | Print the feature's costs with their record sources; read-only. |
 | `./adlc hook coordinator-stop` | Permit idle turns and a turn that ends while a shown question is open, and name an already runnable action; perform no consuming read or periodic wait. |

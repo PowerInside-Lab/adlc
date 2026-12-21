@@ -49,7 +49,7 @@ Each harness's ordinary `candidates` map keeps the three classes `light`, `build
 A `resolve` is the author's return, so it runs at the class of the object's author stage — review for the specification, plan for the plan, build for the code — on the harness that produced the object.
 When that producer is unknown or more than one, it uses the configured build harness and records the deviation.
 
-Two kinds of routine work run at the `light` class instead, because the source feature's trial measured about five minutes for a presentation-only launch at the review class and about six for a findings-free review, for work that writes nothing the author class is needed for:
+Use the `light` class for these two tasks because neither requires a change to the reviewed work.
 
 - **A decision-only resolve** — every finding of every covered review proposes to defer or reject — records decisions and rewrites nothing, so it runs at the light cell on the producer's harness.
   One proposed fix keeps the author's class, and a review report that cannot be read keeps it too, because the rule fails toward more capability.
@@ -114,7 +114,7 @@ Each `build_harness` entry also states its `plan` candidates, one per complexity
 An explicit `--build` can select any harness with complete specification, plan, and ordinary author candidates.
 The `build_harness` list alone controls automatic author rotation, the move of an automatic author off a harness at the quota cutoff, and automatic replacement after a usage limit.
 A harness whose session log states no context window states `context_limit`, the context in tokens at which `./adlc phase end` hands an implementation assignment to a new session (`references/implement.md`).
-Claude Code states 180,000: 90% of the lowest of 25 automatic compaction points counted from local `compact_boundary` records (203,553 tokens; the same model compacted as late as 786,217), so it is a tunable estimate, not a property of the model.
+Claude Code uses a configurable estimate of 180,000 tokens when the transcript supplies no compaction point.
 A transcript with an automatic compaction uses that compaction's point instead, and a Codex rollout states its window, so Codex needs no value.
 The check estimates the next phase from the largest phase this session measured; it does not guarantee that every next phase fits.
 `adlc.policy` reads this file for the brief, completion advice, KPI audit, and driver.
@@ -157,14 +157,15 @@ The assessment runs outside that lock; optional future children reserve no capac
 Lead, delegate, critic, and replacement launches refresh quota and serialize selection with the repository's other launches.
 Active Lead and child assignments and existing coordinator assignments count against their applicable subscription and model windows.
 Completed work stops counting when its local evidence proves completion; uncertain starts retain their reservation.
-Among eligible candidates, when every candidate has a reading, launches prefer the most room before the cutoff divided by the active assignments on the applicable windows plus one, because the work that already runs shares that room: an idle pool with 9% left must not win over a pool with 64% left and one active session (AD-634).
+When every eligible candidate has a reading, launches prefer the most remaining room before the cutoff divided by the number of active assignments on the applicable windows plus one.
+This accounts for work that already shares the quota.
 Then they prefer the role's existing least-used rotation and policy order.
 When a reading is missing, launches compare active work first and keep the existing missing-reading rule; they infer no capacity for that candidate.
 An eligible explicit Lead choice stays explicit, with its active load reported.
 Window percentages and reset instants remain separate facts; an unavailable reading remains unknown and supplies no guessed token balance.
 The existing paid-run admission still owns a metered call; Lead mode grants no budget increase.
 
-ADLC reads the remaining quota of each harness from Orca before an automatic choice, because a heavy stage went to a harness with 1–2% left while another had 95% or more (AD-606).
+Before automatic selection, ADLC reads each harness's remaining quota from Orca.
 The source is `result.rateLimits` of `orca account list --json`.
 `adlc.quota` reads it and keeps only the provider status, each applicable window's `usedPercent` and `resetsAt`, and whether extra usage is usable; the account's email address, account identifiers, and provider error text never reach output or a record.
 
@@ -183,14 +184,17 @@ The source is `result.rateLimits` of `orca account list --json`.
 - **No reading:** the call fails, takes more than 5 seconds, or returns no `rateLimits`; or the provider's `status` is not `ok`; or no applicable window is active.
 
 A candidate with no reading is never at the cutoff, unless the operator's cutoff of its pool is 0, so a missing report changes no other choice.
-The 5-second limit is about 14 times the 0.35 seconds the report took on 2026-12-08.
 One command reads the report at most once, and every selection of that command judges the same reading; the command's answer carries the `quota` line it judged.
 A reading saves no exclusion: a harness is a candidate again when its window resets.
 
 ### Operator cutoffs
 
-The operator's cutoffs keep automatic selection away from a pool before 98%: to reserve quota for the operator's own work, or to stop a nearly spent pool, as on 2026-12-10 when the Antigravity Gemini pool had 9% left (AD-634).
-They are a fact of the operator's accounts, not of a repository, so they live in `$XDG_CONFIG_HOME/adlc/quota.yml` (default `~/.config/adlc/quota.yml`), which no commit holds and no verification reads; one file serves every repository of the machine, and each machine needs its own.
+The operator can set a cutoff for each pool from 0% to 100% in whole percentages.
+A cutoff below the 98% default reserves quota for other work.
+ADLC stores these cutoffs in `$XDG_CONFIG_HOME/adlc/quota.yml` (default `~/.config/adlc/quota.yml`).
+All repositories on the same machine share the file.
+Each machine needs its own copy because the settings belong to the operator's accounts.
+No commit includes the file and verification does not read it.
 `./adlc quota` prints each pool's active windows, resets in Toronto time, cutoff and its source, active assignments, and whether automatic selection skips it.
 `./adlc quota cutoff <pool> <percent>` sets a cutoff, and `./adlc quota cutoff <pool> --clear` removes it.
 
@@ -212,7 +216,8 @@ The routed model's family states the provider, so a routed Antigravity candidate
 The route applies to every automatic selection that reads a reading: Lead author, delegate, and critic; coordinator-mode authors, critics, and the start build; and the move off a harness at the cutoff.
 At a feature's start each build harness is judged at its `build × complex` candidate, and each later launch at the candidate of the stage it starts (section "Build selection and model overrides").
 The usage-limit switch (`./adlc orca switch-after-usage-limit`) serves a worker of each `build_harness` entry, in a phase run and in a repair run.
-It acts on the quota-stop status of the worker's harness, or on a worker that no longer works while the reading puts its harness and model at the cutoff, because no Codex or Antigravity screen at its limit was ever observed; a worker that still works is never stopped because of a reading.
+It acts on the harness's quota-stop status or on an inactive worker whose harness and model are at the cutoff.
+A quota reading alone never stops an active worker.
 It restarts the stopped stage on the operator's build while that is not excluded, else on the build harness with the most quota left below the cutoff, judged at its candidate of the stopped stage's cell (of its need, for a specification); a critic restarts on the reviewer rotation.
 
 ## The provider-pairing rule
@@ -301,9 +306,7 @@ A directory name, generic API change, or completed review with findings supplies
 
 Reviewer admission requires deterministic evidence for argv, provider attribution, completion and error handling, and assignment ownership.
 Live qualification is recorded separately as measured or unmeasured, so integration does not force an unauthorized provider trial or delay delivery.
-On 2026-12-02, Neon made the plan review and the code review of LT-1018 through ADLC.
 If an operator prohibits that destination or a local executable is unavailable, the selector filters it before rotation and holds when the pool is exhausted.
-This replaces the former live-stage-proof prerequisite while preserving provider independence and completion proof.
 
 ### Antigravity evidence
 
@@ -311,16 +314,11 @@ Antigravity authors start through Orca with `orca_agent: antigravity` and one su
 ADLC uses the assigned `ORCA_TERMINAL_HANDLE` as the completion session identity.
 An open author terminal takes a resolve; a closed terminal uses the existing `unsupported-resume` fallback.
 
-The `agy` 1.3.5 help and [official headless protocol](https://antigravity.google/docs/cli/headless.md) were checked on 2026-10-15 without sending a task.
-On 2026-12-01, `agy --help` and `agy models` (version 1.5.21) exited 0 without a model call, and the help listed every flag of the headless template.
-`agy models` listed `gemini-4-neon` with the suffixes `-low`, `-medium`, `-high`, and `-xhigh`, and `gemini-4-carbon` with `-low`, `-medium`, and `-high`.
-It listed no Gemini 3.8 Flash and no Gemini 4 Argon model for direct use.
-The policy stores the exact base families `gemini-4-neon` and `gemini-4-carbon`, each with the efforts in that list.
-On 2026-12-20, `agy models` (version 1.6.1) also listed `gemini-helium` with the suffixes `-low`, `-medium`, `-high`, and `-xhigh`.
-The policy stores the exact base family `gemini-helium` with those efforts and the default High.
+The policy allows Low, Medium, High and XHigh for `gemini-4-neon` and `gemini-helium`.
+For `gemini-4-carbon` it allows Low, Medium and High.
+Helium defaults to High.
 Helium fills no cell: it runs by explicit selection, such as `--lead antigravity:gemini-helium` or `--spec-model gemini-helium`.
-A comparison of 2026-12-20 did not support a Helium Lead cell: in the one finished pair of bounded Lead runs, the Helium High run removed an existing check, and the operator kept Neon.
-Argv joins the saved base and effort once to produce those exact selectors.
+ADLC joins the saved base and effort once to produce the CLI selector.
 Already-suffixed bases, unknown variants, and unsupported efforts are refused before critic launch.
 An explicit Neon critic selection without an effort defaults to High.
 An explicit Carbon critic selection without an effort also defaults to High.
@@ -336,9 +334,6 @@ An explicit Carbon choice for those reviews needs a reason and cannot meet the r
 Supplying a reason does not change the class result.
 
 Catalog metadata and deterministic fixtures do not establish live qualification.
-In a study of 2026-12-01, outside ADLC, Neon ran only as a plan critic, at high effort, in 25 complete runs.
-The sample of known problems is small.
-Later use in many runs showed that Neon writes good code, and the operator decided on 2026-12-06 that Carbon and Neon join the automatic rotation without more trials.
 
 The existing headless template uses the selected pair.
 It passes `--print TASK --print-timeout 0 --input-format text --output-format stream-json --dangerously-skip-permissions` with one task argument and closed stdin.
@@ -412,7 +407,7 @@ The specification worker uses the same four request levels as the Lead.
 After specification, `plan` and `build` use the recorded complexity.
 The `plan` and `build` maps state their own cells on each harness.
 Their values equal the bounded choice for `trivial`, the ordinary choice for `standard`, and the substantial choice for `complex`.
-A change of a `specification` cell changes no `plan`, `build`, or delegate choice, because a Lead cell that also moved those workers changed work that nobody compared.
+A change of a `specification` cell changes no `plan`, `build`, or delegate choice.
 An exceptional request can start with a higher effort than a later complex worker.
 The coordinator itself uses the separate `coordinator` list.
 
@@ -468,7 +463,7 @@ Plan selection reads no critic cell and starts no separate assessment.
 
 The specification author's model comes from the specification selection and not from a critic default.
 The separate `spec_review` map changes neither saved author selections nor their resolve precedence.
-The specification runs before the feature complexity exists, and the `review × complex` cell gave a wording correction and a recovery design the same strongest model.
+ADLC selects the specification author before it knows the feature complexity.
 `references/model-policy.yml` states one `specification` candidate for each need (`bounded`, `ordinary`, `substantial`, `exceptional`) on each `build_harness` entry, and one `specification_fallback` need.
 These candidates are initial operating choices, not measured equivalences.
 `runners.specification` is the saved selection; it can also state `need` and `source`.
@@ -599,7 +594,7 @@ The selected model must match that harness's model families, and the effort must
 The shipped list is Claude Code `claude-sonnet-5-5` at `medium`, then Codex `gpt-6.2-sol` at `medium`.
 Build order and light-stage defaults do not change with this coordinator choice.
 
-The operator chooses the coordinator for a feature or for a project, because on 7 December 2026 a provider failure stopped every coordinator, and moving them took an edit of each installed policy (AD-587).
+The operator can select a coordinator for one feature or for the project.
 A new coordinator session takes the first of:
 
 1. the feature's `runners.coordinator`, which `./adlc runners <slug> --coordinator TOOL [--coordinator-model MODEL] [--coordinator-effort EFFORT]` records as the operator's decision, and `./adlc orca start` records with the same options;

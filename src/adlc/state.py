@@ -3,18 +3,12 @@
 This is the one place a lifecycle record reaches disk. `save` is the single
 validation boundary: it runs the pure lifecycle rules and the path-aware
 workspace location rules on the *proposed* state, refuses to write when either
-reports a problem, and regenerates the timelines in the same process. Hand
-edits used to separate those three acts, and a state that failed one of them
-was found later by a test, after the invalid file and its rendered timeline
-were both already committed.
+reports a problem, and regenerates the timelines in the same process.
+A hand edit bypasses these checks and can leave a stale timeline.
 
-The writer emits one fixed form; it does not preserve comments. A round-trip library
-would add a dependency to keep comments that the workspaces do not have: the
-template's key comments are dropped by the first hand edit already, and no
-reader depends on them. What the writer does keep is what a reader and a
-validator depend on — the three-line header, the top-level key order, an
-instant emitted as a quoted string of exactly the accepted spelling, and a long
-sentence folded rather than run off the right edge.
+The writer discards comments and preserves the format readers rely on:
+the three-line header, top-level key order, quoted instants and folded
+long sentences.
 
 The observed instant and the current `HEAD` also live here, because every
 lifecycle record states both and neither may be guessed.

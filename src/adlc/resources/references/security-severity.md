@@ -9,7 +9,7 @@ A closed procedure gives the same result in every agent and every tool; a judgme
 
 Every security finding, in every ADLC stage and for every risk class, is classified by the following procedure.
 The result of the procedure is the finding's **action**, which is also its proposed `resolve` finding decision.
-The words Blocking / High / Medium / Low are not used for security findings: they were never defined, so each review invented its own scale.
+Do not use Blocking / High / Medium / Low for security findings because those labels do not specify which action to take.
 
 ## Contents
 
@@ -56,7 +56,7 @@ Check in order and stop at the first match.
 ## Step 1 — Two closed questions
 
 Every value is a word that says what it means.
-A reader of one finding should not have to open a legend to learn what `B x 2` was, and a coded value read the same to a reviewer who had the legend open and to one who did not.
+A reader should be able to interpret one finding without a legend.
 
 **Q1 — attacker precondition.** Pick the FIRST row, top to bottom, that can execute the exploit:
 
@@ -68,7 +68,6 @@ A reader of one finding should not have to open a legend to learn what `B x 2` w
 | `infrastructure` | An infrastructure or database owner: can already run arbitrary SQL, disable triggers, or change infrastructure directly. |
 
 The privileged operator is not an attacker that work protects against: every `operator` cell is **track**, because the operator already holds the access that such an exploit needs.
-Findings that needed the operator's own access once landed as Blocking and cost remediation cycles that reduced no risk.
 The `operator` answer stays, so a finding records that precondition.
 
 **Q2 — worst direct result.** Pick the FIRST row, top to bottom, that applies:
@@ -121,7 +120,6 @@ The resolve asks the user one bound `security` question with the default "do not
 
 1. Only **act** blocks security approval.
    A verdict that blocks security approval (`do-not-ship`, `must-fix`, `rework required`) is legal only while at least one act finding is open.
-   Without this bound, findings that needed an attacker who already owned the database blocked security approval.
 2. Re-review the agreed changes and their affected dependencies, and verify whether the decided findings are closed.
    Record newly found defects within that scope and apply their classified action, including an `attend` defect introduced by a fix.
    Classifying one is the only case in which a resolve cycle reads beyond its three sections: read "Step 0 — Pre-filters in order", "Step 1 — Two closed questions", and "Step 2 — Read the cell", because a new defect arrives with no classification and the cycle cannot invent its action.

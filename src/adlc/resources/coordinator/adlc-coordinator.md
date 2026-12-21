@@ -40,7 +40,7 @@ Name a terminal by its tab title and its handle, such as `implement | <feature n
 After the answer, record the question and the answer together with `./adlc orca question answer <slug> --text '<the question>' --decision '<the answer>'`.
 Stage questions and approvals stay in the worker terminal because that worker owns their record and Orca notifies the operator there.
 Before your turn ends, run the `./adlc` or `orca` command that the `next` of `plan`, of a held answer, or of another `./adlc orca` command names, including `./adlc merge <slug>`.
-Wait only when that `next` names only reads (`./adlc status`, `./adlc orca plan`, `./adlc task read`) and saved intake (`./adlc orca after-wake`), because only a worker, a critic, or the operator then changes the answer, and a turn that ended beside a command you could run left the feature idle for hours.
+Wait only when that `next` names only reads (`./adlc status`, `./adlc orca plan`, `./adlc task read`) and saved intake (`./adlc orca after-wake`), because only a worker, a critic, or the operator then changes the answer.
 An await with `waiting_for_operator` names a shown question with no answer, from the record of shown questions: the terminal, its tab title, which then ends with ` · waiting for you`, and the decision it waits for.
 End your turn and ask nothing about it, however long it waits, because the operator answers there and its completion records the wait.
 A recorded question, an owed approval, or an open lifecycle row with no shown question is no wait for the operator: it is work for an agent.
@@ -51,7 +51,8 @@ Report done answers.
 
 The operator can hold the feature in their own words.
 When the operator asks you to hold, pause, or not start the next stage, run `./adlc operator-hold <slug> --by coordinator` before other work, and tell the operator that the feature is on hold, that a stage that runs will finish and keep its result, and that nothing new starts until the operator says that the feature can continue.
-A request of the operator to stop or hold the next stage is this hold and never a stage reset, and a running worker gets no stop and no message: in `brand-platform-profiles` the coordinator turned such a request into a stage reset, which stayed unfinished (LT-1029).
+A hold preserves the running stage.
+Do not reset it, stop its worker or send the worker a message.
 When the operator explicitly asks to discard running work rather than to hold the next stage, the stage reset below applies.
 Run `./adlc operator-hold <slug> --release --by coordinator` only when the operator says that the feature can continue, then read `plan` and tell the operator which stage starts next.
 No other message records a hold or a release, because a hold that nobody asked for leaves the feature idle, and a release that nobody gave starts stages while the operator still works; the one exception is a defect of ADLC (below), which leaves the feature idle anyway.
@@ -84,10 +85,16 @@ The two exceptions are the proved usage-limit switch and the stage reset below: 
 - A failed or unknown start: launch again.
 - A live worker no assignment explains: inspect it, adopt it, or stop it after Orca's proof.
 - A local default branch that only lags origin: fast-forward it.
-- A code defect found after an accepted non-close stage: run `./adlc orca launch <slug> --repair --reason '<one line>'` instead of editing or committing repository code directly in the coordinator, because unowned commits outside the feature workspace after `accepted_commit` hold `./adlc orca plan` with `the branch changed outside subsequent ADLC record commits`, and `--deliver` applies only after `close` (`AD-90`).
+- For a code defect after an accepted stage before `close`, run `./adlc orca launch <slug> --repair --reason '<one line>'`.
+  Let the worker edit and commit the fix because an unowned code commit blocks `./adlc orca plan`.
   The build-cell repair worker preserves the prior accepted stage identity, verifies and commits its fix through `./adlc commit`, keeps failed repairs pending until a completing repair passes, and requires independent code review before `close`.
-- An unfinished delivery or a failed merge verification: when a post-close repair changed non-inert repository files outside the feature workspace, `./adlc merge <slug>` and `./adlc orca launch <slug> --deliver` refuse until an independent `code-review` (plus `code-security-review` at `high` risk, and `resolve` when findings open) completes without repeating `close` (`AD-90`); run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` to dispatch that review first, dropping a failed delivery worker with `./adlc orca assignment drop <slug>` when needed.
-  Otherwise run `./adlc merge <slug>`, or run `./adlc orca launch <slug> --deliver` for a worker that repairs the verification, reuses a valid saved `go`, and presents the merge question only when no valid approval exists; after the operator's `stop`, do neither until the operator says so.
+- After `close`, a repair to non-inert code outside the workspace can block `merge` and `launch --deliver` pending review.
+  Drop a failed delivery assignment with `./adlc orca assignment drop <slug>` when necessary.
+  Run `./adlc orca plan <slug>` and `./adlc orca launch <slug>` for the required independent reviews and any resolution.
+  Keep the feature closed.
+  When no review or resolution is due, run `./adlc merge <slug>` or `./adlc orca launch <slug> --deliver`.
+  The delivery worker repairs failed verification, reuses a valid saved `go` and asks only when approval is required and missing.
+  After the operator's `stop`, wait for permission before either action.
 
 Report the rest to the operator only for an answer whose `actor` is `operator`, with the terminal that needs attention and the decision its `operator_item` names, such as the resume after an exhausted attempt chain.
 `after-wake` accounts for historical reports from saved assignment evidence, and for an unknown report (a `worker_done` of a Dispatch no saved assignment names) with an `unknown-report` observation: it never completes work, and the answer's `unknown_reports` lists its Dispatch so you read it with `orca orchestration worker-show` and stop a live one.
@@ -98,7 +105,7 @@ A note is your own line: describe a message, output, or issue text instead of pa
 Before dispatching `close`, read the feature record's current specification, plan, operator note, referenced trial evidence, and applicable operator decisions.
 Establish whether a plan-declared trial is required before close and whether its required evidence and existing approval are present; a coordinator summary or an absent result proves neither.
 Show any unfinished prerequisite before launch: name the trial, missing evidence, document sources, existing approval, owner, and next action.
-Keep close undispatched while required work remains, because a close worker cannot perform that work and previously started only to discover the missing trial.
+Keep close undispatched while required work remains, because a close worker cannot perform that work.
 Establish technical facts and repair missing records yourself; ask the operator only for an existing authorization or a decision they own, such as changing the trial's scope or timing, through your coordination question.
 State which sources you actually have; missing evidence does not establish that a deployment or trial never happened, and an owner name must come from a source.
 Record a trial scope or timing answer with `./adlc orca question answer <slug> --class product`, because that answer changes product scope rather than a technical fact.

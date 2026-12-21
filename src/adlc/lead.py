@@ -158,10 +158,10 @@ def require_writer(ws: state.Workspace) -> None:
         or digest != owner["session_digest"]
         or runtime.get("owner_id") != owner["id"]
         or pid != runtime.get("pid")
-        # The same session shows another start text after the time zone changed.
-        or (
-            started != runtime.get("pid_started")
-            and not worker_observation.zone_shift(runtime.get("pid_started"), started)
+        # The same session shows another start text after the time zone changed
+        # or across an upgrade from a legacy bare-local start string.
+        or not worker_observation.same_or_zone_shift(
+            runtime.get("pid_started") or "", started
         )
     ):
         raise state.StateError(
@@ -196,26 +196,24 @@ def _remember_children(
     """Save the descendants of this Lead that run now, and drop those that exited.
 
     `require_writer` proved the caller, so the saved number is this Lead's own,
-    also when `ps` prints its start in another time zone. A saved child stays
-    unless its number is absent or belongs to another process (`start_matches`),
-    because a child that still runs must hold the feature after the Lead exits."""
+    also when a legacy start text differs by a time zone offset. A saved child
+    stays unless its number is absent or belongs to another process
+    (`start_matches`), because a child that still runs must hold the feature
+    after the Lead exits."""
     kept = [
         item
         for item in runtime.get("writer_children", [])
         if (observed := processes.get(item["pid"])) is not None
         and worker_observation.start_matches(item["started"], observed[1]) is not False
     ]
-    parent = processes.get(runtime["pid"])
     writer = coordination.Assignment(
         stage="lead",
         pid=runtime["pid"],
-        pid_started=parent[1] if parent else runtime["pid_started"],
+        pid_started=runtime["pid_started"],
+        writer_children=kept,
     )
     worker_observation.remember_children(writer, processes)
-    saved = {item["pid"] for item in kept}
-    runtime["writer_children"] = kept + [
-        child for child in writer.writer_children if child["pid"] not in saved
-    ]
+    runtime["writer_children"] = writer.writer_children
 
 
 def check_save(ws: state.Workspace) -> dict[str, Any] | None:

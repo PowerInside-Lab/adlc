@@ -33,7 +33,6 @@ Leave out these things in particular:
 - Proof of routine work: how many tests ran, which run it was, which commit, which tool.
   "All required checks passed" is sufficient only when no deferred coverage needs explanation.
   Name each deferred suite and say why it has no result; a report link or a future full run cannot replace that fact.
-  An earlier passed check left out a reader that later exposed 13 failures.
   If a qualified changed-content reader is unfinished, the merge check is incomplete and merges nothing: use the printed repair or repeat procedure.
 - What is true of every feature, such as the full test run that follows every merge.
 - How you got here: earlier attempts, repairs that worked, the order of events.
@@ -41,7 +40,6 @@ Leave out these things in particular:
 
 Leaving a fact out is different from squeezing it in.
 Do not cut sentences into fragments, chain clauses with semicolons, or pack more facts into brackets.
-Both failures happened here: questions with fixed labels and a character limit became fragments, and questions without any limit grew to a median of 1,300 characters, and the operator asked for explanations of both.
 When the question is long, remove a fact that is not needed for task context or practical consequences, and keep the sentences whole.
 Most questions need five to eight sentences.
 An answer to `explain` can be longer, because the operator asked for more.
@@ -111,18 +109,12 @@ Read the question once as the operator before you show it:
 
 ## Examples
 
-These are real questions from this repository, each with the form it should have had.
-They show the kind of writing; do not copy their words or treat them as a template.
-Their facts belong to their features: state only what you did and saw.
+Use these examples to see which facts support each decision.
+Use only facts from the current feature and adapt the wording to the decision.
 
 **A merge (short familiar question keeping one indivisible action together).**
-The question that was shown had 2,400 characters and began like this:
 
-> Do you approve merging feedback-reports-per-author (LT-640) into main and pushing main to origin? What shipped: … What was checked: static run 40 passed on the close commit, and the delivery check (run 41) passed on the merge candidate 5fb8ba84d44a (main 1995c44bd49a merged in, no conflicts): lint, typecheck, API-type, v1-import and inline-SQL checks, and 1,212 unit, 97 integration and 10 ADLC cases selected from the change. … Review: code-review found two defects, (`F2`) … and (`F3`) … needed no change (`D15`). … Which answer do you give?
-
-The same decision:
-
-> May I merge "Feedback Reports per author" (LT-640) into main?
+> May I merge "Feedback reports by author" into main?
 >
 > After this change, a member of an Account sees and follows up only the Feedback Reports they wrote.
 > The owner and administrators still see every report.
@@ -138,19 +130,13 @@ The same decision:
 > I recommend merging, because every review finding is fixed.
 > Details: <features_dir>/archive/feedback-reports-per-author/retrospective.md
 
-- **Merge (Recommended):** I run the tests that every merge needs, and when they pass I publish the branch, merge it into main, push main, and close LT-640 without asking again. If a test fails or main conflicts with the branch, I repair it and verify the final candidate before merging; I ask you again only if the product behavior or destination must change.
+- **Merge (Recommended):** I run the tests that every merge needs, and when they pass I publish the branch, merge it into main, push main, and close the linked issue without asking again. If a test fails or main conflicts with the branch, I repair it and verify the final candidate before merging; I ask you again only if the product behavior or destination must change.
 - **Do not merge yet:** No test runs, and nothing is merged or pushed. The branch waits until you tell me to continue.
 - **Explain:** Tell me what is unclear. Nothing is merged until you answer.
 
 **A decision about the scope (opening with context before the question).**
-The question that was shown began like this:
 
-> The code review found that two meanings from MCP §12.1 have no named sentence and no fact, because no guide page states them today: … LT-553 asks for a register entry for every §12.1 meaning, but our approved specification excludes new guide text … Should the approved scope change to allow these two new sentences?
-
-Its recommended option began "Confirms the approved scope is wrong. This cycle then ends with a re-specify pass".
-The same decision:
-
-> In the billing guide feature (LT-553), we are organizing the guide page that a customer's assistant reads so every billing rule has its own clear sentence.
+> In the billing guide feature, we are organizing the guide page that a customer's assistant reads so every billing rule has its own clear sentence.
 > Two rules have no sentence in the current guide: do not ask a customer with an administrator grant to buy access they already have, and Business access includes no free processing allowance and no Wallet funds.
 > You approved this feature as "move existing text and add none", so adding those two sentences needs your decision.
 >

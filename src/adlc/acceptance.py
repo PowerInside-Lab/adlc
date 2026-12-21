@@ -371,10 +371,9 @@ def _feature_paths_differ(
     among them. The content is that of the two saved implementation trees, so
     the old side is what the operator judged, not what the old commit holds.
 
-    The saved tree lacks each path that no check read at the old trial. Such a
-    path is no uncommitted change of that trial, and its judged content is the
-    old commit's: read as absent, a file that the target branch later made a
-    check input ended every whole-feature answer (AD-707).
+    Use the old commit for a path that the old trial omitted as inert.
+    Treating it as absent could invalidate every whole-feature answer when
+    only the target branch changed which paths a check reads.
     """
     from adlc import affected, workspace
 

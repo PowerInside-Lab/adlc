@@ -39,7 +39,7 @@ Method
    Keep the complete finding inventory and applied defaults in the review report; each dialog states only its decision and consequence.
    `start-and-end`, `end-only`, and `no-stops` reserve no general finding decisions.
    Three kinds of finding need their own bound question at every stops entry, because their decision is not the agent's:
-   - a finding with `Scope revision: addition`, class `product` for an `F` or `K` finding and `security` for an `S` finding, with the default "do not add", because reviews added limits and guards that no request contained and resolve applied 83% of 532 findings by default;
+   - a finding with `Scope revision: addition`, class `product` for an `F` or `K` finding and `security` for an `S` finding, with the default "do not add" to keep new requirements under operator control;
      the question for an `S` addition states its attacker, impact, and action, so a "do not add" answer is the user's written acceptance with the residual risk stated;
    - a finding with `Scope revision: wrong-requirement`, class `product`, with the reviewer's proposal as the default, because only the operator changes the approved scope;
    - with any `spec_amendments` entry, each `product` finding in `spec-review`, class `product`, which keeps changes to authoritative product behavior with the operator, including findings whose evidence cites only the feature specification or an amendment ID.
@@ -58,7 +58,7 @@ Method
 1a. **Before a pass leaves an agreed fix open (`partial`) or defers work reserved for merge preparation, name who can finish it.**
    Step 1 decides whether to fix, reject, or defer a finding.
    This step applies only when an agreed fix remains unfinished or waits on merge preparation.
-   The reason: a finding that no worker can finish stayed open through four `partial` passes on an unchanged tree, and each pass repeated work that could not change the result.
+   Repeating a `partial` pass without an actionable repair cannot close the finding.
    - **An agreed fix with a concrete next repair that a worker can complete.**
      Finish it in this pass rather than recording an unnecessary `partial` pass.
      If an interruption leaves the finding open, state the next repair in the pass summary so the continuation finishes it.
@@ -91,7 +91,7 @@ Method
    Before a repair changes product code, or text that a customer's assistant reads, to make a failing test pass, name in that finding's decision row — or in the pass summary when a verification run found the failure — the customer behavior that the test protects.
    When the failure exists only under a test-only configuration, or checks a detail that protects no customer behavior, change the test instead;
    when you cannot tell whether the test protects a customer behavior, open a `product` question with `./adlc question add`, show it in your terminal, record the operator's answer with `./adlc question answer --by user`, and continue the pass after the answer.
-   The reason: customer-guide steps changed to pass test cases put wrong wording into assistant-read text, and a follow-up feature had to remove it.
+   A test-only assumption can give customers the wrong instructions.
    A decision that defers real work beyond this feature (such as a separated redesign, an operator-deferred product change, or a real pre-existing defect outside this feature) files it in the same cycle with `./adlc task follow-up {{feature_slug}} --title <text> --body-file <path|-> --priority <urgent|high|medium|low> --area <area> --kind <kind>` (`references/linear.md`, "The classification"), with the `ADLC` area when the deferred work changes ADLC, and the decision names the issue key the command printed: file the issue before recording the decision, or record a second decision naming the key when the deferral is already recorded.
    Do not create a follow-up issue by default for a rejected speculative preference or declined disproportionate guarantee.
    A later feature reads its request only from its own Linear issue, so a deferral recorded only in this workspace is archived with it and has no owner.
@@ -103,7 +103,8 @@ Method
    When plan-review or plan-security-review finding decisions amend a plan, read `.adlc/local/share/adlc/references/simplicity.md`, update the `Simplicity proof`, and re-apply the simplicity criteria to the changed mechanisms and their affected dependencies.
    When code-review or code-security-review finding decisions change code, re-apply the same simplicity code-evidence criteria to the changed scope.
    Do not repeat the full review.
-   For every covered code-review finding titled `Missing test evidence`, read its `Verification run: <number>` and the cited entry's original `feature_reader_modules`; the cited original may have any `result`, and a `passed` original is rerun like the others, because refusing it before collection left a mistaken finding open for four partial resolves.
+   For every covered code-review finding titled `Missing test evidence`, read its `Verification run: <number>` and the cited entry's original `feature_reader_modules`.
+   When a rerun is due, include the cited selection even if the original result was `passed`.
    First check the latest applicable operator answer across the closure-question subject and the bound `Decision for <finding-id> in <review-path>` subject.
    An accepted closure answer or a substantive bound answer starting with `defer` after trimming whitespace and ignoring case authorizes a closing pass without another equivalent question or rerun.
    The bound deferral must cite its user decision ID in the report cell and satisfy the existing answered-question proof for the matching finding, review, and class; a report row or unbound `decide --by user` proves no operator answer.
@@ -151,13 +152,12 @@ Method
 8. If a fix changes the plan's approach, update the plan document to match. If the review proved the operator note or the plan inaccurate, correct them now — documentation stays true continuously, never "at the end" (the `continuous-documentation` rule).
    A code resolve opens the specification, the plan, or the operator note only for a finding that cites one, also to record its own changes.
    It states each change beyond a finding's proposal, with its reason, in that finding's row of the decision table, and `close` verifies that the operator note describes the as-shipped state (`references/close.md`, step 2).
-   The reason: the narrow brief leaves these documents unread, because a new resolve session read about 124,000 tokens before its work.
 9. Re-review the agreed changes and their affected dependencies under `references/security-severity.md`, section "Loop rules".
 
 Verification
 
 - When Python files need formatting before verification, run `make format`, the project formatter command, and run no other formatter on them.
-  Different formatters can rewrite files outside the change: two `ruff format` runs required reverting 8 and 16 files.
+  Different formatters can rewrite files outside the change.
   If a task names another Python formatter, use `make format` instead and record the deviation in the existing operator note.
 - A code-changing pass runs static and record checks through `./adlc verify {{feature_slug}}` after its last edit and cites its run number; a document-only pass runs `./adlc verify {{feature_slug}}`, which runs only the record check when the pass changed no path an application check reads, and retains existing evidence only while it satisfies the rule (the `verification-evidence` rule). Intermediate remediation requires no test pass: optional debugging runs named selections or change-derived cases through `./adlc verify {{feature_slug}} --debug [<selection> ...]`, and a stage worker's other ordinary-tier pytest start runs as that call (`references/verification.md` owns the selection forms and the pytest argument contract), and merge preparation retains unaffected completed results while it reruns failed, affected, and unfinished cases.
   A failure called pre-existing cites the base run that proves it; only a failure without a valid proof runs `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once, because a reproduction at each stage repeats the run and leaves no record.

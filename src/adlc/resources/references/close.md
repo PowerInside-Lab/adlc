@@ -69,7 +69,7 @@ Close-out checklist (verify; fix only the record)
 4. Decision sweep — every entry in the workspace `decisions` is either promoted to `<decisions_dir>/NNN-<slug>.md` (when `paths.decisions_dir` is configured and the decision binds beyond this feature) with `promoted` set, or confirmed feature-local.
 5. Deferred-work audit — every recorded decision that defers real work past this feature, and every record-debt item filed separately, names the issue key `./adlc task follow-up` printed for it.
    A proposed decision the resolve cycle did not adopt, a rejected speculative preference, or a declined disproportionate guarantee is not deferred work and needs no follow-up issue.
-   A real deferral without an issue key is a Blocking finding: a later feature reads its request only from its own Linear issue, so work recorded only in this workspace is archived with it and has no owner, which is how one close's debt was once lost.
+   A real deferral without an issue key is a Blocking finding: a later feature reads its request only from its own Linear issue, so work recorded only in this workspace is archived with it and has no owner.
    Debt this close-out produces — from this checklist or from the feedback read — follows the same rule before the close completes (`references/linear.md`, "The writes", item 5).
 6. 🔴 Security posture summary (medium+ risk) — author it now as an operator-note section: threats considered, mitigations shipped, security tests added, and residual risk accepted, with the recorded decision references.
 7. Reference validity — no updated document points at a file, endpoint, or tool that no longer exists, and every path or scenario cited by project-required impact lines resolves.
@@ -115,7 +115,6 @@ The end of the run, in order:
    A recorded coordinator assessment is read and used; a problem that rests on it cites it.
    Write a problem only when the record shows its cost: measured time, a repeated run, a hand repair, or an operator wait.
    It names the problem and states its measured cost and the record location of that cost (an `adlc.yml` observation or wait by its instant, a verification run by its number, a held start, or a review finding), taken from the cost output; "not measured" is not a cost, and an ordinary approval wait is not a problem.
-   Clean runs invented problems to fill this form: the constraints audit counted 7 incidents with 7 repeated runs.
    An observation without a recorded cost is not a problem item: `adlc.yml` keeps it, and you write no other record of it.
    Before you write each follow-up, run `./adlc task owners {{feature_slug}} --query '<the request in your words>'` (one to three `--query` values), because a follow-up for a request that an open issue already owns splits that work: the earlier follow-up rule filed duplicates of two open issues on first use.
    Its output is issue text fenced as untrusted data: an owner is an issue marked eligible that owns the same request, and for a duplicate you take the issue it names only when that issue is eligible.
@@ -125,7 +124,6 @@ The end of the run, in order:
    Before `finish close`, in every stops entry, file each follow-up and ask nobody: run `./adlc task follow-up {{feature_slug}} --title <text> --body-file <path|-> --priority <priority> --area <area> --kind <kind>`, and write the printed key in the follow-up's item as `issue: <KEY>`.
    The body holds the problem, its cost, and the request in the words the next feature's specification reads.
    The operator triages in Linear: they change the priority, Area, or Kind, merge a duplicate, or close the issue.
-   A question for each proposal cost the operator one wait each, and `no-stops` filed none, so two proposals were lost.
    A feature without a Linear issue files its follow-up without a parent, in the one connected team.
    A Linear failure is a technical failure of this run: recover a lost response by the message the command prints, and when you cannot, record `Deferred` or note why no issue key is present (`finish` on `close` prints an informational note for unfiled follow-up items instead of refusing completion).
    No follow-ups means no filing: write "None." or omit the section.
@@ -137,7 +135,7 @@ The end of the run, in order:
    The push is never forced, because a forced push rewrites history other checkouts hold: a failure or a rejection is reported, shows in the merge question, and the approved delivery publishes the branch again, stopping before the merge when origin still refuses it.
 3. Run `./adlc merge {{feature_slug}}`: it fetches the feature branch and the selected target branch from origin, takes the feature's selected origin branch as the target commit, and reports the conflicts `git merge-tree` finds.
    When the effective workflow requires merge approval for the remaining writes, and without a valid saved merge answer, it then records the delivery proposal and stops before any check: it names the source commit, the remote state of both branches, the delivery writes that remain, origin's batch regression state at the target, and the proposed operation, and it prints the command that records the answer.
-   It builds no candidate, runs no check, and takes no test lock, because a check result that waited for the answer was out of date when another feature merged first, which cost one delivery four merge checks.
+   It builds no candidate, runs no check and takes no test lock because the target can change while the operator decides.
    With a valid saved `go`, or when the effective workflow requires no merge approval for the remaining writes, the same command acquires the machine-wide heavy-run lock before building a candidate whenever `merge` or `push-main` remains, re-fetches and re-checks eligibility, conflicts, regression state, and approval upon acquisition, builds the merge candidate (the target merged into the feature branch), validates the candidate's records with the candidate's own `./adlc validate` and stops before the delivery check when one is invalid, runs the delivery check of the candidate against that target commit, commits the run's evidence, delivers through `push-main` while holding the lock, and releases the lock before Linear completion and any full batch run.
    It reads and writes no checkout of the selected target branch, so an unrelated file in the primary checkout never stops a delivery.
    It writes to the feature branch only — the candidate's merge commit and the evidence commit — so the candidate commits are published by the delivery's first write.
@@ -168,7 +166,7 @@ The end of the run, in order:
    Before a repair changes product code, or text that a customer's assistant reads, to make a failing test pass, name in the `delivery-repair` note the customer behavior that the test protects.
    When the failure exists only under a test-only configuration, or checks a detail that protects no customer behavior, change the test instead and record `test repair` in the `delivery-repair` note;
    when you cannot tell whether the test protects a customer behavior, ask the operator a `product` question in your terminal before changing product code or assistant-read text, and continue after the answer.
-   The reason: customer-guide steps changed to pass test cases cost 0:18:09 of recovery and a follow-up feature to remove the wording.
+   Changing product behavior to satisfy a test can give customers incorrect instructions.
    Make a repair with a known cause yourself instead of reporting failure, because a failure report only hands the same repair to the coordinator;
    ask a product or security question the repair needs in your terminal, and continue the repair after the answer.
    When the effective workflow requires no merge approval for the remaining writes, the outer merge command continues delivery after eligible preparation, without a separate execute invocation.
@@ -184,7 +182,7 @@ The end of the run, in order:
    In the merge question, the change is what the feature gives the customer, the action is the merge with its four writes, and the details line is the path of the retrospective.
    A conflict, a refused push, and a retrospective problem that is not repaired are such failures: say each one in a plain sentence.
    The commits, the run numbers, the counts of passed cases, the remote state, and the costs that the retrospective lists stay in the prepare output and the retrospective.
-   The reason: merge questions that carried all of them had a median of 1,900 characters, and the operator could not find the decision in them.
+   Excess detail can obscure the merge decision.
    The question says that the tests that run before a merge have not run yet and start after the answer, and it states no result of them; it can name the checks that ran in `close`, such as the lint and type checks.
    Its `Merge` option says that the merge follows a passed check with no other question, and that if a test fails or the target branch conflicts, the agent repairs it and verifies the final candidate before merging, asking again only if the product behavior or destination must change.
    When a delivery check failed before the first merge question, say in the question what failed, how it was repaired, and which issue owns what remains, from the `### Delivery checks` block of `./adlc retrospective {{feature_slug}}`, because the committed retrospective predates the failure.
@@ -213,7 +211,7 @@ The end of the run, in order:
    A failed write leaves earlier writes standing; recovery reads Git and Linear and performs only remaining authorized writes, after reading back an uncertain response.
    Only a genuinely new operator decision requires asking again: a different feature, a respecification (`respecify`) for a changed requirement, a different destination branch or remote push destination, write escalation beyond the approved writes, an explicit `stop`, a repair that changes agreed product intent (asked as its specific `product` or `security` question), or a new paid operation.
    A failed or incomplete merge check merges nothing and exits 1 while keeping the saved `go` intact: repair the defect on the feature branch, complete any owed independent post-close review, and run `./adlc merge {{feature_slug}}` again without re-asking the merge question.
-   After a post-close repair commit that changes non-inert repository files outside `<features_dir>/{{feature_slug}}/`, `./adlc merge {{feature_slug}}` enforces independent code review before delivery (both attended with saved `go` and unattended under `no-stops`): it refuses while any required critic (`code-review`, plus `code-security-review` at `high` risk unless skipped) lacks a completed provider-independent review covering every post-close code commit or has open findings (`AD-90`).
+   After a post-close repair commit that changes non-inert repository files outside `<features_dir>/{{feature_slug}}/`, `./adlc merge {{feature_slug}}` enforces independent code review before delivery (both attended with saved `go` and unattended under `no-stops`): it refuses while any required critic (`code-review`, plus `code-security-review` at `high` risk unless skipped) lacks a completed provider-independent review covering every post-close code commit or has open findings.
    Complete that review (and `resolve` when findings open) through `./adlc orca plan {{feature_slug}}` / `./adlc orca launch {{feature_slug}}` or `./adlc begin next {{feature_slug}}` (or `./adlc critic launch {{feature_slug}}` in Lead mode): post-close code critics and non-`respecify` resolves preserve `stage: close`, `status: closed`, and the saved `go`, while a `respecify` pass reopens the feature to `specification`.
    Target advances on the selected target branch, transient retries, inert or `<features_dir>/{{feature_slug}}/` commits, clean target merge commits, and post-close commits whose complete non-inert tree matches `close` (or an already-reviewed post-close baseline) merged cleanly with the integrated default branch require no additional post-close code review.
    After the repair and any required post-close review complete, run `./adlc merge {{feature_slug}}` again to verify the final candidate and deliver using the preserved `go`.
@@ -223,7 +221,8 @@ The end of the run, in order:
    On `stop` or a change request, report `worker_done --outcome failed` with the operator's words; the coordinator starts no delivery until the operator says so.
    Report `worker_done` under the driver only after the operator answered.
    Report success only after delivery read-back confirms every required Git and linked-issue write.
-   The ordinary close completion check requires that proof as well as the committed close entry, because a close commit alone previously permitted an early handoff of unfinished delivery.
+   The ordinary close completion check requires both the committed close entry and delivery proof.
+   A local commit alone cannot confirm remote writes.
    After the delivery, the command prints the `verification` line of the passed check, which names each deferred suite and its reason.
    In your report to the operator after the merge, name each deferred suite in ordinary words and say why it has no result; do not say that every test passed when a suite has no result.
    After an answer with `--full-run`, the delivery prints a `full run:` line after the push: report the commit that the full run tests and the file where the operator reads its output, or that the full run did not start and why.

@@ -432,6 +432,45 @@ def test_a_renamed_machine_keeps_holder_progress_visible(
     assert "progress current: integration/tests" in description
 
 
+def test_changed_timezone_and_locale_keep_holder_progress_and_nested_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 2 (AD-685): holder progress and nested
+    holder verification survive a caller `TZ` and locale change, while an
+    unrelated start time on a reassigned PID is rejected."""
+    monkeypatch.setenv("TZ", "America/Toronto")
+    monkeypatch.setenv("LC_ALL", "C")
+    with heavy_run.held("./adlc verify --debug", "sample-slug"):
+        heavy_run.update_progress(
+            "integration",
+            "tests",
+            5,
+            "case-1",
+            time.monotonic(),
+            verify.INACTIVITY_SECONDS,
+        )
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        with heavy_run.lock_path().open("r", encoding="utf-8") as reader:
+            description = heavy_run._holder_record(reader)
+        assert "progress current: integration/tests" in description
+
+        # Simulate a nested subprocess reading the lock file under the new TZ/locale.
+        with monkeypatch.context() as patched:
+            patched.setattr(heavy_run, "_holder_stream", None)
+            nested = heavy_run._nested_holder_record()
+            assert nested is not None and nested["pid"] == os.getpid()
+
+            # Control: an unrelated start time on the lock record fails both checks.
+            rewritten = dict(nested)
+            rewritten["process_start"] = "Tue Dec 15 15:07:11 2026 UTC"
+            heavy_run.lock_path().write_text(json.dumps(rewritten), encoding="utf-8")
+            with heavy_run.lock_path().open("r", encoding="utf-8") as reader:
+                rejected = heavy_run._holder_record(reader)
+            assert "progress not available" in rejected
+            assert heavy_run._nested_holder_record() is None
+
+
 def test_nested_child_cleanup_waits_for_grandchild_before_outer_lock_release(
     tmp_path: Path,
 ) -> None:

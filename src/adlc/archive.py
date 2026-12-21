@@ -195,10 +195,8 @@ def _delete_local_verification(root: Path, items: tuple[ArchiveItem, ...]) -> No
 def _commit(root: Path, plan: ArchivePlan, slugs: tuple[str, ...]) -> list[str]:
     """Commit exactly the paths the archive moved or rewrote.
 
-    A moved record left uncommitted was a step the operator had to remember,
-    and the path limit leaves every other change as it was. An archive whose
-    paths are already committed commits nothing, so a rerun after a refused
-    commit hook finishes the commit.
+    Limit the commit to archive paths so unrelated work stays unchanged.
+    A retry after a hook refusal commits only the outstanding changes.
     """
     directories = tuple(
         directory.relative_to(root)

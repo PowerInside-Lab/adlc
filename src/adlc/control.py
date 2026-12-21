@@ -1,11 +1,5 @@
 """The `./adlc` command: every lifecycle transition, as one command.
 
-A stage run used to be bookkeeping the agent typed out: read the state file,
-work out which transition applies, edit YAML by hand, then remember to
-regenerate the timeline. Measured across 40 stage runs, that was 41 percent of
-the tool calls and 21 percent of the context tokens, and it separated the three
-acts that must happen together — validate, write, regenerate.
-
 Each command here applies one transition of the run protocol, reaches the
 single validation boundary in `state.py::save`, and regenerates that feature's
 timeline in the same process. A refusal happens before the write, so an
@@ -833,13 +827,8 @@ def _specification_and_request_text(ws: Workspace) -> str:
 def _classify_specification(ws: Workspace, instant: str) -> list[str]:
     """Record the feature's complexity from its finished specification, once.
 
-    The specification ran at the `complex` cell because the value did not
-    exist yet; the chooser now reads the finished feature specification, where
-    a feature's level shows far more often than in its request. Without a
-    conforming proposal the feature records `standard`, the default: `complex`
-    is for money, access, stored-data meaning, and destructive operations, and
-    falling back to it made every feature `complex`. A value already recorded
-    — the operator's correction, or an earlier specification run's — stands.
+    The author selection precedes classification. Keep any recorded value.
+    Otherwise use the chooser's proposal or `standard` if none is valid.
     """
     from adlc import chooser
     if ws.state.get("complexity"):
@@ -4225,13 +4214,9 @@ def set_complexity(ws: Workspace, instant: str, value: str) -> list[str]:
 def link(ws: Workspace, instant: str, url: str) -> list[str]:
     """Point an active workspace at its Linear issue, at any moment.
 
-    `begin` sets `task` only at a feature's first stage, so a feature already
-    past it had no way to gain an issue: the file-tool hook denies a hand edit
-    of the record, and rightly, because that edit would skip the validation
-    boundary and the timeline. It reports a replaced value, because a silent
-    replacement would point every later Linear write at another issue with
-    nothing in the output to show it. The worktree's own link is Orca's, and
-    every write compares the two.
+    `begin` sets `task` only at the first stage. Later links use the same
+    validated record writer. Report replacements because subsequent writes
+    target the new issue and must still match Orca's worktree link.
     """
     if ws.state.get("status") != "active":
         raise StateError(
@@ -4637,8 +4622,8 @@ def _duplicate_decision_numbers(
     """One problem for each decision number that names more than one file,
     here or between a new file here and the default branch on origin.
 
-    A reference by number must name one decision, and parallel feature branches
-    that each took the next free number once gave twelve numbers two files.
+    Parallel branches can choose the same free number, making a reference
+    by number ambiguous.
     A file this branch adds is also checked against the last fetched default
     branch, so a number another feature merged first shows at the commit that
     takes it, not when the merge candidate's validation stops the delivery.
@@ -7770,7 +7755,7 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
     target = (
         brief.Target("post-acceptance repair", True)
         if repair
-        else brief.resolve_target(ws, stage, args.target)
+        else brief.resolve_target(ws, stage, args.target, freshly_frozen=bool(frozen))
     )
     refusals = lifecycle.crossing_problems(ws.state, stage, repair=repair)
     pending_questions = [

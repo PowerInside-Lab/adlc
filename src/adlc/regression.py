@@ -1081,9 +1081,8 @@ def _head_line(found: History, records: Records) -> str:
 
 def reminder(found: History, settings: Settings, now: datetime) -> str:
     """The reminder of a due batch run of `found.head`, in one sentence, or
-    "" when none is due. It starts no run and stops no merge: the operator
-    decides, because 26 merges once reached `main` without a batch run when
-    nothing reminded the operator.
+    "" when none is due. The operator decides whether to start a batch run.
+    The reminder neither starts a run nor blocks a merge.
 
     A run is due when the branch has no concluded run; when `batch_features`
     merges came after the last one; when the last one failed and a merge came

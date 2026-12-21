@@ -1,8 +1,7 @@
 """`./adlc hook record-event`: one content-free line for each harness hook event.
 
-The LT-572 experiment compares the stalls of ADLC features with what each
-stage worker's harness reports about itself. Each registered hook event of a
-Claude Code or Codex session appends one JSON line to
+To diagnose stalls, each registered hook event in a Claude Code or Codex
+session appends one JSON line to
 `<git common directory>/adlc-hook-events/<session id>.jsonl`.
 
 The common directory is outside every worktree, so the file of a worker stays
@@ -168,12 +167,9 @@ def instant(value: Any) -> datetime:
 def reduce(rows: list[dict[str, Any]]) -> Turn | None:
     """The latest turn of the rows of one session, oldest row first.
 
-    Only a submission starts a turn; a harness gives some events a turn
-    identity of their own. A Stop ends the turn and each tool call of it. A
-    harness returns every tool result before it ends a turn, and it sends no
-    completion event for a failed call: 88 of 4,329 recorded Claude Code calls
-    had none, and each had its result. Thus an open call after Stop is not
-    work in progress."""
+    Only a submission starts a turn. A failed tool call can lack a completion
+    event even when the harness has its result. Stop ends the turn and all
+    its calls, so a missing event alone does not indicate active work."""
     identity: tuple[str, str, str, bool] | None = None
     status = reason = pending = began = first_tool = ""
     ordinal, received = 0, False

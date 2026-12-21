@@ -102,10 +102,8 @@ REPORTED_PATH_LIMIT = 5
 class Decision:
     """What to run, and the sentence that explains it.
 
-    `unit_narrowed` exists because an empty selection had to mean two opposite
-    things once the map arrived: "the whole suite" for a decision that does not
-    narrow, and "nothing at all" for a map that legitimately selects no unit
-    module. The flag says which.
+    With `unit_narrowed`, an empty selection means no unit module matched.
+    Otherwise the whole suite applies.
     """
 
     selection: tuple[str, ...]
@@ -539,11 +537,9 @@ def inert_checker(
 def inert_checker_of(root: Path, tree: str) -> Callable[[str], bool]:
     """The `inert_checker` predicate for the check settings that `tree` holds.
 
-    A saved tree identity keeps the settings it was made with: the two settings
-    files are never inert, so every commit and every saved tree holds them. Read
-    with the settings of today's checkout, an unchanged commit got another
-    identity after the target branch changed a check's inputs, and a completed
-    review and the operator's acceptance answers ended with it (AD-707).
+    Every commit and saved tree includes both settings files. Using today's
+    settings could change an unchanged commit's identity and invalidate its
+    review and acceptance when only the target's check inputs changed.
     """
     with tempfile.TemporaryDirectory() as scratch:
         for path in (config.CONFIG_PATH, config.TEST_MAP_PATH):
@@ -1033,10 +1029,8 @@ def tree_hash(root: Path, slug: str, *, revision: str = "", tracked_only: bool =
     feature's own selected workspace and the inert paths, committed and
     uncommitted alike.
 
-    An inert path (`is_inert`) is read by no test and no configured check, so an
-    edit to it changes nothing a passing result proved; one plan or record
-    edit used to make a result stale and cost a repeated full run. A path
-    with a declared reader, ADLC code, a configured check input, and a check's
+    An inert path (`is_inert`) affects no test or configured check.
+    A path with a declared reader, ADLC code, a configured check input, and a check's
     `invalidate_on` dependency stay in the tree, so an edit to one of them
     still makes a result stale without turning `invalidate_on` paths into
     check or Python-test triggers.

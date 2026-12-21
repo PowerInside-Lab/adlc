@@ -37,10 +37,9 @@ import yaml
 from adlc import orca_cli
 from adlc.state import StateError
 
-#: The time limit of the report: about 14 times the 0.35 s it took on
-#: 2026-12-08, so a hung `orca` delays a selection by at most this much.
+#: Bound the selection delay when the Orca report stalls.
 QUOTA_SECONDS = 5.0
-#: The used percentage at which a window stops automatic selection (AD-606).
+#: The used percentage at which a window stops automatic selection.
 CUTOFF = 98
 
 #: The report's provider entry of each harness; a chooser such as `jev` has none.

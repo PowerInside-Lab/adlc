@@ -1,16 +1,8 @@
 """The stage brief: what to run, against what, and on which model.
 
-An agent used to assemble this by hand at the start of every stage — read the
-state file, work out the target, read the model policy, find the reviewed
-document's producer. Measured across 40 stage runs, those reads were a fifth of
-the context a stage spent before doing any work, and each one could disagree
-with the next.
-
-`render` answers all of it from the record: the stage and its target, the stage
-file to read, the model-and-provider verdict, and the exact command that
-completes the run. The policy data lives in
-`.agents/skills/adlc/references/model-policy.yml`, read by `adlc.policy`, so the
-file a human edits is the file the verdict uses.
+`render` derives the target, reading list, model recommendation and completion
+command from the same record. `adlc.policy` reads the bundled
+`references/model-policy.yml`.
 
 Nothing here writes. The brief is a report, and the policy it states is a
 recommendation the user decides on — no agent can change its own model.
@@ -169,12 +161,8 @@ def code_resolve_lines(
     feature's code change since the merge base with its changed files, and the
     feature's documents only for a finding that cites them.
 
-    A new resolve session read about 124,000 tokens of instructions and records
-    before its work; the findings, the change, and the changed files are what
-    the repair needs, and a resumed implementation session knows the rest. The
-    change is named by its command, not pasted: a medium feature's diff would
-    be most of the task text. The command leaves out the feature workspace,
-    whose verification record alone can hold tens of thousands of lines.
+    Give the diff command so the author can inspect the change without
+    copying the entire diff and verification history into the task.
     """
     lines = [
         f"  {entry['review']} — the findings this resolve decides"
@@ -228,14 +216,16 @@ class Target:
     phases: tuple[str, ...] = ()
 
 
-def resolve_target(ws: Workspace, stage: str, explicit: str) -> Target:
+def resolve_target(
+    ws: Workspace, stage: str, explicit: str, *, freshly_frozen: bool = False
+) -> Target:
     """The explicit target, validated for this stage, or the derived one.
 
     An explicit target wins: the operator naming a document, a phase range, or a
     review is stating something the record cannot derive.
     """
     if not explicit:
-        return _derived_target(ws, stage)
+        return _derived_target(ws, stage, freshly_frozen=freshly_frozen)
     if stage == "specification":
         return Target(text=explicit, derived=False)
     if stage in ("implement", "code-review", "code-security-review"):
@@ -252,7 +242,9 @@ def resolve_target(ws: Workspace, stage: str, explicit: str) -> Target:
     return Target(text=explicit, derived=False)
 
 
-def _derived_target(ws: Workspace, stage: str) -> Target:
+def _derived_target(
+    ws: Workspace, stage: str, *, freshly_frozen: bool = False
+) -> Target:
     """The target the record implies, with the phases it names kept as a tuple.
 
     The phases travel as values and not only inside the sentence: the
@@ -273,7 +265,7 @@ def _derived_target(ws: Workspace, stage: str) -> Target:
         )
     if stage in ("plan", "plan-review", "plan-security-review"):
         return Target(plan or "no plan is declared yet", True)
-    phase_coverage = workflow_rules.coverage(ws.state)
+    phase_coverage = workflow_rules.coverage(ws.state, freshly_frozen=freshly_frozen)
     if stage == "implement":
         if phase_coverage.remediation_pending:
             return Target(
@@ -2175,10 +2167,9 @@ def _standing_stop_lines(
 ) -> list[str]:
     """The operator's standing stops on the covered reviews, and what to do.
 
-    A worker that cannot tell which finding the operator stopped would ask the
-    stopped spending question again: one incident repeated a resolve three
-    times for one stopped finding. An ordinary resolve works only the
-    unstopped findings; a disposition resolve only records the operator's
+    Identify stopped findings so the worker does not repeat a spending
+    question the operator stopped. An ordinary resolve works only the
+    unstopped findings. A disposition resolve only records the operator's
     decision on each stopped finding.
     """
     covered = tuple(part.strip() for part in target.split(",") if part.strip())

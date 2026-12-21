@@ -118,9 +118,8 @@ _FIELD = re.compile(
 #: How a finding relates to the approved scope: the Linear issue for the review
 #: of the specification, `spec.md` for every later review (and `plan.md` also
 #: for the code review), the authoritative specifications, the `AGENTS.md`
-#: invariants, and the recorded operator decisions. `addition` and `wrong-requirement` make the finding the
-#: operator's at every stops entry, because reviews added limits and guards that
-#: no request contained, and resolve applied 83% of 532 findings by default.
+#: invariants, and recorded operator decisions. Only the operator can approve
+#: an `addition` or `wrong-requirement` because either changes the agreed scope.
 SCOPE_REVISIONS: tuple[str, ...] = ("none", "addition", "wrong-requirement")
 
 #: The one pre-filter a security finding can state. The other two pre-filters
@@ -426,12 +425,9 @@ def previous_findings(state: dict[str, Any]) -> dict[str, int]:
 #: The heading of the section that states the simplicity criteria's outcome.
 SIMPLICITY_SECTION = "Simplicity result"
 
-#: The heading of the result section itself, and not a line that merely
-#: contains the words: `## Simplicity result`, or the numbered form
-#: `## 9. Simplicity result`, at any heading level. A finding titled after the
-#: section once answered for it — the parser read the finding's first line as
-#: the result — and an example of the section inside a code fence answered
-#: before the real one did.
+#: Match the section heading at any level, with or without a number such
+#: as `## 9. Simplicity result`. A finding title or a fenced example cannot
+#: supply the review's result.
 _SECTION_HEADING = re.compile(
     rf"^#{{1,6}}\s+(?:\d+\.\s+)?{re.escape(SIMPLICITY_SECTION)}\s*$"
 )
@@ -686,12 +682,22 @@ def review_sections(text: str) -> dict[str, list[str]]:
     return sections
 
 
+# Review evidence can quote a table row with shorter backtick runs inside it.
+_TABLE_CODE = re.compile(r"(?<![\\`])(`+)(?!`).+?(?<!`)\1(?!`)")
+
+
+def _escape_code_pipes(span: re.Match[str]) -> str:
+    return _UNESCAPED_PIPE.sub(r"\\|", span[0])
+
+
 def review_table(lines: list[str], columns: int) -> list[list[str]]:
     """Read the explicit contract tables; prose remains the reviewer's evidence."""
     rows = []
     for line in lines:
         if line.startswith("|"):
             cells = table_cells(line)
+            if len(cells) > columns:
+                cells = table_cells(_TABLE_CODE.sub(_escape_code_pipes, line))
             if len(cells) == columns and not all(
                 re.fullmatch(r"[-: ]+", c) for c in cells
             ):
@@ -1456,8 +1462,7 @@ PHASE_SECTIONS: tuple[str, ...] = (
 #: agent working time in whole minutes or whole hours. The freeze parses it
 #: once into the inventory as minutes and nothing reads plan prose again, so
 #: the line accepts the spellings a plan author writes by hand, such as
-#: `Estimate: 45 min`, `**Estimate:** 1 h.`, and `estimate: 2 hours`: each
-#: refused spelling cost a correction round.
+#: `Estimate: 45 min`, `**Estimate:** 1 h.` and `estimate: 2 hours`.
 ESTIMATE = re.compile(
     r"^\**estimate\**:\**\s*(?P<amount>[0-9]+)\s*"
     r"(?P<unit>minutes|mins|min|m|hours|h)\**\.?\**$",
