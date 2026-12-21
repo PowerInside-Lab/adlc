@@ -10,13 +10,11 @@ status, and Lead writer ownership untouched.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import subprocess
 import tempfile
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -56,19 +54,6 @@ def hold_path(root: Path, slug: str) -> Path:
     common = _common_dir(root, required=True)
     assert common is not None
     return common / "adlc" / "delivery-hold" / f"{slug}.json"
-
-
-@contextmanager
-def _hold_lock(path: Path) -> Iterator[None]:
-    """Serialize concurrent set and release writes on one feature's hold file."""
-    lock = path.with_suffix(".lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("a+", encoding="utf-8") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def _parse(path: Path, slug: str) -> dict[str, Any]:
@@ -140,7 +125,7 @@ def acquire(
     cleaned = observations.one_line(reason)
     if cleaned:
         linear.refuse_secret_shaped(cleaned, reason_option)
-    with _hold_lock(path):
+    with workspace.path_lock(path):
         since = at or state.now()
         if path.exists():
             existing = _parse(path, slug)
@@ -180,7 +165,7 @@ def acquire(
 def release(root: Path, slug: str) -> bool:
     """Clear `slug`'s delivery hold, returning `True` when a hold file existed."""
     path = hold_path(root, slug)
-    with _hold_lock(path):
+    with workspace.path_lock(path):
         if not path.exists():
             return False
         path.unlink(missing_ok=True)

@@ -131,7 +131,7 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   Readers use phase durations and reassess retention from the original execution proof.
   Retry attempts keep their own totals and phase failure details.
   Every run has a tested tree before and after, a target base, `test_group`, `selection_mode`, and `scope: static|final|debug`.
-  Ordinary `./adlc verify` records static checks and final tests pending; it never reuses static results.
+  Ordinary `./adlc verify` records static checks (carrying passing declared-input results under the shared eligibility rule in `commands.md` unless `--rerun` is passed, while always executing built-in `records` validation) and final tests pending.
   A `debug` run is a stage worker's `./adlc verify <slug> --debug` run: it records `stage`, `phase`, and `result: passed|failed|incomplete` with the same suite and case evidence, starts its selection at `HEAD` in place of a target base, and states `waited_seconds` when it took the heavy-run lock.
   A feature-debug entry also retains the separate original `feature_reader_modules` list, including when acquisition expires.
   A debug pass cannot supply a final delivery decision; equivalent completed debug cases can be retained in a current final report.

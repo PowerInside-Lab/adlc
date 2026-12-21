@@ -207,7 +207,7 @@ They are a fact of the operator's accounts, not of a repository, so they live in
 A harness can state `quota_routes` in `model-policy.yml`: a map from one of its model families to another of its families that has no route.
 An automatic candidate whose model is at the cutoff takes the routed family when the routed family's windows have a reading below their cutoff, at the candidate's effort, else at the nearest lower effort the routed family supports, else at its lowest.
 A route into a pool without a reading is not taken, because it would spend capacity nobody saw.
-Antigravity routes Gemini 4 Neon and Gemini 4 Carbon to Claude Sonnet 5.5, because Antigravity reaches Anthropic models through a separate third-party pool whose 5-hour window is narrow for Opus 5.5; Claude Opus 5.5 remains available by explicit choice.
+Antigravity routes Gemini Helium, Gemini 4 Neon, and Gemini 4 Carbon to Claude Sonnet 5.5, because Antigravity reaches Anthropic models through a separate third-party pool whose 5-hour window is narrow for Opus 5.5; Claude Opus 5.5 remains available by explicit choice.
 The routed model's family states the provider, so a routed Antigravity candidate is `anthropic` for every independence rule, and the model audit reads a run on the route's provider against the routed candidate, so a Lead that started on Claude Opus 5.5 or Sonnet 5.5 meets later cells whose effort it satisfies.
 The route applies to every automatic selection that reads a reading: Lead author, delegate, and critic; coordinator-mode authors, critics, and the start build; and the move off a harness at the cutoff.
 At a feature's start each build harness is judged at its `build × complex` candidate, and each later launch at the candidate of the stage it starts (section "Build selection and model overrides").
@@ -316,12 +316,17 @@ On 2026-12-01, `agy --help` and `agy models` (version 1.5.21) exited 0 without a
 `agy models` listed `gemini-4-neon` with the suffixes `-low`, `-medium`, `-high`, and `-xhigh`, and `gemini-4-carbon` with `-low`, `-medium`, and `-high`.
 It listed no Gemini 3.8 Flash and no Gemini 4 Argon model for direct use.
 The policy stores the exact base families `gemini-4-neon` and `gemini-4-carbon`, each with the efforts in that list.
+On 2026-12-20, `agy models` (version 1.6.1) also listed `gemini-helium` with the suffixes `-low`, `-medium`, `-high`, and `-xhigh`.
+The policy stores the exact base family `gemini-helium` with those efforts and the default High.
+Helium fills no cell: it runs by explicit selection, such as `--lead antigravity:gemini-helium` or `--spec-model gemini-helium`.
+A comparison of 2026-12-20 did not support a Helium Lead cell: in the one finished pair of bounded Lead runs, the Helium High run removed an existing check, and the operator kept Neon.
 Argv joins the saved base and effort once to produce those exact selectors.
 Already-suffixed bases, unknown variants, and unsupported efforts are refused before critic launch.
 An explicit Neon critic selection without an effort defaults to High.
 An explicit Carbon critic selection without an effort also defaults to High.
 A `--spec-model gemini-4-carbon` selection without an effort uses High from `specification_default_effort`.
 The model list puts Carbon after Neon for operational rank; this order asserts no measured quality superiority.
+It puts Helium before Neon, so a Neon or Carbon run at the required effort or above meets a Helium selection, and a Helium run does not meet a Neon or Carbon cell.
 
 For trivial and standard code reviews, Neon High meets the default and Neon XHigh also needs a reason.
 For trivial and standard specification and plan reviews, Carbon High meets the default.
@@ -405,8 +410,10 @@ Explicit feature restrictions constrain candidates before preferences; a prefere
 
 The specification worker uses the same four request levels as the Lead.
 After specification, `plan` and `build` use the recorded complexity.
-The YAML aliases map `trivial` to the bounded choice, `standard` to ordinary, and `complex` to substantial on each harness.
-An exceptional request can therefore start with a higher effort than a later complex worker.
+The `plan` and `build` maps state their own cells on each harness.
+Their values equal the bounded choice for `trivial`, the ordinary choice for `standard`, and the substantial choice for `complex`.
+A change of a `specification` cell changes no `plan`, `build`, or delegate choice, because a Lead cell that also moved those workers changed work that nobody compared.
+An exceptional request can start with a higher effort than a later complex worker.
 The coordinator itself uses the separate `coordinator` list.
 
 `build_harness` is an ordered list, currently `[codex, claude-code, antigravity]`.

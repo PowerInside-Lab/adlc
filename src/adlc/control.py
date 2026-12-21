@@ -5882,10 +5882,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify_command.add_argument(
         "--rerun",
         action="store_true",
-        help="run again even when a recorded run of the same tree could be reused "
-        "(a final run, or with --debug --feature a passed feature run); with "
-        "--debug and named selections, execute every selected case and copy no "
-        "earlier outcome",
+        help="run again even when a recorded result of the same tree could be reused "
+        "(a covered static check, a final run, or with --debug --feature a passed "
+        "feature run); with --debug and named selections, execute every selected "
+        "case and copy no earlier outcome",
     )
     verify_command.add_argument(
         "--env",

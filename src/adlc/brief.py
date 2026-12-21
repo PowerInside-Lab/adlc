@@ -819,13 +819,13 @@ def _verification_checks(stage: str) -> str:
     """What this stage's `./adlc verify` runs, as `verify._records_only` decides."""
     if stage in workflow_rules.DOCUMENT_STAGES:
         return (
-            "the record check only, and every check when your uncommitted change "
-            "holds a path an application check reads"
+            "the record check only, and applicable static checks when your "
+            "uncommitted change holds a path an application check reads"
         )
     if stage == "resolve":
         return (
             "the record check only when your uncommitted change holds no path "
-            "an application check reads, else every static check"
+            "an application check reads, else applicable static checks"
         )
     return "static and record checks only"
 

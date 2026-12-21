@@ -112,8 +112,8 @@ Method
    Evidence from an earlier resolve run does not meet the current-run requirement.
    For findings that still need a rerun, run `./adlc verify {{feature_slug}} --debug --feature <the combined reader modules>` inside this resolve, which must cover those reviews.
    Supply exactly the deduplicated union of their original readers, excluding findings with an accepted closure answer or a bound deferral, including an empty union when the remaining cited lists are empty.
-   The command derives the current feature selection and retains only valid completed cases; it refuses an unrelated citation or a changed reader list.
-   Close all covered evidence findings when the rerun's `result` is `passed` or `failed`, its `required_selection_complete` is true, and each failed or erroring case matches valid base proof under the shared implement/resolve proof decision.
+   The command derives the current feature selection (including whole-feature qualified content readers when resolving the last code review before acceptance) and retains only valid completed cases; it refuses an unrelated citation or a changed reader list.
+   Close all covered evidence findings when the rerun's `result` is `passed` or `failed`, its `required_selection_complete` is true, it covers any current qualified content readers owed by that review, and each failed or erroring case matches valid base proof under the shared implement/resolve proof decision.
    An `incomplete` rerun leaves the findings open: follow its printed `next action`, then run `resolve-pass` again.
    The original reader union, the current resolve interval and known tree, and the source audits still apply; a failure remains failed, and final delivery remains blocked.
    Preserve each original `Verification run:` line and cite the current run and matched base run numbers in each finding's existing `## Confirmed finding decisions` row.

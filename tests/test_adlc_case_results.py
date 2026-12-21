@@ -4750,3 +4750,497 @@ def test_delivery_stops_slow_retry_at_wall_limit_and_stays_failed(
         assert case["retry_stopped"] == "time-limit"
         assert not verify.retry_passed(node, case, root=root)
         assert verify.case_outcome(node, case, root=root) == "failed"
+
+
+def _setup_content_reader_repo(
+    ws: Workspace, *, with_map: bool = True
+) -> tuple[Path, str, str, str]:
+    """Create a source file read by both unit and integration content-reader tests."""
+    root = ws.root
+    (root / "backend").mkdir(parents=True, exist_ok=True)
+    (root / "backend/__init__.py").write_text("", encoding="utf-8")
+    source = "backend/inventory.py"
+    (root / source).write_text("TOOLS = ('alpha',)\n", encoding="utf-8")
+    unit_reader = write_test(
+        root,
+        "from backend.inventory import TOOLS\n\n"
+        "def test_reads_inventory():\n"
+        "    assert 'beta' not in TOOLS\n\n"
+        "def test_unchanged():\n"
+        "    assert True\n",
+        "test_inventory_reader.py",
+    )
+    integration_path = root / "backend/tests/integration/test_mcp_inventory.py"
+    integration_path.parent.mkdir(parents=True, exist_ok=True)
+    integration_path.write_text(
+        "from backend.inventory import TOOLS\n\n"
+        "def test_mcp_reads_inventory():\n"
+        "    assert 'beta' not in TOOLS\n",
+        encoding="utf-8",
+    )
+    integration_reader = integration_path.relative_to(root).as_posix()
+    smoke = write_test(root, "def test_smoke():\n    assert True\n", "test_smoke.py")
+    with (root / ".gitignore").open("a", encoding="utf-8") as ignore:
+        ignore.write(".adlc/local/\n")
+    subprocess.run(
+        ["git", "rm", "-rf", "--cached", "--ignore-unmatch", ".adlc/local"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    write_settings(root, unit=(smoke,))
+    commit_all(root)
+    advance_default_branch(root)
+    if with_map:
+        reach.write(
+            root,
+            reach.ReachMap(
+                head=state.head(root),
+                recorded="",
+                modules={
+                    unit_reader: frozenset({source}),
+                    integration_reader: frozenset({source}),
+                    smoke: frozenset(),
+                },
+            ),
+        )
+    elif reach.map_path(root).exists():
+        reach.map_path(root).unlink()
+    return root, source, unit_reader, integration_reader
+
+
+def _set_open_stage_run(
+    ws: Workspace,
+    stage: str,
+    *,
+    phases: list[str] | None = None,
+    reviews: list[str] | None = None,
+) -> Workspace:
+    record = state.load(ws.root, ws.slug)
+    record.state["execution"] = [
+        row for row in record.state["execution"] if row["kind"] not in ("run", "phase")
+    ]
+    run_row: dict[str, Any] = {
+        "seq": state.next_seq(record.state),
+        "kind": "run",
+        "started": state.now(),
+        "ended": None,
+        "stage": stage,
+        "tool": "codex" if stage in verify.FEATURE_TEST_STAGES else "claude-code",
+    }
+    if phases is not None:
+        run_row["phases"] = list(phases)
+    if reviews is not None:
+        run_row["reviews"] = list(reviews)
+    record.state["execution"].append(run_row)
+    state.save(record)
+    return state.load(ws.root, ws.slug)
+
+
+@pytest.mark.parametrize("with_map", [True, False])
+def test_ad559_last_code_review_runs_qualified_content_readers_and_catches_failure(
+    debug_workspace: Workspace, with_map: bool
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-559): intermediate implement and
+    intermediate code reviews omit qualified content readers, while the last
+    code review before acceptance catches broken content readers (with or
+    without a reach map) and supplies retainable passes to security review and
+    merge delivery."""
+    root, source, unit_reader, integration_reader = _setup_content_reader_repo(
+        debug_workspace, with_map=with_map
+    )
+    ws = state.load(root, SLUG)
+    ws.state["risk"] = "high"
+    ws.state["decisions"].append(
+        {
+            "id": "D1",
+            "at": "2026-08-27T12:06:00Z",
+            "stage": "plan",
+            "review": "",
+            "question": "risk acceptance: skip plan-security-review",
+            "decision": "Fixture skips plan security review.",
+            "decided_by": "user",
+            "class": "security",
+            "promoted": "",
+        }
+    )
+    ws.state["phases"] = [
+        {"id": "ph1-core", "status": "required", "estimate_minutes": 10},
+        {"id": "ph2-finish", "status": "required", "estimate_minutes": 10},
+    ]
+    ws.state["history"].append(
+        {
+            "seq": state.next_seq(ws.state),
+            "stage": "implement",
+            "phases": ["ph1-core"],
+            "started": "2026-08-27T12:12:00Z",
+            "finished": "2026-08-27T12:15:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": state.head(root),
+            "verdict": "done",
+            "notes": "ph1",
+        }
+    )
+    ws.state["stage"] = "implement"
+    state.save(ws)
+
+    # Break both content readers via the source file; add a passing changed test.
+    (root / source).write_text("TOOLS = ('alpha', 'beta')\n", encoding="utf-8")
+    changed_test = write_test(root, "def test_changed():\n    assert True\n", "test_changed.py")
+
+    # 1. Implement derived debug run stays small and omits qualified readers.
+    impl_ws = _set_open_stage_run(ws, "implement", phases=["ph2-finish"])
+    impl_report = verify.run_debug_cases(impl_ws, [], feature=False)
+    if with_map:
+        assert impl_report is not None and impl_report.result == "passed"
+        assert unit_reader not in impl_report.suites["unit"]["required_subjects"]
+        assert integration_reader not in impl_report.suites["integration"]["required_subjects"]
+    else:
+        # Without a reach map, implement skips unbounded paths instead of running qualified readers.
+        assert impl_report is None or (
+            integration_reader not in impl_report.suites["integration"]["cases"]
+        )
+
+    # 2. Intermediate code-review while ph2-finish is still pending omits qualified readers.
+    inter_ws = _set_open_stage_run(ws, "code-review", phases=["ph1-core"])
+    inter_report = verify.run_debug_cases(inter_ws, [], feature=True)
+    assert inter_report is not None
+    assert integration_reader not in inter_report.suites["integration"]["required_subjects"]
+    if with_map:
+        assert inter_report.result == "passed"
+        assert unit_reader not in inter_report.suites["unit"]["required_subjects"]
+
+    # 3. Even after ph2-finish is implemented, a partial code-review leaving ph2-finish due omits them.
+    ws = state.load(root, SLUG)
+    ws.state["history"].append(
+        {
+            "seq": state.next_seq(ws.state),
+            "stage": "implement",
+            "phases": ["ph2-finish"],
+            "started": "2026-08-27T12:16:00Z",
+            "finished": "2026-08-27T12:18:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": state.head(root),
+            "verdict": "done",
+            "notes": "ph2",
+        }
+    )
+    state.save(ws)
+    partial_review_ws = _set_open_stage_run(ws, "code-review", phases=["ph1-core"])
+    partial_review = verify.run_debug_cases(partial_review_ws, [], feature=True)
+    assert partial_review is not None
+    assert integration_reader not in partial_review.suites["integration"]["required_subjects"]
+
+    # 4. Final code-review covering all due phases executes qualified readers and catches both failures.
+    final_review_ws = _set_open_stage_run(
+        ws, "code-review", phases=["ph1-core", "ph2-finish"]
+    )
+    failed_review = verify.run_debug_cases(final_review_ws, [], feature=True)
+    assert failed_review is not None and failed_review.result == "failed"
+    assert failed_review.required_selection_complete is True
+    assert unit_reader in failed_review.suites["unit"]["required_subjects"]
+    assert integration_reader in failed_review.suites["integration"]["required_subjects"]
+    assert (
+        failed_review.suites["unit"]["cases"][unit_reader + "::test_reads_inventory"]["outcome"]
+        == "failed"
+    )
+    assert (
+        failed_review.suites["integration"]["cases"][
+            integration_reader + "::test_mcp_reads_inventory"
+        ]["outcome"]
+        == "failed"
+    )
+
+    # 5. Repair the source so the readers pass; final code-review passes, security review reuses it,
+    #    and merge delivery retains the passing cases until target inputs change.
+    (root / source).write_text("TOOLS = ('alpha', 'gamma')\n", encoding="utf-8")
+    repaired_review = verify.run_debug_cases(final_review_ws, [], feature=True)
+    assert repaired_review is not None and repaired_review.result == "passed"
+    assert repaired_review.reused_from is None
+    assert unit_reader in repaired_review.suites["unit"]["required_subjects"]
+    assert integration_reader in repaired_review.suites["integration"]["required_subjects"]
+
+    sec_ws = _set_open_stage_run(
+        ws, "code-security-review", phases=["ph1-core", "ph2-finish"]
+    )
+    sec_report = verify.run_debug_cases(sec_ws, [], feature=True)
+    assert sec_report is not None and sec_report.result == "passed"
+    assert sec_report.reused_from == repaired_review.seq
+
+    commit_all(root)
+    if with_map:
+        reach.write(
+            root,
+            reach.ReachMap(
+                head=state.head(root),
+                recorded="",
+                modules={
+                    unit_reader: frozenset({source}),
+                    integration_reader: frozenset({source}),
+                    changed_test: frozenset({changed_test}),
+                    "backend/tests/test_smoke.py": frozenset(),
+                },
+            ),
+        )
+    delivery_decision, _ = affected.decide(SLUG, mode="reach", root=root, predict=False)
+    prior_runs = entries(ws)
+    delivery_suites, delivery_result, _ = verify.run_selected_cases(
+        root, SLUG, delivery_decision, prior_runs, "reach", retain_from="final"
+    )
+    assert delivery_result == "passed"
+    assert (
+        delivery_suites["unit"]["cases"][unit_reader + "::test_reads_inventory"]["retained"]
+        is True
+    )
+    assert (
+        delivery_suites["integration"]["cases"][
+            integration_reader + "::test_mcp_reads_inventory"
+        ]["retained"]
+        is True
+    )
+
+    # Moving inputs invalidates retained delivery outcomes.
+    (root / source).write_text("TOOLS = ('alpha', 'delta')\n", encoding="utf-8")
+    delivery_decision2, _ = affected.decide(SLUG, mode="reach", root=root, predict=False)
+    delivery_suites2, delivery_result2, _ = verify.run_selected_cases(
+        root, SLUG, delivery_decision2, prior_runs, "reach", retain_from="final"
+    )
+    assert delivery_result2 == "passed"
+    assert (
+        delivery_suites2["unit"]["cases"][unit_reader + "::test_reads_inventory"]["retained"]
+        is False
+    )
+    assert (
+        delivery_suites2["integration"]["cases"][
+            integration_reader + "::test_mcp_reads_inventory"
+        ]["retained"]
+        is False
+    )
+
+
+def test_ad559_review_reuse_and_resolve_closure_reject_missing_qualified_readers(
+    debug_workspace: Workspace,
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-559): review reuse and resolve closure
+    refuse earlier passes that omitted current qualified readers, whole-module
+    rules protect isolated edits in qualified readers, and covered resolve
+    reruns run current qualified readers without listing them on the CLI."""
+    root, source, unit_reader, integration_reader = _setup_content_reader_repo(
+        debug_workspace, with_map=True
+    )
+    ws = state.load(root, SLUG)
+    ws.state["phases"] = [
+        {"id": "ph1-core", "status": "required", "estimate_minutes": 10},
+        {"id": "ph2-finish", "status": "required", "estimate_minutes": 10},
+    ]
+    ws.state["history"].append(
+        {
+            "seq": state.next_seq(ws.state),
+            "stage": "implement",
+            "phases": ["ph1-core"],
+            "started": "2026-08-27T12:12:00Z",
+            "finished": "2026-08-27T12:15:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": state.head(root),
+            "verdict": "done",
+            "notes": "ph1",
+        }
+    )
+    ws.state["stage"] = "implement"
+    state.save(ws)
+
+    # Edit source without breaking tests so the intermediate review passes without qualified readers.
+    (root / source).write_text("TOOLS = ('alpha', 'ok')\n", encoding="utf-8")
+    inter_ws = _set_open_stage_run(ws, "code-review", phases=["ph1-core"])
+    inter_pass = verify.run_debug_cases(inter_ws, [], feature=True)
+    assert inter_pass is not None and inter_pass.result == "passed"
+    assert unit_reader not in inter_pass.suites["unit"]["required_subjects"]
+
+    # Now mark ph2-finish done on the exact same tree; final code-review MUST NOT reuse inter_pass.
+    ws = state.load(root, SLUG)
+    ws.state["history"].append(
+        {
+            "seq": state.next_seq(ws.state),
+            "stage": "implement",
+            "phases": ["ph2-finish"],
+            "started": "2026-08-27T12:16:00Z",
+            "finished": "2026-08-27T12:18:00Z",
+            "tool": "claude-code",
+            "model": "claude-sonnet-5",
+            "provider": "anthropic",
+            "effort": "high",
+            "base_commit": state.head(root),
+            "verdict": "done",
+            "notes": "ph2",
+        }
+    )
+    state.save(ws)
+    final_ws = _set_open_stage_run(ws, "code-review", phases=["ph1-core", "ph2-finish"])
+    fresh = verify.run_debug_cases(final_ws, [], feature=True)
+    assert fresh is not None and fresh.result == "passed"
+    assert fresh.reused_from is None
+    assert unit_reader in fresh.suites["unit"]["required_subjects"]
+    assert integration_reader in fresh.suites["integration"]["required_subjects"]
+
+    # Control: repeating final code-review on the same tree reuses the covered run.
+    reused = verify.run_debug_cases(final_ws, [], feature=True)
+    assert reused is not None and reused.reused_from == fresh.seq
+
+    # Whole-module rule on delivery-shaped debug run: an isolated test edit to a
+    # qualified reader still runs every case of that module.
+    isolated_source = (root / unit_reader).read_text(encoding="utf-8")
+    (root / unit_reader).write_text(
+        isolated_source.replace("assert 'beta' not in TOOLS", "assert 'beta' != TOOLS[0]"),
+        encoding="utf-8",
+    )
+    isolated_decision = selection(
+        root, [unit_reader], changed=(unit_reader,), qualified_readers=(unit_reader,)
+    )
+    iso_suites, iso_result, _ = verify.run_selected_cases(
+        root, SLUG, isolated_decision, [], "reach", retain_from="debug", delivery_shape=True
+    )
+    assert iso_result == "passed"
+    assert {
+        unit_reader + "::test_reads_inventory",
+        unit_reader + "::test_unchanged",
+    } <= set(iso_suites["unit"]["cases"])
+    (root / unit_reader).write_text(isolated_source, encoding="utf-8")
+
+    # Resolve closure refusal and positive control: break source so final review fails,
+    # open Missing test evidence resolve, reject an uncovered resolve run, then accept real rerun.
+    (root / source).write_text("TOOLS = ('alpha', 'beta')\n", encoding="utf-8")
+    failed = verify.run_debug_cases(final_ws, [], feature=True)
+    assert failed is not None and failed.result == "failed"
+    original_entry = entries(final_ws)[-1]
+    assert original_entry["feature_reader_modules"] == []
+
+    # Build resolve covering both phases on code-review.md.
+    resolve_ws = _missing_evidence_resolve(final_ws, original_entry)
+    for entry in resolve_ws.state["history"]:
+        if entry.get("stage") == "code-review":
+            entry["phases"] = ["ph1-core", "ph2-finish"]
+    state.save(resolve_ws)
+    resolve_ws = state.load(root, SLUG)
+    review_path = f"{resolve_ws.prefix}/code-review.md"
+
+    # Repair source and run the real resolve `--debug --feature` with empty CLI reader list.
+    (root / source).write_text("TOOLS = ('alpha', 'fixed')\n", encoding="utf-8")
+    rerun = verify.run_debug_cases(resolve_ws, [], feature=True)
+    assert rerun is not None and rerun.result == "passed"
+    assert rerun.feature_reader_modules == []
+    assert unit_reader in rerun.suites["unit"]["required_subjects"]
+    assert integration_reader in rerun.suites["integration"]["required_subjects"]
+
+    # Refusal: drop only the qualified reader modules from required_subjects on that passing rerun.
+    path = workspace.verification_path(root, SLUG)
+    saved_runs, _ = verify._load_records(path)
+    original_unit_subjects = list(saved_runs[-1]["suites"]["unit"]["required_subjects"])
+    original_integration_subjects = list(
+        saved_runs[-1]["suites"]["integration"]["required_subjects"]
+    )
+    saved_runs[-1]["suites"]["unit"]["required_subjects"] = [
+        subject for subject in original_unit_subjects if subject != unit_reader
+    ]
+    saved_runs[-1]["suites"]["integration"]["required_subjects"] = [
+        subject
+        for subject in original_integration_subjects
+        if subject != integration_reader
+    ]
+    verify._save_records(path, saved_runs)
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(resolve_ws, (review_path,))
+
+    # Control: restoring the exact same rerun unchanged closes Missing test evidence.
+    saved_runs[-1]["suites"]["unit"]["required_subjects"] = original_unit_subjects
+    saved_runs[-1]["suites"]["integration"]["required_subjects"] = (
+        original_integration_subjects
+    )
+    verify._save_records(path, saved_runs)
+    cited = verify.require_resolved_test_evidence(resolve_ws, (review_path,))
+    assert any(f"verification run {rerun.seq}" in line for line in cited)
+
+
+def test_ad559_qualified_readers_do_not_repeat_browser_or_covered_command_checks(
+    debug_workspace: Workspace,
+) -> None:
+    """ADLC keep-list items 6 and 7 (AD-559): expanding Python selection with
+    qualified content readers at final code review does not trigger deferred
+    browser checks or repeat an already-covered non-deferred final command check."""
+    root, source, unit_reader, _integration_reader = _setup_content_reader_repo(
+        debug_workspace, with_map=True
+    )
+    frontend_log = root.parent / (root.name + "-frontend.log")
+    browser_log = root.parent / (root.name + "-browser.log")
+    cfg_path = root / ".adlc/config.yml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg.setdefault("checks", {})["commands"] = [
+        {
+            "name": "frontend-build",
+            "scope": "final",
+            "paths": ["web/"],
+            "command": [
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(frontend_log)!r}).open('a').write('run\\n')",
+            ],
+        },
+        {
+            "name": "browser-e2e",
+            "scope": "final",
+            "paths": ["web/"],
+            "requires": {"primary_checkout": True},
+            "command": [
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(browser_log)!r}).open('a').write('run\\n')",
+            ],
+        },
+    ]
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    (root / "web").mkdir(exist_ok=True)
+    (root / "web/app.js").write_text("export const v = 1;\n", encoding="utf-8")
+    commit_all(root)
+    advance_default_branch(root)
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=state.head(root),
+            recorded="",
+            modules={
+                unit_reader: frozenset({source}),
+                "backend/tests/test_smoke.py": frozenset(),
+            },
+        ),
+    )
+
+    # Edit both web/app.js (triggers frontend-build + browser-e2e) and backend/inventory.py (qualified reader).
+    (root / "web/app.js").write_text("export const v = 2;\n", encoding="utf-8")
+    (root / source).write_text("TOOLS = ('alpha', 'ok')\n", encoding="utf-8")
+
+    # Implement derived run executes frontend-build once, skips deferred browser-e2e, omits unit_reader.
+    impl_ws = _set_open_stage_run(debug_workspace, "implement")
+    impl_report = verify.run_debug_cases(impl_ws, [], feature=False)
+    assert impl_report is not None and impl_report.result == "passed"
+    assert frontend_log.read_text(encoding="utf-8").splitlines() == ["run"]
+    assert not browser_log.exists()
+    assert unit_reader not in impl_report.suites["unit"]["required_subjects"]
+
+    # Final code-review adds unit_reader without repeating frontend-build or running browser-e2e.
+    review_ws = _set_open_stage_run(debug_workspace, "code-review")
+    review_report = verify.run_debug_cases(review_ws, [], feature=True)
+    assert review_report is not None and review_report.result == "passed"
+    assert unit_reader in review_report.suites["unit"]["required_subjects"]
+    assert frontend_log.read_text(encoding="utf-8").splitlines() == ["run"]
+    assert not browser_log.exists()
+    carried_build = [c for c in review_report.checks if c.name == "frontend-build"]
+    assert carried_build and carried_build[0].origin_run == impl_report.seq
+

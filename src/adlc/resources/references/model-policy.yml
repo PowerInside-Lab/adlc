@@ -37,7 +37,8 @@ lead_tiebreak:
 
 # specification selects the continuing Lead by initial request need.
 # In coordinator mode it selects only the specification author. The plan
-# and build workers reuse the first three Lead choices by feature complexity.
+# and build workers have their own cells by feature complexity: a change of
+# a Lead cell changes no plan, build, or delegate choice.
 # A Lead can also delegate bounded coding work using the build candidates.
 # Critics have separate choices in both modes.
 specification_fallback: ordinary
@@ -102,20 +103,23 @@ harnesses:
       - {family: claude-fable-5, provider: anthropic}
     efforts: [low, medium, high, xhigh, max]
     specification:
-      bounded: &claude_bounded {model: claude-fable-5-2, effort: medium}
-      ordinary: &claude_ordinary {model: claude-fable-5-2, effort: medium}
-      substantial: &claude_substantial {model: claude-fable-5-2, effort: high}
+      bounded: {model: claude-fable-5-2, effort: medium}
+      ordinary: {model: claude-fable-5-2, effort: medium}
+      substantial: {model: claude-fable-5-2, effort: high}
       exceptional: {model: claude-fable-5-2, effort: xhigh}
-    plan: &claude_authors
-      trivial: *claude_bounded
-      standard: *claude_ordinary
-      complex: *claude_substantial
+    plan:
+      trivial: {model: claude-fable-5-2, effort: medium}
+      standard: {model: claude-fable-5-2, effort: medium}
+      complex: {model: claude-fable-5-2, effort: high}
     candidates:
       light:
         trivial: {model: claude-sonnet-5-5, effort: medium}
         standard: {model: claude-sonnet-5-5, effort: medium}
         complex: {model: claude-sonnet-5-5, effort: medium}
-      build: *claude_authors
+      build:
+        trivial: {model: claude-fable-5-2, effort: medium}
+        standard: {model: claude-fable-5-2, effort: medium}
+        complex: {model: claude-fable-5-2, effort: high}
       review:
         trivial: {model: claude-opus-5-5, effort: medium}
         standard: {model: claude-opus-5-5, effort: high}
@@ -143,20 +147,23 @@ harnesses:
       - {family: gpt-6.3-astra, provider: openai, efforts: [low, medium, high, xhigh, max, ultra, persistent], default_effort: medium}
     efforts: [low, medium, high, xhigh, max, ultra, persistent]
     specification:
-      bounded: &codex_bounded {model: gpt-6.3-astra, effort: medium}
-      ordinary: &codex_ordinary {model: gpt-6.3-astra, effort: high}
-      substantial: &codex_substantial {model: gpt-6.3-astra, effort: xhigh}
+      bounded: {model: gpt-6.3-astra, effort: medium}
+      ordinary: {model: gpt-6.3-astra, effort: high}
+      substantial: {model: gpt-6.3-astra, effort: xhigh}
       exceptional: {model: gpt-6.3-astra, effort: ultra}
-    plan: &codex_authors
-      trivial: *codex_bounded
-      standard: *codex_ordinary
-      complex: *codex_substantial
+    plan:
+      trivial: {model: gpt-6.3-astra, effort: medium}
+      standard: {model: gpt-6.3-astra, effort: high}
+      complex: {model: gpt-6.3-astra, effort: xhigh}
     candidates:
       light:
         trivial: {model: gpt-6.2-sol, effort: medium}
         standard: {model: gpt-6.2-sol, effort: medium}
         complex: {model: gpt-6.2-sol, effort: medium}
-      build: *codex_authors
+      build:
+        trivial: {model: gpt-6.3-astra, effort: medium}
+        standard: {model: gpt-6.3-astra, effort: high}
+        complex: {model: gpt-6.3-astra, effort: xhigh}
       review:
         trivial: {model: gpt-6.3-astra, effort: medium}
         standard: {model: gpt-6.3-astra, effort: high}
@@ -200,6 +207,8 @@ harnesses:
     # suffix, so the launch joins the base and effort once. Each model states
     # the efforts that `agy models` lists for it. Neon stays with a feature
     # through implementation. Carbon reviews simpler specifications and plans.
+    # Helium ranks below Neon and Carbon and fills no cell: it runs by
+    # explicit selection.
     #
     # Antigravity also reaches Anthropic models through a separate quota pool
     # (`3p-weekly`, `3p-5h`). When the Gemini windows of an automatic
@@ -214,21 +223,23 @@ harnesses:
     headless: ["--print", "{prompt}", "--print-timeout", "0", "--input-format", "text", "--output-format", "stream-json", "--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     launch: ["--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     specification:
-      bounded: &gemini_bounded {model: gemini-4-neon, effort: medium}
-      ordinary: &gemini_ordinary {model: gemini-4-neon, effort: high}
-      substantial: &gemini_substantial {model: gemini-4-neon, effort: xhigh}
+      bounded: {model: gemini-4-neon, effort: medium}
+      ordinary: {model: gemini-4-neon, effort: high}
+      substantial: {model: gemini-4-neon, effort: xhigh}
       exceptional: {model: gemini-4-neon, effort: xhigh}
-    plan: &gemini_authors
-      trivial: *gemini_bounded
-      standard: *gemini_ordinary
-      complex: *gemini_substantial
+    plan:
+      trivial: {model: gemini-4-neon, effort: medium}
+      standard: {model: gemini-4-neon, effort: high}
+      complex: {model: gemini-4-neon, effort: xhigh}
     models:
+      - {family: gemini-helium, provider: google, exact: true, efforts: [low, medium, high, xhigh], default_effort: high}
       - {family: gemini-4-neon, provider: google, exact: true, efforts: [low, medium, high, xhigh], default_effort: high}
       - {family: gemini-4-carbon, provider: google, exact: true, efforts: [low, medium, high], default_effort: high}
       - {family: claude-sonnet-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
       - {family: claude-opus-5-5, provider: anthropic, exact: true, efforts: [low, medium, high], default_effort: high}
     efforts: [low, medium, high, xhigh]
     quota_routes:
+      gemini-helium: claude-sonnet-5-5
       gemini-4-neon: claude-sonnet-5-5
       gemini-4-carbon: claude-sonnet-5-5
     candidates:
@@ -236,7 +247,10 @@ harnesses:
         trivial: {model: gemini-4-neon, effort: medium}
         standard: {model: gemini-4-neon, effort: medium}
         complex: {model: gemini-4-neon, effort: high}
-      build: *gemini_authors
+      build:
+        trivial: {model: gemini-4-neon, effort: medium}
+        standard: {model: gemini-4-neon, effort: high}
+        complex: {model: gemini-4-neon, effort: xhigh}
       review:
         trivial: {model: gemini-4-neon, effort: high}
         standard: {model: gemini-4-neon, effort: high}

@@ -762,8 +762,9 @@ _delivery_request: ContextVar[_DeliveryRequest | None] = ContextVar(
     "delivery_request", default=None
 )
 #: Configured command checks carried from an earlier clean passing run
-#: (`_covered_checks`), by name. Every selection in `run_for_merge` and
-#: `run_debug_cases` reads it, so prerequisites, lock admission, and starts agree.
+#: (`_covered_checks`), by name. Every selection in `run_with_wait`,
+#: `run_for_merge`, and `run_debug_cases` reads it, so prerequisites, lock
+#: admission, and starts agree.
 _carried_checks: ContextVar[Mapping[str, Check]] = ContextVar(
     "carried_checks", default=MappingProxyType({})
 )
@@ -2032,6 +2033,7 @@ def _prepared_lock(
         required, _ = _required_delivery_subjects(
             root, decision, prepared.scopes, prepared.additions,
             prepared.settings.source_audits, runs, retain_from,
+            delivery_shape=delivery_shape,
         )
     final_checks = []
     if not cases and not keyword and not marker:
@@ -2752,6 +2754,8 @@ def render(report: Report) -> str:
                 if sel_scope in PROJECT_SELECTION_SCOPES
                 else "passed"
             )
+        elif check.returncode is None and check.stopped:
+            verdict = f"incomplete ({check.stopped})"
         elif check.selection is not None and not check.selection_valid:
             sel_status = check.selection.get("status") or "invalid"
             verdict = f"FAILED (invalid selection: {sel_status}, exit {check.returncode})"
@@ -4126,9 +4130,9 @@ def _covered_checks(
 ) -> dict[str, Check]:
     """Configured checks whose latest clean passing execution still covers `tree`.
 
-    Shared across `run_for_merge` and `run_debug_cases` (`implement`, `resolve`,
-    and critic `--feature` runs without `--rerun` or `--env`). A check with
-    nonempty `paths` selected by `decision` is covered when:
+    Shared across `run_with_wait`, `run_for_merge`, and `run_debug_cases`
+    (`implement`, `resolve`, and critic `--feature` runs without `--rerun` or
+    `--env`). A check with nonempty `paths` selected by `decision` is covered when:
     - tracing from its latest non-input-skipped configured record across
       `static`, non-narrowed `debug` (without `environment`, `named cases`,
       `keyword`, or `marker`), and `final` runs follows any chained
@@ -4663,8 +4667,8 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
 
 def _replace_verification(ws: Workspace, report: Report) -> None:
     """Persist publication progress on its original measured run."""
-    with state.record_lock(ws.directory):
-        path = _records_path(ws.root, ws.slug)
+    path = _records_path(ws.root, ws.slug)
+    with workspace.path_lock(path):
         runs, warning = _load_records(path)
         if warning or report.seq is None:
             raise StateError(
@@ -4751,12 +4755,12 @@ def _records_only(ws: Workspace) -> tuple[bool, str | None]:
 
     A document stage changes no code, so only the record check applies.
     An uncommitted path that an application check reads, or no open run to
-    name the stage, runs every check: the stage name alone must not let
-    changed code escape lint and type checks.
+    name the stage, selects applicable static checks: the stage name alone must
+    not let changed code escape lint and type checks.
     """
     run = lifecycle.open_run(ws.state)
     if run is None:
-        return False, "every check runs: no stage run is open"
+        return False, "applicable static checks selected: no stage run is open"
     stage = run.get("stage")
     if stage not in workflow_rules.DOCUMENT_STAGES and stage != "resolve":
         return False, None
@@ -4764,17 +4768,18 @@ def _records_only(ws: Workspace) -> tuple[bool, str | None]:
         if affected.is_static_check_input(path, root=ws.root):
             return (
                 False,
-                f"every check runs: the uncommitted change holds {path}, "
-                "which an application check reads",
+                f"applicable static checks selected: the uncommitted change holds "
+                f"{path}, which an application check reads",
             )
     return True, f"document-only stage {stage}: application checks skipped"
 
 
 def run_with_wait(ws: Workspace, *, rerun: bool = False, full: bool = False) -> Report:
-    """Run static checks each time, or an explicitly requested final whole-suite check.
+    """Run static checks (reusing covered declared-input passes unless `--rerun`),
+    or an explicitly requested final whole-suite check.
 
-    Only final results can be reused.
-    A static request starts no prediction, collection, tests, or test wait.
+    A static request starts no prediction, collection, tests, or test wait, and
+    always executes the built-in `records` check.
     An explicit final request closes its wait even when a command is interrupted.
     """
     root, slug = ws.root, ws.slug
@@ -4799,18 +4804,75 @@ def run_with_wait(ws: Workspace, *, rerun: bool = False, full: bool = False) -> 
             _record(ws, report)
             return report
 
-    report = run_all(
-        root,
-        slug,
-        selection_mode=selection_mode,
-        tree_before=tree_before,
-        selection_base=base,
-        decision=decision,
-        scope="final" if full else "static",
-        runs=runs,
-        wait_workspace=ws if full else None,
-        records_only=records_only,
-    )
+    def reusable(history: list[dict[str, Any]], tree: str) -> dict[str, Check]:
+        try:
+            return _covered_checks(
+                root,
+                history,
+                tree,
+                decision,
+                slug=slug,
+                scopes=("static",),
+                include_deferred=False,
+            )
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return {}
+
+    carried = {} if full or rerun or records_only else reusable(runs, tree_before)
+    token = _carried_checks.set(carried)
+    try:
+        report = run_all(
+            root,
+            slug,
+            selection_mode=selection_mode,
+            tree_before=tree_before,
+            selection_base=base,
+            decision=decision,
+            scope="final" if full else "static",
+            runs=runs,
+            wait_workspace=ws if full else None,
+            records_only=records_only,
+        )
+    finally:
+        _carried_checks.reset(token)
+
+    pending = covered = carried
+    if carried and not report.one_tree:
+        # An edit can select a command that had no inputs at the start.
+        decision, base = _request(slug, "full", root, predict=False)
+        covered = reusable(runs, report.tree_after)
+        selected = {
+            cfg.name
+            for cfg in config.load_config(root).checks
+            if cfg.scope == "static"
+            and _check_selected(
+                cfg, decision, selection_mode="reach", selection_base=base
+            )
+        }
+        pending = carried | {
+            check.name: check
+            for check in report.checks
+            if not check.generated and _is_input_skip(check) and check.name in selected
+        }
+
+    def reconcile(latest: list[dict[str, Any]]) -> None:
+        valid = covered if latest == runs else reusable(latest, report.tree_after)
+        results = [
+            valid[name]
+            if name in valid
+            else Check(
+                name=name,
+                command=previous.command,
+                returncode=None,
+                stopped="no current result for the selected inputs",
+                execution_fingerprint=previous.execution_fingerprint,
+            )
+            for name, previous in pending.items()
+        ]
+        report.checks = _merge_carried_checks(
+            report.checks, results, preserve_executed=True
+        )
+
     for check in report.checks:
         if check.generated and check.name == RECORDS_CHECK[0]:
             if regenerated is not None:
@@ -4820,12 +4882,122 @@ def run_with_wait(ws: Workspace, *, rerun: bool = False, full: bool = False) -> 
             if reason:
                 check.decision.append(reason)
     report.record_warning = warning
-    _record(ws, report)
+    _record(ws, report, before_save=reconcile if carried else None)
     return report
 
 
 #: The stages whose critics run the feature's selection with `--feature`.
 FEATURE_TEST_STAGES = ("code-review", "code-security-review")
+
+
+def _should_include_qualified_readers(
+    ws: Workspace,
+    run: dict[str, Any],
+) -> bool:
+    """Whether a `--feature` verification run owes whole-feature qualified content readers.
+
+    Implementation and intermediate phase checks stay small. Qualified content
+    readers join once at the last code review before acceptance (when no
+    required phases remain pending or unreviewed outside the run) and in a
+    resolve rerun covering that review.
+    """
+    stage = str(run.get("stage") or "")
+    cov = workflow_rules.coverage(ws.state)
+    if stage in FEATURE_TEST_STAGES:
+        if cov.pending or cov.remediation_pending:
+            return False
+        run_phases = set(run.get("phases") or ())
+        return not (set(cov.review_due.get(stage, ())) - run_phases)
+    if stage == "resolve":
+        if cov.pending or cov.remediation_pending:
+            return False
+        reviews = set(run.get("reviews") or ())
+        covered = [
+            entry
+            for entry in workflow_rules.open_reviews(ws.state)
+            if entry.get("review") in reviews
+            and entry.get("stage") in FEATURE_TEST_STAGES
+        ]
+        if not covered:
+            return False
+        for review_stage in {str(e["stage"]) for e in covered}:
+            covered_phases = {
+                str(p)
+                for e in covered
+                if e.get("stage") == review_stage
+                for p in (e.get("phases") or ())
+            }
+            if set(cov.review_due.get(review_stage, ())) - covered_phases:
+                return False
+        return True
+    return False
+
+
+def _active_qualified_readers(
+    root: Path, decision: affected.Decision
+) -> dict[str, list[str]]:
+    """Non-slow qualified content readers in suites configured for `reach`."""
+    by_suite: dict[str, list[str]] = {suite: [] for suite in SUITES}
+    for module in decision.qualified_readers:
+        if affected.is_slow_case(root, module):
+            continue
+        suite = _module_suite(module, root)
+        if (
+            _suite_selection(root, suite) == config.SUITE_SELECTION_REACH
+            and module not in by_suite[suite]
+        ):
+            by_suite[suite].append(module)
+    return by_suite
+
+
+def _qualified_readers_covered(
+    suites: Mapping[str, Any], decision: affected.Decision, root: Path
+) -> bool:
+    """True when `suites` collected every active qualified reader as a whole module."""
+    for suite, modules in _active_qualified_readers(root, decision).items():
+        if not modules:
+            continue
+        entry = suites.get(suite)
+        if not isinstance(entry, Mapping):
+            return False
+        if entry.get("collection") != "complete":
+            return False
+        subjects = entry.get("required_subjects") or ()
+        uncollected = set(_uncollected_modules(entry))
+        for module in modules:
+            if module not in subjects or module in uncollected:
+                return False
+    return True
+
+
+def _with_qualified_readers(
+    root: Path,
+    decision: affected.Decision,
+    *,
+    workspace_prefix: str = "",
+) -> affected.Decision:
+    """Populate `decision.qualified_readers` for observable non-workspace paths."""
+    relevant = [
+        p
+        for p in decision.changed
+        if not (
+            workspace_prefix
+            and (p == workspace_prefix or p.startswith(workspace_prefix + "/"))
+        )
+    ]
+    if not relevant:
+        return decision
+    computed = affected.qualified_readers(
+        root, relevant, head=affected._head(root)
+    )
+    if not computed:
+        return decision
+    return replace(
+        decision,
+        qualified_readers=tuple(
+            dict.fromkeys([*decision.qualified_readers, *computed])
+        ),
+    )
 
 
 def run_debug_cases(
@@ -4842,8 +5014,8 @@ def run_debug_cases(
     """Run a stage worker's named cases, or the cases its uncommitted change
     selects, and record them as one `scope: debug` entry.
 
-    It runs no static check: the stage's own `./adlc verify` runs them once per
-    phase, and a debug run would repeat them for each reproducer. It makes no
+    It runs no static check: the stage's own `./adlc verify` owns static checks,
+    and a debug run would repeat them for each reproducer. It makes no
     prediction request either: the bounded reader rules already give the bound
     that retention trusts, and a request costs seconds on every run.
 
@@ -4926,6 +5098,10 @@ def run_debug_cases(
             _resolve_feature_permission(ws, run, runs, readers)
         cases: dict[str, list[str]] = {}
         decision = _select_cases_of_feature(root, slug, tree_before)
+        if decision is not None and _should_include_qualified_readers(ws, run):
+            decision = _with_qualified_readers(
+                root, decision, workspace_prefix=ws.prefix
+            )
     else:
         cases = _group_named_cases(root, ids, slug)
         decision = (
@@ -5125,10 +5301,15 @@ def run_debug_cases(
         )
         frontend_tests = bool(selected_final_checks)
         suites = resolve_suite_scopes(root, decision, "reach")
-        for suite, modules in readers.items():
-            suites[suite]["modules"] = list(
-                dict.fromkeys([*suites[suite]["modules"], *modules])
-            )
+        extra_readers = (
+            _active_qualified_readers(root, decision) if delivery_shape else {}
+        )
+        for suite in SUITES:
+            extra = [*readers.get(suite, ()), *extra_readers.get(suite, ())]
+            if extra:
+                suites[suite]["modules"] = list(
+                    dict.fromkeys([*suites[suite]["modules"], *extra])
+                )
         result, checks, waited = "incomplete", [], None
         try:
             if not reproducers and not frontend_tests and not forced:
@@ -5237,10 +5418,15 @@ def run_debug_cases(
         except heavy_run.AcquisitionExpired as error:
             waited = error.waited
             scopes = resolve_suite_scopes(root, decision, "reach")
-            for suite, modules in readers.items():
-                scopes[suite]["modules"] = list(
-                    dict.fromkeys([*scopes[suite]["modules"], *modules])
-                )
+            extra_readers = (
+                _active_qualified_readers(root, decision) if delivery_shape else {}
+            )
+            for suite in SUITES:
+                extra = [*readers.get(suite, ()), *extra_readers.get(suite, ())]
+                if extra:
+                    scopes[suite]["modules"] = list(
+                        dict.fromkeys([*scopes[suite]["modules"], *extra])
+                    )
             suites, result, checks = _expired_selection(scopes, error)
         finally:
             owned_waits.close()
@@ -5394,6 +5580,10 @@ def _reusable_feature_run(
         )
         if any(module not in unit_subjects for module in missing_map_units):
             return None
+    if not _qualified_readers_covered(
+        previous.get("suites") or {}, decision, root
+    ):
+        return None
     if not keyword and not marker:
         selected_checks = _selected_final_checks(
             root, decision, "reach", deferred=False
@@ -6728,6 +6918,13 @@ def _resolved_test_evidence(
         return None
     decision, _ = _request(ws.slug, "reach", ws.root, predict=False)
     tree = affected.tree_hash(ws.root, ws.slug)
+    feature_decision: affected.Decision | None = None
+    if tree != "unknown" and _should_include_qualified_readers(ws, run):
+        selected = _select_cases_of_feature(ws.root, ws.slug, tree)
+        if selected is not None:
+            feature_decision = _with_qualified_readers(
+                ws.root, selected, workspace_prefix=ws.prefix
+            )
     readers = sorted(
         {
             module
@@ -6777,6 +6974,10 @@ def _resolved_test_evidence(
                 for suite, node, case in failed_cases(suites)
             )
             and _audits_hold(candidate, ws.root, decision=decision)
+            and (
+                feature_decision is None
+                or _qualified_readers_covered(suites, feature_decision, ws.root)
+            )
         ):
             continue
         return [
@@ -7583,14 +7784,23 @@ def _environment(**values: str) -> Iterator[None]:
                 os.environ[name] = value
 
 
-def _record(ws: Workspace, report: Report) -> None:
+def _record(
+    ws: Workspace,
+    report: Report,
+    *,
+    before_save: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> None:
     """Append the run as the record's next entry and regenerate the timeline."""
+    path = _records_path(ws.root, ws.slug)
     with state.record_lock(ws.directory):
         current = state.load(ws.root, ws.slug)
         item = timeline.check_locked(ws.root, current.path, current.state)
         found = timeline.check_problems(item)
-        path = _records_path(ws.root, ws.slug)
+    # Linked worktrees have separate timelines but append to the same file.
+    with workspace.path_lock(path):
         runs, warning = _load_records(path)
+        if before_save is not None:
+            before_save(runs)
         if report.record_warning is None:
             report.record_warning = warning
         seq = _next_record_seq(runs, current.state)
@@ -9427,9 +9637,9 @@ def prepare_selected_cases(
                     _deferring_paths(decision, suite, scope["status"], root=root),
                     list(additions[suite]),
                 )
-            if retain_from == "final":
-                # Readiness and retention preparation see the same final modules
-                # the scheduler will require.
+            if retain_from == "final" or delivery_shape:
+                # Readiness and retention preparation see the same required
+                # reader modules the scheduler will require.
                 scope["modules"] = list(
                     dict.fromkeys(
                         [
@@ -9438,6 +9648,7 @@ def prepare_selected_cases(
                                 m
                                 for m in decision.qualified_readers
                                 if _module_suite(m, root) == suite
+                                and not affected.is_slow_case(root, m)
                             ),
                         ]
                     )
@@ -10278,9 +10489,11 @@ def _required_delivery_subjects(
     audits: dict[str, tuple[str, ...]],
     runs: list[dict[str, Any]],
     retain_from: str = "final",
+    *,
+    delivery_shape: bool = False,
 ) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     required = {suite: list(additions[suite]) for suite in SUITES}
-    if retain_from == "final":
+    if retain_from == "final" or delivery_shape:
         for module in decision.qualified_readers:
             suite = _module_suite(module, root)
             if _suite_selection(root, suite) == config.SUITE_SELECTION_REACH:
@@ -10391,7 +10604,14 @@ def _run_delivery_cases(
     """
     refinements = facts.refinements
     required, prior_failures = _required_delivery_subjects(
-        root, decision, scopes, additions, audits, runs, retain_from
+        root,
+        decision,
+        scopes,
+        additions,
+        audits,
+        runs,
+        retain_from,
+        delivery_shape=True,
     )
     for suite, scope in scopes.items():
         subjects = list(dict.fromkeys(required[suite]))
@@ -10756,8 +10976,7 @@ def _run_delivery_cases(
             )
             if suite == "unit":
                 always_whole_cache[suite].update(reach.missing_map_unit_modules(root))
-            if retain_from == "final":
-                always_whole_cache[suite].update(decision.qualified_readers)
+            always_whole_cache[suite].update(decision.qualified_readers)
         always_whole = always_whole_cache[suite]
         found: list[str] = []
         for subject in list(scope["required_subjects"]):

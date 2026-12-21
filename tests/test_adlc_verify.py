@@ -5037,7 +5037,7 @@ def test_delivery_check_traces_copied_full_run_reused_from_and_refuses_interveni
 
     fail_flag = tmp_path / "report" / "fail-lint"
     fail_flag.write_text("1", encoding="utf-8")
-    failed_static = verify.run_with_wait(ws)
+    failed_static = verify.run_with_wait(ws, rerun=True)
     assert not failed_static.passed and failed_static.scope == "static"
     assert failed_static.tree_before == failed_static.tree_after == full3.tree_after
     assert _starts(tmp_path, "lint") == 3
@@ -7159,7 +7159,9 @@ def test_explicit_check_provenance_separates_generated_and_configured_checks(
 
     # Refusal proof (F8 configured failure control): failing configured `unit-readiness` forces rerun.
     (tmp_path / "report" / "fail-cfg-readiness").write_text("1", encoding="utf-8")
-    assert not verify.run_with_wait(_set_open_stage(state.load(tmp_path, "demo"), "close", 3)).passed
+    assert not verify.run_with_wait(
+        _set_open_stage(state.load(tmp_path, "demo"), "close", 3), rerun=True
+    ).passed
     (tmp_path / "report" / "fail-cfg-readiness").unlink()
     after_cfg_fail = verify.run_for_merge(state.load(tmp_path, "demo"), target=advanced_target)
     assert after_cfg_fail.passed and _starts(tmp_path, "cfg-readiness") == 3
@@ -7580,3 +7582,173 @@ def test_pytest_suite_selection_changed_tests_and_none(
     assert verify.final_check_names(tmp_path) == ()
     assert verify.final_check_names(tmp_path, include_disabled=True) == ("browser-e2e",)
 
+
+def test_run_with_wait_reuses_declared_input_static_checks_and_honors_invalidation(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-701, items 6 and 7. Only a covered command can skip execution."""
+    monkeypatch.setattr(
+        verify, "RECORDS_CHECK", ("records", tuple(_counting("records")))
+    )
+    monkeypatch.delenv("DEBUG", raising=False)
+    _write_start_counter(tmp_path)
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {
+                "name": "web-lint",
+                "command": _counting("lint"),
+                "paths": ["web/src/"],
+                "invalidate_on": ["web/tsconfig.json"],
+                "prerequisite": _counting("lint-prereq"),
+            },
+            {"name": "always", "command": _counting("always"), "paths": []},
+        ],
+    )
+    _commit_change(
+        tmp_path, "web/src/app.ts", "export const app = 2;\n", "feature edit"
+    )
+
+    def run(*, rerun: bool = False) -> verify.Report:
+        return verify.run_with_wait(state.load(tmp_path, ws.slug), rerun=rerun)
+
+    def lint(report: verify.Report) -> verify.Check:
+        return next(c for c in report.checks if c.name == "web-lint")
+
+    first = run()
+    assert first.passed
+    (ws.directory / "notes.md").write_text("record update\n")
+    _commit_change(tmp_path, "unrelated/readme.txt", "hello\n", "unrelated edit")
+    second = run()
+    assert second.passed and lint(second).origin_run == first.seq
+    assert lint(second).seconds is None
+    assert _starts(tmp_path, "lint") == _starts(tmp_path, "lint-prereq") == 1
+    assert _starts(tmp_path, "always") == _starts(tmp_path, "records") == 2
+
+    forced = run(rerun=True)
+    assert forced.passed and lint(forced).origin_run is None
+    assert _starts(tmp_path, "lint") == _starts(tmp_path, "lint-prereq") == 2
+    assert lint(run()).origin_run == forced.seq
+
+    def expect_execution() -> None:
+        starts = _starts(tmp_path, "lint")
+        current = run()
+        assert current.passed and lint(current).origin_run is None
+        assert _starts(tmp_path, "lint") == starts + 1
+
+    _commit_change(tmp_path, "web/tsconfig.json", '{"strict": true}\n', "config edit")
+    expect_execution()
+    monkeypatch.setenv("DEBUG", "1")
+    expect_execution()
+    with (tmp_path / ".adlc/config.yml").open("a") as stream:
+        stream.write("\n# updated\n")
+    expect_execution()
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 3;\n", "input edit")
+    expect_execution()
+
+    # A forced failure arrives after selection and before the pending run saves.
+    run_all = verify.run_all
+    for failure in ("fail-lint", "fail-lint-prereq"):
+        marker = tmp_path / "report" / failure
+
+        def overlap(*args: Any, marker: Path = marker, **kwargs: Any) -> verify.Report:
+            report = run_all(*args, **kwargs)
+            monkeypatch.setattr(verify, "run_all", run_all)
+            marker.touch()
+            assert not run(rerun=True).passed
+            marker.unlink()
+            return report
+
+        monkeypatch.setattr(verify, "run_all", overlap)
+        pending = run()
+        assert not pending.passed and lint(pending).origin_run is None
+        assert not _verification_runs(tmp_path)[-1]["passed"]
+        expect_execution()
+
+
+@pytest.mark.parametrize("backend_selected", [True, False])
+def test_static_edit_during_reuse_preserves_only_covered_results(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    backend_selected: bool,
+) -> None:
+    """AD-701, items 6 and 7. The edit can also select a new command."""
+    _write_start_counter(tmp_path)
+    records = _script(
+        tmp_path,
+        "edit_during_records",
+        "from pathlib import Path\n"
+        "if Path('report/edit').exists():\n"
+        "    Path('backend.py').write_text('value = 2')",
+    )
+    monkeypatch.setattr(verify, "RECORDS_CHECK", ("records", records))
+    ws = _init_selection_git_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        commands=[
+            {"name": "web", "command": _counting("web"), "paths": ["web/src/"]},
+            {
+                "name": "backend",
+                "command": _counting("backend"),
+                "paths": ["backend.py"],
+            },
+        ],
+    )
+    _commit_change(tmp_path, "web/src/app.ts", "export const app = 2;\n", "web edit")
+    if backend_selected:
+        _commit_change(tmp_path, "backend.py", "value = 1", "backend edit")
+    first = verify.run_with_wait(ws)
+    assert first.passed
+    (tmp_path / "report/edit").touch()
+    changed = verify.run_with_wait(state.load(tmp_path, ws.slug))
+    assert not changed.one_tree and not changed.passed
+    saved = _verification_runs(tmp_path)[-1]
+    assert not saved["passed"]
+    checks = {c["name"]: c for c in saved["checks"]}
+    assert checks["web"]["origin_run"] == first.seq
+    if backend_selected:
+        assert checks["backend"]["returncode"] is None
+        assert checks["backend"].get("origin_run") is None
+    assert verify.run_with_wait(state.load(tmp_path, ws.slug)).passed
+    assert _starts(tmp_path, "web") == 1
+    assert _starts(tmp_path, "backend") == (2 if backend_selected else 1)
+
+
+def test_linked_worktrees_keep_both_verification_results(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> None:
+    """Item 2. Both worktrees append to the same verification history."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    primary, linked = tmp_path / "primary", tmp_path / "linked"
+    primary.mkdir()
+    ws = _verify_workspace(primary, git_template, clone_repository)
+    subprocess.run(["git", "add", "-A"], cwd=primary, check=True)
+    subprocess.run(["git", "commit", "-qm", "feature"], cwd=primary, check=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "--detach", str(linked)],
+        cwd=primary,
+        check=True,
+    )
+    other = state.load(linked, ws.slug)
+    passed = _report()
+    failed = _report(checks=[verify.Check("lint", "make lint", returncode=1)])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(verify._record, other, failed)
+        verify._record(ws, passed)
+        writer.result()
+    assert passed.seq != failed.seq
+    assert {r["seq"]: r["passed"] for r in _verification_runs(primary)} == {
+        passed.seq: True,
+        failed.seq: False,
+    }
