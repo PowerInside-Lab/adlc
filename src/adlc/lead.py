@@ -2261,7 +2261,10 @@ def _finalize_child(root: Path, slug: str, request: str, *, lazy: bool = False) 
         ),
         "usage": measured["usage"],
         "report_digest": hashlib.sha256(report_bytes).hexdigest() if report_bytes else "",
-        "reviewed_tree": runtime.get("reviewed_tree") or affected.tree_hash(root, slug),
+        "reviewed_tree": (
+            runtime.get("reviewed_tree") or "unknown"
+            if child["role"] == "critic" else affected.tree_hash(root, slug)
+        ),
         "exit_sha": state.head(root),
         "lazy": lazy,
         "verdict": verdict,
@@ -2407,8 +2410,10 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
         ambiguous = captured and (lazy or result.get("lazy")) and (
             bool(outside) or result["exit_sha"] != child["input_sha"]
         )
-        if not removed and not ambiguous and (outside or (captured and result["exit_sha"] != child["input_sha"])):
-            raise state.StateError("The child changed the revision or files outside its assigned scope.",
+        # A checkout diff cannot identify the writer. Import a captured report
+        # against its starting tree. Delivery checks coverage of later changes.
+        if not captured and not removed and outside:
+            raise state.StateError("The child changed a file outside its assigned scope.",
                                    requirement="saved-work-kept")
         measured = measured_child(ws, child)
         tool = child["selection"]["tool"]
@@ -2455,6 +2460,20 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
         if policy.UNKNOWN in (identity["model"], identity["provider"]):
             events.record_reason("reviewer-identity")
         unusable = report is not None and not review_import.readable(report_text)
+        imported = None
+        if child["role"] == "critic" and condition == "completed" and not ambiguous and not unusable:
+            imported = review_import.review_entry(ws, child, result, report_text, supplement)
+            if report is not None and (not report.is_file() or report.is_symlink() or report.read_bytes() != raw):
+                imported["report_changed"] = True
+            # Document approvals have no later product-tree coverage check.
+            subject = {
+                "spec-review": "spec.md",
+                "plan-review": "plan.md",
+                "plan-security-review": "plan.md",
+            }.get(child["stage"])
+            if captured and subject and imported["verdict"] in review_import.POSITIVE[child["stage"]]:
+                document = f"{ws.prefix}/{subject}"
+                ambiguous = runtime["before"].get(document) != current_files.get(document)
         if condition == "failed" or ambiguous or unusable:
             if contributed and action != "accept":
                 return {**result, "state": "pending", "next_command": f"./adlc child accept {slug} {request}"}
@@ -2464,11 +2483,6 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
                 usage_ref=_child_usage(ws, child, result, measured), contributed=contributed,
                 removed_input_fingerprint=file_digest(current_files) if removed else "",
             )
-        imported = None
-        if child["role"] == "critic" and condition == "completed" and report_text.strip():
-            imported = review_import.review_entry(ws, child, result, report_text, supplement)
-            if report is not None and (not report.is_file() or report.is_symlink() or report.read_bytes() != raw):
-                imported["report_changed"] = True
         if action == "collect":
             return {**result, **({"review": imported} if imported else {})}
         entry_seq = None

@@ -55,16 +55,17 @@ Review criteria (address each explicitly)
    On returning scope — including after a repair or post-close delivery repair — inspect wider context (unchanged callers, sibling paths, full feature diff, or surrounding contracts) when needed per `SKILL.md`, "Repeat reviews".
    Then run `./adlc verify {{feature_slug}} --debug --feature <reader test module> ...` once, also when the tree did not change after a passed implement run: it runs the changed tests of the feature's own change, applicable smoke cases and source audits, any reader modules you name, and (at the last code review before acceptance) whole-feature qualified content readers, and retains every case that an earlier run of the unchanged tree passed; configured safe paths with established absence of Python readers add no unrelated Python work (`verification.md`).
    When the selection adds nothing, it executes no case.
-   Read the run's `result` and its `required_selection complete|incomplete` line (the recorded `required_selection_complete`): `./adlc finish` refuses a `Missing test evidence` finding that cites a run whose required selection is complete.
-   The run has no time limit. When its `result` is `incomplete` and its `next action` prints a repeat, an interruption stopped it, so invoke the printed command again in this same review assignment and judge the latest attempt.
-   When the latest run's `result` is `passed`, record no `Missing test evidence` finding.
-   When its `result` is `failed`, or its `result` is `incomplete` and its `next action` prints no retry, return `do not ship` and add one ordinary finding whose heading includes `Missing test evidence`; a failed test or an attempt without new cases is not retried.
+   Read the latest feature run's result and required selection status.
+   If an incomplete run prints a retry, use that command in the same assignment and judge the latest attempt.
+   Apply [the feature run rule](verification.md#the-feature-run-of-a-code-review) before deciding the verdict.
+   When all suites finish, selected project checks pass and the complete run has valid matching base proof for every pytest failure, record each failure and base run number outside the findings.
+   When the feature run rule requires a finding after permitted retries, return `do not ship` and add one ordinary finding whose heading includes `Missing test evidence`.
    State `Verification run: <number>` of the latest attempt in that finding, as a standalone line, list item, or sentence, with the outstanding selection and the original `feature_reader_modules` from that run, including an empty list.
    The reader uses the first citation before the next heading of level 3 or less; another finding or report section supplies no evidence for this one.
    Propose rerunning the same feature command with those readers in the covered resolve; the author retains the other completed review criteria.
    An expired queue wait or an incomplete run whose `next action` prints no retry supplies no passing regression evidence, so do not restart the review or start a retry that the printed action does not name.
    A test that passes at the base commit and fails now is Blocking.
-   A failure called pre-existing cites the valid base proof that the debug run labels it with; only when the label names no valid proof, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once and cite that run.
+   Before judging a failure in manual or coordinator mode, run the printed `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once if proof is missing and compare the failure with that run.
    A recorded base run lets later stages cite the same proof.
 5. Tests — do they check REAL cases? (a) Do they exercise the production code path, or hand-built fakes the code never hits? (b) Do they assert the actual invariant, not just a side effect?
    Check each new or changed test against [tests.md](tests.md), which owns the keep lists, the refusal proof, and the form of the finding.

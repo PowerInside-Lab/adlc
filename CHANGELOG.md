@@ -4,6 +4,19 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.52 — 2026-12-22
+
+### Changed
+
+- In `code-review` and `code-security-review`, reviewers cite matching failures on the base branch without opening a finding for missing test results.
+  This applies when all required cases have results, the suites finished, and the selected project checks passed.
+
+### Fixed
+
+- `./adlc child collect` and `./adlc child accept` can recover a saved critic report after another commit or edit during the review.
+  The findings stay with the original revision, and later code changes still need review.
+  If the reviewed specification or plan has changed, ADLC saves the old approval and leaves the new text for review.
+
 ## 0.2.51 — 2026-12-22
 
 ### New

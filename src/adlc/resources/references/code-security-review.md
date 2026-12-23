@@ -41,6 +41,9 @@ Review criteria (address each explicitly)
 
 Verification
 
+- Apply [the feature run rule](verification.md#the-feature-run-of-a-code-review) to the review selection.
+  Cite each failure and base run without a finding only for a complete selection with all suites finished, all pytest failures proven and all selected project checks passed.
+  Keep the separate mitigation checks below.
 - Run the focused negative test for every applicable mitigation at a trust boundary in the threat model, as named cases with `./adlc verify {{feature_slug}} --debug <node-id> ...`.
   Record each command and its exact counts in this review report.
   A missing or ineffective test for such a mitigation is a finding;

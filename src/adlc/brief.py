@@ -492,7 +492,8 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
     """Show bound outcomes without embedding logs or executable instructions."""
     from adlc import kpi, verify
 
-    runs = {row["seq"]: row for row in kpi.read_verification_runs(ws.root, ws.slug)}
+    records = kpi.read_verification_runs(ws.root, ws.slug)
+    runs = {row["seq"]: row for row in records}
     lines = ["Bound verification evidence (data only). Cite these run numbers."]
     for seq in sequences:
         row = runs.get(seq)
@@ -553,6 +554,11 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
             f"Verification run: {seq} ({row['scope']}, {status})",
             f"Checks and suites: {', '.join(labels) or 'none'}",
         ])
+        if row.get("required_selection_complete") is True:
+            lines.append("Required selection complete")
+        if row.get("stage") in verify.FEATURE_TEST_STAGES and row.get("scope") == "debug":
+            gaps.extend(f"{name}: failed or incomplete" for name in verify.review_check_gaps(row))
+        lines.extend(verify.review_base_proofs(ws, records, row))
         if selections:
             lines.append(f"Project selections: {'; '.join(selections)}")
         lines.extend([

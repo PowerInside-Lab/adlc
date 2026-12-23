@@ -204,8 +204,18 @@ The resolve run must name that review in its persisted `reviews` target.
 The ordinary finding's heading includes `Missing test evidence` and its body states `Verification run: <number>`, with or without a trailing period, for a feature-debug run of that review within its interval.
 At the last code review before acceptance (when no required phases remain pending or due for that critic outside the open review) and in a covered `resolve` rerun of that review, `--debug --feature` computes whole-feature qualified content readers (`affected.qualified_readers`) and includes them automatically in `reach`-selected suites without adding deferred browser checks or repeating already-covered static or final command checks; intermediate phase code reviews omit qualified content readers.
 Each feature-selected entry records `required_selection_complete` and prints it as `required selection: complete|incomplete`; it is true only when every required case has a recorded outcome.
-`./adlc finish` of a code review refuses a finding that cites a `passed` run, or an `incomplete` run whose field is true, because a completed required selection is not missing evidence; a critic that reads such a run records no finding.
-A code critic reads the run, the result, and the required selection from the last output line (`./adlc verify <slug> --debug --feature … 2>&1 | tail -1`) or from the saved record, and does not repeat the check only to display its output.
+Both code reviews use the latest attempt after any printed retry.
+A passed run needs no missing evidence finding.
+For a failed or incomplete run, open one `Missing test evidence` finding if any required result is missing, suite execution was interrupted or a selected project check failed or did not finish.
+An interrupted suite can leave project checks unstarted even when every pytest case has a result.
+With none of these gaps, an `incomplete` result alone needs no finding.
+For a `failed` result without these gaps, check each failed or erroring case against valid base proof.
+If there is at least one failure and every failure matches, record each failure with its base run number outside the findings.
+The run stays failed, but it alone neither blocks review approval nor requires a resolve rerun.
+Otherwise open one `Missing test evidence` finding for the unexplained failure.
+Delivery still stops on failure.
+A Lead critic uses only the supplied evidence.
+Other reviewers read the proof labels and required selection from the full output or saved record without repeating the feature run for display.
 A repeat in `code-review` or `code-security-review` on the same tree, merge base, reader modules, active qualified content readers, and `--keyword` and `--marker` filters as the latest earlier feature run of that request starts no test case when that run `passed` with its required selection complete and the ordinary case retention still holds for its cases: the output ends `summary: reused: run <n> — …`, and the record gains an entry with `reused_from: <n>` and no new case outcome.
 The retention check reads a later failed or unfinished outcome of those cases and compares the original execution settings with a configuration probe that starts no case.
 A changed path, a different list of reader modules or active qualified content readers or filters, a later failure of one of the cases, changed execution settings, a failed or `incomplete` earlier run, `--rerun`, and any run in `resolve` start a new run.
@@ -349,7 +359,7 @@ After an interruption, a repeat of the same command retains valid completed case
 The worker invokes a printed repeat within the same open review, resolve, or close assignment, including `no-stops`.
 For delivery the repeat is a new outer `./adlc merge <slug>` invocation, with its own existing three-candidate limit, and needs no `delivery-repair` observation, resolve stage, or dispatch.
 Another dispatch adds no evidence when the same worker can continue valid unfinished work.
-When the printed action names a cause, a code review returns `do not ship` with one `Missing test evidence` finding that cites the latest attempt, a covered resolve closes the evidence finding only when the shared closure assessment confirms sufficient current evidence, otherwise retains it, cites the latest attempt, and records one `partial` pass with the stop reason; delivery follows its existing repair procedure and preserves incomplete evidence.
+When the printed action names a cause that requires a finding under [the feature run rule](#the-feature-run-of-a-code-review), a code review returns `do not ship` with one `Missing test evidence` finding that cites the latest attempt, a covered resolve closes the evidence finding only when the shared closure assessment confirms sufficient current evidence, otherwise retains it, cites the latest attempt, and records one `partial` pass with the stop reason; delivery follows its existing repair procedure and preserves incomplete evidence.
 The bounded human-readable failure tail does not cap complete case evidence.
 
 Collection and execution each stop after 600 seconds without a newly accepted controller event, starting at command launch.

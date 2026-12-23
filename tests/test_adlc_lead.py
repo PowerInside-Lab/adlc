@@ -20,6 +20,7 @@ import pytest
 from _coordination_double import _current_review_fixture
 
 from adlc import (
+    affected,
     collector,
     control,
     coordination,
@@ -36,6 +37,7 @@ from adlc import (
     state,
     verify,
     worker_observation,
+    workflow_rules,
     workspace,
 )
 
@@ -589,8 +591,11 @@ def completed_child(
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> tuple[state.Workspace, dict[str, Any]]:
-    """An exited delegate with exact process evidence and a changed product file."""
-    role = getattr(request, "param", "delegate")
+    """An exited delegate or critic with exact process evidence."""
+    kind = getattr(request, "param", "delegate")
+    role = "delegate" if kind == "delegate" else "critic"
+    stage = {"delegate": "implement", "critic": "spec-review"}.get(kind, kind)
+    phases = ["ph1-change"] if stage == "code-security-review" else []
     identity = (
         {
             "tool": "claude-code",
@@ -607,10 +612,10 @@ def completed_child(
         }
     )
     feature.state["workflow"] = {
-        "route": "doc-only" if role == "critic" else "direct",
+        "route": "doc-only" if stage == "spec-review" else "direct",
         "stops": "no-stops",
     }
-    feature.state["risk"] = "low"
+    feature.state["risk"] = "high" if stage == "code-security-review" else "low"
     instant = state.now()
     feature.state["history"] = [
         {
@@ -627,12 +632,12 @@ def completed_child(
             "notes": "Bounded fixture.",
         }
     ]
-    stage = "spec-review" if role == "critic" else "implement"
     control.start(
         feature,
         stage,
         identity["tool"],
         instant,
+        phases=tuple(phases),
         identity=runtime_identity.RuntimeIdentity(
             identity["model"], identity["provider"], identity["effort"]
         ),
@@ -652,14 +657,14 @@ def completed_child(
         "request_id": request,
         "role": role,
         "stage": stage,
-        "phases": [],
+        "phases": phases,
         "run_seq": feature.state["execution"][-1]["seq"],
         "input_sha": state.head(feature.root),
         "input_fingerprint": lead.fingerprint(feature),
         "files": ["product.py"] if role == "delegate" else [],
         "selection": {key: identity[key] for key in ("tool", "model", "effort")},
         "result": result,
-        "report": f"{feature.prefix}/spec-review.md" if role == "critic" else "",
+        "report": f"{feature.prefix}/{stage}.md" if role == "critic" else "",
         "status": "pending",
         "started": instant,
         "accepted": None,
@@ -672,6 +677,7 @@ def completed_child(
             "log": log,
             "owner_id": runtime["owner_id"],
             "before": lead.input_files(feature, result=result),
+            "reviewed_tree": affected.tree_hash(feature.root, feature.slug) if role == "critic" else "",
             "index": "",
             "writer_children": [],
         }
@@ -722,7 +728,8 @@ def completed_child(
     }
     monkeypatch.setattr(lead, "measured_child", lambda *a: copy.deepcopy(measured))
     monkeypatch.setattr(critic_process, "group_runs", lambda pid: False)
-    lead.finalize_child(feature.root, feature.slug, request)
+    if stage != "code-security-review":
+        lead.finalize_child(feature.root, feature.slug, request)
     return feature, measured
 
 
@@ -1510,6 +1517,81 @@ def test_lead_critic_accept_promotes_understated_verdict_on_security_action(
     assert subprocess.check_output(["git", "write-tree"], cwd=ws.root) == before
     assert [f.action for f in documents.review_findings(ws.root, loaded.state, entry)] == ["act"]
     assert control._effective_next_stage(loaded).stage == "resolve"
+
+
+@pytest.mark.parametrize("completed_child", ["critic"], indirect=True)
+def test_changed_spec_keeps_the_attempt_without_approving_new_text(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    """AD-722: importing an earlier approval must not approve a rewritten specification."""
+    ws, _ = completed_child
+    child = ws.state["lead"]["children"][0]
+    original = (ws.root / child["report"]).read_bytes()
+    (ws.directory / "spec.md").write_text("Send the message to every recipient.\n")
+    outcome = lead.child_command(ws.root, ws.slug, child["request_id"], "accept")
+    assert outcome["state"] == "failed"
+    assert (ws.root / outcome["failure"]["archive"]).read_bytes() == original
+    assert not lead.pending(state.load(ws.root, ws.slug))["child_requests"]
+
+
+@pytest.mark.parametrize("completed_child", ["code-security-review"], indirect=True)
+@pytest.mark.parametrize("verdict", ["do-not-ship", "security-approved"])
+def test_captured_review_survives_another_commit_during_review(
+    verdict: str,
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    """AD-722: a release commit left a completed critic pending and hid its objection."""
+    ws, _ = completed_child
+    child = ws.state["lead"]["children"][0]
+    request = child["request_id"]
+    verify._record(
+        ws,
+        verify.Report(
+            checks=[verify.Check("records", "./adlc validate demo", returncode=0)],
+            head=child["input_sha"],
+            finished=state.now(),
+            dirty=[],
+        ),
+    )
+    reviewed = lead.local(ws)["children"][request]["reviewed_tree"]
+    assert reviewed != "unknown"
+    changed = ".adlc/lock" if verdict == "do-not-ship" else "product.py"
+    (ws.root / changed).parent.mkdir(exist_ok=True)
+    (ws.root / changed).write_text("version = 2\n")
+    subprocess.run(["git", "add", changed], cwd=ws.root, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "-qm", "Concurrent change"],
+        cwd=ws.root, check=True,
+    )
+    finding = (
+        "### S28 — A retry drops records\n- Attacker: operator\n- Impact: data loss\n"
+        "- Action: act\n- Risk: High\n- Scope revision: none\n- Proposed decision: fix now.\n"
+        if verdict == "do-not-ship" else ""
+    )
+    (ws.root / child["report"]).write_text(f"## Findings\n{finding}\n## Verdict\n{verdict}\n")
+    result = ws.root / child["result"]
+    lead.finalize_child(ws.root, ws.slug, request)
+    saved = result.read_bytes()
+
+    collected = lead.child_command(ws.root, ws.slug, request, "collect")
+    assert collected["review"]["verdict"] == verdict
+    lead.child_command(ws.root, ws.slug, request, "accept")
+    loaded = state.load(ws.root, ws.slug)
+    entry = loaded.state["history"][-1]
+    assert entry["reviewed_sha"] == child["input_sha"] != state.head(ws.root)
+    assert entry["reviewed_tree"] == reviewed
+    assert entry["verdict"] == verdict
+    assert result.read_bytes() == saved
+    assert not lead.pending(loaded)["child_requests"]
+    if verdict == "do-not-ship":
+        assert entry["findings"] == ["S1"]
+        assert control._effective_next_stage(loaded).stage == "resolve"
+    else:
+        current = affected.tree_hash(ws.root, ws.slug)
+        assert current not in (reviewed, "unknown")
+        assert workflow_rules.uncovered_reviews(loaded.state, reviewed) == []
+        assert workflow_rules.uncovered_reviews(loaded.state, current) == ["code-security-review"]
 
 
 def test_ad645_rejection_survives_import_and_resolution(feature: state.Workspace) -> None:

@@ -3902,7 +3902,7 @@ def _check_execution_fingerprint(
 
 
 def _check_record_failed_or_incomplete(
-    check: Check, cfg_check: config.CheckConfig
+    check: Check, cfg_check: config.CheckConfig | None = None
 ) -> bool:
     """True when a non-input-skipped check record failed, stopped, skipped, or
     left selected cases unrun."""
@@ -3910,8 +3910,9 @@ def _check_record_failed_or_incomplete(
         return False
     if check.skipped is not None or not check.passed:
         return True
-    if cfg_check.selection:
-        selection = check.selection
+    selection = check.selection
+    expects_selection = cfg_check.selection if cfg_check is not None else selection is not None
+    if expects_selection:
         if not isinstance(selection, dict) or selection.get("status") != "valid":
             return True
         selected = selection.get("selected")
@@ -5384,7 +5385,8 @@ def run_debug_cases(
         )
         _record(ws, report)
         report.proof_lines = proof_lines(
-            root, slug, runs, report.suites, report.tree_after
+            root, slug, runs, report.suites, report.tree_after,
+            review=report.stage in FEATURE_TEST_STAGES and feature,
         )
         return report
 
@@ -6561,6 +6563,8 @@ def proof_lines(
     runs: list[dict[str, Any]],
     suites: dict[str, Any],
     tree: str,
+    *,
+    review: bool = False,
 ) -> list[str]:
     """One label for each failed case of a debug run of `tree`: whether a
     valid base proof shows the same failure, with the next command when none
@@ -6572,14 +6576,15 @@ def proof_lines(
     moved = tested_lines(root, tree)
     input_scopes: BaseInputScopes = {}
     lines: list[str] = []
-    for suite, node, case in failed[:MAX_PRINTED_FAILURES]:
+    limit = len(failed) if review else MAX_PRINTED_FAILURES
+    for suite, node, case in failed[:limit]:
         proof = base_proof(
             runs, suite, node, base, root=root, input_scopes=input_scopes
         )
         verdict = proof_verdict(case, proof, moved)
         lines += _proof_label(slug, suite, node, case, proof, verdict, base, unresolved)
-    if len(failed) > MAX_PRINTED_FAILURES:
-        lines.append(f"{len(failed) - MAX_PRINTED_FAILURES} more failed case(s)")
+    if len(failed) > limit:
+        lines.append(f"{len(failed) - limit} more failed case(s)")
     return lines
 
 
@@ -6719,6 +6724,56 @@ def _is_feature_run_of_review(
     )
 
 
+def _matched_base_failures(
+    root: Path, runs: list[dict[str, Any]], suites: dict[str, Any],
+    base: str | None, moved: LineMap, input_scopes: BaseInputScopes,
+) -> dict[tuple[str, str], str]:
+    """Map completed failures to their valid base citations for review and resolve."""
+    matched = {}
+    for suite, node, case in failed_cases(suites):
+        if node not in (suites[suite].get("cases") or {}):
+            continue
+        proof = base_proof(runs, suite, node, base, root=root, input_scopes=input_scopes)
+        if proof is not None and proof_verdict(case, proof, moved).kind == "matches":
+            matched[suite, node] = (
+                f"{node} ({suite}): matches base run {proof.seq} at {proof.commit[:12]}"
+            )
+    return matched
+
+
+def review_check_gaps(run: dict[str, Any]) -> list[str]:
+    """A pytest base proof cannot explain an interrupted suite or project check."""
+    gaps = [
+        f"{suite} execution" for suite, evidence in run.get("suites", {}).items()
+        if evidence.get("execution") == "incomplete"
+    ]
+    return gaps + [
+        check["name"] for check in run.get("checks", [])
+        if check["name"] not in ("tests", "collection")
+        and _check_record_failed_or_incomplete(_check_from_dict(check))
+    ]
+
+
+def review_base_proofs(
+    ws: Workspace, runs: list[dict[str, Any]], run: dict[str, Any]
+) -> list[str]:
+    """Cite proofs only for a complete feature review with every failure explained."""
+    if (
+        run.get("scope") != "debug"
+        or run.get("stage") not in FEATURE_TEST_STAGES
+        or not isinstance(run.get("feature_reader_modules"), list)
+        or run.get("result") != "failed"
+        or run.get("required_selection_complete") is not True
+        or review_check_gaps(run)
+    ):
+        return []
+    suites = run.get("suites") or {}
+    base, _ = _current_base(ws.root, ws.slug)
+    moved = tested_lines(ws.root, run.get("tree_after") or "unknown")
+    matched = _matched_base_failures(ws.root, runs, suites, base, moved, {})
+    return list(matched.values()) if len(matched) == len(failed_cases(suites)) else []
+
+
 def _link_review_runs(entry: dict[str, Any]) -> list[tuple[str, int]]:
     """A malformed report reference cannot erase the bound test obligation."""
     runs = entry.get("verification_runs", [])
@@ -6745,7 +6800,7 @@ def missing_evidence_citation_problems(
 ) -> list[str]:
     """Problems of a review report's `Missing test evidence` citations.
 
-    A finding must cite a feature run of this review that failed, or that
+    A finding must cite a feature run with an unexplained failure or one that
     stopped with an incomplete required selection. A passed run has completed
     its required selection, so a finding on it would cost the covered resolve
     a rerun that only confirms the pass.
@@ -6765,11 +6820,19 @@ def missing_evidence_citation_problems(
                 f"{path}: {finding} must cite a feature-selected {stage} verification run "
                 "inside this review as `Verification run: <n>`"
             )
+        elif original is not None and review_base_proofs(ws, runs, original):
+            problems.append(
+                f"{path}: {finding} cites complete run {seq} with only proven base failures; "
+                "record each failure and base run outside the findings"
+            )
         elif original is not None and not (
             original.get("result") == "failed"
             or (
                 original.get("result") == "incomplete"
-                and original.get("required_selection_complete") is not True
+                and (
+                    original.get("required_selection_complete") is not True
+                    or review_check_gaps(original)
+                )
             )
         ):
             problems.append(
@@ -6777,7 +6840,7 @@ def missing_evidence_citation_problems(
                 f"{original.get('result')} and required_selection_complete "
                 f"{original.get('required_selection_complete')}: a completed required "
                 "selection is not missing test evidence; delete the finding, or cite "
-                "a run that failed or left its required selection incomplete"
+                "a run with failures, incomplete selection or unfinished checks"
             )
     return problems
 
@@ -7078,22 +7141,7 @@ def _resolved_test_evidence(
         ):
             continue
         suites = candidate.get("suites") or {}
-        matched: set[tuple[str, str]] = set()
-        proofs: list[str] = []
-        for suite, node, case in failed_cases(suites):
-            if node not in (suites[suite].get("cases") or {}):
-                continue
-            proof = base_proof(
-                runs, suite, node, base, root=ws.root, input_scopes=input_scopes
-            )
-            if (
-                proof is not None
-                and proof_verdict(case, proof, moved).kind == "matches"
-            ):
-                matched.add((suite, node))
-                proofs.append(
-                    f"{node} ({suite}): matches base run {proof.seq} at {proof.commit[:12]}"
-                )
+        matched = _matched_base_failures(ws.root, runs, suites, base, moved, input_scopes)
         if not (
             candidate.get("required_selection_complete") is True
             and all(
@@ -7113,7 +7161,7 @@ def _resolved_test_evidence(
                 f"verification run {candidate['seq']} supplies missing evidence from run {original['seq']}"
                 for original in required
             ),
-            *proofs,
+            *matched.values(),
         ]
     return None
 

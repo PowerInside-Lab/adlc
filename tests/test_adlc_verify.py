@@ -2121,6 +2121,33 @@ def _proof_entry(
     }
 
 
+def test_review_requires_complete_proof_for_every_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-717: reviewers repeatedly flagged a failure already proven on the base branch."""
+    ws = state.create(tmp_path, "demo", "2026-08-27T12:00:00Z")
+    monkeypatch.setattr(verify, "_current_base", lambda *_: (PROVED_BASE, ""))
+    monkeypatch.setattr(verify, "tested_lines", lambda *_: _unmoved)
+    base = _proof_entry(_proved_failure())
+    run = {
+        **_proof_entry(_proved_failure()), "seq": 5, "scope": "debug",
+        "stage": "code-review", "feature_reader_modules": [],
+        "required_selection_complete": True,
+    }
+    runs = [base, run]
+    assert verify.review_base_proofs(ws, runs, run)
+    assert not verify.review_base_proofs(ws, runs, {**run, "required_selection_complete": False})
+    interrupted = {**run["suites"]["unit"], "execution": "incomplete"}
+    assert not verify.review_base_proofs(ws, runs, {**run, "suites": {"unit": interrupted}})
+    failed_check = {"name": "browser-e2e", "returncode": 1}
+    assert not verify.review_base_proofs(ws, runs, {**run, "checks": [failed_check]})
+    run["stage"] = "code-security-review"
+    run["suites"]["unit"]["cases"]["second"] = _proved_failure("setup")
+    assert not verify.review_base_proofs(ws, runs, run)
+    base["suites"]["unit"]["cases"]["second"] = _proved_failure("setup")
+    assert verify.review_base_proofs(ws, runs, run)
+
+
 def _proof_kind(
     runs: list[dict[str, Any]], current: dict[str, Any]
 ) -> tuple[str, str | None]:
