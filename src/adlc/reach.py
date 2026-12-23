@@ -40,7 +40,7 @@ import os
 import re
 import subprocess
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -534,10 +534,17 @@ def reverse_readers(path: str, *, root: Path | None = None) -> tuple[str, ...] |
     return entry.readers if entry is not None else None
 
 
+def _in_trees(normalized: str, trees: Iterable[str]) -> bool:
+    return any(
+        normalized == tree.rstrip("/")
+        or normalized.startswith(tree.rstrip("/") + "/")
+        for tree in trees
+    )
+
+
 def is_excluded_test_tree(path: str, *, root: Path | None = None) -> bool:
     normalized = path.removeprefix("./")
-    excluded = _test_map(root).excluded_test_trees
-    return any(normalized == tree.rstrip("/") or normalized.startswith(tree.rstrip("/") + "/") for tree in excluded)
+    return _in_trees(normalized, _test_map(root).excluded_test_trees)
 
 
 def is_acceptance(path: str, *, root: Path | None = None) -> bool:
@@ -552,15 +559,15 @@ def is_test_module(path: str, *, root: Path | None = None) -> bool:
     collected by a selected run.
     """
     normalized = path.removeprefix("./")
-    test_trees = _test_map(root).test_trees
+    tm = _test_map(root)
+    opt_in_paths = config.load_config(
+        root if root is not None else resolve_repo_root()
+    ).pytest_direct_opt_ins.paths
     return (
-        bool(test_trees)
-        and any(normalized == tree or normalized.startswith(tree.rstrip("/") + "/") for tree in test_trees)
-        and not is_excluded_test_tree(normalized, root=root)
-        and not any(
-            normalized == path.rstrip("/") or normalized.startswith(path.rstrip("/") + "/")
-            for path in config.load_config(root if root is not None else resolve_repo_root()).pytest_direct_opt_ins.paths
-        )
+        bool(tm.test_trees)
+        and _in_trees(normalized, tm.test_trees)
+        and not _in_trees(normalized, tm.excluded_test_trees)
+        and not _in_trees(normalized, opt_in_paths)
         and normalized.rsplit("/", 1)[-1].startswith("test_")
         and normalized.endswith(".py")
     )
@@ -569,13 +576,23 @@ def is_test_module(path: str, *, root: Path | None = None) -> bool:
 def application_test_modules(root: Path) -> list[str]:
     """Every test module an application test command collects: the
     prediction's candidates when the map cannot name them."""
-    test_trees = _test_map(root).test_trees
+    tm = _test_map(root)
+    if not tm.test_trees:
+        return []
+    opt_in_paths = config.load_config(root).pytest_direct_opt_ins.paths
     candidates = set()
-    for tree in test_trees:
+    for tree in tm.test_trees:
         base = root / tree
         paths = [base] if base.is_file() else base.rglob("test_*.py") if base.is_dir() else []
         candidates.update(path.relative_to(root).as_posix() for path in paths)
-    return sorted(module for module in candidates if is_test_module(module, root=root))
+    return sorted(
+        module
+        for module in candidates
+        if not _in_trees(module, tm.excluded_test_trees)
+        and not _in_trees(module, opt_in_paths)
+        and module.rsplit("/", 1)[-1].startswith("test_")
+        and module.endswith(".py")
+    )
 
 
 def missing_map_unit_modules(root: Path) -> tuple[str, ...]:
@@ -688,15 +705,30 @@ class SourceIndex:
 
 
 def source_index(
-    root: Path, *, direct_only: bool = False, previous: SourceIndex | None = None
+    root: Path,
+    *,
+    direct_only: bool = False,
+    previous: SourceIndex | None = None,
+    changed: Collection[str] = (),
 ) -> SourceIndex:
     names: dict[str, frozenset[str]] = {}
     imports: dict[str, frozenset[str]] = {}
     direct_imports: dict[str, frozenset[str]] = {}
     sources = set() if direct_only else set(_source_modules(root))
     repository = set(_repository_modules(root))
-    parsed = dict(previous.trees) if previous is not None else {}
-    for relative in sorted(sources | repository):
+    wanted = sources | repository
+    invalidated = set(changed)
+    reusable = (
+        {
+            relative: tree
+            for relative, tree in previous.trees.items()
+            if relative in wanted and relative not in invalidated
+        }
+        if previous is not None
+        else {}
+    )
+    parsed: dict[str, ast.Module | None] = dict(reusable)
+    for relative in sorted(wanted):
         if relative not in parsed:
             try:
                 tree = ast.parse((root / relative).read_text(encoding="utf-8"))
@@ -706,16 +738,27 @@ def source_index(
         tree = parsed[relative]
         if tree is None:
             continue
-        nodes = list(ast.walk(tree)) if not direct_only else []
+        can_reuse = previous is not None and relative in reusable
+        need_direct = relative in repository and not (
+            can_reuse and relative in previous.direct_imports
+        )
+        need_full = relative in sources and not (
+            can_reuse
+            and relative in previous.names
+            and relative in previous.imports
+        )
+        nodes = list(ast.walk(tree)) if (need_full or need_direct) else []
         if relative in repository:
             direct_imports[relative] = (
                 previous.direct_imports[relative]
-                if previous is not None and relative in previous.direct_imports
-                else frozenset(
-                    _direct_imported_names(ast.walk(tree) if direct_only else nodes)
-                )
+                if can_reuse and relative in previous.direct_imports
+                else frozenset(_direct_imported_names(nodes))
             )
         if relative not in sources:
+            continue
+        if not need_full:
+            names[relative] = previous.names[relative]
+            imports[relative] = previous.imports[relative]
             continue
         words, chains = _named_paths(nodes)
         names[relative] = frozenset(words | chains)
@@ -735,14 +778,15 @@ def source_index(
 
 
 def _source_modules(root: Path) -> list[str]:
+    tm = _test_map(root)
     modules: list[str] = []
-    for tree in dict.fromkeys((*_test_map(root).source_trees, *_test_map(root).test_trees)):
+    for tree in dict.fromkeys((*tm.source_trees, *tm.test_trees)):
         base = root / tree
         if not base.exists():
             continue
         for candidate in ([base] if base.is_file() else base.rglob("*.py")):
             relative = candidate.relative_to(root).as_posix()
-            if not is_excluded_test_tree(relative, root=root):
+            if not _in_trees(relative, tm.excluded_test_trees):
                 modules.append(relative)
     if (root / "conftest.py").is_file():
         modules.append("conftest.py")

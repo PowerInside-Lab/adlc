@@ -325,10 +325,11 @@ Saved Lead and coordinator features, including legacy records without a mode, re
 Resume with `./adlc orca start <slug>`; a conversion attempt starts no second writer.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` are soft preferences with `tool` and optional supported `model`/`effort`.
 Startup ranks quota room per active assignment when every reading exists (active work first otherwise), then preference and existing rotation/policy order, while respecting explicit restrictions and the [provider-pairing rule](../src/adlc/resources/references/model-policy.md#the-provider-pairing-rule).
-Missing readings stay unknown, and optional delegation yields before independent review.
+Missing readings stay unknown.
 The [Lead table](../src/adlc/resources/references/model-policy.md#continuing-lead) sets the author model and effort for the selected lifecycle.
 Startup uses the request level to suggest an optional delegate and a provisional critic.
-At child launch ADLC checks the recorded complexity, quota, and contributing providers again.
+ADLC checks the current quota and recorded complexity for each launch.
+It considers contributing providers when it selects a critic.
 The matched pilot supports this operating choice but establishes no general speed, cost, capability-equivalence, or cache guarantee.
 
 ADLC treats an agent as **Model + Harness**, resolves effective model and effort from each harness's current session evidence (session databases, transcripts, and `CLAUDE_EFFORT`) before falling back to driver launch values or the open run's retained launch identity (recording requested identity rather than served-model proof), and selects critics automatically.

@@ -1785,6 +1785,12 @@ def _run_prerequisites(
             check = run_check(
                 f"prerequisite:{command[-1]}", command, root, env=merged_env
             )
+        except OSError:
+            # A command that cannot start is a failed prerequisite; 127 is the
+            # shell's exit code for a command that it does not find.
+            check = Check(
+                f"prerequisite:{command[-1]}", " ".join(command), returncode=127
+            )
         except KeyboardInterrupt:
             if not heavy_run.stopping():
                 raise
@@ -1989,6 +1995,23 @@ class _NotReady(Exception):
         self.check = check
 
 
+def prerequisite_stop(report: Report) -> Check | None:
+    """The failed prerequisite or readiness check that stopped a run before its first test."""
+    return next(
+        (
+            check
+            for check in report.checks
+            if check.generated
+            and not check.passed
+            and (
+                check.name.startswith("prerequisite:")
+                or check.name.endswith("-readiness")
+            )
+        ),
+        None,
+    )
+
+
 def _readiness_check(root: Path, suite: str) -> Check | None:
     problem = _suite_readiness_problem(root, suite)
     if problem is None:
@@ -1999,6 +2022,22 @@ def _readiness_check(root: Path, suite: str) -> Check | None:
         tail=[f"The {suite} suite readiness check failed. " +
               (hint or "Restore the test prerequisite and repeat verification.")],
         generated=True,
+    )
+
+
+def _copy_prepared_for_proof(prepared: PreparedCases) -> PreparedCases:
+    """Clone mutable preparation state while keeping the immutable `facts` cache."""
+    return PreparedCases(
+        decision=prepared.decision,
+        scopes=copy.deepcopy(prepared.scopes),
+        additions=copy.deepcopy(prepared.additions),
+        settings=prepared.settings,
+        tree=prepared.tree,
+        facts=prepared.facts,
+        prerequisite_results=dict(prepared.prerequisite_results),
+        retained_result=prepared.retained_result,
+        retention_profiles=dict(prepared.retention_profiles),
+        selection=dict(prepared.selection),
     )
 
 
@@ -2024,23 +2063,27 @@ def _prepared_lock(
     records_snapshot: dict[str, str | None] | None = None,
     prerequisite_results: dict | None = None,
     records_valid: Callable[[list[dict[str, Any]]], bool] | None = None,
+    prepared_state: tuple[PreparedCases, Callable[[], bool]] | None = None,
 ) -> Iterator[tuple[heavy_run.Waited | None, PreparedCases]]:
-    prepared, unchanged = _prepare_unchanged(
-        root,
-        slug,
-        decision,
-        runs,
-        mode,
-        cases=cases,
-        readers=readers,
-        keyword=keyword,
-        marker=marker,
-        retain_from=retain_from,
-        delivery_shape=delivery_shape,
-        target=target,
-        records_snapshot=records_snapshot,
-        records_valid=records_valid,
-    )
+    if prepared_state is not None:
+        prepared, unchanged = prepared_state
+    else:
+        prepared, unchanged = _prepare_unchanged(
+            root,
+            slug,
+            decision,
+            runs,
+            mode,
+            cases=cases,
+            readers=readers,
+            keyword=keyword,
+            marker=marker,
+            retain_from=retain_from,
+            delivery_shape=delivery_shape,
+            target=target,
+            records_snapshot=records_snapshot,
+            records_valid=records_valid,
+        )
     if expected_tree is not None and prepared.tree != expected_tree or not unchanged():
         raise StalePreparation
     required = {suite: list(scope["modules"]) for suite, scope in prepared.scopes.items()}
@@ -2075,7 +2118,7 @@ def _prepared_lock(
         try:
             with _recorded_run(slug), heavy_run.owned_processes():
                 proof = run_selected_cases(
-                    root, slug, decision, runs, mode, prepared=copy.deepcopy(prepared),
+                    root, slug, decision, runs, mode, prepared=_copy_prepared_for_proof(prepared),
                     retain_from=retain_from, delivery_shape=delivery_shape,
                     readers=readers, execute=False,
                 )
@@ -5435,6 +5478,7 @@ def run_debug_cases(
                     dict.fromkeys([*suites[suite]["modules"], *extra])
                 )
         result, checks, waited = "incomplete", [], None
+        reusable_preparation: list[tuple[PreparedCases, Callable[[], bool]]] = []
         try:
             if not reproducers and not frontend_tests and not forced:
                 proof = _prove_retained(
@@ -5449,6 +5493,7 @@ def run_debug_cases(
                     readers=readers,
                     progress=suites,
                     records_valid=checks_valid,
+                    prepared_out=reusable_preparation,
                 )
                 if proof is not None:
                     return finished(*proof, None)
@@ -5475,6 +5520,9 @@ def run_debug_cases(
                         expected_tree=tree_before if carried or requests else None,
                         records_snapshot=records_snapshot,
                         records_valid=checks_valid,
+                        prepared_state=(
+                            reusable_preparation[0] if reusable_preparation else None
+                        ),
                     )
                 ) as acquired,
             ):
@@ -5778,23 +5826,23 @@ def _prove_retained(
     readers: dict[str, list[str]],
     progress: dict[str, Any],
     records_valid: Callable[[list[dict[str, Any]]], bool] | None = None,
+    prepared_out: list[tuple[PreparedCases, Callable[[], bool]]],
 ) -> tuple[dict[str, Any], str, list[Check]] | None:
     """Collect a queued debug selection outside the lock, and return its result
     only when it has no case to execute.
 
     `ExecutionRequired` stops the pass before any execution starts. Any other
     result, or a record or tree that changed during the pass, returns `None`:
-    the caller queues and prepares the selection again, so the retention
-    decision is the one a run without this pass makes. A pass that proves
+    the caller queues with the prepared state still intact (rechecking
+    `unchanged()` after admission) and decides as before. A pass that proves
     nothing records nothing.
     """
     root, slug = ws.root, ws.slug
-    pass_runs = list(runs)
     prepared, unchanged = _prepare_unchanged(
         root,
         slug,
         decision,
-        pass_runs,
+        runs,
         "reach",
         cases=cases,
         readers=readers,
@@ -5802,14 +5850,16 @@ def _prove_retained(
         marker=marker,
         retain_from="debug",
         delivery_shape=feature,
-        records_snapshot=dict(records_snapshot),
+        records_snapshot=records_snapshot,
         records_valid=records_valid,
     )
     if not prepared.retention_profiles and any(
         scope["modules"] for scope in prepared.scopes.values()
     ):
+        prepared_out[:] = [(prepared, unchanged)]
         return None
-    progress.update(prepared.scopes)
+    proof = _copy_prepared_for_proof(prepared)
+    progress.update(proof.scopes)
     owned_waits = _OwnedWaits(ws)
     try:
         with _recorded_run(slug), heavy_run.owned_processes():
@@ -5819,7 +5869,7 @@ def _prove_retained(
                     root,
                     slug,
                     decision,
-                    pass_runs,
+                    runs,
                     "reach",
                     retain_from="debug",
                     cases=cases,
@@ -5828,12 +5878,13 @@ def _prove_retained(
                     continue_after_failure=True,
                     delivery_shape=feature,
                     readers=readers,
-                    prepared=prepared,
+                    prepared=proof,
                     execute=False,
                 )
             finally:
                 owned_waits.close()
     except ExecutionRequired:
+        prepared_out[:] = [(prepared, unchanged)]
         return None
     if heavy_run.stopping():
         return suites, "incomplete", checks
@@ -5845,10 +5896,11 @@ def _prove_retained(
             or scope["pending"]
             for scope in suites.values()
         )
-        or not unchanged()
     ):
+        prepared_out[:] = [(prepared, unchanged)]
         return None
-    runs[:] = pass_runs
+    if not unchanged():
+        return None
     return suites, result, checks
 
 
@@ -7209,14 +7261,19 @@ def _group_named_cases(root: Path, ids: list[str], slug: str) -> dict[str, list[
     repository = root.resolve()
     cases: dict[str, list[str]] = {}
     members: dict[str, list[str]] | None = None
+
+    def suite_members() -> dict[str, list[str]]:
+        nonlocal members
+        if members is None:
+            members = {
+                suite: affected.suite_test_modules(root, suite)
+                for suite in ("adlc", "unit", "integration")
+            }
+        return members
+
     for named in ids:
         if "::" not in named:
-            if members is None:
-                members = {
-                    suite: affected.suite_test_modules(root, suite)
-                    for suite in ("adlc", "unit", "integration")
-                }
-            for suite, module in _selected_modules(root, named, members, slug):
+            for suite, module in _selected_modules(root, named, suite_members, slug):
                 if module not in cases.setdefault(suite, []):
                     cases[suite].append(module)
             continue
@@ -7253,15 +7310,18 @@ def _group_named_cases(root: Path, ids: list[str], slug: str) -> dict[str, list[
 
 
 def _selected_modules(
-    root: Path, named: str, members: dict[str, list[str]], slug: str
+    root: Path,
+    named: str,
+    members: Callable[[], dict[str, list[str]]],
+    slug: str,
 ) -> list[tuple[str, str]]:
     """The suite and path of each test module that one module selection names.
 
     A dotted name becomes the path of its module, relative to the repository.
     A directory selects every test module below it. A directory that is or
     holds a whole tier is refused, because a debug run is bounded and the
-    operator requests a whole tier. `members` holds no acceptance module, so
-    a selection in that tier names no module and is refused.
+    operator requests a whole tier. Explicit file paths resolve directly
+    through `reach.is_test_module` without scanning every test tree.
     """
     repository = root.resolve()
     written = named
@@ -7288,16 +7348,12 @@ def _selected_modules(
                 )
             found = [
                 (suite, module)
-                for suite, modules in members.items()
+                for suite, modules in members().items()
                 for module in modules
                 if module.startswith(relative + "/")
             ]
-        else:
-            found = [
-                (suite, relative)
-                for suite, modules in members.items()
-                if relative in modules
-            ]
+        elif resolved.is_file() and reach.is_test_module(relative, root=root):
+            found = [(_module_suite(relative, root), relative)]
     if not found:
         raise StateError(
             f"{named} names no test module of an ordinary tier in this checkout",
@@ -7341,10 +7397,6 @@ def _group_test_modules(root: Path, paths: list[str]) -> dict[str, list[str]]:
     starts: a code critic names the readers its search of the changed values
     found, which no import map reaches."""
     repository = root.resolve()
-    members = {
-        suite: set(affected.suite_test_modules(root, suite))
-        for suite in ("adlc", "unit", "integration")
-    }
     modules: dict[str, list[str]] = {}
     for named in paths:
         resolved = (root / named).resolve()
@@ -7353,12 +7405,17 @@ def _group_test_modules(root: Path, paths: list[str]) -> dict[str, list[str]]:
             if resolved.is_relative_to(repository)
             else ""
         )
-        suite = next((s for s, found in members.items() if module in found), "")
-        if not suite or "::" in named or reach.is_acceptance(module, root=root):
+        if (
+            not module
+            or "::" in named
+            or not resolved.is_file()
+            or not reach.is_test_module(module, root=root)
+        ):
             raise StateError(
                 f"{named} is not a test module of an ordinary tier in this checkout",
                 "name each reader as its repository-relative test module path",
             )
+        suite = _module_suite(module, root)
         if module not in modules.setdefault(suite, []):
             modules[suite].append(module)
     return modules
@@ -9214,48 +9271,85 @@ def _observable_changes(root: Path, start: str, tree: str) -> list[str]:
     ]
 
 
+def _cached_source_facts(
+    endpoint: Path, cache: list[reach.SourceIndex]
+) -> Callable[[bool], reach.SourceIndex]:
+    def source_facts(direct_only: bool = False) -> reach.SourceIndex:
+        if not cache or (not direct_only and not cache[0].complete):
+            previous = cache[0] if cache else None
+            cache[:] = [
+                reach.source_index(
+                    endpoint, direct_only=direct_only, previous=previous
+                )
+            ]
+        return cache[0]
+
+    return source_facts
+
+
+def _endpoint_readers(
+    endpoint: Path,
+    paths: list[str],
+    source_facts: Callable[[bool], reach.SourceIndex],
+    *,
+    adlc_only: bool = False,
+) -> affected.Decision:
+    return affected.resolve_bounded_selection(
+        (
+            affected.Decision(
+                (),
+                "ADLC evidence readers",
+                (),
+                test_group="adlc",
+                changed=tuple(paths),
+            )
+            if adlc_only
+            else affected.classify(paths, root=endpoint, source_facts=source_facts)
+        ),
+        paths,
+        root=endpoint,
+    )
+
+
 def _bounded_readers_of_paths(
     root: Path,
     paths: list[str],
     start: str | None = None,
     *,
     adlc_only: bool = False,
+    current_index: list[reach.SourceIndex] | None = None,
+    current_decision: affected.Decision | None = None,
+    prior_changed: Sequence[str] = (),
 ) -> tuple[affected.Decision, list[str]]:
-    def endpoint_readers(endpoint: Path) -> affected.Decision:
-        built: list[reach.SourceIndex] = []
-
-        def source_facts(direct_only: bool = False) -> reach.SourceIndex:
-            if not built or (not direct_only and not built[0].complete):
-                previous = built[0] if built else None
-                built[:] = [
-                    reach.source_index(
-                        endpoint, direct_only=direct_only, previous=previous
-                    )
-                ]
-            return built[0]
-
-        return affected.resolve_bounded_selection(
-            (
-                affected.Decision(
-                    (),
-                    "ADLC evidence readers",
-                    (),
-                    test_group="adlc",
-                    changed=tuple(paths),
-                )
-                if adlc_only
-                else affected.classify(paths, root=endpoint, source_facts=source_facts)
-            ),
-            paths,
-            root=endpoint,
-        )
-
-    current = endpoint_readers(root)
+    root_cache = current_index if current_index is not None else []
+    root_source_facts = _cached_source_facts(root, root_cache)
+    current = (
+        current_decision
+        if current_decision is not None
+        else _endpoint_readers(root, paths, root_source_facts, adlc_only=adlc_only)
+    )
     if start is None or not paths:
         return current, paths
     try:
         with _proof_tree(root, start) as endpoint:
-            prior = endpoint_readers(endpoint)
+            prior_cache: list[reach.SourceIndex] = []
+
+            def prior_source_facts(direct_only: bool = False) -> reach.SourceIndex:
+                if not prior_cache or (not direct_only and not prior_cache[0].complete):
+                    base_index = root_source_facts(direct_only)
+                    prior_cache[:] = [
+                        reach.source_index(
+                            endpoint,
+                            direct_only=direct_only,
+                            previous=base_index,
+                            changed=prior_changed,
+                        )
+                    ]
+                return prior_cache[0]
+
+            prior = _endpoint_readers(
+                endpoint, paths, prior_source_facts, adlc_only=adlc_only
+            )
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
         return (
             replace(
@@ -9325,7 +9419,12 @@ def _retention_change(
     *,
     scope: str,
     feature_change: affected.Decision | None,
+    current_invalidations: dict[
+        str | tuple[str, str], tuple[affected.Decision, list[str], int, tuple[str, ...]]
+    ],
+    current_source_index: list[reach.SourceIndex],
     adlc_only: bool = False,
+    include_prior: bool = True,
 ) -> tuple[affected.Decision, list[str], int]:
     origin = run["tree_after"]
     base = (
@@ -9336,8 +9435,14 @@ def _retention_change(
     key = origin if base is None else (origin, base)
     if adlc_only:
         key = (origin, "adlc:" + (base or ""))
-    if key not in invalidations:
-        paths = _observable_changes(root, origin, tree)
+    if key in invalidations:
+        return invalidations[key]
+    if key in current_invalidations:
+        current_decision, counted, uncounted, raw_changed = current_invalidations[key]
+    else:
+        raw_changed = tuple(affected.changed_since(root, origin, tree))
+        inert = affected.inert_checker(root, include_invalidate_on=False)
+        paths = [path for path in raw_changed if not inert(path)]
         counted = paths
         if base is not None and feature_change is not None:
             # The feature changed a path from its merge base to the
@@ -9346,12 +9451,35 @@ def _retention_change(
                 feature_change.changed
             )
             counted = [path for path in paths if path in feature_paths]
-        invalidations[key] = (
-            *_bounded_readers_of_paths(
-                root, counted, origin, **({"adlc_only": True} if adlc_only else {})
-            ),
-            len(paths) - len(counted),
+        uncounted = len(paths) - len(counted)
+        current_decision, _ = _bounded_readers_of_paths(
+            root,
+            counted,
+            adlc_only=adlc_only,
+            current_index=current_source_index,
         )
+        current_invalidations[key] = (
+            current_decision,
+            counted,
+            uncounted,
+            raw_changed,
+        )
+    if not include_prior or not counted:
+        if not counted:
+            invalidations[key] = (current_decision, counted, uncounted)
+        return current_decision, counted, uncounted
+    invalidations[key] = (
+        *_bounded_readers_of_paths(
+            root,
+            counted,
+            origin,
+            adlc_only=adlc_only,
+            current_index=current_source_index,
+            current_decision=current_decision,
+            prior_changed=raw_changed,
+        ),
+        uncounted,
+    )
     decision, paths, uncounted = invalidations[key]
     return decision, paths, uncounted
 
@@ -9381,6 +9509,7 @@ class ChangeFacts(Protocol):
         scope: str,
         feature_change: affected.Decision | None,
         adlc_only: bool,
+        include_prior: bool = True,
     ) -> tuple[affected.Decision, list[str], int]:
         """What changed from the tested tree of `run` to `tree`."""
 
@@ -9408,6 +9537,10 @@ class GitChangeFacts:
     invalidations: dict[
         str | tuple[str, str], tuple[affected.Decision, list[str], int]
     ] = field(default_factory=dict)
+    current_invalidations: dict[
+        str | tuple[str, str], tuple[affected.Decision, list[str], int, tuple[str, ...]]
+    ] = field(default_factory=dict)
+    current_source_index: list[reach.SourceIndex] = field(default_factory=list)
     known_trees: dict[str, bool] = field(default_factory=dict)
     refinements: dict[tuple[str, str], set[str] | None] = field(default_factory=dict)
     audit_cache: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -9431,6 +9564,7 @@ class GitChangeFacts:
         scope: str,
         feature_change: affected.Decision | None,
         adlc_only: bool,
+        include_prior: bool = True,
     ) -> tuple[affected.Decision, list[str], int]:
         return _retention_change(
             self.root,
@@ -9441,6 +9575,9 @@ class GitChangeFacts:
             scope=scope,
             feature_change=feature_change,
             adlc_only=adlc_only,
+            current_invalidations=self.current_invalidations,
+            current_source_index=self.current_source_index,
+            include_prior=include_prior,
         )
 
     def source_audits(self) -> dict[str, tuple[str, ...]]:
@@ -9600,12 +9737,13 @@ def retain_completed_case(
         if not facts.is_tree(origin):
             continue
         if origin != tree:
-            decision, paths, _ = facts.retention_change(
+            current_decision, paths, _ = facts.retention_change(
                 origin_run,
                 tree,
                 scope=scope,
                 feature_change=feature_change,
                 adlc_only=suite == "adlc",
+                include_prior=False,
             )
             if paths:
                 audits = facts.source_audits()
@@ -9621,9 +9759,20 @@ def retain_completed_case(
                         return None
                     return {**value, "retained": True}
             if paths and facts.reads_change(
-                suite, node, decision, tuple(paths), origin
+                suite, node, current_decision, tuple(paths), origin
             ):
                 return None
+            if paths:
+                decision, paths, _ = facts.retention_change(
+                    origin_run,
+                    tree,
+                    scope=scope,
+                    feature_change=feature_change,
+                    adlc_only=suite == "adlc",
+                    include_prior=True,
+                )
+                if facts.reads_change(suite, node, decision, tuple(paths), origin):
+                    return None
         return {**value, "retained": True}
     return None
 

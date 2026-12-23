@@ -58,9 +58,14 @@ The lifecycle validators retain authority over stage prerequisites, approvals, s
 The Lead keeps its selected author through ordinary stage changes; completion creates no coordinator or model-switch wait for a stage recommendation.
 For direct work with no phase inventory, the Lead runs implementation and its required critics without inventing phase records.
 
-- `./adlc delegate <slug> --prompt <task> [--files <path> ...]` checkpoints a bounded coding request and starts one eligible Codex or Antigravity child.
-  It returns `author-directly` when optional delegation would leave no eligible critic.
+- `./adlc delegate <slug> [--tool T --model M --effort E] --prompt <task> [--files <path> ...]` checkpoints a bounded coding request and starts one eligible Codex or Antigravity child.
+  The brief of an implementation or resolve run and the `lead resume` result list the light and build choices that can start at that moment.
+  With `--tool`, `--model`, and `--effort` the command starts exactly that choice; without them it selects a build choice.
+  When the named choice cannot start, the command starts nothing and returns `choose-again` with the reason and the current list: choose again or do the work yourself, with no operator question.
+  Without a choice it returns `author-directly` if no build assistant is available.
 - `./adlc critic launch <slug>` opens the owed critic run, performs Lead-owned verification, binds that evidence, and launches a separate critic session in the background.
+  When a failed prerequisite or readiness check stops the feature verification of a code critic, the command starts no critic and names the check and its command.
+  Make that command pass, then repeat the launch; the review run stays open.
   A critic supplies its assigned report and result artifact; a plan security critic also supplies its assigned threat model.
 - `./adlc child wait <slug> <request-id>` observes the existing process and returns its state without another launch or acceptance.
   Follow the saved request until exit; a foreground return or attention message does not establish completion.

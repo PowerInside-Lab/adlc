@@ -292,36 +292,19 @@ def review_entry(
                 "kind": "K",
             }
         )
-    findings_lines = sections.get("findings", [])
-    first_finding = next(
-        (
-            line.strip().lstrip("-*+ ").strip(" *_.").lower()
-            for line in findings_lines
-            if line.strip()
-        ),
-        "",
-    )
-    has_unstructured_findings = not defined and first_finding not in {
-        "",
-        "none",
-        "n/a",
-        "no findings",
-        "no new findings",
-        "nothing",
-    }
     qualified_positive = len(POSITIVE[stage]) > 1 and stated == POSITIVE[stage][1]
-    if has_unstructured_findings:
-        body = [line for line in findings_lines if line.strip()]
-        title = body[0].lstrip("-*+ ").strip()
-        items.append(_record("", title, body))
-    elif not items and not closures and (
+    if not items and not closures and (
         stated in NEGATIVE
         or not stated
         or qualified_positive
         or gap
         or has_defects
     ):
-        items.append(_record("", visible.strip().split("\n")[0], [visible]))
+        findings_body = [line for line in sections.get("findings", []) if line.strip()]
+        title = (findings_body or visible.strip().split("\n"))[0]
+        items.append(
+            _record("", title.lstrip("-*+ ").strip(), [*findings_body, visible])
+        )
     _carry_drafts(ws.state, child, visible, items)
     ids = []
     for item in items:

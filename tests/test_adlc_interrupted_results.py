@@ -349,6 +349,76 @@ def test_a_queued_signal_records_cancellation_without_touching_the_holder(
     assert holder.returncode == 0
 
 
+def test_a_queued_signal_keeps_collected_and_retained_cases_from_proof_pass(
+    debug_workspace: Workspace, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep-list item 2 (loss of verification evidence, F1): a module debug run
+    stopped while queued for the machine lock retains the `ids`, retained
+    `cases`, and `pending` list that `_prove_retained` already collected."""
+    ws = debug_workspace
+    directory = tmp_path_factory.mktemp("queue-proof-evidence")
+    module = "backend/tests/test_queued_proof.py"
+    _write_module(
+        ws.root,
+        module,
+        "def test_retained():\n"
+        "    assert True\n\n"
+        "def test_pending():\n"
+        "    assert True\n",
+    )
+    retained_id = f"{module}::test_retained"
+    pending_id = f"{module}::test_pending"
+    seed = verify.run_debug_cases(ws, [retained_id])
+    assert seed is not None and seed.result == "passed"
+
+    holder_ready, holder_release = (
+        directory / "holder-ready",
+        directory / "holder-release",
+    )
+    environment = {**os.environ, heavy_run.DIRECTORY_VARIABLE: str(directory / "locks")}
+    environment.pop(heavy_run.HOLDER_VARIABLE, None)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys,time; from pathlib import Path; from adlc import heavy_run; "
+            "exec(\"with heavy_run.held('fixture holder'):\\n Path(sys.argv[1]).touch()\\n while not Path(sys.argv[2]).exists(): time.sleep(0.02)\")",
+            str(holder_ready),
+            str(holder_release),
+        ],
+        env=environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    owner = None
+    try:
+        _await_fixture(holder_ready.exists, holder)
+        owner = _start_debug_fixture(ws, directory, [module])
+        _await_fixture(
+            lambda: any(
+                row["reason"] == "queue" and row["ended"] is None
+                for row in wait_rows(ws)
+            ),
+            owner,
+        )
+        owner.send_signal(signal.SIGHUP)
+        owner.wait(timeout=90)
+        assert owner.returncode == -signal.SIGHUP
+        latest = entries(ws)[-1]
+        assert latest["result"] == "incomplete"
+        unit = latest["suites"]["unit"]
+        assert unit["collection"] == "complete"
+        assert unit["ids"] == [retained_id, pending_id]
+        assert retained_id in unit["cases"] and unit["cases"][retained_id]["retained"]
+        assert unit["pending"] == [pending_id]
+    finally:
+        if owner is not None:
+            _finish_fixture(owner)
+        holder_release.touch()
+        holder.wait(timeout=90)
+    assert holder.returncode == 0
+
+
 def test_parallel_cleanup_keeps_the_stop_boundary_and_excludes_another_holder(
     debug_workspace: Workspace,
     monkeypatch: pytest.MonkeyPatch,

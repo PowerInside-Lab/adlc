@@ -654,6 +654,10 @@ def render(
             "  Checkpoint before waits; reconcile with `./adlc lead resume` after interruption.",
             "  A stage recommendation does not replace the saved Lead choice.",
         ]
+        from adlc import lead
+
+        if assistants := lead.coding_assistants(root, ws):
+            lines += ["", *assistants]
     if applied:
         lines += ["", "Applied:", *(f"  - {line}" for line in applied)]
     lines += ["", f"Next ids: {next_ids(parsed)}"]

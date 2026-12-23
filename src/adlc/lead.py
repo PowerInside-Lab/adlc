@@ -852,11 +852,17 @@ def role_candidates(
     need: str = "",
     exact: dict[str, str] | None = None,
     stage: str = "implement",
+    delegate_class: str = "build",
 ) -> list[dict[str, str]]:
     """Build permitted identities before joint provider feasibility and ranking."""
     table = policy.load(root)
     runners = policy.runners_of(record)
-    profile = config.load_config(root).lead.get(role, {})
+    # A preferred model replaces the policy cell, so it would hide the light one.
+    profile = (
+        {}
+        if role == "delegate" and delegate_class == "light"
+        else config.load_config(root).lead.get(role, {})
+    )
     tools = (
         (
             (runners.build,)
@@ -878,7 +884,7 @@ def role_candidates(
     kind = (
         "specification"
         if role == "author"
-        else "build"
+        else delegate_class
         if role == "delegate"
         else "review"
     )
@@ -947,20 +953,6 @@ def ranked_candidates(
     return sorted(candidates, key=lambda c: ordered.index((c["tool"], c["model"])))
 
 
-def _delegate_order(
-    table: policy.Policy,
-    reading: quota.Reading,
-    pairs: list[tuple[str, str]],
-    preferred: str,
-    critic: tuple[str, str] | None,
-) -> list[tuple[str, str]]:
-    """On a final delegate tie, keep the first independent critic available."""
-    if critic:
-        provider = table.provider_of(*critic)
-        pairs.sort(key=lambda pair: table.provider_of(*pair) == provider)
-    return reading.order(pairs, preferred=preferred)
-
-
 def select_pairing(
     root: Path,
     record: dict[str, Any],
@@ -969,7 +961,7 @@ def select_pairing(
     *,
     exact: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Recommend roles together; optional authors cannot consume the last critic."""
+    """Rank delegates separately and prefer a critic from another provider."""
     table = policy.load(root)
     view = {
         **record,
@@ -991,40 +983,24 @@ def select_pairing(
     if not critics:
         raise state.StateError(stage_selection.selection_hold_reason(
             table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+            review_preference=config.load_config(root).lead.get("critic"),
         ))
     preferred = [a for a in authors if independent_critics(a)]
     for author in ranked_candidates(root, view, "author", preferred or authors, reading):
         independent = independent_critics(author)
-        delegate = None
-        permitted_delegates = []
-        for candidate in delegates:
-            family = table.provider_of(candidate["tool"], candidate["model"])
-            remaining = [
-                c
-                for c in independent
-                if table.provider_of(c["tool"], c["model"]) != family
-            ]
-            if remaining:
-                permitted_delegates.append(candidate)
-        if permitted_delegates:
-            first = ranked_candidates(root, view, "critic", independent, reading)[0]
-            order = _delegate_order(
-                table,
-                reading,
-                [(c["tool"], c["model"]) for c in permitted_delegates],
-                config.load_config(root).lead.get("delegate", {}).get("tool", ""),
-                (first["tool"], first["model"]),
-            )
-            delegate = next(
-                c for c in permitted_delegates if (c["tool"], c["model"]) == order[0]
-            )
-            independent = [c for c in independent if table.provider_of(c["tool"], c["model"]) != table.provider_of(delegate["tool"], delegate["model"])]
+        ranked = ranked_candidates(root, view, "delegate", delegates, reading)
+        delegate = ranked[0] if ranked else None
+        if delegate:
+            family = table.provider_of(delegate["tool"], delegate["model"])
+            independent = [
+                c for c in independent if table.provider_of(c["tool"], c["model"]) != family
+            ] or independent
         critic = ranked_candidates(root, view, "critic", independent or critics, reading)[0]
         return {
             "author": author,
             "delegate": delegate,
             "critic": critic,
-            "reason": "quota room per active assignment when every reading exists, else active work; then repository preference then policy order; optional delegation preserves an independent critic",
+            "reason": "quota room per active assignment when every reading exists, else active work; then repository preference then policy order",
         }
     raise state.StateError(
         "no eligible Lead under the selected harness, exclusion, installation and quota cutoff restrictions",
@@ -1127,6 +1103,7 @@ def select_replacement(
     if not critics:
         raise state.StateError(stage_selection.selection_hold_reason(
             table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+            review_preference=config.load_config(root).lead.get("critic"),
         ))
     if explicit_model is not None:
         cleaned = explicit_model.strip()
@@ -1762,7 +1739,12 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
             try:
                 if directory.name != "archive" and directory.is_dir():
                     found.extend(_feature_assignments(checkout, directory, processes))
-            except (state.StateError, OSError, subprocess.CalledProcessError):
+            except (
+                state.StateError,
+                OSError,
+                subprocess.CalledProcessError,
+                orca_cli.BrowserError,
+            ):
                 # Keep reservations already counted. Writers check their own evidence.
                 continue
     return found
@@ -1823,8 +1805,88 @@ def ensure_children_reconciled(ws: state.Workspace) -> None:
         )
 
 
+def delegate_choices(
+    root: Path,
+    ws: state.Workspace,
+    start: dict[str, Any],
+    reading: quota.Reading,
+    classes: tuple[str, ...] = ("light", "build"),
+) -> list[stage_selection.Selection]:
+    """List the distinct coding assistants available for this run."""
+    run = lifecycle.open_run(ws.state)
+    view = selection_view(ws.state, start)
+    choices: dict[tuple[str, str, str], stage_selection.Selection] = {}
+    for stage_class in classes:
+        for c in role_candidates(
+            root, view, "delegate", reading, stage=run["stage"], delegate_class=stage_class
+        ):
+            identity = (c["tool"], c["model"], c["effort"])
+            if identity not in choices:
+                choices[identity] = stage_selection.Selection(
+                    stage=run["stage"], stage_class=stage_class, **c
+                )
+    return list(choices.values())
+
+
+def _unavailable_reason(
+    root: Path,
+    record: dict[str, Any],
+    reading: quota.Reading,
+    choice: tuple[str, str, str],
+) -> str:
+    tool, model, _ = choice
+    if tool in policy.runners_of(record).excluded:
+        return f"{tool} is excluded in this feature"
+    table = policy.load(root)
+    if table.harness(tool) and not stage_selection.is_installed(table, tool):
+        return f"{tool} is not installed"
+    return reading.at_cutoff(tool, model) or "it is not one of the current choices"
+
+
+def _assistant_lines(slug: str, choices: list[stage_selection.Selection]) -> list[str]:
+    if not choices:
+        return ["No coding assistant can start now; continue the work yourself."]
+    first = choices[0]
+    return [
+        "Coding assistants you can use now (optional). One at a time edits files in this "
+        "worktree while you wait; you check the result and stay responsible for it.",
+        *(
+            f"- {c.tool} {c.model}, effort {c.effort} ({c.stage_class})"
+            for c in sorted(choices, key=lambda c: c.tool != first.tool)
+        ),
+        f"Start one: ./adlc delegate {slug} --tool {first.tool} --model {first.model} "
+        f"--effort {first.effort} --prompt '<task>' [--files <path> ...]",
+        "Without --tool, --model and --effort, ADLC picks one.",
+    ]
+
+
+def coding_assistants(root: Path, ws: state.Workspace) -> list[str]:
+    """The Lead's current delegate choices as text; empty when no delegate applies.
+
+    The list is optional information, so an error in it stops no brief or resume.
+    """
+    run = lifecycle.open_run(ws.state)
+    if not enabled(ws.state) or not run or run["stage"] not in ("implement", "resolve"):
+        return []
+    if any(c["status"] == "pending" for c in ws.state["lead"]["children"]):
+        return ["No coding assistant can start until the earlier child is collected and accepted."]
+    try:
+        path = workspace.workspace_dir(root, ws.slug) / coordination.STATE_FILE
+        start = coordination.DriverState.load(path, ws.slug, str(root)).start
+        reading = quota.with_active(root, quota.read())
+        return _assistant_lines(ws.slug, delegate_choices(root, ws, start, reading))
+    except (state.StateError, OSError) as error:
+        return [f"The coding assistants could not be read: {error}"]
+
+
 def launch_child(
-    root: Path, slug: str, *, role: str, prompt: str = "", files: tuple[str, ...] = ()
+    root: Path,
+    slug: str,
+    *,
+    role: str,
+    prompt: str = "",
+    files: tuple[str, ...] = (),
+    choice: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
     from adlc import brief, control, linear, verify
 
@@ -1836,10 +1898,10 @@ def launch_child(
         require_writer(ws)
         ensure_children_reconciled(ws)
         run = lifecycle.open_run(ws.state)
-        table = policy.load(root)
-        profile = validate_preferences(root)
-        reading = quota.with_active(root, quota.read())
         if role == "critic":
+            table = policy.load(root)
+            profile = validate_preferences(root)
+            reading = quota.with_active(root, quota.read())
             stage = (
                 run["stage"]
                 if run
@@ -1866,7 +1928,7 @@ def launch_child(
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
                 raise state.StateError(
-                    stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading)
+                    stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading, review_preference=profile.get("critic"))
                 )
             if not run:
                 control.start(
@@ -1895,6 +1957,15 @@ def launch_child(
                 state.load(root, slug), [], feature=True
             )
             if checked_cases is not None:
+                if stop := verify.prerequisite_stop(checked_cases):
+                    # Only the Lead can start the missing service: a critic
+                    # could only report that the test evidence is missing.
+                    raise state.StateError(
+                        f"{stop.name} failed and stopped the feature verification before "
+                        f"its first test; no critic was launched. Its command: {stop.command}",
+                        " ".join([*stop.tail, "Make this command pass, then run "
+                                  f"`./adlc critic launch {slug}` again"]),
+                    )
                 verification_runs.append(checked_cases.seq)
     with coordination.allocation_lock(root), coordination.coordination_lock(path):
         ws = state.load(root, slug)
@@ -1910,68 +1981,26 @@ def launch_child(
         stage = run["stage"]
         if role == "delegate":
             saved = coordination.DriverState.load(path, slug, str(root))
-            choices = [
-                stage_selection.Selection(
-                    stage=stage, stage_class="build", reason="sequential coding", **c
-                )
-                for c in role_candidates(
-                    root,
-                    selection_view(ws.state, saved.start),
-                    "delegate",
-                    reading,
-                    stage=stage,
-                )
-            ]
-            eligible_choices = []
-            preferred_choices = []
-            for candidate in choices:
-                view = json.loads(json.dumps(ws.state))
-                owner = {
-                    "tool": candidate.tool,
-                    "provider": stage_selection.tool_provider(
-                        table, candidate.tool, candidate.model
-                    ),
-                    "model": candidate.model,
-                    "run_seqs": [run["seq"]],
-                    "phase_ids": list(phases),
-                }
-                view["lead"]["sessions"].append(owner)
-                future = stage_selection.select_stage(
-                    table,
-                    view,
-                    "code-review",
-                    phases=phases,
-                    reading=reading,
-                    review_preference=profile.get("critic"),
-                )
-                if (
-                    future
-                    and not reading.at_cutoff(future.tool, future.model)
-                ):
-                    eligible_choices.append(candidate)
-                    if future.independent:
-                        preferred_choices.append(candidate)
-            eligible_choices = preferred_choices or eligible_choices
-            first = stage_selection.select_stage(
-                table,
-                ws.state,
-                "code-review",
-                phases=phases,
-                reading=reading,
-                review_preference=profile.get("critic"),
-            ) if len(eligible_choices) > 1 else None
-            ordered = _delegate_order(
-                table,
-                reading,
-                [(c.tool, c.model) for c in eligible_choices],
-                profile.get("delegate", {}).get("tool", ""),
-                (first.tool, first.model) if first and first.independent else None,
+            choices = delegate_choices(
+                root, ws, saved.start, reading, ("light", "build") if choice else ("build",)
             )
-            chosen = next((c for c in eligible_choices if (c.tool, c.model) == ordered[0]), None) if ordered else None
-            if chosen is None:
+            if choice:
+                chosen = next((c for c in choices if (c.tool, c.model, c.effort) == choice), None)
+                if chosen is None:
+                    return {
+                        "action": "choose-again",
+                        "reason": f"{choice[0]} {choice[1]}, effort {choice[2]} cannot start now: "
+                        + _unavailable_reason(root, ws.state, reading, choice),
+                        "coding_assistants": _assistant_lines(slug, choices),
+                    }
+            elif choices:
+                preferred = profile.get("delegate", {}).get("tool", "")
+                first = reading.order(((c.tool, c.model) for c in choices), preferred=preferred)[0]
+                chosen = next(c for c in choices if (c.tool, c.model) == first)
+            else:
                 return {
                     "action": "author-directly",
-                    "reason": "optional delegation leaves no eligible critic",
+                    "reason": "no coding assistant is available for this task",
                 }
         else:
             target = brief.resolve_target(ws, stage, "")
@@ -1992,7 +2021,7 @@ def launch_child(
                 chosen is None
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
-                raise state.StateError(stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading))
+                raise state.StateError(stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading, review_preference=profile.get("critic")))
         request = orca_cli.new_request_id()
         result = f"{ws.prefix}/child-{request}.json"
         report = (
@@ -2388,33 +2417,31 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
             )
         runtime = local(ws)["children"][request]
         current_files = input_files(ws, result=child["result"])
-        removed = (
-            child["role"] == "delegate"
-            and bool(result["changed_paths"])
-            and current_files == runtime["before"]
-        )
-        captured = child["role"] == "critic" and mirror.is_file()
-        if mirror.is_file() and result != json.loads(mirror.read_text()):
+        captured = mirror.is_file()
+        if captured and result != json.loads(mirror.read_text()):
             raise state.StateError("The child result differs from the saved exit evidence.", requirement="saved-work-kept")
-        if not captured and not removed and (
-            state.head(root) != child["input_sha"]
-            or file_digest(current_files) != result.get("output_fingerprint")
-        ):
-            raise state.StateError(
-                "the child output changed before collection or acceptance", requirement="saved-work-kept"
-            )
-        allowed = child["files"] or ([child["report"]] if child["role"] == "critic" else [])
-        outside = [name for name in result["changed_paths"] if allowed and not any(
-            name == p or (not captured and name.startswith(p.rstrip("/") + "/")) for p in allowed
-        )]
-        ambiguous = captured and (lazy or result.get("lazy")) and (
-            bool(outside) or result["exit_sha"] != child["input_sha"]
-        )
-        # A checkout diff cannot identify the writer. Import a captured report
-        # against its starting tree. Delivery checks coverage of later changes.
-        if not captured and not removed and outside:
-            raise state.StateError("The child changed a file outside its assigned scope.",
-                                   requirement="saved-work-kept")
+        removed = contributed = ambiguous = False
+        if child["role"] == "delegate":
+            # The edits are already on disk. Accept only records the contribution.
+            # Without an exit snapshot, count any remaining diff for reviewer selection.
+            restored = current_files == runtime["before"]
+            removed = restored and bool(result["changed_paths"])
+            contributed = not restored and (not captured or bool(result["changed_paths"]))
+        else:
+            allowed = child["files"] or [child["report"]]
+            outside = set(result["changed_paths"]).difference(allowed)
+            if not captured:
+                changed = sorted(name for name in runtime["before"].keys() | current_files.keys()
+                                 if runtime["before"].get(name) != current_files.get(name))
+                if (outside or state.head(root) != child["input_sha"]
+                        or file_digest(current_files) != result.get("output_fingerprint")
+                        or result["changed_paths"] != changed):
+                    raise state.StateError(
+                        "The uncaptured review does not match the checkout or assigned files.",
+                        requirement="saved-work-kept",
+                    )
+            elif lazy or result.get("lazy"):
+                ambiguous = bool(outside) or result["exit_sha"] != child["input_sha"]
         measured = measured_child(ws, child)
         tool = child["selection"]["tool"]
         digest = collector.session_digest(tool, measured["session"])
@@ -2442,19 +2469,9 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
                              or result["reviewed_tree"] != affected.tree_hash(root, slug)):
                 events.warn("review-covers-delivery", "The checkout changed after review.",
                             "Review changed product inputs before delivery.")
-        if not captured and not removed:
-            changed = sorted(name for name in runtime["before"].keys() | current_files.keys()
-                             if runtime["before"].get(name) != current_files.get(name))
-            if result["changed_paths"] != changed or (not report and result["report_digest"]):
-                raise state.StateError("The recorded output differs from the child edits.")
         if result["completion"] != condition:
             raise state.StateError("The recorded outcome differs from the child exit.")
         identity = measured["identity"]
-        contributed = (
-            child["role"] == "delegate"
-            and bool(result["changed_paths"])
-            and not removed
-        )
         if identity["model"] == policy.UNKNOWN:
             identity["provider"] = policy.UNKNOWN
         if policy.UNKNOWN in (identity["model"], identity["provider"]):

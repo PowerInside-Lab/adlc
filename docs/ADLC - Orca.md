@@ -46,8 +46,9 @@ Ordinary stage changes keep this choice; a stage recommendation does not replace
 Without either option, a new feature follows the repository mode, then the built-in Lead default.
 Startup assesses request need once and jointly recommends a Lead, an optional delegate, and a critic for a separate session.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` preferences rank after quota room per active assignment (active work first when a reading is missing), below explicit restrictions.
-Missing quota stays unknown; optional delegation yields before critic independence.
-The reported critic is provisional, and actual child launch checks current quota, declared complexity, and actual contributing providers again.
+Missing quota stays unknown.
+The reported critic is provisional.
+At review time, ADLC checks the current quota and the providers that contributed to the work.
 The continuing Lead presents questions in its own terminal; routing, risk, spending, and merge authority retain their existing rules.
 An existing feature keeps its saved mode and model when you run `./adlc orca start <slug>` again.
 Conflicting mode options refuse before a launch; resume the saved mode instead of converting an active feature.
@@ -161,18 +162,22 @@ The route, security critics, stops, budget, selected base branch, and delivery a
 For a bounded coding task, the Lead can run:
 
 ```bash
-./adlc delegate <slug> --prompt "<bounded coding task>" --files <path> <path>
+./adlc delegate <slug> --tool <tool> --model <model> --effort <effort> --prompt "<bounded coding task>" --files <path> <path>
 ./adlc child wait <slug> <request-id>
 ./adlc child collect <slug> <request-id>
 ./adlc child accept <slug> <request-id>
 ```
 
+The implementation or resolve brief and `./adlc lead resume <slug>` list the choices that can start now.
+Without `--tool`, `--model`, and `--effort`, ADLC selects one.
+When the named choice cannot start, nothing starts, and the command returns the reason and the current list.
 Dispatch saves a checkpoint and a unique request before launch.
 One coding child writes at a time, while the Lead leaves the child's worktree and Git index alone to preserve that contribution.
 Collection checks the request, revision, files, exact exit, and measured session.
 The Lead inspects and accepts the result once, then verifies and completes its own stage.
 A failed child retains partial edits; reconciliation decides what remains before another writer starts.
-When delegation would remove the last eligible independent critic, the command returns `author-directly` and the Lead continues coding.
+The Lead can delegate even when no critic is available.
+Without a named choice, the command returns `author-directly` if no build assistant is available.
 
 When the next action is a required review, the Lead runs `./adlc critic launch <slug>`.
 The launch performs Lead-owned verification and returns while the independent critic continues in the background.

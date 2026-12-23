@@ -152,8 +152,10 @@ Selection applies explicit restrictions first, then quota room per active assign
 Quota cutoffs are not repository configuration: set them per machine with `./adlc quota cutoff` ([ADLC guide](ADLC%20-%20guide.md#models-harnesses-and-critics)).
 Missing readings remain unknown.
 A preference can substitute a supported model and effort on its harness; it cannot override an explicit feature restriction or a saved owner.
-Optional delegation is omitted before sacrificing an independent critic provider.
-Startup reports provisional roles, quota windows, and active counts; child launch refreshes them and uses actual declared complexity and contributing providers.
+Critic availability does not limit the choice of coding assistant.
+Startup reports provisional roles, quota windows, and active counts.
+Each launch uses the current quota and declared complexity.
+A critic launch also considers the providers that contributed to the work.
 These recommendations reserve no future child capacity and promise no speed, cost, or cache improvement.
 
 ### `paths`

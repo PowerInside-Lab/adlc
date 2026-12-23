@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import shlex
 import stat
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from typing import Any
 import pytest
 from _coordination_double import _current_review_fixture
 
+from _repo import SRC_ROOT, write_fixture_test_map
 from adlc import (
     affected,
     collector,
@@ -769,11 +771,27 @@ def test_child_result_mismatch_cannot_change_record(
     assert state.load(ws.root, ws.slug).state["lead"]["children"][0]["accepted"]
 
 
+def _commit_concurrent_change(ws: state.Workspace, changed: str) -> None:
+    (ws.root / changed).parent.mkdir(exist_ok=True)
+    (ws.root / changed).write_text("version = 2\n")
+    subprocess.run(["git", "add", changed], cwd=ws.root, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "-qm", "Concurrent change"],
+        cwd=ws.root, check=True,
+    )
+
+
 def test_repeated_acceptance_keeps_one_measured_session(
     completed_child: tuple[state.Workspace, dict[str, Any]],
 ) -> None:
     ws, _ = completed_child
-    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    # A release commit after the delegate exits must not orphan its measured work.
+    _commit_concurrent_change(ws, ".adlc/lock")
+    collected = lead.child_command(ws.root, ws.slug, "child-trial", "collect")
+    assert collected["changed_paths"] == ["product.py"]
+    accepted = lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    assert accepted["accepted"]["contributed"]
     before = pair(ws)
     result = ws.root / ws.state["lead"]["children"][0]["result"]
     artifact = result.read_bytes()
@@ -952,6 +970,120 @@ def test_second_delegate_waits_for_child_acceptance(
         files=("product.py",),
     )
     assert result.get("request_id") and started
+
+
+@pytest.mark.parametrize("stage", ["code-review", "code-security-review"])
+@pytest.mark.parametrize("setting", ["prerequisite", "readiness_command"])
+def test_ad721_critic_launch_waits_for_the_test_prerequisite(
+    feature: state.Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    setting: str,
+) -> None:
+    """AD-721. A critic started without test
+    results and could only report that they were missing."""
+    root = feature.root
+    monkeypatch.delenv(verify.RECORDED_RUN_VARIABLE, raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(SRC_ROOT))
+    python = root / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    write_fixture_test_map(
+        root,
+        smoke={"adlc": [], "application": []},
+        config_overrides={
+            "checks": {
+                "commands": [],
+                "pytest": {
+                    "unit": {
+                        "lock": "none",
+                        setting: ["test", "-e", ".venv/service"],
+                    }
+                },
+            }
+        },
+    )
+    (root / ".gitignore").write_text(
+        ".driver.json\n.lead.json\n.adlc-locks/\n.critic-*\n.venv/\n__pycache__/\n.pytest_cache/\n"
+    )
+    git = ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    for ref in (
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+        ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+    ):
+        subprocess.run([*git, *ref], check=True)
+    module = root / "backend/tests/test_change.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("def test_change():\n    assert False\n")
+
+    feature.state["workflow"] = {"route": "direct", "stops": "no-stops"}
+    feature.state["risk"] = "high"
+    instant = state.now()
+    feature.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": instant,
+            "finished": instant,
+            "tool": "codex",
+            "model": "gpt-6.1-sol",
+            "provider": "openai",
+            "effort": "xhigh",
+            "base_commit": state.head(root),
+            "verdict": "ready",
+            "notes": "Bounded fixture.",
+        }
+    ]
+    control.start(
+        feature,
+        stage,
+        "claude-code",
+        state.now(),
+        identity=runtime_identity.RuntimeIdentity("unknown", "unknown", "unknown"),
+    )
+    state.save(feature)
+    run = lifecycle.open_run(feature.state)
+    assert run is not None
+
+    started = []
+    popen = subprocess.Popen
+
+    def observed(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if len(argv) > 1 and str(argv[1]) == str(Path(critic_process.__file__).resolve()):
+            started.append(argv)
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lead.subprocess, "Popen", observed)
+    monkeypatch.setattr(verify, "run_with_wait", lambda ws: SimpleNamespace(passed=True, seq=1))
+    monkeypatch.setattr(lead.quota, "read", lambda: lead.quota.Reading())
+    monkeypatch.setattr(stage_selection, "is_installed", lambda *a: True)
+    monkeypatch.setattr(stage_selection, "which", lambda *a: "/fixture/harness")
+    monkeypatch.setattr(
+        policy.Harness, "headless_argv", lambda *a: (sys.executable, "-c", "pass")
+    )
+    monkeypatch.setattr(
+        lead.orca_cli, "Orca", lambda *a, **kw: SimpleNamespace(executable="/usr/bin/false")
+    )
+
+    with pytest.raises(state.StateError):
+        lead.launch_child(root, feature.slug, role="critic")
+    refused = state.load(root, feature.slug)
+    assert not started and not refused.state["lead"]["children"]
+    assert lifecycle.open_run(refused.state)["seq"] == run["seq"]
+
+    # Control: only the service changes. The executed test fails, and its
+    # failure is evidence for the critic, not a reason to refuse.
+    (root / ".venv/service").touch()
+    result = lead.launch_child(root, feature.slug, role="critic")
+    assert started and result["request_id"]
+    [child] = state.load(root, feature.slug).state["lead"]["children"]
+    assert child["run_seq"] == run["seq"]
+    runs, _ = verify._load_records(workspace.verification_path(root, feature.slug))
+    assert [entry["result"] for entry in runs] == ["incomplete", "failed"]
+    assert child["verification_runs"][-1] == runs[-1]["seq"]
 
 
 @pytest.mark.parametrize(
@@ -1271,10 +1403,18 @@ def test_failed_child_keeps_partial_edits_and_producer(
     log = ws.root / lead.local(ws)["children"]["child-trial"]["log"]
     log.with_suffix(".exit").write_text("1")
     (ws.root / ws.state["lead"]["children"][0]["result"]).unlink()
+    extra = ws.root / "notes.md"
+    extra.write_text("Keep this note.\n")
     lead.finalize_child(ws.root, ws.slug, "child-trial")
+    collected = lead.child_command(ws.root, ws.slug, "child-trial", "collect")
+    assert collected["state"] == "pending"
+    assert collected["changed_paths"] == ["notes.md", "product.py"]
+    extra.write_text("Keep the updated note.\n")
     lead.child_command(ws.root, ws.slug, "child-trial", "accept")
     accepted = state.load(ws.root, ws.slug).state["lead"]["children"][0]["failure"]
     assert accepted["contributed"] and accepted["producer"]["provider"] == "openai"
+    assert extra.read_text() == "Keep the updated note.\n"
+    assert not lead.pending(state.load(ws.root, ws.slug))["child_requests"]
     assert (ws.root / "product.py").read_text() == "after\n"
 
 
@@ -1556,14 +1696,7 @@ def test_captured_review_survives_another_commit_during_review(
     reviewed = lead.local(ws)["children"][request]["reviewed_tree"]
     assert reviewed != "unknown"
     changed = ".adlc/lock" if verdict == "do-not-ship" else "product.py"
-    (ws.root / changed).parent.mkdir(exist_ok=True)
-    (ws.root / changed).write_text("version = 2\n")
-    subprocess.run(["git", "add", changed], cwd=ws.root, check=True)
-    subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-         "commit", "-qm", "Concurrent change"],
-        cwd=ws.root, check=True,
-    )
+    _commit_concurrent_change(ws, changed)
     finding = (
         "### S28 — A retry drops records\n- Attacker: operator\n- Impact: data loss\n"
         "- Action: act\n- Risk: High\n- Scope revision: none\n- Proposed decision: fix now.\n"
@@ -1885,6 +2018,73 @@ def test_unstructured_review_preserves_single_fallback_without_scraping_prose_bu
     rejected = review_import.review_entry(feature, {**child, "report": "bare.md"}, binding, bare_reject)
     assert rejected["verdict"] == "do not ship"
     assert len(rejected["finding_records"]) == 1
+
+
+def test_prose_only_findings_on_clean_positive_review_produce_no_findings(
+    feature: state.Workspace,
+) -> None:
+    """AD-713. Non-heading prose under `## Findings` (such as
+    `No new security finding.` in `plan-security-review-4.md` or
+    `No new finding.` in `code-review-2.md`) must not synthesize findings on a
+    clean positive review."""
+    base_child = dict(
+        phases=[],
+        request_id="demo-empty-findings",
+        input_sha=state.head(feature.root),
+    )
+    binding = dict(reviewed_tree="unknown", report_digest="d" * 64)
+
+    for stage, report, prose, verdict in (
+        (
+            "plan-security-review",
+            "plan-security-review-4.md",
+            "No new security finding.",
+            "security-approved",
+        ),
+        (
+            "code-review",
+            "code-review-2.md",
+            "No new finding.",
+            "ship",
+        ),
+        (
+            "spec-review",
+            "spec-review-2.md",
+            "All checks passed with no remaining issues.",
+            "approve",
+        ),
+    ):
+        text = (
+            "## Request check\nMeets the request: yes\nDefects: none\n\n"
+            f"## Findings\n\n{prose}\n\n"
+            f"## Verdict\n\n{verdict}\n"
+        )
+        entry = review_import.review_entry(
+            feature, {**base_child, "stage": stage, "report": report}, binding, text
+        )
+        assert entry["findings"] == []
+        assert entry["finding_records"] == []
+        assert entry["verdict"] == verdict
+        assert "critic_verdict" not in entry
+
+    # Qualified-positive verdict without a `### <ID>` heading still records one blocking fallback.
+    qualified = (
+        "## Request check\nMeets the request: yes\nDefects: none\n\n"
+        "## Findings\n\nTighten the error path before merge.\n\n"
+        "## Verdict\n\nship with fixes\n"
+    )
+    qualified_entry = review_import.review_entry(
+        feature,
+        {**base_child, "stage": "code-review", "report": "code-review-3.md"},
+        binding,
+        qualified,
+    )
+    assert qualified_entry["findings"] == ["F1"]
+    assert qualified_entry["verdict"] == "do not ship"
+    assert (
+        qualified_entry["finding_records"][0]["title"]
+        == "Tighten the error path before merge."
+    )
 
 
 def test_finding_id_subheadings_outside_findings_are_ignored(

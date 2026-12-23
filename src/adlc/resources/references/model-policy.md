@@ -31,7 +31,7 @@ The brief prints which source supplied the identity.
 ## Stage classes
 
 The following classes select coordinator workers and critics.
-In Lead mode, `build` also selects an optional coding delegate.
+In Lead mode, `build` also selects an optional coding delegate, and the Lead can name a `light` or `build` choice itself (`lead-ownership.md`).
 An ordinary stage change keeps the saved Lead and effort (see [Continuing Lead](#continuing-lead)).
 
 | Class | Stages | Need |
@@ -386,16 +386,18 @@ The `lead_tiebreak` map puts Antigravity first for substantial requests, then Cl
 For exceptional requests it puts Claude Code first, then Antigravity and Codex.
 For code and code security reviews it puts Codex first, then Antigravity and Claude Code.
 The order applies only within the eligible pool.
-When delegates otherwise tie, ADLC prefers a delegate that leaves the first independent code critic available.
 
 At startup, the initial child complexity selects the optional delegate from `build` and the provisional code critic from `review`.
 Only Codex and Antigravity can take delegated coding work.
-At child launch ADLC checks the current complexity, reviewer stage, available quota, and contributing providers again.
+ADLC checks the coding assistant's eligibility and quota at launch.
+If the named assistant is unavailable, the Lead can select another or continue alone.
+The assistant can start even if no critic can start at that time.
 
 An explicit `--lead [<harness>:]<model>` selects the model directly.
 The CLI uses that harness's `build.complex` effort when the model supports it and otherwise tries the model family's default.
 Repository `lead.author`, `lead.delegate`, and `lead.critic` accept `tool` and optional supported `model`/`effort`.
 With only a tool, a repository preference uses the role's policy cell.
+A `lead.delegate` preference replaces the `build` cell only, so the `light` choice stays available.
 With a model and no effort, it uses the family's default effort when available and otherwise keeps the cell's effort.
 An effort without a model must work for every applicable role candidate; invalid configuration refuses startup before launch.
 A known but uninstalled or quota-limited harness is unavailable preference capacity, not malformed syntax.

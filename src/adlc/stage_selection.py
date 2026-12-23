@@ -1240,6 +1240,22 @@ def _select_reviewer(
     return replace(selection, quota=text) if selection and text else selection
 
 
+def _reviewer_candidate(
+    table: policy.Policy,
+    tool: str,
+    stage_class: str,
+    complexity: str,
+    preference: dict[str, str] | None,
+    reading: quota.Reading | None,
+) -> policy.Candidate | None:
+    """The automatic reviewer on `tool`; a hold reason must judge the same model
+    as the selection, or it names no cause."""
+    candidate = table.candidate(tool, stage_class, complexity)
+    return routed(
+        table, tool, preferred_candidate(table, tool, candidate, preference or {}), reading
+    )
+
+
 def _independent_reviewers(
     table: policy.Policy,
     runners: policy.Runners,
@@ -1258,16 +1274,8 @@ def _independent_reviewers(
         (tool, candidate.model)
         for tool in runners.review or table.reviewers
         if (
-            candidate := routed(
-                table,
-                tool,
-                preferred_candidate(
-                    table,
-                    tool,
-                    table.candidate(tool, stage_class, complexity),
-                    preference or {},
-                ),
-                reading,
+            candidate := _reviewer_candidate(
+                table, tool, stage_class, complexity, preference, reading
             )
         )
         and not _reviewer_refusal(table, runners, tool, candidate, runs, lead=lead)
@@ -1309,6 +1317,7 @@ def selection_hold_reason(
     target: str = "",
     extra_producers: tuple[tuple[str, str], ...] = (),
     reading: quota.Reading | None = None,
+    review_preference: dict[str, str] | None = None,
 ) -> str:
     """Why the selection of `stage` (else the record's next stage) with the
     same arguments chose no harness. Every reason starts `usage-limit: `,
@@ -1344,12 +1353,12 @@ def selection_hold_reason(
     if state.get("execution_mode") == "lead":
         reasons = []
         for tool in ([selected.tool] if selected else runners.review or table.reviewers):
-            candidate = policy.Candidate(selected.model, selected.effort) if selected else routed(
-                table, tool, table.candidate(tool, STAGE_CLASSES[stage], policy.complexity_of(state)), reading
+            candidate = policy.Candidate(selected.model, selected.effort) if selected else _reviewer_candidate(
+                table, tool, STAGE_CLASSES[stage], policy.complexity_of(state), review_preference, reading
             )
             refusal = _reviewer_refusal(table, runners, tool, candidate, runs, lead=True)
-            if not refusal and candidate and reading and reading.at_cutoff(tool, candidate.model):
-                refusal = f"{tool} {candidate.model} is at the quota cutoff"
+            if not refusal and candidate and reading and (over := reading.at_cutoff(tool, candidate.model)):
+                refusal = f"{tool} {candidate.model} is at the quota cutoff ({over})"
             if refusal:
                 reasons.append(refusal)
         return "usage-limit: " + (", ".join(reasons) or "no eligible critic under the selected model restrictions")

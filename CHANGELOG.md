@@ -4,6 +4,30 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.53 — 2026-12-23
+
+### New
+
+- The Lead can choose a coding assistant for each task with `./adlc delegate <slug> --tool <tool> --model <model> --effort <effort> --prompt "<task>"`.
+  The implementation and repair briefs and `./adlc lead resume` list the available choices.
+  If a choice becomes unavailable, ADLC returns the current options and starts no substitute.
+  Omit the three selection options to keep automatic selection.
+
+### Changed
+
+- The Lead can delegate coding even when no critic is available.
+  Review selection still accounts for the providers that contributed to the work.
+- `./adlc verify <slug> --debug <module_path>` starts tests sooner by reusing the analysis of unchanged files across earlier runs.
+- If a prerequisite or readiness check stops verification before the first test, `./adlc critic launch` names the failed check and the command to run.
+  The Lead can fix the prerequisite and retry in the same review.
+  Failed test cases still go to the critic.
+
+### Fixed
+
+- `./adlc child accept` records a coding assistant's contribution even if the working tree or commit changed after the assistant finished.
+- ADLC no longer creates findings from explanatory text in a positive review that reports no defects.
+- A stale browser reference in another worktree no longer interrupts the Lead's brief or resume.
+
 ## 0.2.52 — 2026-12-22
 
 ### Changed

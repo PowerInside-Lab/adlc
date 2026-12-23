@@ -5738,6 +5738,8 @@ def build_parser() -> argparse.ArgumentParser:
     delegate.add_argument("slug")
     delegate.add_argument("--prompt", required=True)
     delegate.add_argument("--files", nargs="*", default=[])
+    for option in ("--tool", "--model", "--effort"):
+        delegate.add_argument(option, help="name all three to start that exact assistant; omit all three for the automatic choice")
     critic = commands.add_parser("critic", help="launch the currently owed independent critic")
     critic_actions = critic.add_subparsers(dest="action", required=True)
     critic_actions.add_parser("launch").add_argument("slug")
@@ -6269,15 +6271,27 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     from adlc import coordination, lead
 
     if args.command in ("delegate", "critic", "child"):
+        choice = None
+        if args.command == "delegate" and (args.tool, args.model, args.effort) != (None, None, None):
+            missing = [f"--{name}" for name in ("tool", "model", "effort") if not getattr(args, name)]
+            if missing:
+                raise StateError(
+                    f"an explicit choice also needs {' and '.join(missing)}; nothing was started",
+                    "name --tool, --model and --effort together, or omit all three",
+                )
+            choice = (args.tool, policy.normalize_model(args.model), args.effort.lower())
         result = lead.child_command(root, args.slug, args.request, args.action, supplement=getattr(args, "supplement", None)) if args.command == "child" else lead.launch_child(
             root, args.slug, role="delegate" if args.command == "delegate" else "critic",
-            prompt=getattr(args, "prompt", ""), files=tuple(getattr(args, "files", ())))
+            prompt=getattr(args, "prompt", ""), files=tuple(getattr(args, "files", ())), choice=choice)
         print(events.json_result(result))
         return 0
 
     if args.command == "lead":
         if args.action == "resume":
             result = lead.resume(root, args.slug)
+            if workspace.state_path(root, args.slug).is_file():
+                if lines := lead.coding_assistants(root, state.load(root, args.slug)):
+                    result["coding_assistants"] = lines
         elif args.action == "status":
             result = lead.status(root, args.slug)
         elif args.action == "replace":

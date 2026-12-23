@@ -790,8 +790,15 @@ class DataFacts:
         scope: str,
         feature_change: affected.Decision | None,
         adlc_only: bool,
+        include_prior: bool = True,
     ) -> tuple[affected.Decision, list[str], int]:
-        self.calls.append({"scope": scope, "feature_change": feature_change})
+        self.calls.append(
+            {
+                "scope": scope,
+                "feature_change": feature_change,
+                "include_prior": include_prior,
+            }
+        )
         return affected.Decision((), "data"), list(self.changed), 0
 
     def source_audits(self) -> dict[str, tuple[str, ...]]:
@@ -5458,4 +5465,224 @@ def test_ad559_qualified_readers_do_not_repeat_browser_or_covered_command_checks
     assert not browser_log.exists()
     carried_build = [c for c in review_report.checks if c.name == "frontend-build"]
     assert carried_build and carried_build[0].origin_run == impl_report.seq
+
+
+def test_debug_module_prepares_once_and_skips_proof_tree_when_current_invalidates(
+    debug_workspace: Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-715. A named module `--debug` run
+    prepares once instead of repeating preparation after `_prove_retained`,
+    skips historical `_proof_tree` extraction when the current checkout already
+    invalidates the cases, resolves explicit `.py` module paths without scanning
+    every test tree, and still skips the heavy-run lock when all cases retain."""
+    root = debug_workspace.root
+    helper = "backend/feature_helper.py"
+    module = "backend/tests/test_module_start.py"
+    (root / helper).write_text("VALUE = 1\n", encoding="utf-8")
+    (root / module).write_text(
+        "from backend import feature_helper\n\n"
+        "def test_alpha():\n"
+        "    assert feature_helper.VALUE >= 1\n\n"
+        "def test_beta():\n"
+        "    assert feature_helper.VALUE >= 1\n",
+        encoding="utf-8",
+    )
+    commit_all(root)
+    advance_default_branch(root)
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=state.head(root),
+            recorded="",
+            modules={module: frozenset({helper})},
+        ),
+    )
+
+    # Seed two distinct historical origin_trees in the verification record.
+    ws = _set_open_stage_run(debug_workspace, "implement")
+    first = verify.run_debug_cases(ws, [f"{module}::test_alpha"])
+    assert first is not None and first.result == "passed"
+    (root / helper).write_text("VALUE = 2\n", encoding="utf-8")
+    second = verify.run_debug_cases(ws, [f"{module}::test_beta"])
+    assert second is not None and second.result == "passed"
+
+    # Edit helper again so both historical origin_trees differ from current tree.
+    (root / helper).write_text("VALUE = 3\n", encoding="utf-8")
+
+    prepare_calls = 0
+    real_prepare = verify._prepare_unchanged
+
+    def count_prepare(*args, **kwargs):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return real_prepare(*args, **kwargs)
+
+    proof_tree_calls = 0
+    real_proof_tree = verify._proof_tree
+
+    def count_proof_tree(*args, **kwargs):
+        nonlocal proof_tree_calls
+        proof_tree_calls += 1
+        return real_proof_tree(*args, **kwargs)
+
+    suite_scan_calls = 0
+    real_suite_modules = affected.suite_test_modules
+
+    def count_suite_modules(*args, **kwargs):
+        nonlocal suite_scan_calls
+        suite_scan_calls += 1
+        return real_suite_modules(*args, **kwargs)
+
+    monkeypatch.setattr(affected, "suite_test_modules", count_suite_modules)
+    assert verify._group_named_cases(root, [module], SLUG) == {"unit": [module]}
+    assert suite_scan_calls == 0
+
+    monkeypatch.setattr(verify, "_prepare_unchanged", count_prepare)
+    monkeypatch.setattr(verify, "_proof_tree", count_proof_tree)
+
+    report = verify.run_debug_cases(ws, [module])
+    assert report is not None and report.result == "passed"
+    assert sorted(report.suites["unit"]["cases"]) == [
+        f"{module}::test_alpha",
+        f"{module}::test_beta",
+    ]
+    assert all(
+        not case.get("retained") for case in report.suites["unit"]["cases"].values()
+    )
+    assert prepare_calls == 1
+    assert proof_tree_calls == 0
+
+    # A repeat on the unchanged tree retains every case without acquiring the lock.
+    held_calls = 0
+    real_held = heavy_run.held
+
+    def count_held(*args, **kwargs):
+        nonlocal held_calls
+        held_calls += 1
+        return real_held(*args, **kwargs)
+
+    monkeypatch.setattr(heavy_run, "held", count_held)
+    prepare_calls = 0
+    repeated = verify.run_debug_cases(ws, [module])
+    assert repeated is not None and repeated.result == "passed"
+    assert all(
+        case.get("retained") for case in repeated.suites["unit"]["cases"].values()
+    )
+    assert prepare_calls == 1
+    assert held_calls == 0
+
+
+def test_incremental_historical_source_index_matches_full_scan_and_invalidates_removed_reader(
+    debug_workspace: Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AD-715 (false-pass protection): incremental historical `source_index`
+    reuses the cached current-checkout index across multiple `origin_tree`s,
+    matches a full historical scan across added/modified/deleted files, and
+    still invalidates a case whose historical tree imported a changed file."""
+    root = debug_workspace.root
+    target = "backend/tests/test_hist_target.py"
+    other = "backend/hist_other.py"
+    deleted_later = "backend/hist_deleted.py"
+    mod_reader = "backend/tests/test_hist_reader.py"
+    mod_other = "backend/tests/test_hist_other.py"
+    (root / target).write_text("X = 1\n\ndef test_target():\n    assert X >= 1\n", encoding="utf-8")
+    (root / other).write_text("Y = 1\n", encoding="utf-8")
+    (root / deleted_later).write_text("Z = 1\n", encoding="utf-8")
+    (root / mod_reader).write_text(
+        "from backend.tests import test_hist_target\n\n"
+        "def test_reads_target():\n"
+        "    assert test_hist_target.X >= 1\n",
+        encoding="utf-8",
+    )
+    (root / mod_other).write_text(
+        "from backend import hist_other\n\n"
+        "def test_reads_other():\n"
+        "    assert hist_other.Y >= 1\n",
+        encoding="utf-8",
+    )
+    commit_all(root)
+    advance_default_branch(root)
+    map_head = state.head(root)
+    # Advance origin_tree past map_head so map_inputs_unchanged(root, origin_tree) is False.
+    (root / other).write_text("Y = 2\n", encoding="utf-8")
+    commit_all(root)
+    origin_tree = affected.tree_hash(root, SLUG)
+
+    ws = _set_open_stage_run(debug_workspace, "implement")
+    first = verify.run_debug_cases(ws, [mod_reader])
+    assert first is not None and first.result == "passed"
+
+    # Mutate files in current tree: edit target, delete deleted_later, add a new file.
+    (root / target).write_text("X = 2\n\ndef test_target():\n    assert X >= 1\n", encoding="utf-8")
+    (root / deleted_later).unlink()
+    added = root / "backend/hist_added.py"
+    added.write_text("W = 1\n", encoding="utf-8")
+
+    # Verify incremental source_index matches a full scan of origin_tree across
+    # modified, deleted, and newly added files.
+    mixed_tree = affected.tree_hash(root, SLUG)
+    changed_paths = affected.changed_since(root, origin_tree, mixed_tree)
+    root_index = reach.source_index(root, direct_only=False)
+    with verify._proof_tree(root, origin_tree) as endpoint:
+        incremental = reach.source_index(
+            endpoint, direct_only=False, previous=root_index, changed=changed_paths
+        )
+        fresh = reach.source_index(endpoint, direct_only=False)
+        assert incremental.names == fresh.names
+        assert incremental.imports == fresh.imports
+        assert incremental.direct_imports == fresh.direct_imports
+        assert set(incremental.trees) == set(fresh.trees)
+        assert incremental.root == endpoint
+
+    # Restore deleted_later and remove added so only `target` changed; write a map
+    # recorded at map_head that omits mod_reader for `target`, forcing historical
+    # analysis of `origin_tree` (which has no map) to catch `mod_reader`'s import.
+    added.unlink()
+    (root / deleted_later).write_text("Z = 1\n", encoding="utf-8")
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=map_head,
+            recorded="",
+            modules={
+                target: frozenset({target}),
+                mod_reader: frozenset(),
+                mod_other: frozenset({target, other}),
+            },
+        ),
+    )
+    current_tree = affected.tree_hash(root, SLUG)
+
+    # Verify retention catches the historical import and re-runs mod_reader,
+    # while building the current checkout's source_index once and deriving
+    # the historical endpoint incrementally from it.
+    si_calls: list[tuple[Path, bool]] = []
+    real_si = reach.source_index
+
+    def spy_si(r: Path, *args, **kwargs):
+        si_calls.append((r, kwargs.get("previous") is not None))
+        return real_si(r, *args, **kwargs)
+
+    monkeypatch.setattr(reach, "source_index", spy_si)
+    runs, _ = verify._load_records(verify._records_path(root, SLUG))
+    facts = verify.GitChangeFacts(root)
+    profile = runs[-1]["execution_profiles"][
+        runs[-1]["suites"]["unit"]["cases"][f"{mod_reader}::test_reads_target"][
+            "invocation"
+        ]
+    ]
+    retained = verify.retain_completed_case(
+        facts,
+        "unit",
+        f"{mod_reader}::test_reads_target",
+        runs,
+        current_tree,
+        scope="debug",
+        current_profile=profile,
+    )
+    assert retained is None
+    assert sum(1 for r, _ in si_calls if r == root) == 1
+    assert any(r != root and has_prev for r, has_prev in si_calls)
 
