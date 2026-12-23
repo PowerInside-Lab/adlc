@@ -473,8 +473,10 @@ For coordinator mode, the close worker retains the delivery assignment described
    When authorized, archive in the primary checkout on the default branch, after the merge: run `./adlc archive <slug>`, which moves the record and commits it, then push.
    Before the removal, read the coordinator's terminal of the workspace (`orca terminal read`), and remove the workspace only when the coordinator finished its turn after the delivery and waits for input.
    A merge commit on the default branch does not show that the coordinator finished: it still posts the completion, records its last observations, and reports in its terminal; on 2026-11-18 a removal during these steps lost the coordinator's final report.
-   Remove the workspace with `orca worktree rm --worktree path:<workspace directory>/<repository>/<slug> --run-hooks --delete-branch --json`.
-   `--run-hooks` runs the archive script of `orca.yaml` in the worktree before the removal; the command line skips the script without that option.
+   Remove the workspace from a project checkout with `./adlc worktree remove <slug>` on the local machine, or `./adlc worktree remove <slug> --environment <machine>` on a paired Orca host.
+   The command resolves the feature worktree inside the current project on the selected host and calls `orca worktree rm --worktree <selector> --run-hooks --delete-branch --json` once, so cleanup hooks always run without the caller remembering flags.
+   Finishing or merging a feature never triggers removal automatically.
+   `--run-hooks` runs the archive script of `orca.yaml` in the worktree before the removal; raw `orca worktree rm` skips the script without that option.
    The removal in the Orca window runs the script too; only the command line was tried, on 2026-11-15 with Orca 1.4.259.
    The script does the cleanup that Orca's removal does not do:
    - It runs `./adlc worktree archive`, which releases the browser page that ADLC retained for the feature.
@@ -482,9 +484,10 @@ For coordinator mode, the close worker retains the delivery assignment described
    - Further cleanup, such as deleting the remote feature branch, belongs to the repository's own script.
      ADLC does not delete remote branches.
 
-   A failed step stops the removal with the error `worktree_archive_hook_failed` and the script's output, and Orca removes nothing.
+   A failed step stops the removal with the error `worktree_archive_hook_failed` and the script's output, and Orca keeps the workspace; earlier hook steps may already have run.
+   `./adlc worktree remove` propagates the error and diagnostic output without retrying, forcing, or waiving the failed hook.
    Repair the named cause and run the same command again: the script skips the steps that are already done.
-   Pass `--allow-failed-archive-hook` only when the operator accepts the loss that the output names.
+   Pass `--allow-failed-archive-hook` to raw `orca worktree rm` only when the operator accepts the loss that the output names.
    `--delete-branch` deletes the local branch when Orca proves that it is merged.
    A removal that succeeds needs no entry in the operator note: an entry for each removal needed an agent, a commit, and a push every time, and it recorded only that the standard steps ran.
    Record a failed step and the operator's decision about it.

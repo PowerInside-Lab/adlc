@@ -120,7 +120,7 @@ The saved Lead selection survives ordinary stage changes; a stage recommendation
 This mode removes separate coordinator and stage-author dispatch and completion-report obligations.
 The selected route, stops, spending admission, and merge authority still apply.
 When an external delivery hold is active (`./adlc orca start --hold-delivery` or `./adlc delivery-hold <slug>`), a closed Lead pauses before `./adlc merge <slug>` without opening an operator approval wait and never releases a delivery hold this session did not attach, because the external delivery manager owns the shared-branch merge slot across workstations and releases it when the slot opens.
-Even without an external delivery hold, target-pushing `./adlc merge <slug>` serializes deliveries across workstations per target branch through a fail-open remote Git delivery lease (`refs/adlc/delivery-lease/<branch>-<hash>`) acquired outside local `heavy_run`.
+Even without an external delivery hold, target-pushing `./adlc merge <slug>` serializes deliveries across workstations per target branch through a fail-open remote Git delivery lease (`refs/adlc/delivery-lease/<branch>-<hash>`), which a merge takes only after it has its local `heavy_run` slot, so a workstation that waits for its own tests does not block the others.
 Before an operator wait, the question hook saves a Lead checkpoint with the revision, pending action, and existing decision references.
 When the operator asks `explain`, repair and present that same pending question in the Lead terminal under `references/operator-questions.md`.
 An explanation without the question leaves the operator nothing to answer; a background result supplies no answer and does not replace this presentation.

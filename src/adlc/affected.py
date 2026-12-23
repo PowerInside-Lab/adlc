@@ -749,12 +749,21 @@ def _static_reader_decision(
         if reach.is_always_full(path, root=root):
             continue
         declared = reach.reverse_readers(path, root=root)
+        if reach.is_test_module(path, root=root):
+            # Declared readers join the module's own cases and importers.
+            selected.update((path, *(declared or ())))
+            importers = reach.reading_test_modules(index(), path)
+            if importers is None:
+                record_unresolved(
+                    path,
+                    ("unit", "integration"),
+                    "a file that every test loads imports it",
+                )
+            else:
+                selected.update(importers)
+            continue
         if declared is not None:
             selected.update(declared)
-            continue
-        if reach.is_test_module(path, root=root):
-            selected.add(path)
-            selected.update(reach.reading_test_modules(index(), path) or ())
             continue
         name = path.rsplit("/", 1)[-1]
         if name == "conftest.py" and not reach.is_excluded_test_tree(path, root=root):
@@ -830,9 +839,11 @@ def _application_decision(
 ) -> Decision:
     """The application suites' selection for `changed`.
 
-    When `static_readers` is True and the reachability map is absent or
-    unreadable, per-path static reader analysis bounds each path whose readers
-    can be resolved without a map and marks only unmappable paths unresolved.
+    Without a readable reachability map, per-path static reader analysis bounds
+    a change that holds only test modules, proved-safe paths, and paths that
+    only their declared readers observe; a path whose readers the analysis
+    cannot name leaves its suites unresolved. When `static_readers` is True it reads
+    every other change too, and marks only unmappable paths unresolved.
     """
     test_group = test_group_for(changed, root=root)
     if test_group == "adlc":
@@ -868,23 +879,16 @@ def _application_decision(
         reached, why = _reach_decision(root, application, head, source_facts)
         if reached is not None:
             return replace(reached, test_group=test_group, selector=MAP)
-        if static_readers:
+        # Static analysis reads each of these paths without the map, also when
+        # one change holds several kinds of them.
+        if static_readers or all(
+            reach.is_test_module(path, root=root)
+            or is_safe(path, root=root)
+            or is_declared_reader_file(path, root=root)
+            for path in application
+        ):
             return _static_reader_decision(
                 root, application, test_group, why, source_facts
-            )
-        if all(reach.is_test_module(path, root=root) for path in application):
-            readers: set[str] = set(application)
-            index = source_facts(False) if source_facts else reach.source_index(root)
-            for path in application:
-                readers.update(reach.reading_test_modules(index, path) or ())
-            tm = _test_map(root)
-            return Decision(
-                tuple(sorted(p for p in readers if tm.is_integration_module(p))),
-                "changed test modules and their bounded importers",
-                tuple(sorted(p for p in readers if not tm.is_integration_module(p))),
-                unit_narrowed=True,
-                integration_narrowed=True,
-                test_group=test_group,
             )
     return Decision(
         (),

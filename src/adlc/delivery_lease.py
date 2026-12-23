@@ -9,8 +9,11 @@ run. This module stores one zero-parent orphan commit per target branch under
 reclaim expired or malformed leases, and delete only the caller's own lease.
 
 Design invariants:
-- Remote lease is acquired outside local `heavy_run`, so a waiting host never holds
-  its own workstation `heavy_run` lock while polling `origin`.
+- A merge takes its local `heavy_run` slot first and then tries the lease once, so
+  a host that waits for its own tests never reserves the target branch.
+- A refused merge releases the slot before it polls `origin` and keeps its place in
+  the local line, so a wait for another host never occupies the slot. No wait
+  happens while either resource is held, so the two waits cannot deadlock.
 - Every mutation is CAS-guarded by exact remote OID, so a slow or paused holder can
   never overwrite or delete another host's active lease.
 - Background heartbeat renewal sustains verifications longer than one TTL, while
@@ -18,6 +21,9 @@ Design invariants:
 - When `origin` rejects writes to `refs/adlc/delivery-lease/*` (permission or hook
   policy), acquisition warns and fails open so delivery falls back to local
   `heavy_run` and non-forced target pushes.
+- When local Git cannot write the lease object, or `origin` denies this caller every
+  write, no holder exists to wait for: acquisition raises `StateError` with the Git
+  cause, and the slot is released before any candidate test starts.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -42,6 +48,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from adlc import clock, execution, heavy_run
+from adlc.state import StateError
 
 #: Hidden remote Git namespace for per-target delivery leases on `origin`.
 LEASE_REF_PREFIX = "refs/adlc/delivery-lease/"
@@ -72,26 +79,22 @@ _COMMIT_ENV = {
     "GIT_COMMITTER_NAME": "ADLC",
     "GIT_COMMITTER_EMAIL": "adlc@invalid",
 }
-_CAS_CONFLICT_PATTERNS = (
-    "stale info",
-    "fetch first",
-    "non-fast-forward",
-    "cannot lock ref",
-    "failed to lock",
-)
-_POLICY_REFUSAL_PATTERNS = (
-    "pre-receive hook",
-    "hook declined",
-    "remote rejected",
-    "permission",
-    "denied",
-    "forbidden",
-    "not allowed",
+#: Reasons of a `[remote rejected]` push that state a refusal by `origin`'s policy.
+#: Git also reports a busy ref this way, as `reference already exists` or `failed to
+#: update refs`, so every other reason is retried.
+_POLICY_REASONS = (
+    "declined",
+    "hidden ref",
     "prohibited",
-    "protected",
-    "403",
-    "does not appear to be a git repository",
-    "repository not found",
+    "not allowed",
+    "not permitted",
+)
+#: Git's report that `origin` denies this caller every write: the HTTP status, or the
+#: line that GitHub sends over SSH. Both contain spaces, which a branch, host, or
+#: repository name cannot, so a name inside another error never matches.
+_WRITE_DENIED = re.compile(
+    r"The requested URL returned error: 403\b|^ERROR: Permission to \S+ denied to ",
+    re.MULTILINE,
 )
 
 
@@ -288,10 +291,10 @@ def _read_remote_lease(
 
     Returns `(status, record, detail)`:
     - `("valid", record, "")`: object read and validated as a `LeaseRecord`.
-    - `("malformed", None, "")`: object was fetched/present locally but is missing
-      `lease.json` or fails strict validation, so atomic CAS reclaim is safe.
-    - `("fetch-error", None, stderr)`: `git fetch` failed (transport error or ref
-      moved mid-fetch); callers must retry rather than assuming corruption.
+    - `("malformed", None, "")`: the object's tree has no `lease.json`, or the file
+      fails strict validation, so atomic CAS reclaim is safe.
+    - `("read-error", None, stderr)`: `git fetch` or a local object read failed;
+      callers must retry, because the lease can still be valid.
     """
     present = _git(root, "cat-file", "-e", oid)
     if present.returncode != 0:
@@ -306,10 +309,14 @@ def _read_remote_lease(
         )
         if fetched.returncode != 0:
             stderr = fetched.stderr.decode("utf-8", errors="replace").strip()
-            return "fetch-error", None, stderr
+            return "read-error", None, stderr
     shown = _git(root, "show", f"{oid}:{LEASE_BLOB_NAME}")
     if shown.returncode != 0:
-        return "malformed", None, ""
+        listed = _git(root, "ls-tree", "--name-only", oid, "--", LEASE_BLOB_NAME)
+        if listed.returncode == 0 and not listed.stdout.strip():
+            return "malformed", None, ""
+        stderr = shown.stderr.decode("utf-8", errors="replace").strip()
+        return "read-error", None, stderr
     parsed = _parse_lease(shown.stdout)
     if parsed is None:
         return "malformed", None, ""
@@ -318,35 +325,65 @@ def _read_remote_lease(
 
 def _create_lease_commit(
     root: Path, record: LeaseRecord, *, renewal: int = 0
-) -> str | None:
-    """Create a zero-parent orphan commit containing `lease.json` without mutating the index."""
+) -> str:
+    """Create a zero-parent orphan commit containing `lease.json` without mutating the index.
+
+    Raises `StateError` with the Git cause when a local object write fails.
+    """
+
+    def write(*args: str, **options: Any) -> str:
+        result = _git(root, *args, **options)
+        if result.returncode != 0:
+            cause = result.stderr.decode("utf-8", errors="replace").strip()
+            raise StateError(
+                f"local Git could not write the delivery lease object: `git {args[0]}` "
+                f"failed: {cause or f'exit {result.returncode}'}",
+                f"repair the Git error in {root}, then run `./adlc merge {record.slug}` again; "
+                "the saved approval remains",
+            )
+        return result.stdout.decode("utf-8", errors="replace").strip()
+
     payload = (json.dumps(record.to_payload(), sort_keys=True) + "\n").encode()
-    blob = _git(root, "hash-object", "-w", "--stdin", input_bytes=payload)
-    if blob.returncode != 0:
-        return None
-    blob_oid = blob.stdout.decode("utf-8", errors="replace").strip()
+    blob_oid = write("hash-object", "-w", "--stdin", input_bytes=payload)
     tree_input = f"100644 blob {blob_oid}\t{LEASE_BLOB_NAME}\n".encode()
-    tree = _git(root, "mktree", input_bytes=tree_input)
-    if tree.returncode != 0:
-        return None
-    tree_oid = tree.stdout.decode("utf-8", errors="replace").strip()
-    commit = _git(
-        root,
+    tree_oid = write("mktree", input_bytes=tree_input)
+    return write(
         "commit-tree",
         tree_oid,
         "-m",
         f"adlc: delivery lease {record.slug} on {record.target} (renewal {renewal})",
         extra_env=_COMMIT_ENV,
     )
-    if commit.returncode != 0:
-        return None
-    oid = commit.stdout.decode("utf-8", errors="replace").strip()
-    return oid if _HEX_OID.fullmatch(oid) else None
 
 
-def _matches_any(text: str, patterns: tuple[str, ...]) -> bool:
-    lowered = text.lower()
-    return any(pattern in lowered for pattern in patterns)
+def _push_ref(
+    root: Path, ref: str, source_oid: str, expected_oid: str
+) -> tuple[bool, str, str]:
+    """Push only `ref` when it equals `expected_oid`; return `(ok, status, detail)`.
+
+    `status` is Git's own `[rejected] (…)` or `[remote rejected] (…)` for the ref, and
+    is empty when `origin` gave no answer. Free error text is never evidence of a
+    refusal, because it repeats branch names, host names, and URLs.
+    """
+    pushed = _git(
+        root,
+        "push",
+        "--quiet",
+        "--porcelain",
+        "--no-follow-tags",
+        f"--force-with-lease={ref}:{expected_oid}",
+        "origin",
+        f"{source_oid}:{ref}",
+    )
+    if pushed.returncode == 0:
+        return True, "", ""
+    status = ""
+    for line in pushed.stdout.decode("utf-8", errors="replace").splitlines():
+        fields = line.split("\t")
+        if len(fields) == 3 and fields[0] == "!" and fields[1].endswith(f":{ref}"):
+            status = fields[2]
+    stderr = pushed.stderr.decode("utf-8", errors="replace").strip()
+    return False, status, " ".join(filter(None, (status, stderr)))
 
 
 def _cas_push(
@@ -357,40 +394,33 @@ def _cas_push(
     Returns `(outcome, detail, observed_oid)` where `outcome` is one of:
     - `"ok"`: CAS push succeeded (`observed_oid == commit_oid`).
     - `"cas-conflict"`: remote ref did not equal `expected_oid` (lost race).
-    - `"policy-refused"`: `origin` is reachable with unchanged ref, yet refused writing `ref`.
-    - `"transport-error"`: transient network or remote reachability failure.
+    - `"policy-refused"`: `origin` itself rejected writing `ref`.
+    - `"write-denied"`: `origin` denies this caller every write; a retry cannot succeed.
+    - `"transport-error"`: any other failure; a later attempt can succeed.
     """
-    lease_arg = f"--force-with-lease={ref}:{expected_oid}"
-    pushed = _git(root, "push", "--quiet", lease_arg, "origin", f"{commit_oid}:{ref}")
-    if pushed.returncode == 0:
+    ok, status, detail = _push_ref(root, ref, commit_oid, expected_oid)
+    if ok:
         return "ok", "", commit_oid
-    stderr = pushed.stderr.decode("utf-8", errors="replace").strip()
-    if _matches_any(stderr, _CAS_CONFLICT_PATTERNS):
-        return "cas-conflict", stderr, ""
+    if status.startswith("[rejected]"):
+        return "cas-conflict", detail, ""
     probe_ok, probe_oid, _ = _probe_remote(root, ref)
-    if probe_ok:
-        if probe_oid == commit_oid:
-            return "ok", "", commit_oid
-        if probe_oid != expected_oid:
-            return "cas-conflict", stderr, probe_oid
-        if _matches_any(stderr, _POLICY_REFUSAL_PATTERNS):
-            return "policy-refused", stderr, probe_oid
-        return "transport-error", stderr, probe_oid
-    if _matches_any(stderr, _POLICY_REFUSAL_PATTERNS):
-        return "policy-refused", stderr, ""
-    return "transport-error", stderr, ""
+    if probe_ok and probe_oid == commit_oid:
+        return "ok", "", commit_oid
+    if probe_ok and probe_oid != expected_oid:
+        return "cas-conflict", detail, probe_oid
+    if status.startswith("[remote rejected]") and any(
+        reason in status.lower() for reason in _POLICY_REASONS
+    ):
+        return "policy-refused", detail, probe_oid
+    if not status and _WRITE_DENIED.search(detail):
+        return "write-denied", detail, probe_oid
+    return "transport-error", detail, probe_oid
 
 
 def _cas_delete(root: Path, ref: str, held_oid: str) -> tuple[bool, str]:
     """Atomically delete `ref` on `origin` only if it still equals `held_oid`."""
-    lease_arg = f"--force-with-lease={ref}:{held_oid}"
-    deleted = _git(root, "push", "--quiet", lease_arg, "origin", f":{ref}")
-    if deleted.returncode == 0:
-        return True, ""
-    stderr = deleted.stderr.decode("utf-8", errors="replace").strip()
-    if _matches_any(stderr, _CAS_CONFLICT_PATTERNS):
-        return False, ""
-    return False, stderr
+    ok, status, detail = _push_ref(root, ref, "", held_oid)
+    return ok, "" if status.startswith("[rejected]") else detail
 
 
 def _new_record(
@@ -430,7 +460,6 @@ class LeaseHandle:
         slug: str,
         target_ref: str,
         ref: str,
-        waited: heavy_run.Waited,
         active: bool = False,
         fail_open: bool = False,
         lease_id: str = "",
@@ -446,7 +475,6 @@ class LeaseHandle:
         self.slug = slug
         self.target_ref = target_ref
         self.ref = ref
-        self.waited = waited
         self._active = active
         self.fail_open = fail_open
         self.lease_id = lease_id
@@ -504,11 +532,12 @@ class LeaseHandle:
             acquired_at=self._acquired_at,
             ttl_seconds=self._ttl_seconds,
         )
-        commit_oid = _create_lease_commit(
-            self._root, record, renewal=self.renewals + 1
-        )
-        if commit_oid is None:
-            return "transport-error", "failed to create renewal commit object"
+        try:
+            commit_oid = _create_lease_commit(
+                self._root, record, renewal=self.renewals + 1
+            )
+        except StateError as error:
+            return "transport-error", str(error)
         outcome, detail, _ = _cas_push(
             self._root, self.ref, commit_oid, self._held_oid
         )
@@ -609,12 +638,135 @@ def _describe_holder(record: LeaseRecord | None, oid: str) -> str:
     return f"{record.slug} on {record.host} (expires {expires})"
 
 
+def _observe(root: Path, ref: str) -> tuple[str, str, str]:
+    """Read the remote lease once as `(status, detail, oid)`.
+
+    - `"free"`: no lease, or an expired or malformed one at `oid` to replace via CAS.
+    - `"busy"`: `detail` names the holder, or the transient failure to retry.
+    """
+    probe_ok, oid, error = _probe_remote(root, ref)
+    if not probe_ok:
+        return "busy", f"origin unreachable ({error or 'ls-remote failed'})", ""
+    if not oid:
+        return "free", "", ""
+    read_status, record, error = _read_remote_lease(root, ref, oid)
+    if read_status == "read-error":
+        return "busy", f"remote lease read retry ({error or 'read failed'})", oid
+    if record is not None and clock.utc_now() < record.expires_at_utc:
+        return "busy", _describe_holder(record, oid), oid
+    return "free", "", oid
+
+
+def _try_acquire(
+    root: Path, slug: str, target_ref: str
+) -> tuple[LeaseHandle | None, str]:
+    """Try the lease once without waiting; return `(None, blocker)` when refused.
+
+    Raises `StateError` when the lease write failed for a cause that no wait removes.
+    """
+    ref = lease_ref(target_ref)
+    status, detail, expected_oid = _observe(root, ref)
+    if status == "busy":
+        return None, detail
+    host = _safe_host()
+    ttl = float(LEASE_TTL_SECONDS)
+    lease_id = uuid4().hex
+    mono_before = time.monotonic()
+    record = _new_record(
+        target_ref=target_ref,
+        lease_id=lease_id,
+        slug=slug,
+        host=host,
+        acquired_at=_format_utc(clock.utc_now()),
+        ttl_seconds=ttl,
+    )
+    commit_oid = _create_lease_commit(root, record)
+    outcome, detail, _ = _cas_push(root, ref, commit_oid, expected_oid)
+    if outcome == "ok":
+        return (
+            LeaseHandle(
+                root=root,
+                slug=slug,
+                target_ref=target_ref,
+                ref=ref,
+                active=True,
+                lease_id=lease_id,
+                host=host,
+                acquired_at=record.acquired_at,
+                held_oid=commit_oid,
+                expires_at_utc=record.expires_at_utc,
+                expires_at_mono=mono_before + ttl,
+                ttl_seconds=ttl,
+                heartbeat_interval=float(HEARTBEAT_INTERVAL_SECONDS),
+            ),
+            "",
+        )
+    if outcome == "write-denied":
+        raise StateError(
+            f"origin denies this computer write access to the repository: {detail}",
+            f"restore the push permission for origin, then run `./adlc merge {slug}` again; "
+            "the saved approval remains",
+        )
+    if outcome != "policy-refused":
+        return None, f"{outcome} on origin ({detail or 'push failed'})"
+    print(
+        f"adlc: remote delivery lease unavailable on origin ({detail or 'remote rejected'}); continuing with local heavy_run only",
+        file=sys.stderr,
+        flush=True,
+    )
+    return (
+        LeaseHandle(
+            root=root, slug=slug, target_ref=target_ref, ref=ref, fail_open=True
+        ),
+        "",
+    )
+
+
 def _sleep_until(deadline: float) -> None:
     while not heavy_run.stopping():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
         time.sleep(min(_WAIT_SLICE_SECONDS, remaining))
+
+
+def _wait_until_free(
+    root: Path, target_ref: str, holder: str, budget: heavy_run.AdmissionBudget
+) -> None:
+    """Poll `origin` without the local slot until another attempt can succeed.
+
+    Each read follows a full poll interval, so an `origin` that answers reads but
+    fails pushes cannot make the caller take and release the slot continuously.
+    """
+    ref = lease_ref(target_ref)
+    queued_began = time.monotonic()
+    began = queued_began if budget.began is None else budget.began
+    reported = queued_began - REPORT_SECONDS
+    try:
+        while True:
+            now = time.monotonic()
+            if now - reported >= REPORT_SECONDS:
+                print(
+                    f"adlc: waiting without the local test slot for the remote delivery lease on {target_ref}: {holder}; waiter age {round(now - began)} s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                reported = now
+            _sleep_until(min(now + POLL_INTERVAL_SECONDS, began + ACQUISITION_SECONDS))
+            now = time.monotonic()
+            waited = heavy_run.Waited(
+                round(budget.queued_seconds + now - queued_began), holder
+            )
+            if heavy_run.stopping():
+                raise heavy_run.AcquisitionStopped(waited)
+            if now - began >= ACQUISITION_SECONDS:
+                raise heavy_run.AcquisitionExpired(waited)
+            status, detail, _ = _observe(root, ref)
+            if status != "busy":
+                return
+            holder = detail
+    finally:
+        budget.queued_seconds += time.monotonic() - queued_began
 
 
 @contextmanager
@@ -625,251 +777,38 @@ def held(
     *,
     budget: heavy_run.AdmissionBudget | None = None,
 ) -> Iterator[LeaseHandle]:
-    """Acquire the per-target remote Git delivery lease on `origin`, failing open on policy refusal.
+    """Admit one merge: hold the local `heavy_run` slot and the target's remote lease.
 
-    Must wrap local `heavy_run.held` on the outside so a waiting machine never occupies
-    its workstation `heavy_run` lock while polling `origin`, and so termination signals
-    drain child test processes and release local `heavy_run` before deleting the remote lease.
+    The outer signal guard ends the process only after the lease and then the slot
+    are released.
     """
-    ref = lease_ref(target_ref)
     budget = budget or heavy_run.AdmissionBudget()
-    queued_began = time.monotonic()
-    if budget.began is None:
-        budget.began = queued_began
-    began = budget.began
-    host = _safe_host()
-    ttl = float(LEASE_TTL_SECONDS)
-    heartbeat_interval = float(HEARTBEAT_INTERVAL_SECONDS)
-    poll_interval = float(POLL_INTERVAL_SECONDS)
-    acquisition_limit = float(ACQUISITION_SECONDS)
-
     received: list[int] = []
-    handle: LeaseHandle | None = None
-    signal_guard = (
-        heavy_run.forwarding_signals()
-        if threading.current_thread() is threading.main_thread()
-        else nullcontext([])
-    )
     try:
-        with signal_guard as received:
-            contended = False
-            reported = began - REPORT_SECONDS
-            last_holder = ""
-            cached_oid = ""
-            cached_record: LeaseRecord | None = None
-            waited = heavy_run.Waited(0, "")
-
+        with heavy_run.forwarding_signals() as received:
             while True:
-                if heavy_run.stopping():
-                    budget.queued_seconds += time.monotonic() - queued_began
-                    waited.seconds = round(budget.queued_seconds)
-                    waited.holder = last_holder
-                    raise heavy_run.AcquisitionStopped(waited)
-
-                now_mono = time.monotonic()
-                if (contended or budget.ownership) and (
-                    now_mono - began >= acquisition_limit
-                ):
-                    waited.seconds = round(
-                        budget.queued_seconds + now_mono - queued_began
-                    )
-                    waited.holder = last_holder or f"remote delivery lease on {target_ref}"
-                    raise heavy_run.AcquisitionExpired(waited)
-
-                probe_ok, remote_oid, probe_err = _probe_remote(root, ref)
-                if not probe_ok:
-                    if _matches_any(probe_err, _POLICY_REFUSAL_PATTERNS):
-                        print(
-                            f"adlc: remote delivery lease unavailable on origin ({probe_err}); continuing with local heavy_run only",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        handle = LeaseHandle(
-                            root=root,
-                            slug=slug,
-                            target_ref=target_ref,
-                            ref=ref,
-                            waited=waited,
-                            fail_open=True,
-                        )
-                        break
-                    contended = True
-                    last_holder = f"origin unreachable ({probe_err or 'ls-remote failed'})"
-                    if now_mono - reported >= REPORT_SECONDS:
-                        print(
-                            f"adlc: waiting for remote delivery lease on {target_ref}: {last_holder}; waiter age {round(now_mono - began)} s",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        reported = now_mono
-                    _sleep_until(
-                        min(
-                            time.monotonic() + poll_interval,
-                            began + acquisition_limit,
-                        )
-                    )
-                    continue
-
-                expected_oid = ""
-                if remote_oid:
-                    if remote_oid != cached_oid:
-                        read_status, cached_record, fetch_err = _read_remote_lease(
-                            root, ref, remote_oid
-                        )
-                        if read_status == "fetch-error":
-                            contended = True
-                            cached_oid = ""
-                            cached_record = None
-                            last_holder = (
-                                f"remote lease fetch retry ({fetch_err or 'fetch failed'})"
-                            )
-                            if now_mono - reported >= REPORT_SECONDS:
-                                print(
-                                    f"adlc: waiting for remote delivery lease on {target_ref}: {last_holder}; waiter age {round(now_mono - began)} s",
-                                    file=sys.stderr,
-                                    flush=True,
+                with heavy_run.held("./adlc merge", slug, budget=budget) as waited:
+                    budget.registration = waited.registration
+                    handle, holder = _try_acquire(root, slug, target_ref)
+                    if handle is not None:
+                        handle.start_heartbeat()
+                        try:
+                            if heavy_run.stopping():
+                                raise heavy_run.AcquisitionStopped(waited)
+                            if (
+                                budget.began is not None
+                                and time.monotonic() - budget.began
+                                >= ACQUISITION_SECONDS
+                            ):
+                                waited.holder = (
+                                    f"remote delivery lease on {target_ref}, "
+                                    "taken after the deadline"
                                 )
-                                reported = now_mono
-                            _sleep_until(
-                                min(
-                                    time.monotonic() + min(1.0, poll_interval),
-                                    began + acquisition_limit,
-                                )
-                            )
-                            continue
-                        cached_oid = remote_oid
-                    if cached_record is not None and clock.utc_now() < cached_record.expires_at_utc:
-                        contended = True
-                        last_holder = _describe_holder(cached_record, remote_oid)
-                        if now_mono - reported >= REPORT_SECONDS:
-                            print(
-                                f"adlc: waiting for remote delivery lease on {target_ref} held by {last_holder}; waiter age {round(now_mono - began)} s",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            reported = now_mono
-                        until_expiry = max(
-                            0.0,
-                            (cached_record.expires_at_utc - clock.utc_now()).total_seconds(),
-                        )
-                        sleep_for = min(poll_interval, until_expiry) if until_expiry > 0 else 0.0
-                        _sleep_until(
-                            min(
-                                time.monotonic() + sleep_for,
-                                began + acquisition_limit,
-                            )
-                        )
-                        continue
-                    # Expired or malformed remote lease: reclaim atomically via CAS.
-                    expected_oid = remote_oid
-
-                lease_id = uuid4().hex
-                mono_before = time.monotonic()
-                acquired_at = _format_utc(clock.utc_now())
-                record = _new_record(
-                    target_ref=target_ref,
-                    lease_id=lease_id,
-                    slug=slug,
-                    host=host,
-                    acquired_at=acquired_at,
-                    ttl_seconds=ttl,
-                )
-                commit_oid = _create_lease_commit(root, record)
-                if commit_oid is None:
-                    print(
-                        f"adlc: remote delivery lease unavailable (could not create lease object for {target_ref}); continuing with local heavy_run only",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    handle = LeaseHandle(
-                        root=root,
-                        slug=slug,
-                        target_ref=target_ref,
-                        ref=ref,
-                        waited=waited,
-                        fail_open=True,
-                    )
-                    break
-
-                outcome, detail, _ = _cas_push(root, ref, commit_oid, expected_oid)
-                if outcome == "ok":
-                    acquired_mono = time.monotonic()
-                    budget.queued_seconds += acquired_mono - queued_began
-                    waited.seconds = round(budget.queued_seconds)
-                    waited.holder = last_holder
-                    waited.acquired = record.acquired_at
-                    if contended:
-                        print(
-                            f"adlc: acquired remote delivery lease on {target_ref} after waiting {waited.seconds} s",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                    handle = LeaseHandle(
-                        root=root,
-                        slug=slug,
-                        target_ref=target_ref,
-                        ref=ref,
-                        waited=waited,
-                        active=True,
-                        lease_id=lease_id,
-                        host=host,
-                        acquired_at=record.acquired_at,
-                        held_oid=commit_oid,
-                        expires_at_utc=record.expires_at_utc,
-                        expires_at_mono=mono_before + ttl,
-                        ttl_seconds=ttl,
-                        heartbeat_interval=heartbeat_interval,
-                    )
-                    break
-
-                if outcome == "policy-refused":
-                    print(
-                        f"adlc: remote delivery lease unavailable on origin ({detail or 'remote rejected'}); continuing with local heavy_run only",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    handle = LeaseHandle(
-                        root=root,
-                        slug=slug,
-                        target_ref=target_ref,
-                        ref=ref,
-                        waited=waited,
-                        fail_open=True,
-                    )
-                    break
-
-                contended = True
-                cached_oid = ""
-                cached_record = None
-                if outcome == "transport-error":
-                    last_holder = f"origin push failed ({detail or 'transport error'})"
-                    if now_mono - reported >= REPORT_SECONDS:
-                        print(
-                            f"adlc: waiting for remote delivery lease on {target_ref}: {last_holder}; waiter age {round(now_mono - began)} s",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        reported = now_mono
-                    _sleep_until(
-                        min(
-                            time.monotonic() + poll_interval,
-                            began + acquisition_limit,
-                        )
-                    )
-                else:
-                    # CAS conflict: another host just won or updated the ref; re-probe promptly.
-                    _sleep_until(
-                        min(
-                            time.monotonic() + min(0.2, poll_interval),
-                            began + acquisition_limit,
-                        )
-                    )
-
-            assert handle is not None
-            handle.start_heartbeat()
-            try:
-                yield handle
-            finally:
-                handle.release()
+                                raise heavy_run.AcquisitionExpired(waited)
+                            yield handle
+                        finally:
+                            handle.release()
+                        return
+                _wait_until_free(root, target_ref, holder, budget)
     finally:
         heavy_run.end_by(received)

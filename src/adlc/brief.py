@@ -518,10 +518,8 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
             sel_reason = sel.get("reason")
             sel_status = str(sel.get("status") or "unknown")
             fields = [f"mode={sel_mode}"]
-            if sel_scope == "focused":
-                fields.append("scope=focused (not full coverage)")
-            elif sel_scope:
-                fields.append(f"scope={sel_scope}")
+            if sel_scope:
+                fields.append(f"scope={verify._selection_scope_label(sel)}")
             if sel_reason:
                 fields.append(f"reason={sel_reason}")
             if sel_status != "valid":

@@ -4,6 +4,26 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.51 — 2026-12-22
+
+### New
+
+- `./adlc worktree remove <slug>` removes a finished Orca feature worktree in the current project, runs its removal hooks and requests deletion of its branch.
+  Use `--environment <machine>` to remove it on a paired machine.
+
+### Changed
+
+- For a final check with `selection: true`, repeated `./adlc verify <slug> --debug` and `--debug --feature` runs can ask the project to select tests from changes since the last compatible full pass.
+  A focused pass on those changes never satisfies the whole-feature check at delivery.
+- `./adlc merge` waits for local test capacity before it reserves the shared branch, so other machines can deliver while it waits.
+
+### Fixed
+
+- `./adlc verify <slug> --debug --feature` keeps unaffected passing cases when a repair changes both Python test modules and frontend files.
+- `resolve` uses the same source audits as the feature run when it checks a repair for missing test evidence.
+  Changes to feature records or documentation that require no audit no longer force a rerun.
+- `./adlc merge` reports a local Git object write failure or a denial of all writes to the remote immediately and releases the local test slot.
+
 ## 0.2.50 — 2026-12-21
 
 ### Action needed

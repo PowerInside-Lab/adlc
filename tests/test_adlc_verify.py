@@ -6827,6 +6827,171 @@ def test_unified_check_reuse_workspace_exclusion_focused_historical_final_and_co
     assert injected and after_wait.passed and _starts(tmp_path, "browser") == 3
 
 
+def _select_scope(root: Path, behavior: dict[str, Any], scope: str) -> None:
+    """Make the next browser check of the fixture answer with `scope`."""
+    payload = {
+        **behavior["payload"],
+        "scope": scope,
+        "reason": "shared-input" if scope == "full" else "changed-sources",
+    }
+    (root / "behavior.json").write_text(
+        json.dumps({**behavior, "payload": payload}), encoding="utf-8"
+    )
+
+
+def _seen_request(root: Path) -> dict[str, Any]:
+    return json.loads((root / "seen_input.json").read_text(encoding="utf-8"))
+
+
+def test_repeated_debug_check_requests_changes_since_last_full_pass(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC keep-list item 6: a repeated check describes every edit since the
+    last full pass, and its focused result never satisfies a whole-feature
+    delivery request, although both requests hold the same paths."""
+    ws, behavior = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=False,
+        browser_scope="full",
+    )
+    _commit_change(tmp_path, "web/shared.css", "a {}\n", "shared edit")
+    full = verify.run_debug_cases(ws, [])
+    assert full is not None and full.passed
+    whole = _seen_request(tmp_path)
+    assert whole["baseline"] == ws.state["base_commit"]
+    assert whole["changed_paths"] == ["web/app.ts", "web/shared.css"]
+
+    _select_scope(tmp_path, behavior, "focused")
+    _commit_change(tmp_path, "web/app.ts", "export const x = 3;\n", "first edit")
+    first = verify.run_debug_cases(state.load(tmp_path, "demo"), [])
+    assert first is not None and first.passed
+    assert _seen_request(tmp_path)["changed_paths"] == ["web/app.ts"]
+
+    # The focused pass supplies no baseline, so the critic's run holds both edits.
+    _commit_change(tmp_path, "web/shared.css", "b {}\n", "second edit")
+    review_ws = _set_open_stage(ws, "code-review", 3)
+    second = verify.run_debug_cases(review_ws, [], feature=True)
+    assert second is not None and second.passed
+    request = _seen_request(tmp_path)
+    assert request["baseline"] == full.tree_after
+    assert request["changed_paths"] == whole["changed_paths"]
+    assert _starts(tmp_path, "browser") == 3
+    checked = next(c for c in second.checks if c.name == "browser-e2e")
+    assert checked.selection is not None and checked.selection["full_run"] == full.seq
+
+    # Unchanged inputs carry the focused result, also after an unrelated edit.
+    _commit_change(tmp_path, "web/docs/guide.md", "new guide text\n", "excluded edit")
+    repeat = verify.run_debug_cases(state.load(tmp_path, "demo"), [], feature=True)
+    assert repeat is not None and repeat.passed
+    assert _starts(tmp_path, "browser") == 3
+    carried = next(c for c in repeat.checks if c.name == "browser-e2e")
+    assert carried.origin_run == second.seq
+
+    subprocess.run(
+        ["git", "revert", "--no-edit", "HEAD"],
+        cwd=tmp_path, check=True, capture_output=True,
+    )
+    merged = verify.run_for_merge(
+        state.load(tmp_path, "demo"), target=ws.state["base_commit"]
+    )
+    assert merged.passed and _starts(tmp_path, "browser") == 4
+    delivery = _seen_request(tmp_path)
+    assert delivery["baseline"] == ws.state["base_commit"]
+    assert delivery["changed_paths"] == request["changed_paths"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "later_failure",
+        "invalidate_on_changed",
+        "config_changed",
+        "tree_lost",
+        "only_focused",
+        "explicit_rerun",
+    ],
+)
+def test_repeated_debug_check_keeps_whole_feature_request(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    condition: str,
+) -> None:
+    """ADLC keep-list items 6, 7 (AD-719): a failure after the last full pass, or
+    a full pass that proves nothing about the current inputs, keeps the
+    whole-feature request. In the recorded case a failure outside the selected
+    files would have disappeared behind the older full pass."""
+    ws, behavior = _init_review_reuse_fixture(
+        tmp_path,
+        git_template,
+        clone_repository,
+        monkeypatch,
+        with_python=False,
+        browser_scope="full",
+    )
+    _commit_change(tmp_path, "web/shared.css", "a {}\n", "shared edit")
+    full = verify.run_debug_cases(ws, [])
+    assert full is not None and full.passed
+    _select_scope(tmp_path, behavior, "focused")
+    _commit_change(tmp_path, "web/app.ts", "export const x = 3;\n", "edit")
+
+    # Control: the same records and the same edit permit the narrower request.
+    records_path = verify._records_path(tmp_path, "demo")
+    runs, _ = verify._load_records(records_path)
+    decision, _base = affected.decide("demo", root=tmp_path, predict=False)
+    tree = affected.tree_hash(tmp_path, "demo")
+    control = verify._requests_since_full_pass(tmp_path, runs, tree, decision, "demo")
+    assert control["browser-e2e"].changed_paths == ("web/app.ts",)
+
+    if condition == "later_failure":
+        later = json.loads(json.dumps(runs[-1]))
+        later.update(seq=runs[-1]["seq"] + 1, passed=False, result="failed")
+        for check in later["checks"]:
+            if check.get("name") == "browser-e2e":
+                check["returncode"] = 1
+        verify._save_records(records_path, [*runs, later])
+    elif condition == "invalidate_on_changed":
+        _commit_change(tmp_path, "backend/api.py", "API_V = 2\n", "runtime edit")
+    elif condition == "config_changed":
+        cfg = tmp_path / ".adlc" / "config.yml"
+        _commit_change(
+            tmp_path,
+            ".adlc/config.yml",
+            cfg.read_text(encoding="utf-8") + "# changed\n",
+            "edit config",
+        )
+    elif condition == "tree_lost":
+        for entry in runs:
+            entry.update(tree_before="0" * 40, tree_after="0" * 40)
+        verify._save_records(records_path, runs)
+    elif condition == "only_focused":
+        for entry in runs:
+            for check in entry["checks"]:
+                if check.get("name") == "browser-e2e":
+                    check["selection"]["scope"] = "focused"
+        verify._save_records(records_path, runs)
+
+    after = verify.run_debug_cases(
+        _set_open_stage(ws, "code-review", 3),
+        [],
+        feature=True,
+        rerun=condition == "explicit_rerun",
+    )
+    assert after is not None and _starts(tmp_path, "browser") == 2
+    request = _seen_request(tmp_path)
+    assert request["baseline"] == ws.state["base_commit"]
+    assert {"web/app.ts", "web/shared.css"} <= set(request["changed_paths"])
+    checked = next(c for c in after.checks if c.name == "browser-e2e")
+    assert checked.selection is not None and "full_run" not in checked.selection
+
+
 def test_unified_check_reuse_delivery_proof_static_invalidation_and_wait_origin_refresh(
     tmp_path: Path,
     git_template: Path,

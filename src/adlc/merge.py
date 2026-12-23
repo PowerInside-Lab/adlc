@@ -1379,7 +1379,7 @@ def prepare(
 
 
 def deliver(ws: Workspace) -> Prepared | Executed:
-    """Propose or deliver a closed feature under remote lease and local heavy-run locks."""
+    """Propose or deliver a closed feature under one admission of slot and lease."""
     ws = _reload_if_changed(ws)
     invocation = _invocation(ws, "", "prepare")
     budget = heavy_run.AdmissionBudget()
@@ -1411,75 +1411,74 @@ def deliver(ws: Workspace) -> Prepared | Executed:
             with delivery_lease.held(
                 ws.root, ws.slug, prechecked.target_ref, budget=budget
             ) as lease:
-                with heavy_run.held("./adlc merge", ws.slug, budget=budget):
-                    ws = _reload_if_changed(ws)
-                    found, checked, ready_after = _precheck_without_lock(ws)
-                    if not ready_after:
-                        prepared_locked = _finalize_prepared(ws, checked)
-                        if (
-                            prepared_locked.already_merged
-                            and prepared_locked.eligible
-                            and _is_authorized(prepared_locked)
-                        ):
-                            need_unlocked_already_merged = True
-                        else:
-                            return prepared_locked
-                    elif checked.target_ref != prechecked.target_ref:
-                        prepared_locked = _finalize_prepared(ws, checked)
+                ws = _reload_if_changed(ws)
+                found, checked, ready_after = _precheck_without_lock(ws)
+                if not ready_after:
+                    prepared_locked = _finalize_prepared(ws, checked)
+                    if (
+                        prepared_locked.already_merged
+                        and prepared_locked.eligible
+                        and _is_authorized(prepared_locked)
+                    ):
+                        need_unlocked_already_merged = True
+                    else:
+                        return prepared_locked
+                elif checked.target_ref != prechecked.target_ref:
+                    prepared_locked = _finalize_prepared(ws, checked)
+                    step = Executed(
+                        "",
+                        [
+                            f"delivery target changed to {checked.target_ref} while waiting; starting admission again"
+                        ],
+                        needs_refresh=True,
+                    )
+                else:
+                    raw = _prepare_round_locked(ws, found, checked, invocation)
+                    if not raw.candidate:
+                        ws = _reload_if_changed(ws)
+                    prepared_locked = _finalize_prepared(ws, raw)
+                    if prepared_locked.candidate:
+                        used_candidate = True
+                    if not (
+                        prepared_locked.eligible and _is_authorized(prepared_locked)
+                    ):
+                        return prepared_locked
+                    if prepared_locked.target_ref != prechecked.target_ref:
                         step = Executed(
                             "",
                             [
-                                f"delivery target changed to {checked.target_ref} while waiting; re-acquiring remote lease"
+                                f"delivery target changed to {prepared_locked.target_ref} while preparing; starting admission again"
                             ],
+                            attempts=prepared_locked.attempts,
                             needs_refresh=True,
                         )
-                    else:
-                        raw = _prepare_round_locked(ws, found, checked, invocation)
-                        if not raw.candidate:
-                            ws = _reload_if_changed(ws)
-                        prepared_locked = _finalize_prepared(ws, raw)
-                        if prepared_locked.candidate:
-                            used_candidate = True
-                        if not (
-                            prepared_locked.eligible and _is_authorized(prepared_locked)
-                        ):
-                            return prepared_locked
-                        if prepared_locked.target_ref != prechecked.target_ref:
+                    elif prepared_locked.candidate or used_candidate:
+                        if not lease.verify_owned():
                             step = Executed(
                                 "",
                                 [
-                                    f"delivery target changed to {prepared_locked.target_ref} while preparing; re-acquiring remote lease"
+                                    f"remote delivery lease on {prepared_locked.target_ref} was lost before push; releasing locks to refresh"
                                 ],
                                 attempts=prepared_locked.attempts,
                                 needs_refresh=True,
                             )
-                        elif prepared_locked.candidate or used_candidate:
-                            if not lease.verify_owned():
-                                step = Executed(
-                                    "",
-                                    [
-                                        f"remote delivery lease on {prepared_locked.target_ref} was lost before push; releasing locks to refresh"
-                                    ],
-                                    attempts=prepared_locked.attempts,
-                                    needs_refresh=True,
-                                )
-                            else:
-                                step = _execute_in_candidate(
-                                    ws,
-                                    prepared_locked,
-                                    invocation,
-                                    prepared_locked.completion_summary,
-                                    stop_after_push=True,
-                                )
                         else:
-                            step = _execute_inner(
+                            step = _execute_in_candidate(
                                 ws,
-                                summary=prepared_locked.completion_summary,
-                                invocation=invocation,
-                                prepared=prepared_locked,
+                                prepared_locked,
+                                invocation,
+                                prepared_locked.completion_summary,
                                 stop_after_push=True,
-                                lease=lease,
                             )
+                    else:
+                        step = _execute_inner(
+                            ws,
+                            summary=prepared_locked.completion_summary,
+                            invocation=invocation,
+                            prepared=prepared_locked,
+                            stop_after_push=True,
+                            lease=lease,
+                        )
         except heavy_run.AcquisitionExpired as error:
             return _finalize_prepared(
                 ws,
@@ -2353,6 +2352,23 @@ def _execute_inner(
                 )
             ):
                 prepared = None
+        if (
+            stop_after_push
+            and lease is None
+            and not found.already_merged
+            and not _is_ancestor(ws.root, found.target, found.source)
+        ):
+            # This candidate child cannot see its parent's lease. The parent must
+            # own the lease again before another candidate is built and tested.
+            return Executed(
+                "",
+                [
+                    *done,
+                    f"origin/{found.target_ref} advanced after the candidate was tested; releasing locks to refresh",
+                ],
+                attempts=found.attempts,
+                needs_refresh=True,
+            )
         if prepared is None and not found.already_merged:
             prepared = _prepared_from_evidence(ws, found)
         if prepared is not None and (
@@ -2574,7 +2590,7 @@ def _execute_with_outer_lock(
     invocation: str,
     prepared: Prepared | None,
 ) -> Executed:
-    """Acquire `heavy_run` around target-pushing standalone `--execute` attempts."""
+    """Admit target-pushing standalone `--execute` attempts to the slot and lease."""
     budget = heavy_run.AdmissionBudget()
     outer_done: list[str] = []
     used_candidate = False
@@ -2606,71 +2622,70 @@ def _execute_with_outer_lock(
             with delivery_lease.held(
                 ws.root, ws.slug, pre.target_ref, budget=budget
             ) as lease:
-                with heavy_run.held("./adlc merge", ws.slug, budget=budget):
-                    ws = _reload_if_changed(ws)
-                    found = _delivery(ws, _resolve(ws).prepared)
-                    if found.delivered and not found.problems:
+                ws = _reload_if_changed(ws)
+                found = _delivery(ws, _resolve(ws).prepared)
+                if found.delivered and not found.problems:
+                    need_unlocked_already_merged = True
+                    locked_prepared = found
+                else:
+                    _require_authority(ws, found)
+                    if found.already_merged:
                         need_unlocked_already_merged = True
                         locked_prepared = found
+                    elif found.target_ref != pre.target_ref:
+                        locked_prepared = found
+                        step_locked = Executed(
+                            "",
+                            [
+                                f"delivery target changed to {found.target_ref} while waiting; starting admission again"
+                            ],
+                            needs_refresh=True,
+                        )
                     else:
-                        _require_authority(ws, found)
-                        if found.already_merged:
-                            need_unlocked_already_merged = True
+                        before_source = found.source
+                        preserved_verification = (
+                            current_prepared.verification
+                            if current_prepared is not None
+                            else ""
+                        )
+                        step_locked = _execute_inner(
+                            ws,
+                            summary=summary,
+                            invocation=invocation,
+                            prepared=current_prepared,
+                            stop_after_push=True,
+                            lease=lease,
+                        )
+                        current_prepared = None
+                        source_now = _rev(
+                            ws.root, f"refs/heads/{found.source_ref}"
+                        )
+                        if source_now != before_source and _git(
+                            ws.root,
+                            "rev-list",
+                            "--merges",
+                            f"{before_source}..{source_now}",
+                        ).stdout.strip():
+                            used_candidate = True
+                        if not used_candidate:
+                            ws = _reload_if_changed(ws)
+                        if step_locked.needs_refresh:
                             locked_prepared = found
-                        elif found.target_ref != pre.target_ref:
-                            locked_prepared = found
-                            step_locked = Executed(
-                                "",
-                                [
-                                    f"delivery target changed to {found.target_ref} while waiting; re-acquiring remote lease"
-                                ],
-                                needs_refresh=True,
-                            )
                         else:
-                            before_source = found.source
-                            preserved_verification = (
-                                current_prepared.verification
-                                if current_prepared is not None
-                                else ""
+                            after_push = (
+                                replace(found, source=source_now)
+                                if used_candidate
+                                else _delivery(ws, _resolve(ws).prepared)
                             )
-                            step_locked = _execute_inner(
-                                ws,
-                                summary=summary,
-                                invocation=invocation,
-                                prepared=current_prepared,
-                                stop_after_push=True,
-                                lease=lease,
+                            locked_prepared = replace(
+                                after_push,
+                                verification=preserved_verification
+                                or after_push.verification,
+                                regression=found.regression
+                                or after_push.regression,
+                                open_failure=found.open_failure
+                                or after_push.open_failure,
                             )
-                            current_prepared = None
-                            source_now = _rev(
-                                ws.root, f"refs/heads/{found.source_ref}"
-                            )
-                            if source_now != before_source and _git(
-                                ws.root,
-                                "rev-list",
-                                "--merges",
-                                f"{before_source}..{source_now}",
-                            ).stdout.strip():
-                                used_candidate = True
-                            if not used_candidate:
-                                ws = _reload_if_changed(ws)
-                            if step_locked.needs_refresh:
-                                locked_prepared = found
-                            else:
-                                after_push = (
-                                    replace(found, source=source_now)
-                                    if used_candidate
-                                    else _delivery(ws, _resolve(ws).prepared)
-                                )
-                                locked_prepared = replace(
-                                    after_push,
-                                    verification=preserved_verification
-                                    or after_push.verification,
-                                    regression=found.regression
-                                    or after_push.regression,
-                                    open_failure=found.open_failure
-                                    or after_push.open_failure,
-                                )
         except heavy_run.AcquisitionExpired as error:
             raise StateError(
                 str(error),

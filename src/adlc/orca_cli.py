@@ -228,6 +228,17 @@ class Worktree:
 
 
 @dataclass(frozen=True)
+class ListedRepo:
+    """One `repo list` row: its Orca id, path, display name, and remote identity."""
+
+    id: str
+    path: str
+    display_name: str = ""
+    canonical_key: str = ""
+    remote_url: str = ""
+
+
+@dataclass(frozen=True)
 class ListedWorktree:
     """One `worktree list` row: its checkout path, its short branch name, and
     whether Orca marks it as the repository's primary checkout."""
@@ -235,6 +246,8 @@ class ListedWorktree:
     path: str
     branch: str
     is_main: bool
+    id: str = ""
+    repo_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -361,6 +374,7 @@ class Orca:
         cwd: Path | None = None,
         environ: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        environment: str = "",
     ) -> None:
         found = str(executable) if executable else shutil.which("orca")
         if not found:
@@ -372,6 +386,8 @@ class Orca:
         self.cwd = cwd
         self.environ = dict(environ) if environ is not None else None
         self.timeout = timeout
+        self.environment = environment
+        self.last_stderr = ""
         self._version_runtime = ""
         self._cli_version: str | None = None
 
@@ -530,7 +546,38 @@ class Orca:
         )
         return Worktree(id=str(data.get("id") or ""), path=str(data.get("path") or ""))
 
-    def worktree_list(self) -> tuple[ListedWorktree, ...]:
+    def repo_list(self) -> tuple[ListedRepo, ...]:
+        """The repositories Orca manages on the selected host."""
+        rows = []
+        for row in self._call("repo", "list").get("repos") or []:
+            if not isinstance(row, dict):
+                continue
+            repo_id = row.get("id")
+            path = row.get("path")
+            if not (isinstance(repo_id, str) and repo_id and isinstance(path, str)):
+                raise OrcaError(
+                    ("repo", "list"),
+                    exit_code=0,
+                    code="incomplete_identity",
+                    message=f"a listed repo lacks an id or path: {json.dumps(row)}",
+                )
+            remote = (
+                row.get("gitRemoteIdentity")
+                if isinstance(row.get("gitRemoteIdentity"), dict)
+                else {}
+            )
+            rows.append(
+                ListedRepo(
+                    id=repo_id,
+                    path=path,
+                    display_name=str(row.get("displayName") or ""),
+                    canonical_key=str(remote.get("canonicalKey") or ""),
+                    remote_url=str(remote.get("remoteUrl") or ""),
+                )
+            )
+        return tuple(rows)
+
+    def worktree_list(self, *, repo: str = "") -> tuple[ListedWorktree, ...]:
         """The worktrees Orca manages, as `worktree list` reports them.
 
         A row without an absolute path, a string branch (which may be empty for
@@ -538,8 +585,19 @@ class Orca:
         flag raises: a defaulted field would confirm a checkout Orca never
         named.
         """
+        args: tuple[str, ...] = ("worktree", "list")
+        if repo:
+            args = (*args, "--repo", repo)
+        payload = self._call(*args)
+        if repo and payload.get("truncated") is True:
+            raise OrcaError(
+                ("worktree", "list"),
+                exit_code=0,
+                code="truncated_list",
+                message="Orca truncated the worktree list for the repository",
+            )
         rows = []
-        for row in self._call("worktree", "list").get("worktrees") or []:
+        for row in payload.get("worktrees") or []:
             path = row.get("path") if isinstance(row, dict) else None
             branch = row.get("branch") if isinstance(row, dict) else None
             is_main = row.get("isMainWorktree") if isinstance(row, dict) else None
@@ -556,10 +614,29 @@ class Orca:
                     message="a listed worktree lacks an absolute path, a branch, "
                     f"or a boolean isMainWorktree: {json.dumps(row)}",
                 )
+            row_id = row.get("id")
+            repo_id = row.get("repoId")
             rows.append(
-                ListedWorktree(path, branch.removeprefix("refs/heads/"), is_main)
+                ListedWorktree(
+                    path,
+                    branch.removeprefix("refs/heads/"),
+                    is_main,
+                    id=row_id if isinstance(row_id, str) else "",
+                    repo_id=repo_id if isinstance(repo_id, str) else "",
+                )
             )
         return tuple(rows)
+
+    def worktree_remove(self, worktree: str) -> dict[str, Any]:
+        """Remove an explicit worktree once with its archive hook and safe branch deletion."""
+        return self._call(
+            "worktree",
+            "rm",
+            "--worktree",
+            worktree,
+            "--run-hooks",
+            "--delete-branch",
+        )
 
     def worktree_ps(self, path: str) -> tuple[Agent, ...]:
         """The agents of the worktree at `path`; empty when Orca lists none.
@@ -1103,7 +1180,9 @@ class Orca:
         if args and args[0] == "orchestration":
             self.require_v3()
             args = (*args, "--full")
-        command = (self.executable, *args, "--json")
+        self.last_stderr = ""
+        env_args = ("--environment", self.environment) if self.environment else ()
+        command = (self.executable, *args, *env_args, "--json")
         try:
             completed = subprocess.run(
                 command,
@@ -1124,6 +1203,7 @@ class Orca:
         stderr = "\n".join(
             line for line in completed.stderr.splitlines() if not _is_keepalive(line)
         )
+        self.last_stderr = stderr
         parsed = _parse(completed.stdout)
         if parsed is None:
             raise OrcaError(

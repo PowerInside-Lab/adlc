@@ -2172,6 +2172,156 @@ def _missing_evidence_resolve(ws: Workspace, original: dict[str, Any]) -> Worksp
     return state.load(ws.root, SLUG)
 
 
+def _mixed_repair_repository(
+    ws: Workspace, reverse_map: dict[str, Any] | None = None
+) -> tuple[Path, str]:
+    """A review whose default branch holds `web/page.ts`, outside the safe
+    trees, and the module that the test map declares as its only reader."""
+    from adlc import policy
+
+    root = ws.root
+    (root / policy.POLICY_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (root / policy.POLICY_PATH).write_text(
+        resources.read_reference("model-policy.yml"), encoding="utf-8"
+    )
+    page = root / "web/page.ts"
+    page.parent.mkdir()
+    page.write_text("initial\n")
+    reader = write_test(root, "def test_page():\n    pass\n", "test_page.py")
+    write_fixture_test_map(
+        root,
+        overrides={
+            "reverse_map": {
+                "web/page.ts": {"readers": [reader], "declared_only": True},
+                **(reverse_map or {}),
+            }
+        },
+    )
+    assert not affected.is_safe("web/page.ts", root=root)
+    return page, reader
+
+
+def test_ad710_a_resolve_rerun_keeps_the_passes_that_a_mixed_repair_cannot_reach(
+    debug_workspace: Workspace,
+) -> None:
+    """Keep-list 6 and 7 (AD-710): one failed case and a repair of a Python test
+    beside a frontend file ran all 6,854 cases again. The production edit at the
+    end is the control: without a historical map it still keeps no pass."""
+    ws = _code_review_run(debug_workspace)
+    root = ws.root
+    page, page_reader = _mixed_repair_repository(ws)
+    service = root / "backend/service.py"
+    service.write_text("VALUE = 1\n")
+    service_reader = write_test(
+        root,
+        "from backend.service import VALUE\ndef test_service():\n    assert VALUE\n",
+        "test_service.py",
+    )
+    commit_all(root)
+    advance_default_branch(root)
+    # The feature changes Python source after the map was recorded, so the map
+    # bounds the current tree and no earlier one.
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True)
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=head.strip(),
+            recorded="",
+            modules={
+                service_reader: frozenset({"backend/service.py"}),
+                "backend/tests/integration/test_previous.py": frozenset(),
+            },
+        ),
+    )
+    service.write_text("VALUE = 2\n")
+    changed = write_test(
+        root, "def test_flaky():\n    assert False\n", "test_changed.py"
+    )
+    readers = [page_reader, service_reader]
+    first = verify.run_debug_cases(ws, readers, feature=True)
+    assert first is not None and first.result == "failed"
+    [original] = entries(ws)
+    assert len(executed(original)) == 3
+
+    ws = _missing_evidence_resolve(ws, original)
+    write_test(
+        root,
+        "def test_flaky():\n    pass\ndef test_added():\n    pass\n",
+        "test_changed.py",
+    )
+    page.write_text("repaired\n")
+    rerun = verify.run_debug_cases(ws, readers, feature=True)
+
+    assert rerun is not None and rerun.result == "passed"
+    assert rerun.required_selection_complete is True
+    entry = entries(ws)[-1]
+    assert sorted(executed(entry)) == [
+        changed + "::test_added",
+        changed + "::test_flaky",
+        page_reader + "::test_page",
+    ]
+    assert list(retained(entry)) == [service_reader + "::test_service"]
+
+    service.write_text("VALUE = 3\n")
+    production = verify.run_debug_cases(ws, readers, feature=True)
+    assert production is not None and production.result == "passed"
+    assert retained(entries(ws)[-1]) == {}
+
+
+@pytest.mark.parametrize("hidden", ["declared-test-module", "root-conftest-import"])
+def test_ad710_a_mixed_repair_runs_the_case_that_its_test_module_breaks(
+    debug_workspace: Workspace, hidden: str
+) -> None:
+    """Keep-list 6 (AD-710): without a map, the reader search stopped at the
+    declared readers of a changed test module, or took a module that the root
+    `conftest.py` imports as one that nothing reads, and kept a pass that the
+    repair had broken."""
+    ws = _code_review_run(debug_workspace)
+    root = ws.root
+    module = "backend/tests/test_changed.py"
+    declared = {module: ["backend/tests/test_page.py"]}
+    page, page_reader = _mixed_repair_repository(
+        ws, declared if hidden == "declared-test-module" else None
+    )
+    text = (
+        "VALUE = 1\ndef test_flaky():\n    assert {flaky}\n"
+        "def test_second():\n    assert {second}\n"
+    )
+    readers = [page_reader]
+    broken = module + "::test_second"
+    if hidden == "root-conftest-import":
+        write_test(root, text.format(flaky=True, second=True), "test_changed.py")
+        (root / "conftest.py").write_text(
+            "import pytest\nfrom backend.tests.test_changed import VALUE\n"
+            "@pytest.fixture\ndef value():\n    return VALUE\n"
+        )
+        consumer = write_test(
+            root, "def test_consumer(value):\n    assert value == 1\n", "test_uses.py"
+        )
+        readers.append(consumer)
+        broken = consumer + "::test_consumer"
+    commit_all(root)
+    advance_default_branch(root)
+    reach.map_path(root).unlink()
+    write_test(root, text.format(flaky=False, second=True), "test_changed.py")
+    first = verify.run_debug_cases(ws, readers, feature=True)
+    assert first is not None and first.result == "failed"
+    [original] = entries(ws)
+    assert original["suites"]["unit"]["cases"][broken]["outcome"] == "passed"
+
+    ws = _missing_evidence_resolve(ws, original)
+    repaired = text.format(flaky=True, second=hidden != "declared-test-module")
+    if hidden == "root-conftest-import":
+        repaired = repaired.replace("VALUE = 1", "VALUE = 2")
+    write_test(root, repaired, "test_changed.py")
+    page.write_text("repaired\n")
+    rerun = verify.run_debug_cases(ws, readers, feature=True)
+
+    assert rerun is not None and rerun.result == "failed"
+    case = entries(ws)[-1]["suites"]["unit"]["cases"][broken]
+    assert (case["outcome"], case["retained"]) == ("failed", False)
+
+
 # `passed` is the control: the same resolve closes the finding with a passed rerun.
 @pytest.mark.parametrize("rerun", ["passed", "failed", "incomplete"])
 def test_a_failed_or_incomplete_resolve_rerun_leaves_missing_evidence_open(
@@ -3107,6 +3257,70 @@ def test_directory_audit_is_required_on_each_changed_input(debug_workspace: Work
     assert suites["unit"]["cases"][scan]["outcome"] == "failed"
 
 
+def test_ad712_an_inert_document_adds_no_audit_to_resolve_closure(
+    debug_workspace: Workspace,
+) -> None:
+    """Keep-list 7 (AD-712): an inert document whose name a test module holds
+    made closure require every audit, so a complete run of the applicable one
+    was refused."""
+    root = debug_workspace.root
+    module = write_test(
+        root,
+        "def test_scan():\n    pass\n"
+        "def test_unrelated():\n    assert not 'README.md'\n",
+    )
+    scan = module + "::test_scan"
+    source = root / "web/page.ts"
+    source.parent.mkdir()
+    source.write_text("initial\n")
+    write_fixture_test_map(
+        root,
+        source_audits={"all": [scan, module + "::test_unrelated"]},
+        overrides={
+            "safe_trees": ["docs/", "web/"],
+            "reverse_map": {
+                "web/": {
+                    "readers": [module], "declared_only": True, "audit_cases": [scan],
+                },
+                "docs/": [],
+            },
+        },
+    )
+    ws, _, review = _closure_resolve(debug_workspace)
+    # The fixture tracks local stage changes, so the baseline includes them.
+    commit_all(root)
+    advance_default_branch(root)
+    source.write_text("edited\n")
+    inert = {f"{ws.prefix}/operator-note.md", "docs/reviews/README.md"}
+    for path in inert:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("What shipped.\n")
+        assert affected.is_inert(path, root=root)
+    assert set(affected.change_set(root, affected.selection_base(root))) == {
+        *inert, "web/page.ts",
+    }
+
+    rerun = verify.run_debug_cases(ws, [], feature=True)
+    assert rerun is not None and rerun.result == "passed"
+    entry = entries(ws)[-1]
+    assert executed(entry) == [scan]
+    assert verify.require_resolved_test_evidence(ws, (review,))
+
+    # Refusals, each beside the acceptance above as its control: the
+    # applicable audit is absent, and a runtime input changed after the run.
+    suites = copy.deepcopy(entry["suites"])
+    suites["unit"].update(
+        required_subjects=[], required_ids=[], ids=[], cases={}, started=[]
+    )
+    rewrite_last_entry(ws, suites=suites)
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(ws, (review,))
+    rewrite_last_entry(ws, suites=entry["suites"])
+    (root / "backend/runtime.py").write_text("VALUE = 1\n")
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(ws, (review,))
+
+
 def test_source_corpus_changes_invalidate_audits_but_retain_other_valid_cases(
     case_repository: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3768,6 +3982,7 @@ def test_only_base_proved_failures_close_missing_feature_evidence(
             with monkeypatch.context() as patch:
                 patch.setattr(verify, "_load_records", lambda path, trial=trial: (trial, None))
                 patch.setattr(verify, "_request", lambda *a, selected=selected, **k: (selected, detail))
+                patch.setattr(verify, "_observable_changes", lambda *a, selected=selected: list(selected.changed))
                 if condition == "independent":
                     verify.require_resolved_test_evidence(current, reviews)
                 else:

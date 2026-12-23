@@ -6002,6 +6002,16 @@ def build_parser() -> argparse.ArgumentParser:
     worktree_sub.add_parser(
         "archive", help="Release ADLC resources before archiving a worktree."
     )
+    worktree_remove_parser = worktree_sub.add_parser(
+        "remove",
+        help="Remove a finished feature worktree through Orca with its archive hook.",
+    )
+    worktree_remove_parser.add_argument("slug", help="Feature slug to remove.")
+    worktree_remove_parser.add_argument(
+        "--environment",
+        default=None,
+        help="Paired Orca host name or id (omit for the local machine).",
+    )
 
     heavy_parser = commands.add_parser(
         "heavy-run",
@@ -6372,6 +6382,19 @@ def _run(args: argparse.Namespace, root: Path) -> int:
 
         if args.worktree_action == "setup":
             result = install.worktree_setup(root)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.worktree_action == "remove":
+            if args.environment is not None and not args.environment.strip():
+                raise StateError(
+                    "`--environment` requires a non-empty paired host name or id",
+                    "pass `--environment <machine>` or omit `--environment` for the local host",
+                )
+            result = install.worktree_remove(
+                root,
+                args.slug,
+                environment=(args.environment or "").strip(),
+            )
             print(json.dumps(result, indent=2))
             return 0
         result = install.worktree_archive(root)

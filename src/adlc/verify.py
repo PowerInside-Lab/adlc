@@ -763,6 +763,12 @@ _delivery_request: ContextVar[_DeliveryRequest | None] = ContextVar(
 _carried_checks: ContextVar[Mapping[str, Check]] = ContextVar(
     "carried_checks", default=MappingProxyType({})
 )
+#: Requests since the last full pass of a check (`_requests_since_full_pass`), by
+#: name. Only `run_debug_cases` sets them: a delivery or `--full` run shares the
+#: code that starts the command, and must describe the whole feature.
+_full_pass_requests: ContextVar[Mapping[str, _CheckSelectionContext]] = ContextVar(
+    "full_pass_requests", default=MappingProxyType({})
+)
 
 
 @contextlib.contextmanager
@@ -1038,6 +1044,9 @@ class _CheckSelectionContext:
     baseline: str
     tree: str
     changed_paths: tuple[str, ...] | None
+    #: The full run whose tree is `baseline`; None when the request describes
+    #: the whole feature.
+    full_run: int | None = None
 
     @property
     def changed_paths_sha256(self) -> str | None:
@@ -1231,6 +1240,17 @@ def _project_selection_summary(
     return selected, ran, passed, failed, skipped, unrun
 
 
+def _selection_scope_label(selection: Mapping[str, Any]) -> str:
+    """The printed scope of one selection record; a focused result never reads
+    as full coverage, and names the full run that its request starts from."""
+    scope = str(selection.get("scope") or "")
+    if scope != "focused":
+        return scope
+    full_run = selection.get("full_run")
+    since = f"; changes since full run {full_run}" if full_run is not None else ""
+    return f"focused (not full coverage{since})"
+
+
 def _format_selection_ids(items: Sequence[str], slug: str) -> str:
     shown = ", ".join(items[:MAX_PRINTED_FAILURES])
     extra = len(items) - MAX_PRINTED_FAILURES
@@ -1258,6 +1278,8 @@ def _base_selection_record(
     sha = context.changed_paths_sha256
     if sha is not None:
         record["changed_paths_sha256"] = sha
+    if context.full_run is not None:
+        record["full_run"] = context.full_run
     if scope is not None:
         record["scope"] = scope
     if reason is not None:
@@ -1579,7 +1601,7 @@ def _run_configured_command_check(
             check.summaries.append(counts)
         check.execution_fingerprint = execution_fingerprint
         return check
-    context = selection_context
+    context = _full_pass_requests.get().get(cfg_check.name, selection_context)
     request_id = uuid.uuid4().hex
     payload: dict[str, Any] = {
         "version": 1,
@@ -2778,10 +2800,8 @@ def render(report: Report) -> str:
             sel_scope = sel.get("scope")
             sel_reason = sel.get("reason")
             header_parts = [f"mode {sel_mode}"]
-            if sel_scope == "focused":
-                header_parts.append("scope focused (not full coverage)")
-            elif sel_scope:
-                header_parts.append(f"scope {sel_scope}")
+            if sel_scope:
+                header_parts.append(f"scope {_selection_scope_label(sel)}")
             if sel_reason:
                 header_parts.append(f"reason {sel_reason}")
             lines.append(
@@ -3802,6 +3822,11 @@ def _selection_covers(recorded: Any, context: _CheckSelectionContext) -> bool:
     A result that covered every test proves each request. A focused result
     proves only the request it answered: the same change set. A narrower
     selection cannot prove a broader one.
+
+    Equal paths do not make two requests equal: a request since a full run
+    describes smaller edits than a whole-feature request with the same paths.
+    Two requests since the same full run need no digest, because the caller
+    proves that no declared input changed after the recorded pass.
     """
     if not isinstance(recorded, dict) or recorded.get("status") != "valid":
         return False
@@ -3810,7 +3835,11 @@ def _selection_covers(recorded: Any, context: _CheckSelectionContext) -> bool:
     return (
         recorded.get("scope") == "focused"
         and context.mode == "changed"
-        and recorded.get("changed_paths_sha256") == context.changed_paths_sha256
+        and recorded.get("full_run") == context.full_run
+        and (
+            context.full_run is not None
+            or recorded.get("changed_paths_sha256") == context.changed_paths_sha256
+        )
     )
 
 
@@ -4111,6 +4140,90 @@ def _merge_carried_checks(
     ] + applied
 
 
+def _requests_since_full_pass(
+    root: Path,
+    runs: list[dict[str, Any]],
+    tree: str,
+    decision: affected.Decision,
+    slug: str,
+) -> dict[str, _CheckSelectionContext]:
+    """Requests that describe only the change since the last full pass, for each
+    opted-in `scope: final` check whose records permit it.
+
+    A check without an entry keeps the whole-feature request. A focused pass is
+    passed over, so the changes accumulate until the next full pass. A failed or
+    incomplete result ends the search: an older full pass must not hide it.
+    """
+    if tree == "unknown" or decision.baseline in ("", "unresolved", "unknown"):
+        return {}
+    requests: dict[str, _CheckSelectionContext] = {}
+    for cfg_check in config.load_config(root).checks:
+        if not (
+            cfg_check.enabled and cfg_check.scope == "final" and cfg_check.selection
+        ):
+            continue
+        full = _last_full_pass(runs, cfg_check)
+        if full is None:
+            continue
+        run, check = full
+        start = run.get("tree_after")
+        if (
+            check.command != " ".join(cfg_check.command)
+            or check.execution_fingerprint is None
+            or check.execution_fingerprint
+            != _check_execution_fingerprint(root, cfg_check)
+            or not isinstance(start, str)
+            or run.get("tree_before") != start
+            or not affected.is_tree(root, start)
+        ):
+            continue
+        changed = affected.changed_since(root, start, tree)
+        # A runtime dependency can affect every test, and a selector may ignore
+        # a path outside `paths`. A selector also refuses or widens a request
+        # without any path of its own.
+        if any(
+            affected._names(path, cfg_check.invalidate_on) for path in changed
+        ) or not any(_path_matches_check(path, cfg_check) for path in changed):
+            continue
+        requests[cfg_check.name] = replace(
+            _build_check_selection_context(
+                replace(decision, baseline=start, changed=tuple(changed)),
+                selection_mode="reach",
+                selection_base=start,
+                tree=tree,
+                root=root,
+                slug=slug,
+            ),
+            full_run=int(run["seq"]),
+        )
+    return requests
+
+
+def _last_full_pass(
+    runs: list[dict[str, Any]], cfg_check: config.CheckConfig
+) -> tuple[dict[str, Any], Check] | None:
+    """The latest run that executed the full selection of `cfg_check` to a clean
+    pass, or None when a later run of the check failed or was incomplete."""
+    for run in reversed(runs):
+        if not _eligible_check_reuse_run(run):
+            continue
+        for entry in _configured_check_entries(run):
+            if entry.get("name") != cfg_check.name:
+                continue
+            check = _check_from_dict(entry)
+            if _is_input_skip(check):
+                continue
+            if _check_record_failed_or_incomplete(check, cfg_check):
+                return None
+            if (
+                check.origin_run is None
+                and run.get("reused_from") is None
+                and (check.selection or {}).get("scope") == "full"
+            ):
+                return run, check
+    return None
+
+
 def _covered_checks(
     root: Path,
     runs: list[dict[str, Any]],
@@ -4120,6 +4233,7 @@ def _covered_checks(
     slug: str | None = None,
     scopes: Sequence[str] = ("static", "final"),
     include_deferred: bool = True,
+    requests: Mapping[str, _CheckSelectionContext] = MappingProxyType({}),
 ) -> dict[str, Check]:
     """Configured checks whose latest clean passing execution still covers `tree`.
 
@@ -4142,7 +4256,8 @@ def _covered_checks(
       matches the check's triggers (`paths` outside `exclude_paths`),
       `invalidate_on` (including inside `exclude_paths`), or `.adlc/config.yml`;
       and
-    - `_selection_covers` holds when `selection: true`.
+    - `_selection_covers` holds when `selection: true`, for the whole-feature
+      request or for the check's entry in `requests`.
 
     A check without `paths` states no inputs and is never covered. Every other
     doubt leaves the check out so it executes normally.
@@ -4274,7 +4389,10 @@ def _covered_checks(
         if (
             origin_check.command != expected_cmd
             or not fingerprint_matches
-            or not _check_result_passed_cleanly(origin_check, cfg_check, context)
+            or not any(
+                _check_result_passed_cleanly(origin_check, cfg_check, request)
+                for request in (context, requests.get(cfg_check.name, context))
+            )
         ):
             continue
         if origin_tree not in changed_since:
@@ -5129,8 +5247,12 @@ def run_debug_cases(
         )
         return None
     carried: dict[str, Check] = {}
+    requests: dict[str, _CheckSelectionContext] = {}
     if not rerun and not environment and not cases and not keyword and not marker:
         try:
+            requests = _requests_since_full_pass(
+                root, runs, tree_before, decision, slug
+            )
             carried = _covered_checks(
                 root,
                 runs,
@@ -5139,6 +5261,7 @@ def run_debug_cases(
                 slug=slug,
                 scopes=("final",),
                 include_deferred=False,
+                requests=requests,
             )
         except (
             OSError,
@@ -5147,7 +5270,7 @@ def run_debug_cases(
             TypeError,
             subprocess.SubprocessError,
         ):
-            carried = {}
+            carried, requests = {}, {}
     if review_reuse_eligible:
         match = _reusable_feature_run(
             root,
@@ -5265,7 +5388,12 @@ def run_debug_cases(
         )
         return report
 
-    def _carried_still_covered(current: list[dict[str, Any]]) -> bool:
+    def _check_evidence_holds(current: list[dict[str, Any]]) -> bool:
+        if (
+            _requests_since_full_pass(root, current, tree_before, decision, slug)
+            != requests
+        ):
+            return False
         updated = _covered_checks(
             root,
             current,
@@ -5274,13 +5402,14 @@ def run_debug_cases(
             slug=slug,
             scopes=("final",),
             include_deferred=False,
+            requests=requests,
         )
         return updated.keys() == carried.keys() and all(
             updated[name].origin_run == check.origin_run
             for name, check in carried.items()
         )
 
-    carried_valid = _carried_still_covered if carried else None
+    checks_valid = _check_evidence_holds if carried or requests else None
 
     def execute_debug() -> Report | None:
         # A derived or `--feature` run starts the frontend selection of its own
@@ -5317,7 +5446,7 @@ def run_debug_cases(
                     feature=delivery_shape,
                     readers=readers,
                     progress=suites,
-                    records_valid=carried_valid,
+                    records_valid=checks_valid,
                 )
                 if proof is not None:
                     return finished(*proof, None)
@@ -5341,9 +5470,9 @@ def run_debug_cases(
                         marker=marker,
                         delivery_shape=delivery_shape,
                         readers=readers,
-                        expected_tree=tree_before if carried else None,
+                        expected_tree=tree_before if carried or requests else None,
                         records_snapshot=records_snapshot,
-                        records_valid=carried_valid,
+                        records_valid=checks_valid,
                     )
                 ) as acquired,
             ):
@@ -5426,10 +5555,12 @@ def run_debug_cases(
         return finished(suites, result, checks, waited)
 
     token = _carried_checks.set(carried)
+    requests_token = _full_pass_requests.set(requests)
     try:
         with heavy_run.owned_processes():
             outcome = execute_debug()
     finally:
+        _full_pass_requests.reset(requests_token)
         _carried_checks.reset(token)
     if outcome is None:
         return run_debug_cases(
@@ -6908,6 +7039,13 @@ def _resolved_test_evidence(
         return None
     decision, _ = _request(ws.slug, "reach", ws.root, predict=False)
     tree = affected.tree_hash(ws.root, ws.slug)
+    if tree != "unknown" and decision.baseline != "unresolved":
+        # The feature run selects its audits from the observable changes
+        # (`_select_cases_of_feature`), so its evidence owes those and no other.
+        decision = replace(
+            decision,
+            changed=tuple(_observable_changes(ws.root, decision.baseline, tree)),
+        )
     feature_decision: affected.Decision | None = None
     if tree != "unknown" and _should_include_qualified_readers(ws, run):
         selected = _select_cases_of_feature(ws.root, ws.slug, tree)

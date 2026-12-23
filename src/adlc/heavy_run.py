@@ -95,12 +95,17 @@ _OWNERSHIP_ID = re.compile(r"^[0-9a-f]+$")
 
 @dataclass
 class AdmissionBudget:
-    """Keep one acquisition deadline and actual queue time across preparation."""
+    """Keep one acquisition deadline and actual queue time across preparation.
+
+    A set `registration` is reused by every later admission of this budget, so a
+    merge that gave up the slot returns to its place in the line.
+    """
 
     began: float | None = None
     requested: str = field(default_factory=lambda: state.now())
     queued_seconds: float = 0.0
     ownership: list[dict[str, Any]] = field(default_factory=list)
+    registration: int | None = None
 
 
 @dataclass
@@ -736,13 +741,19 @@ def held(
                         with _admission(directory):
                             if stopping():
                                 raise KeyboardInterrupt
-                            counter = directory / "heavy-run-registration"
-                            registration = (
-                                int(counter.read_text()) + 1 if counter.exists() else 1
-                            )
-                            pending_counter = counter.with_suffix(f".{os.getpid()}.tmp")
-                            pending_counter.write_text(str(registration))
-                            pending_counter.replace(counter)
+                            registration = budget.registration
+                            if registration is None:
+                                counter = directory / "heavy-run-registration"
+                                registration = (
+                                    int(counter.read_text()) + 1
+                                    if counter.exists()
+                                    else 1
+                                )
+                                pending_counter = counter.with_suffix(
+                                    f".{os.getpid()}.tmp"
+                                )
+                                pending_counter.write_text(str(registration))
+                                pending_counter.replace(counter)
                             waited.registration = registration
                             ticket_path = tickets / f"{registration:020d}.json"
                             lease = ticket_path.open("x+", encoding="utf-8")

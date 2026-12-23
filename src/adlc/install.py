@@ -2,8 +2,8 @@
 
 Owns `.adlc/local/state.json`, `.adlc/local/bin/adlc`, `.adlc/local/share/adlc/`,
 tracked 12-line `SKILL.md` stubs, managed `.gitignore` entries, and the CLI
-commands `init`, `install`, `sync`, `upgrade`, `worktree setup`, and
-`worktree archive`.
+commands `init`, `install`, `sync`, `upgrade`, `worktree setup`,
+`worktree archive`, and `worktree remove`.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import sys
 import tempfile
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,7 +31,7 @@ from adlc import git_common_dir, resources, workspace
 from adlc.state import StateError
 
 if TYPE_CHECKING:
-    from adlc import coordination
+    from adlc import coordination, orca_cli
 
 #: Closed metadata fields persisted in gitignored `.adlc/local/state.json`.
 STATE_FIELDS: tuple[str, ...] = (
@@ -2559,3 +2560,196 @@ def worktree_archive(root: Path) -> dict[str, Any]:
         result = coordination.browser_command(root, slug, "release", cleanup=True)
         released = result.get("status") == "released"
     return {"slug": slug, "browser_released": released}
+
+
+def _normalize_remote_key(raw: str) -> str:
+    """Normalize a Git remote URL or Orca canonicalKey to `host/owner/repo` lowercase."""
+    text = raw.strip()
+    if not text:
+        return ""
+    if "://" in text:
+        parsed = urllib.parse.urlsplit(text)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.strip("/")
+    elif ":" in text and not text.startswith("/"):
+        host_part, _, path_part = text.partition(":")
+        host = host_part.rsplit("@", 1)[-1].lower()
+        path = path_part.strip("/")
+    else:
+        host, _, path = text.partition("/")
+        host = host.lower()
+        path = path.strip("/")
+    if not host or not path:
+        return ""
+    if path.lower().endswith(".git"):
+        path = path[:-4]
+    path = path.strip("/").lower()
+    return f"{host}/{path}" if path else ""
+
+
+def _local_primary_checkout(root: Path) -> Path:
+    """Resolve the repository's primary checkout path from `root`."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in workspace._GIT_COMMON_DIR_ENV_STRIP
+    }
+    try:
+        common = git_common_dir(root, env).resolve()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, StateError):
+        return root.resolve()
+    if common.name == ".git":
+        return common.parent.resolve()
+    return root.resolve()
+
+
+def _local_origin_key(root: Path) -> str:
+    """Normalized `origin` remote identity for `root`, or empty when absent."""
+    url = workspace._git(root, "remote", "get-url", "origin") or ""
+    return _normalize_remote_key(url)
+
+
+def worktree_remove(
+    root: Path,
+    slug: str,
+    *,
+    environment: str = "",
+    orca: orca_cli.Orca | None = None,
+) -> dict[str, Any]:
+    """Resolve a feature worktree in the current project and remove it once with hooks."""
+    from adlc import orca_cli as orca_module
+
+    problems = workspace.slug_problems(slug, root=root)
+    if problems:
+        raise StateError(
+            problems[0],
+            "pass a valid lowercase-kebab-case feature slug",
+        )
+    env = environment.strip()
+    is_remote = bool(env and env != "local")
+    host_label = env or "local"
+    client = orca if orca is not None else orca_module.Orca(environment=host_label)
+
+    primary_checkout = _local_primary_checkout(root)
+    origin_key = _local_origin_key(root)
+    if is_remote and not origin_key:
+        raise StateError(
+            f"cannot resolve the current project on paired environment {env!r}: "
+            "this checkout has no recognizable `origin` remote",
+            "configure `origin` in this checkout before targeting a paired Orca host",
+        )
+
+    try:
+        repos = client.repo_list()
+    except orca_module.OrcaError as error:
+        raise StateError(
+            f"failed to list Orca repositories on {host_label!r}: {error}",
+            "verify the selected Orca host is reachable and retry; no local fallback was attempted",
+        ) from error
+
+    matched_repos = []
+    if not is_remote:
+        matched_repos = [
+            repo
+            for repo in repos
+            if repo.path and Path(repo.path).resolve() == primary_checkout
+        ]
+    if not matched_repos and origin_key:
+        matched_repos = [
+            repo
+            for repo in repos
+            if origin_key
+            in (
+                _normalize_remote_key(repo.canonical_key),
+                _normalize_remote_key(repo.remote_url),
+            )
+        ]
+
+    if not matched_repos:
+        raise StateError(
+            f"current project is not registered in Orca on {host_label!r}",
+            "register this repository on the selected Orca host and retry; no other checkout or host was selected",
+        )
+    if len(matched_repos) > 1:
+        raise StateError(
+            f"multiple Orca repositories match the current project on {host_label!r}",
+            "resolve the duplicate repository registration on the selected Orca host and retry",
+        )
+    repo = matched_repos[0]
+
+    try:
+        listed = client.worktree_list(repo=f"id:{repo.id}")
+    except orca_module.OrcaError as error:
+        raise StateError(
+            f"failed to list worktrees for {repo.display_name or repo.id} on {host_label!r}: {error}",
+            "verify the selected Orca host is reachable and retry; no local fallback was attempted",
+        ) from error
+
+    branch_matches = [
+        row
+        for row in listed
+        if (not row.repo_id or row.repo_id == repo.id)
+        and (row.branch == slug or row.branch.endswith(f"/{slug}"))
+    ]
+    non_main_matches = [row for row in branch_matches if not row.is_main]
+    if not non_main_matches:
+        if branch_matches:
+            raise StateError(
+                f"branch {slug!r} on {host_label!r} is checked out in the primary worktree, not a feature worktree",
+                "switch the primary checkout to another branch or verify the feature slug",
+            )
+        raise StateError(
+            f"no non-primary Orca worktree found for {slug!r} in this project on {host_label!r}",
+            "check `orca worktree list` on the selected host and verify the feature slug",
+        )
+    if len(non_main_matches) > 1:
+        raise StateError(
+            f"multiple non-primary Orca worktrees match {slug!r} in this project on {host_label!r}",
+            "inspect `orca worktree list` on the selected host and remove the intended worktree explicitly",
+        )
+
+    target = non_main_matches[0]
+    selector = f"id:{target.id}" if target.id else f"path:{target.path}"
+
+    try:
+        outcome = client.worktree_remove(selector)
+    except orca_module.OrcaError as error:
+        parts = [str(error)]
+        if error.receipt:
+            parts.append(json.dumps(error.receipt))
+        next_steps = (
+            error.data.get("nextSteps") if isinstance(error.data, dict) else None
+        )
+        if isinstance(next_steps, str) and next_steps.strip():
+            parts.append(next_steps.strip())
+        elif isinstance(next_steps, list):
+            for step in next_steps:
+                if isinstance(step, str) and step.strip():
+                    parts.append(step.strip())
+        detail = "; ".join(parts)
+        if error.code == "worktree_archive_hook_failed":
+            raise StateError(
+                detail,
+                "Orca kept the workspace after the archive hook failed (earlier hook steps may already have run); "
+                "repair the cause and run the same command again, or pass `--allow-failed-archive-hook` to raw "
+                "`orca worktree rm` only if the operator accepts the loss",
+            ) from error
+        raise StateError(
+            detail,
+            "inspect the Orca error above; no second removal, force flag, or host fallback was attempted",
+        ) from error
+
+    if client.last_stderr.strip():
+        print(client.last_stderr.strip(), file=sys.stderr)
+
+    return {
+        "slug": slug,
+        "environment": host_label,
+        "worktree": {
+            "selector": selector,
+            "path": target.path,
+            "branch": target.branch,
+            "repo_id": repo.id,
+        },
+        "result": outcome,
+    }

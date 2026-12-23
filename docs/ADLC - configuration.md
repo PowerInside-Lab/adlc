@@ -213,14 +213,15 @@ ADLC traces from the check's latest non-input-skipped record across `static`, `d
 - the executing run tested one unchanged known Git tree (`tree_before == tree_after`) and passed cleanly with zero failed or unrun cases, matching `command`, and matching `execution_fingerprint` (covering active `.adlc/config.yml` and `.adlc/test-map.yml`, check definition, and `ENVIRONMENT` / `DEBUG`, while retaining compatibility when a historical `final` record predates `execution_fingerprint`);
 - no later `static`, `debug` (without recorded `environment` overrides), or `final` run after that executing run recorded a failed, incomplete, or non-input-skipped execution of that check;
 - no path that differs between the executing run's tested tree and the current tree (including deletions and both sides of renames) matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`;
-- for a check with `selection: true`, a `full` result covers every changed request on unchanged check inputs, and a `focused` result covers requests whose non-workspace `changed_paths_sha256` matches.
+- for a check with `selection: true`, a `full` result covers every changed request on unchanged check inputs, and a `focused` result covers whole-feature requests whose non-workspace `changed_paths_sha256` matches.
+  A `focused` result with `full_run` covers only later debug requests since the same full run, so it never satisfies delivery.
 
 `exclude_paths` applies to ordinary triggers; an explicit `invalidate_on` match still prevents reuse inside an excluded path.
 In `exclude_paths`, `*` and `?` match within one path segment without crossing `/`; `**` as a complete path segment matches zero or more directories when leading or intermediate and any file beneath the preceding path when trailing (just like a trailing `/`).
 Non-wildcard characters such as `[` and `]` match literally so framework route paths (for example, `frontend/src/routes/[id]/page.tsx`) keep exact matching.
 Configuration loading refuses absolute paths, backslashes, drive prefixes, `.` or `..` segments, empty segments (`//`), non-standalone `**` (such as `**.test.ts`), leading `!` negation, and `{` / `}` brace expansion before verification runs.
 `invalidate_on` does not change initial selection, prerequisites, full runs, or `ADLC_CHECK_INPUT`, and keeps no-reader entries in the tested tree snapshot without turning them into triggers for command checks or Python tests.
-When invalidated, the rerun keeps the current feature's selection request; outstanding Python cases still run normally, and a carried check records `origin_run` pointing to the executing run, prints `result of run <n>, inputs unchanged`, and adds no command time.
+When a changed path matches `invalidate_on`, the rerun keeps the whole-feature selection request; outstanding Python cases still run normally, and a carried check records `origin_run` pointing to the executing run, prints `result of run <n>, inputs unchanged`, and adds no command time.
 `./adlc verify <slug> --rerun` bypasses carry for selected `scope: static` checks, `./adlc verify <slug> --debug --feature --rerun` bypasses carry for selected non-deferred `scope: final` checks, and `./adlc verify <slug> --full --rerun` bypasses whole-run reuse on explicit full runs.
 `--env` is accepted by the CLI only on forced named pytest selections (`./adlc verify <slug> --debug --rerun --env NAME=VALUE <selection> ...`), which start no configured command checks; any recorded debug run carrying `environment` neither supplies nor invalidates configured check carry.
 Use `paths` for files that should select the check, and `invalidate_on` for runtime dependencies (such as API code, database schemas, workers, or runtime-version files for a browser suite) that should invalidate reuse without selecting the check on unrelated features.
@@ -254,6 +255,10 @@ ADLC sets `mode` to one of three values:
 
 - `changed`: supplies the sorted, deduplicated repository-relative POSIX paths from the change decision that selected the check, covering additions, deletions, both endpoints of renames, and filenames with spaces.
   For a named feature slug, ADLC excludes that feature's active and archived workspace directories (`<features_dir>/<slug>/` and `<features_dir>/archive/<slug>/`) so lifecycle record commits do not alter `changed_paths_sha256`; all other paths remain unfiltered repository-wide, and a consumer selector can ignore paths outside its check's `paths` and run the full suite when a changed path inside those `paths` selects no narrower test.
+  In a repeated `./adlc verify <slug> --debug` or `--debug --feature` run of a `scope: final` check, the request describes only the changes since the last full pass of that check: `baseline` is the Git tree of that run, and `changed_paths` holds every path that differs from it.
+  Focused passes do not move that starting tree, so changes accumulate until the next full pass.
+  ADLC sends the whole-feature request when no earlier full pass exists or its tree is gone, when the command or `execution_fingerprint` differs, when a changed path matches `invalidate_on`, when no changed path matches the check's `paths`, when a later run of the check failed or was incomplete, and with `--rerun`.
+  Delivery, `--full`, static, and batch runs never use the narrower request.
 - `unavailable`: applies when the verification baseline is unresolved or the input tree is unknown (`changed_paths` is `null`); requires the full suite.
 - `full`: applies on explicit `--full` runs and batch regression runs (`changed_paths` is `null`); requires the full suite and never inherits a narrowed selection.
 
@@ -294,7 +299,7 @@ Any of the five refusal conditions below fails the required check even when the 
 5. **Incomplete (`incomplete`):** any selected test identifier lacks a completed outcome (`passed`, `failed`, or `skipped`) (preserves valid redacted `selected` and `cases`).
 
 When selection evidence is valid and complete, the command exit status decides pass or fail while reported failed cases remain recorded.
-`./adlc verify` output and the bound verification evidence in critic briefs label focused passes as `focused (not full coverage)` and show mode, scope, reason, counts, and redacted identifiers without claiming full coverage from a filtered run.
+`./adlc verify` output and the bound verification evidence in critic briefs label focused passes as `focused (not full coverage)`, add `changes since full run <n>` when the request started from a full pass, and show mode, scope, reason, counts, and redacted identifiers without claiming full coverage from a filtered run.
 
 **Redaction and residual risk.**
 After raw validation succeeds, ADLC redacts every identifier before storing it in the verification record.
@@ -305,7 +310,7 @@ When `redact_output: true`, ADLC keeps raw command output tails and decision lin
 Residual risk: ADLC does not remove a secret of an unknown shape placed inside a consumer test name; each consumer repository owns keeping secrets out of its test names.
 
 **Inspecting the verification record.**
-Each run entry in `$(git rev-parse --git-common-dir)/adlc/verification/<slug>.yml` keeps `head`, `tree_before`, `tree_after`, `selection_base`, and `selection_baseline` at run level and stores `selection` (`mode`, optional `changed_paths_sha256`, `scope`, `reason`, `status`, `selected`, `cases`, and optional `problem`) on each opted-in check.
+Each run entry in `$(git rev-parse --git-common-dir)/adlc/verification/<slug>.yml` keeps `head`, `tree_before`, `tree_after`, `selection_base`, and `selection_baseline` at run level and stores `selection` (`mode`, optional `changed_paths_sha256`, optional `full_run` with the run whose tree the request started from, `scope`, `reason`, `status`, `selected`, `cases`, and optional `problem`) on each opted-in check.
 Inspect the latest run's selection records with:
 
 ```bash
