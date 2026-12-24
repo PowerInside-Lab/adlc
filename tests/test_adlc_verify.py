@@ -32,6 +32,7 @@ from adlc import (
     config,
     control,
     heavy_run,
+    lead,
     reach,
     regression,
     state,
@@ -4305,7 +4306,7 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADLC keep-list items 1, 6: `run_for_merge` passes the moved merge-candidate
-    baseline and changed paths to opted-in final checks, fails with `final_result == 'failed'`
+    baseline and full request to opted-in final checks, fails with `final_result == 'failed'`
     on exit-0 incomplete/stale/empty evidence, and passes after repair."""
     monkeypatch.setattr(
         verify, "RECORDS_CHECK", ("records", (sys.executable, "-c", "pass"))
@@ -4345,19 +4346,11 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
         ["git", "merge", "-q", "--no-edit", "main"], cwd=tmp_path, check=True
     )
 
-    # Refusal proofs: exit-0 incomplete, stale, and empty must fail delivery as `failed`.
+    # Refuse a complete but focused reply independently of malformed evidence.
     for refusal_payload in (
         {
             "version": 1,
             "request_id": "__MATCH__",
-            "scope": "focused",
-            "reason": "changed-tests",
-            "selected": ["web/tests/login.spec.ts::signs in", "web/tests/login.spec.ts::logs out"],
-            "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
-        },
-        {
-            "version": 1,
-            "request_id": "stale-earlier-run",
             "scope": "focused",
             "reason": "changed-tests",
             "selected": ["web/tests/login.spec.ts::signs in"],
@@ -4366,7 +4359,23 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
         {
             "version": 1,
             "request_id": "__MATCH__",
-            "scope": "focused",
+            "scope": "full",
+            "reason": "changed-tests",
+            "selected": ["web/tests/login.spec.ts::signs in", "web/tests/login.spec.ts::logs out"],
+            "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+        },
+        {
+            "version": 1,
+            "request_id": "stale-earlier-run",
+            "scope": "full",
+            "reason": "changed-tests",
+            "selected": ["web/tests/login.spec.ts::signs in"],
+            "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
+        },
+        {
+            "version": 1,
+            "request_id": "__MATCH__",
+            "scope": "full",
             "reason": "changed-tests",
             "selected": [],
             "cases": [],
@@ -4378,16 +4387,19 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
         refused = verify.run_for_merge(ws, target=moved_main)
         assert not refused.passed
         assert refused.final_result == "failed"
+        if refusal_payload["scope"] == "focused":
+            check = next(c for c in refused.checks if c.name == "web-e2e")
+            assert check.selection and check.selection["status"] == "narrowed"
+            assert refused.delivery_proof is None
 
-    # Confirm the input carried the moved merge base and changed paths for that baseline.
+    # Confirm the input carried the moved merge base and the full delivery request.
     seen = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
-    assert seen["mode"] == "changed"
+    assert seen["mode"] == "full" and seen["purpose"] == "delivery"
     assert seen["baseline"] == moved_main
     assert seen["tree"] == affected.tree_hash(tmp_path, "demo")
-    assert "web/tests/login.spec.ts" in seen["changed_paths"]
-    assert "web/other.ts" not in seen["changed_paths"]
+    assert seen["changed_paths"] is None
 
-    # Positive control: valid focused evidence passes delivery.
+    # Positive control: valid full evidence passes delivery.
     (tmp_path / "behavior.json").write_text(
         json.dumps(
             {
@@ -4395,7 +4407,7 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
                 "payload": {
                     "version": 1,
                     "request_id": "__MATCH__",
-                    "scope": "focused",
+                    "scope": "full",
                     "reason": "changed-tests",
                     "selected": ["web/tests/login.spec.ts::signs in"],
                     "cases": [{"id": "web/tests/login.spec.ts::signs in", "status": "passed"}],
@@ -4409,8 +4421,8 @@ def test_project_selection_merge_candidate_moved_base_and_refusals(
     assert passed.final_result == "passed"
     web_check = next(c for c in passed.checks if c.name == "web-e2e")
     assert web_check.selection is not None and web_check.selection["status"] == "valid"
-    assert web_check.selection["scope"] == "focused"
-    assert "changed_paths_sha256" in web_check.selection
+    assert web_check.selection["scope"] == "full"
+    assert web_check.selection["purpose"] == "delivery"
 
 
 def test_project_selection_full_and_batch_regression_refuse_focused(
@@ -4480,6 +4492,7 @@ def test_project_selection_full_and_batch_regression_refuse_focused(
     assert full_refused.final_result == "failed"
     seen_full = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
     assert seen_full["mode"] == "full"
+    assert seen_full["purpose"] == "before-delivery"
     assert seen_full["changed_paths"] is None
     browser_refused = next(c for c in full_refused.checks if c.name == "browser-e2e")
     assert browser_refused.selection is not None
@@ -4501,6 +4514,7 @@ def test_project_selection_full_and_batch_regression_refuse_focused(
     assert reg_refused is not None and reg_refused["e2e"].counts.get("error") == 1
     seen_reg = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
     assert seen_reg["mode"] == "full"
+    assert "purpose" not in seen_reg
     assert seen_reg["baseline"] == head
     assert seen_reg["tree"] == affected.tree_hash(tmp_path, "", revision=head)
     assert seen_reg["changed_paths"] is None
@@ -4615,7 +4629,7 @@ def test_project_selection_derived_coverage_and_reuse_delivery(
                 "payload": {
                     "version": 1,
                     "request_id": "__MATCH__",
-                    "scope": "focused",
+                    "scope": "full",
                     "reason": "changed-tests",
                     "selected": ["web/tests/login.spec.ts::signs in"],
                     "cases": [
@@ -4641,7 +4655,7 @@ def test_project_selection_derived_coverage_and_reuse_delivery(
     carried = next(c for c in reused.checks if c.name == "web-e2e")
     assert carried.origin_run == first.seq
     assert carried.selection is not None
-    assert carried.selection["scope"] == "focused"
+    assert carried.selection["scope"] == "full"
     assert carried.selection["status"] == "valid"
     assert verify._check_to_dict(carried, measured=False)["selection"] == carried.selection
 
@@ -5160,7 +5174,8 @@ def test_delivery_check_compares_the_entry_and_the_selection(
     target = ws.state["base_commit"]
     # Run once: `_build_check_selection_context` excludes the feature's own
     # workspace (`timeline.md`), so `same_request` is covered immediately.
-    assert verify.run_for_merge(ws, target=target).passed
+    early = verify.run_debug_cases(ws, [])
+    assert early is not None and early.passed
 
     same_request = verify._covered_checks(
         tmp_path, *_delivery_facts(tmp_path, target), slug="demo"
@@ -5509,16 +5524,16 @@ def test_invalidate_on_preserves_selection_request_and_regression_detection(
         "feature spec",
     )
     case = "web/tests/login.spec.ts::signs in"
-    focused_payload = {
+    full_payload = {
         "version": 1,
         "request_id": "__MATCH__",
-        "scope": "focused",
+        "scope": "full",
         "reason": "changed-tests",
         "selected": [case],
         "cases": [{"id": case, "status": "passed"}],
     }
     (tmp_path / "behavior.json").write_text(
-        json.dumps({"exit_code": 0, "payload": focused_payload}), encoding="utf-8"
+        json.dumps({"exit_code": 0, "payload": full_payload}), encoding="utf-8"
     )
 
     # The first run writes the workspace timeline and lock; run twice so the
@@ -5527,8 +5542,7 @@ def test_invalidate_on_preserves_selection_request_and_regression_detection(
     first = verify.run_for_merge(ws, target=ws.state["base_commit"])
     assert first.passed
     first_input = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
-    assert first_input["mode"] == "changed"
-    assert "web/tests/login.spec.ts" in first_input["changed_paths"]
+    assert first_input["mode"] == "full" and first_input["changed_paths"] is None
 
     # Target change to `invalidate_on` reruns with the feature's preserved request.
     target = _advance_target_and_merge(tmp_path, "backend/api.py")
@@ -5537,10 +5551,9 @@ def test_invalidate_on_preserves_selection_request_and_regression_detection(
     second_check = next(c for c in second.checks if c.name == "browser-e2e")
     assert second_check.origin_run is None
     second_input = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
-    assert second_input["mode"] == "changed"
+    assert second_input["mode"] == "full"
     assert second_input["baseline"] == target
     assert second_input["changed_paths"] == first_input["changed_paths"]
-    assert "backend/api.py" not in second_input["changed_paths"]
 
     # Unrelated target advance carries second.seq (control for `.python-version` refusal).
     target = _advance_target_and_merge(tmp_path, "web/docs/guide.md")
@@ -6748,12 +6761,11 @@ def test_unified_check_reuse_workspace_exclusion_focused_historical_final_and_co
     """ADLC keep-list items 1, 6, 7: `_build_check_selection_context`
     excludes active and archived `<features_dir>/<slug>/` paths without altering
     repository-wide non-workspace `ADLC_CHECK_INPUT`, keeping `focused` reuse
-    valid across `close` record commits and archival while forcing rerun when
-    non-workspace `changed_paths_sha256` changes; historical `final` records
+    valid for early checks but requiring a full execution for delivery; historical `final` records
     without `execution_fingerprint` remain compatible while `debug`/`static`
     without fingerprint refuse; a concurrent failing check during delivery
     queue wait invalidates carry and executes the check."""
-    ws, _ = _init_review_reuse_fixture(
+    ws, behavior = _init_review_reuse_fixture(
         tmp_path,
         git_template,
         clone_repository,
@@ -6798,18 +6810,21 @@ def test_unified_check_reuse_workspace_exclusion_focused_historical_final_and_co
     target = _advance_target_and_merge(
         tmp_path, "web/docs/guide.md", "excluded target\n", update_origin=True
     )
+    repeat = verify.run_debug_cases(state.load(tmp_path, "demo"), [])
+    assert repeat and repeat.passed and _starts(tmp_path, "browser") == 1
     _close_workspace(tmp_path, "demo")
+    _select_scope(tmp_path, behavior, "full")
 
     merged = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
-    assert merged.passed and _starts(tmp_path, "browser") == 1
-    assert next(c for c in merged.checks if c.name == "browser-e2e").origin_run == impl.seq
+    assert merged.passed and _starts(tmp_path, "browser") == 2
+    assert next(c for c in merged.checks if c.name == "browser-e2e").origin_run is None
 
     _commit_change(tmp_path, "unrelated/extra.txt", "extra\n", "non-workspace edit")
     merged_after_extra = verify.run_for_merge(state.load(tmp_path, "demo"), target=target)
     assert merged_after_extra.passed and _starts(tmp_path, "browser") == 2
 
     runs, tree, decision = _delivery_facts(tmp_path, target)
-    legacy_final = json.loads(json.dumps(runs))
+    legacy_final = json.loads(json.dumps(runs[:-1]))
     for c in legacy_final[-1]["checks"]:
         if c.get("name") == "browser-e2e":
             c.pop("execution_fingerprint", None)
@@ -6870,6 +6885,114 @@ def _seen_request(root: Path) -> dict[str, Any]:
     return json.loads((root / "seen_input.json").read_text(encoding="utf-8"))
 
 
+def test_exit_zero_focused_failure_stays_open_until_the_check_passes(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep list 6: exit zero passes the command but cannot clear a failed case."""
+    ws, behavior = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, with_python=False
+    )
+    review = _set_open_stage(ws, "code-review", 3)
+    case = behavior["payload"]["cases"][0]
+    case["status"] = "failed"
+    _select_scope(tmp_path, behavior, "focused")
+    result = verify.run_debug_cases(review, [], feature=True)
+    assert result and result.passed and result.required_selection_complete
+    path = verify._records_path(tmp_path, "demo")
+    [original], _ = verify._load_records(path)
+    report = ws.directory / "code-review.md"
+    report.write_text(
+        f"### F1 — High — Missing test evidence\n\nVerification run: {original['seq']}\n"
+    )
+    assert not verify.missing_evidence_citation_problems(
+        review, report.relative_to(tmp_path).as_posix(), "code-review",
+        original["started"], original["finished"],
+    )
+    child = {"verification_runs": [original["seq"]], "stage": "code-review"}
+    [bound] = lead.check_review_evidence(review, child, "ship")
+    assert bound["result"] == "failed"
+
+    resolve = _set_open_stage(ws, "resolve", 4)
+    # Supply the review's reader obligation without manufacturing a lifecycle history.
+    monkeypatch.setattr(verify, "missing_evidence_requirements", lambda *a, **kw: [original])
+    for outcome in ("failed", "passed", "failed"):
+        case["status"] = outcome
+        _select_scope(tmp_path, behavior, "focused")
+        rerun = verify.run_debug_cases(resolve, [], feature=True, rerun=True)
+        assert rerun and rerun.passed
+        if outcome == "failed":
+            with pytest.raises(StateError):
+                verify.require_resolved_test_evidence(resolve, ())
+        else:
+            assert verify.require_resolved_test_evidence(resolve, ())
+
+
+def test_failed_delivery_supplies_cases_to_focused_repair_then_requires_full_pass(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADLC items 1, 4, 6, 7 (AD-727): a shared edit can focus even after
+    failure. A repair includes failures on other screens without revealing
+    secrets or giving a focused run credit for the next delivery."""
+    ws, behavior = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, with_python=False
+    )
+    target = ws.state["base_commit"]
+    _commit_change(tmp_path, "web/theme/styles.css", "a {}\n", "shared style")
+    payload = behavior["payload"]
+    payload["reason"] = "shared-input"
+    payload["cases"][0]["status"] = "failed"
+    path = tmp_path / "behavior.json"
+    path.write_text(json.dumps({**behavior, "exit_code": 1}), encoding="utf-8")
+    early = verify.run_debug_cases(ws, [])
+    assert early is not None and not early.passed
+    payload["cases"][0]["status"] = "passed"
+    path.write_text(json.dumps(behavior), encoding="utf-8")
+    review = verify.run_debug_cases(_set_open_stage(ws, "code-review", 3), [], feature=True)
+    assert review and review.passed
+    request = _seen_request(tmp_path)
+    assert request["mode"] == "changed" and request["purpose"] == "before-delivery"
+    assert "web/theme/styles.css" in request["changed_paths"]
+    assert "failed_tests" not in request
+    focused = next(c for c in review.checks if c.name == "browser-e2e")
+    assert focused.selection and focused.selection["scope"] == "focused"
+    assert focused.selection["purpose"] == "before-delivery"
+
+    key = "lin_api_" + "Z" * 24
+    failed = "web/tests/login.spec.ts::session " + key
+    delivery = {
+        **payload, "scope": "full", "reason": "full-requested",
+        "selected": [failed], "cases": [{"id": failed, "status": "failed"}],
+    }
+    path.write_text(json.dumps({"payload": delivery, "exit_code": 1}), encoding="utf-8")
+    first = verify.run_for_merge(ws, target)
+    assert not first.passed and _seen_request(tmp_path)["purpose"] == "delivery"
+    browser = next(c for c in first.checks if c.name == "browser-e2e")
+    assert browser.failed_tests and key not in browser.failed_tests[0]
+
+    _commit_change(tmp_path, "web/settings.ts", "export const x = 1;\n", "repair")
+    payload["selected"].append(failed)
+    payload["cases"].append({"id": failed, "status": "passed"})
+    path.write_text(json.dumps(behavior), encoding="utf-8")
+    repair = verify.run_debug_cases(_set_open_stage(ws, "resolve", 4), [])
+    assert repair and repair.passed
+    request = _seen_request(tmp_path)
+    assert request["failed_tests"] == browser.failed_tests
+    assert "web/settings.ts" in request["changed_paths"]
+    assert request["mode"] == "changed" and request["purpose"] == "before-delivery"
+    _select_scope(tmp_path, behavior, "full")
+    retry = verify.run_for_merge(ws, target)
+    assert retry.passed and _starts(tmp_path, "browser") == 5
+    assert _seen_request(tmp_path)["purpose"] == "delivery"
+    assert _seen_request(tmp_path)["mode"] == "full"
+    assert verify.run_for_merge(ws, target).passed and _starts(tmp_path, "browser") == 5
+
+
 def test_repeated_debug_check_requests_changes_since_last_full_pass(
     tmp_path: Path,
     git_template: Path,
@@ -6877,8 +7000,7 @@ def test_repeated_debug_check_requests_changes_since_last_full_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADLC keep-list item 6: a repeated check describes every edit since the
-    last full pass, and its focused result never satisfies a whole-feature
-    delivery request, although both requests hold the same paths."""
+    last full pass, and its focused result never satisfies delivery."""
     ws, behavior = _init_review_reuse_fixture(
         tmp_path,
         git_template,
@@ -6924,13 +7046,14 @@ def test_repeated_debug_check_requests_changes_since_last_full_pass(
         ["git", "revert", "--no-edit", "HEAD"],
         cwd=tmp_path, check=True, capture_output=True,
     )
+    _select_scope(tmp_path, behavior, "full")
     merged = verify.run_for_merge(
         state.load(tmp_path, "demo"), target=ws.state["base_commit"]
     )
     assert merged.passed and _starts(tmp_path, "browser") == 4
     delivery = _seen_request(tmp_path)
     assert delivery["baseline"] == ws.state["base_commit"]
-    assert delivery["changed_paths"] == request["changed_paths"]
+    assert delivery["mode"] == "full" and delivery["changed_paths"] is None
 
 
 @pytest.mark.parametrize(

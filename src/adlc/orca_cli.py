@@ -544,7 +544,33 @@ class Orca:
         data = (
             result.get("worktree") if isinstance(result.get("worktree"), dict) else {}
         )
+        if linear_issue:
+            self._label_worktree(data, name)
         return Worktree(id=str(data.get("id") or ""), path=str(data.get("path") or ""))
+
+    def _label_worktree(self, row: dict[str, Any], slug: str) -> None:
+        """Keep custom names. A label failure cannot undo a creation or link."""
+        key = row.get("linkedLinearIssue")
+        current = row.get("displayName") or ""
+        if not key or not row.get("id") or row.get("isMainWorktree"):
+            return
+        label = f"{key} · {slug}"
+        if current == label or not re.fullmatch(
+            rf"(?:[A-Z][A-Z0-9]*-[0-9]+ · )?{re.escape(slug)}", current
+        ):
+            return
+        try:
+            self._call("worktree", "set", "--worktree", f"id:{row['id']}", "--display-name", label)
+        except OrcaError:
+            pass
+
+    def label_linked_worktree(self, root: Path, slug: str) -> None:
+        """The issue may already be linked when the feature starts."""
+        try:
+            result = self._call("worktree", "show", "--worktree", f"path:{root}")
+        except OrcaError:
+            return
+        self._label_worktree(result.get("worktree") or {}, slug)
 
     def repo_list(self) -> tuple[ListedRepo, ...]:
         """The repositories Orca manages on the selected host."""
@@ -1122,10 +1148,11 @@ class Orca:
         """One `orca linear` command; `stdin` is a body read with `--body-file -`."""
         return self._call("linear", *args, stdin=stdin)
 
-    def worktree_link(self, issue: str, *, worktree: str) -> None:
+    def worktree_link(self, issue: str, *, worktree: str, slug: str) -> None:
         """Link `worktree`, an exact Orca selector, to one Linear issue; never
         `current`, for the reason `worker_start` states."""
-        self._call("worktree", "set", "--worktree", worktree, "--linear-issue", issue)
+        result = self._call("worktree", "set", "--worktree", worktree, "--linear-issue", issue)
+        self._label_worktree(result.get("worktree") or {}, slug)
 
     def require_v3(self) -> None:
         """Recheck compatibility on a runtime reconnect; unrelated tools stay usable."""

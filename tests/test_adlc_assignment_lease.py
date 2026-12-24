@@ -403,17 +403,13 @@ def test_idle_manual_run_adopts_pin_b_without_losing_work(
         assert local["active_pin"] and not local.get("staged_pin")
 
 
-def test_assignment_lease_holds_across_operator_question_and_switches_at_next_boundary(
+def test_assignment_lease_switches_after_work_even_without_an_answer_turn_end(
     tmp_path: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ADLC keep-list item 5: an open `.operator-question.json` wait under Pin A
-    causes `sync` to stage Pin B without altering `.adlc/local/`; a Pin A
-    coordinator stays valid across transition (never `unobserved`); `hook
-    operator-answer` keeps Pin A through the answering turn; and releasing once
-    idle atomically switches to Pin B."""
+    """An open stage keeps its runtime. A saved answer survives a later switch."""
     wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
     xdg_state = tmp_path / "xdg-state"
     uv_cache = tmp_path / "uv-cache"
@@ -529,8 +525,6 @@ def test_assignment_lease_holds_across_operator_question_and_switches_at_next_bo
         )
         assert caller_state == "observed"
 
-        # Operator answers (`hook operator-answer`): lease stays held through the
-        # answering turn so both hook and completion commands run under Pin A.
         operator_record.answer(
             {
                 "hook_event_name": "PostToolUse",
@@ -544,7 +538,7 @@ def test_assignment_lease_holds_across_operator_question_and_switches_at_next_bo
         )
         answered_record = json.loads(q_path.read_text(encoding="utf-8"))
         assert answered_record["entries"][0]["answered"]
-        # Even if the stage run finishes before turn_end, answering turn holds Pin A.
+        # The old terminal closed before it could report a turn end.
         ws.state["execution"] = []
         ws.state["history"].append(
             {
@@ -562,116 +556,13 @@ def test_assignment_lease_holds_across_operator_question_and_switches_at_next_bo
             }
         )
         state.save(ws)
-        still_held = install.release_lease_if_idle(repo, slug=slug)
-        assert still_held["released"] is False
-        assert "answering turn in progress" in still_held["reasons"]
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
-
-        # Answering turn finishes (`turn_ended` set): lease now releases atomically
-        # to Pin B and clears `staged_pin`.
-        entries = json.loads(q_path.read_text(encoding="utf-8"))
-        entries["entries"][0]["turn_ended"] = "2026-12-04T10:02:30Z"
-        q_path.write_text(json.dumps(entries), encoding="utf-8")
-
         released = install.release_lease_if_idle(repo, slug=slug)
         assert released["released"] is True
         assert released["pin"] == pin_b
+        assert json.loads(q_path.read_text()) == answered_record
         local_state = install.read_local_state(repo)
         assert not local_state.get("active_pin")
         assert not local_state.get("staged_pin")
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
-
-
-def test_antigravity_agent_wait_and_unknown_wait_hold_lease_until_closed_or_exited(
-    tmp_path: Path,
-    git_template: Path,
-    clone_repository: Callable[[Path, Path], None],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ADLC keep-list item 5: an Antigravity author's active or unknown Orca
-    `observation.agentWait` holds `active_pin` until terminal closure, proved
-    exit, or explicit `agentWait: None`."""
-    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
-    xdg_state = tmp_path / "xdg-state"
-    uv_cache = tmp_path / "uv-cache"
-
-    class _FakeOrca:
-        def __init__(self) -> None:
-            self.receipt: dict[str, Any] = {
-                "observation": {"agentWait": {"kind": "question"}}
-            }
-            self.open_terminals: list[str] = ["term-ag-1"]
-
-        def worker_show(self, dispatch_id: str) -> Any:
-            return SimpleNamespace(
-                receipt=self.receipt,
-                liveness="live",
-                host_liveness="live",
-                liveness_reason="",
-            )
-
-        def terminal_list(self) -> list[Any]:
-            return [SimpleNamespace(handle=h) for h in self.open_terminals]
-
-    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
-        repo, _tree_a, tree_b = _setup_two_pin_repo(
-            tmp_path, git_template, clone_repository, index_url, wheelhouse
-        )
-        env = boot_fixtures._offline_uv_env(
-            xdg_state, index_url=index_url, uv_cache=uv_cache
-        )
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-
-        synced_a = install.sync_checkout(repo)
-        pin_a = synced_a["pin"]
-        slug = "ag-demo"
-        driver_path = repo / "docs" / "features" / slug / ".driver.json"
-        driver_path.parent.mkdir(parents=True, exist_ok=True)
-        driver_path.write_text(
-            json.dumps(
-                {
-                    "slug": slug,
-                    "assignment": {
-                        "stage": "specification",
-                        "dispatch_id": "ctx_ag_1",
-                        "terminal": "term-ag-1",
-                        "tool": "antigravity",
-                        "accepted": True,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        fake_orca = _FakeOrca()
-        install.acquire_lease(
-            repo,
-            slug=slug,
-            assigned_terminal="term-ag-1",
-            assigned_tool="antigravity",
-            orca=fake_orca,
-        )
-
-        # Stage Pin B while Orca reports active Antigravity agentWait.
-        boot_fixtures._write_source_lock(repo, tree_b)
-        staged = install.sync_checkout(repo, orca=fake_orca)
-        assert staged["status"] == "staged"
-        assert staged["active_pin"] == pin_a
-        pin_b = staged["staged_pin"]
-
-        # Unknown wait (no `agentWait` key in observation, terminal still open):
-        # still holds Pin A!
-        fake_orca.receipt = {"observation": {}}
-        held_unknown = install.release_lease_if_idle(repo, slug=slug, orca=fake_orca)
-        assert held_unknown["released"] is False
-        assert held_unknown["reasons"]
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
-
-        # Terminal closure releases the hold and switches atomically to Pin B.
-        fake_orca.open_terminals = []
-        released = install.release_lease_if_idle(repo, slug=slug, orca=fake_orca)
-        assert released["released"] is True
-        assert released["pin"] == pin_b
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
 
 
@@ -756,17 +647,13 @@ def test_one_assignment_adlc_bin_override_returns_to_lock_on_release(
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
 
-def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_lease(
+def test_idle_upgrade_ignores_agent_wait_and_preserves_an_unreadable_record(
     tmp_path: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ADLC keep-list item 5 (F10): real CLI/command paths (`sync`, `upgrade`,
-    `coordination.plan`, and `finish`/`begin` lease checks) construct the Orca
-    client by default so an active Antigravity `agentWait` holds Pin A without
-    requiring `orca=` injection, and an existing unreadable `adlc.yml` keeps
-    the hold instead of dropping it."""
+    """An accepted assignment can switch releases without losing its question."""
     from adlc import control, orca_cli
 
     wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
@@ -852,47 +739,19 @@ def test_command_paths_wire_default_orca_client_and_unreadable_record_holds_leas
             assigned_tool="antigravity",
         )
 
-        # `control.main(["upgrade", "--self", ...])` must stage Pin B rather than switching.
-        assert control.main(["upgrade", "--self", "--subpath", "packages/adlc"], root=repo) == 0
-        assert _FakeOrca.calls >= 1
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
-        after_upgrade = install.read_local_state(repo)
-        assert after_upgrade.get("staged_pin")
-        assert after_upgrade.get("active_pin") != after_upgrade.get("staged_pin")
-
-        # `control.main(["sync"])` must keep Pin A materialized while `agentWait` holds.
-        assert control.main(["sync"], root=repo) == 0
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
-
-        # `coordination.plan` must also keep the lease held while `agentWait` is active.
-        try:
-            coordination.plan(repo, slug)
-        except Exception:
-            pass
-        assert install.read_local_state(repo).get("active_pin")
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
-
-        # `release_lease_if_idle` with default `orca=None` (used by `finish` / `begin`) holds too.
-        held = install.release_lease_if_idle(repo, slug=slug)
-        assert held["released"] is False
-        assert held["reasons"]
-
-        # Corrupting existing `adlc.yml` must fail closed and keep the hold even after
-        # Antigravity wait clears.
-        _FakeOrca.receipt = {"observation": {"agentWait": None}}
+        # An unreadable record cannot establish whether a stage is open.
         valid_yaml = ws.path.read_text(encoding="utf-8")
         ws.path.write_text("schema: [unclosed\n", encoding="utf-8")
+        assert control.main(["upgrade", "--self", "--subpath", "packages/adlc"], root=repo) == 0
         unreadable_held = install.release_lease_if_idle(repo, slug=slug)
         assert unreadable_held["released"] is False
         assert unreadable_held["reasons"]
         assert control.main(["sync"], root=repo) == 0
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
-        # Control: once `adlc.yml` is readable again and `agentWait` is cleared,
-        # `sync` / `release_lease_if_idle` switches atomically to Pin B.
+        # The accepted writer is idle. Its question can remain on screen.
         ws.path.write_text(valid_yaml, encoding="utf-8")
-        released = install.release_lease_if_idle(repo, slug=slug)
-        assert released["released"] is True
+        assert control.main(["sync"], root=repo) == 0
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
         assert tree_b
 

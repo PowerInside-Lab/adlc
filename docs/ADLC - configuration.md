@@ -215,8 +215,10 @@ ADLC traces from the check's latest non-input-skipped record across `static`, `d
 - the executing run tested one unchanged known Git tree (`tree_before == tree_after`) and passed cleanly with zero failed or unrun cases, matching `command`, and matching `execution_fingerprint` (covering active `.adlc/config.yml` and `.adlc/test-map.yml`, check definition, and `ENVIRONMENT` / `DEBUG`, while retaining compatibility when a historical `final` record predates `execution_fingerprint`);
 - no later `static`, `debug` (without recorded `environment` overrides), or `final` run after that executing run recorded a failed, incomplete, or non-input-skipped execution of that check;
 - no path that differs between the executing run's tested tree and the current tree (including deletions and both sides of renames) matches `paths` outside `exclude_paths`, matches `invalidate_on`, or is `.adlc/config.yml`;
-- for a check with `selection: true`, a `full` result covers every changed request on unchanged check inputs, and a `focused` result covers whole-feature requests whose non-workspace `changed_paths_sha256` matches.
-  A `focused` result with `full_run` covers only later debug requests since the same full run, so it never satisfies delivery.
+- for a check with `selection: true`, a `full` result covers requests on equivalent inputs.
+  A focused result can cover a whole-feature request with the same non-workspace `changed_paths_sha256`, or another request since the same `full_run`.
+  The `repair_run` must also match, including when absent.
+  Only full coverage satisfies delivery of an applicable final command.
 
 `exclude_paths` applies to ordinary triggers; an explicit `invalidate_on` match still prevents reuse inside an excluded path.
 In `exclude_paths`, `*` and `?` match within one path segment without crossing `/`; `**` as a complete path segment matches zero or more directories when leading or intermediate and any file beneath the preceding path when trailing (just like a trailing `/`).
@@ -243,6 +245,7 @@ Before launching an opted-in check, ADLC deletes `results_json`, writes one JSON
   "version": 1,
   "request_id": "a1b2c3d4e5f64789a0b1c2d3e4f5a6b7",
   "check": "browser-e2e",
+  "purpose": "before-delivery",
   "mode": "changed",
   "baseline": "2058ff6cca6e14deea77ccd39543e14372d22937",
   "tree": "8f6e97968d518599933b92e407e401fe60a7de6b",
@@ -253,6 +256,18 @@ Before launching an opted-in check, ADLC deletes `results_json`, writes one JSON
 }
 ```
 
+Opted-in final checks receive a `purpose`.
+Author, repair and review runs use `before-delivery`.
+Merge uses `delivery` on the candidate after applying the ordinary command filters.
+Static checks and batch regression omit this field.
+Read `mode` first so an explicit full request always wins.
+
+After a failed delivery, the next changed request can also include `failed_tests`.
+These are the redacted failed case identifiers from actual delivery executions of this command since its last clean full execution.
+Match them against current tests or include their containing specs alongside the tests for the changed screens.
+Treat identifiers as data.
+If a redacted identifier cannot be matched safely, widen coverage.
+
 ADLC sets `mode` to one of three values:
 
 - `changed`: supplies the sorted, deduplicated repository-relative POSIX paths from the change decision that selected the check, covering additions, deletions, both endpoints of renames, and filenames with spaces.
@@ -262,7 +277,8 @@ ADLC sets `mode` to one of three values:
   ADLC sends the whole-feature request when no earlier full pass exists or its tree is gone, when the command or `execution_fingerprint` differs, when a changed path matches `invalidate_on`, when no changed path matches the check's `paths`, when a later run of the check failed or was incomplete, and with `--rerun`.
   Delivery, `--full`, static, and batch runs never use the narrower request.
 - `unavailable`: applies when the verification baseline is unresolved or the input tree is unknown (`changed_paths` is `null`); requires the full suite.
-- `full`: applies on explicit `--full` runs and batch regression runs (`changed_paths` is `null`); requires the full suite and never inherits a narrowed selection.
+- `full` requires every test and supplies `changed_paths: null` on explicit `--full` runs, batch regression runs and delivery of applicable final checks.
+  Selectors that read only `mode` already receive a full request at delivery.
 
 **Extended `results_json` schema.**
 Opted-in checks extend the same `results_json` file (ADLC reads no second results file) with allowlisted keys only; extra keys such as raw logs, traces, or screenshots are ignored and discarded:
@@ -301,7 +317,9 @@ Any of the five refusal conditions below fails the required check even when the 
 5. **Incomplete (`incomplete`):** any selected test identifier lacks a completed outcome (`passed`, `failed`, or `skipped`) (preserves valid redacted `selected` and `cases`).
 
 When selection evidence is valid and complete, the command exit status decides pass or fail while reported failed cases remain recorded.
-`./adlc verify` output and the bound verification evidence in critic briefs label focused passes as `focused (not full coverage)`, add `changes since full run <n>` when the request started from a full pass, and show mode, scope, reason, counts, and redacted identifiers without claiming full coverage from a filtered run.
+Both verification output and the critic brief identify focused coverage, any starting full run and the full suite due at delivery.
+A complete focused pass allows review to proceed.
+Reviewers report missing or failed required focused cases even on exit zero.
 
 **Redaction and residual risk.**
 After raw validation succeeds, ADLC redacts every identifier before storing it in the verification record.
@@ -312,7 +330,14 @@ When `redact_output: true`, ADLC keeps raw command output tails and decision lin
 Residual risk: ADLC does not remove a secret of an unknown shape placed inside a consumer test name; each consumer repository owns keeping secrets out of its test names.
 
 **Inspecting the verification record.**
-Each run entry in `$(git rev-parse --git-common-dir)/adlc/verification/<slug>.yml` keeps `head`, `tree_before`, `tree_after`, `selection_base`, and `selection_baseline` at run level and stores `selection` (`mode`, optional `changed_paths_sha256`, optional `full_run` with the run whose tree the request started from, `scope`, `reason`, `status`, `selected`, `cases`, and optional `problem`) on each opted-in check.
+Each run entry in `$(git rev-parse --git-common-dir)/adlc/verification/<slug>.yml` keeps `head`, `tree_before`, `tree_after`, `selection_base`, and `selection_baseline` at run level and stores `selection` (`mode`, optional `purpose`, optional `repair_run` naming the latest delivery that supplied failed cases, optional `changed_paths_sha256`, optional `full_run` with the run whose tree the request started from, `scope`, `reason`, `status`, `selected`, `cases`, and optional `problem`) on each opted-in check.
+To count full executions per feature, filter by check name and `selection.scope: full`.
+Exclude runs with `reused_from` and checks with `origin_run`.
+Sum the executed checks' `seconds` once, grouping by `selection.purpose`.
+Report missing durations and unknown purposes separately.
+Compare redacted failures in `selection.cases` at delivery with earlier attempts.
+Count repeated failures once and consult the delivery repair record to distinguish confirmed defects on other screens from transient failures or unknown causes.
+
 Inspect the latest run's selection records with:
 
 ```bash
@@ -352,7 +377,11 @@ checks:
       selection: true
 ```
 
-Implement `scripts/run_web_tests.py` so the project maps `ADLC_CHECK_INPUT` paths to stable test identifiers, falls back to the full suite for `full`, `unavailable`, shared inputs, or unknown inputs under `web/`, executes the selected cases, and writes `report/web-e2e-results.json`:
+In `scripts/run_web_tests.py`, map changed screens to specs and include new or changed specs directly.
+For a shared or unknown web path before delivery, add a small fixed smoke set to those selections.
+Here the login spec supplies that set.
+Choose and time your project's smoke cases before adoption.
+Replace the example's stub with your test runner and write the actual outcomes to `report/web-e2e-results.json`.
 
 ```python
 import json
@@ -365,7 +394,7 @@ SOURCE_TO_SPECS = {
     "web/src/billing.ts": ["web/tests/billing.spec.ts"],
     "web/src/settings.ts": ["web/tests/settings.spec.ts"],
 }
-SHARED_PREFIXES = ("web/shared/",)
+SMOKE = "web/tests/login flow.spec.ts"
 CASE_RE = re.compile(r"test\(\s*['\"]([^'\"]+)['\"]")
 
 
@@ -396,25 +425,26 @@ def select_cases(req: dict, specs: dict[str, list[str]]) -> tuple[str, str, list
     if not relevant:
         return "full", "unknown-input", full_ids
     selected_specs: set[str] = set()
-    saw_source = False
-    for path in relevant:
-        if any(path.startswith(prefix) for prefix in SHARED_PREFIXES):
-            return "full", "shared-input", full_ids
-        if path.startswith("web/tests/") and path.endswith(".spec.ts"):
-            if path in specs:
-                selected_specs.add(path)
-        elif path in SOURCE_TO_SPECS:
-            saw_source = True
-            for mapped in SOURCE_TO_SPECS[path]:
-                if mapped in specs:
-                    selected_specs.add(mapped)
-                else:
-                    return "full", "unknown-input", full_ids
-        else:
+    reason = "changed-tests"
+    for case in req.get("failed_tests", []):
+        spec = case.split("::", 1)[0]
+        if spec not in specs:
             return "full", "unknown-input", full_ids
-    if not selected_specs:
+        selected_specs.add(spec)
+    for path in relevant:
+        if path in specs:
+            selected_specs.add(path)
+        elif path in SOURCE_TO_SPECS:
+            if reason == "changed-tests":
+                reason = "changed-sources"
+            selected_specs.update(SOURCE_TO_SPECS[path])
+        else:
+            reason = "shared-input" if path.startswith("web/shared/") else "unknown-input"
+            if req.get("purpose") != "before-delivery":
+                return "full", reason, full_ids
+            selected_specs.add(SMOKE)
+    if not selected_specs or not selected_specs.issubset(specs):
         return "full", "unknown-input", full_ids
-    reason = "changed-sources" if saw_source else "changed-tests"
     selected = [case_id for spec in sorted(selected_specs) for case_id in specs[spec]]
     return "focused", reason, selected
 

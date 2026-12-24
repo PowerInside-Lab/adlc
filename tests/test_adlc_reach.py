@@ -294,6 +294,24 @@ def test_a_migration_selects_the_readers_of_the_tables_it_names(
     )
 
 
+def test_selection_keeps_historical_and_new_pytest_inputs_separate(tmp_path: Path) -> None:
+    # AD-726. A conftest next to a newly added pytest configuration must
+    # invalidate retained cases even after selection in an older checkout.
+    prior, current = tmp_path / "prior", tmp_path / "current"
+    for root in prior, current:
+        write_fixture_test_map(root)
+        _write(root, "backend/tests/test_widget.py", "")
+    _write(prior, "backend/pytest.ini", "[pytest]")
+    shared = "backend/conftest.py"
+    with config.selection_inputs():
+        assert shared in config.load_test_map(prior).always_full
+        assert shared not in config.load_test_map(current).always_full
+
+    _write(current, "backend/pytest.ini", "[pytest]")
+    with config.selection_inputs():
+        assert shared in config.load_test_map(current).always_full
+
+
 def test_a_migration_that_names_no_known_table_blocks_the_integration_suite(
     tmp_path: Path,
 ) -> None:

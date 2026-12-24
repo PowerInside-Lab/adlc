@@ -171,9 +171,9 @@ Active turns or unavailable evidence keep the target staged; a stage reset is no
 A running harness keeps its loaded hooks until its next session.
 
 In Lead mode, the current Lead writer activates the release of `.adlc/lock` with `./adlc sync` between its own commands, with a stage run open or between stages.
-Its own live session, open run and question entries do not block the switch.
+Saved questions and answers do not hold a release switch, even after a change of terminal or session.
 The switch keeps the run, the questions, the Lead ownership, and uncommitted work, and it replaces an `ADLC_BIN` override that the checkout saved for that Lead session.
-A child of the Lead that runs or whose exit is not proved, another ADLC command in the checkout, and a question entry of another session keep the target staged: a child or a command loaded the old release, and its result belongs to that release.
+ADLC keeps the target staged while another command runs in the checkout or a child of the Lead still runs or has no confirmed exit.
 A staged `./adlc sync` prints each reason, the release that the checkout keeps, and the next action; collect the child or wait for the command, then run `./adlc sync` again.
 Only `./adlc sync` gives the Lead this switch; `begin`, `finish`, `upgrade`, and `merge` keep their existing activation rules, and a staged `./adlc upgrade` names `./adlc sync` as the next action.
 After the switch, the hook launcher `.adlc/local/bin/adlc`, the wrapper `./adlc`, and the materialized references name the same release.

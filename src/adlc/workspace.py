@@ -23,6 +23,7 @@ strings; it does not pass through this prospective workspace validator.
 from __future__ import annotations
 
 import fcntl
+import gc
 import os
 import re
 import subprocess
@@ -230,6 +231,24 @@ def _verification_value(text: str) -> Any:
     return parse_yaml(text)
 
 
+@contextmanager
+def defer_cycle_collection() -> Iterator[None]:
+    """Avoid repeated scans of a growing parse tree during bulk construction.
+
+    Reference counting still frees temporary values. Only defer cyclic GC
+    for the synchronous parse and respect a caller that already disabled it.
+    """
+    enabled = gc.isenabled()
+    if enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@defer_cycle_collection()
 def parse_verification(text: str) -> Any:
     """Read safe YAML with independent mutable values at every occurrence.
 

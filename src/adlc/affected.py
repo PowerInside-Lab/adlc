@@ -48,7 +48,7 @@ def _marks_slow(node: ast.expr) -> bool:
     return isinstance(node, ast.Attribute) and node.attr == "slow"
 
 
-def is_slow_case(root: Path, node: str) -> bool:
+def is_slow_case(root: Path, node: str, *, index: reach.SourceIndex | None = None) -> bool:
     """True when `node` is a test of the opt-in slow tier.
 
     Every case run of a feature deselects that tier with `-m "not slow"`, so a
@@ -57,6 +57,8 @@ def is_slow_case(root: Path, node: str) -> bool:
     the tier as its own selection, and `-m slow` runs it by hand.
     """
     module, _, case = node.partition("::")
+    if index is not None and (parsed := index.trees.get(module)) is not None:
+        return _is_slow_test(parsed, case)
     path = root / module
     if not path.is_file():
         return False
@@ -136,6 +138,18 @@ class Decision:
     #: report names the path and not every path the suite could observe.
     deferring_paths: dict[str, tuple[str, ...]] = field(default_factory=dict)
     qualified_readers: tuple[str, ...] = ()
+    # An in-memory shortcut for retention on this exact checkout and tree.
+    # It is neither part of the decision nor of its verification fingerprint.
+    indexed: tuple[str, reach.SourceIndex] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def index_for(self, root: Path, tree: str) -> reach.SourceIndex | None:
+        if self.indexed and tree != "unknown":
+            indexed_tree, index = self.indexed
+            if indexed_tree == tree and index.root == root:
+                return index
+        return None
 
     @property
     def narrows_unit(self) -> bool:
@@ -1279,6 +1293,8 @@ def decide(
             )
         if deferred is None:
             decision = resolution.finish(root, slug, decision, predict=predict)
+        elif index is not None:
+            decision = replace(decision, indexed=(resolution.tree, index))
     return decision, base
 
 
@@ -1306,6 +1322,7 @@ class ReachResolution:
         return resolve_bounded_selection(decision, decision.changed, root=root)
 
 
+@reach.share_reader_map()
 def qualified_readers(
     root: Path,
     changed: Sequence[str],

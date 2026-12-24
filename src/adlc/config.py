@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import stat
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -1323,8 +1326,40 @@ def _stat_regular_file(path: Path, source: str) -> tuple[int, int, int, int] | N
     return (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
 
 
+@dataclass
+class _SelectionInputs:
+    configs: dict[Path, ProjectConfig] = field(default_factory=dict)
+    maps: dict[Path, TestMapConfig] = field(default_factory=dict)
+
+
+_inputs: ContextVar[_SelectionInputs | None] = ContextVar("selection_inputs", default=None)
+
+
+@contextmanager
+def selection_inputs() -> Iterator[None]:
+    """Derive inputs once per checkout during one read-only selection pass.
+
+    Historical checkouts have their own roots. End the pass before waiting,
+    executing a command or checking for changed inputs.
+    """
+    token = _inputs.set(_SelectionInputs())
+    try:
+        yield
+    finally:
+        _inputs.reset(token)
+
+
 def load_config(root: Path) -> ProjectConfig:
     """Load and validate `.adlc/config.yml` under `root`, or return generic defaults."""
+    inputs = _inputs.get()
+    if inputs is None:
+        return _load_config(root)
+    if root not in inputs.configs:
+        inputs.configs[root] = _load_config(root)
+    return inputs.configs[root]
+
+
+def _load_config(root: Path) -> ProjectConfig:
     resolved = root.resolve()
     path = resolved / CONFIG_PATH
     sig = _stat_regular_file(path, CONFIG_PATH.as_posix())
@@ -1667,6 +1702,15 @@ def _raw_mapping(path: Path) -> dict[Any, Any]:
 
 
 def load_test_map(root: Path) -> TestMapConfig:
+    inputs = _inputs.get()
+    if inputs is None:
+        return _load_test_map(root)
+    if root not in inputs.maps:
+        inputs.maps[root] = _load_test_map(root)
+    return inputs.maps[root]
+
+
+def _load_test_map(root: Path) -> TestMapConfig:
     """Load declarations and derive repository inputs from the current checkout."""
     from dataclasses import replace
 

@@ -58,6 +58,8 @@ Review criteria (address each explicitly)
    Read the latest feature run's result and required selection status.
    If an incomplete run prints a retry, use that command in the same assignment and judge the latest attempt.
    Apply [the feature run rule](verification.md#the-feature-run-of-a-code-review) before deciding the verdict.
+   Accept a complete focused browser pass with full coverage due at delivery.
+   Report failed or missing required focused cases even if the command exited zero.
    When all suites finish, selected project checks pass and the complete run has valid matching base proof for every pytest failure, record each failure and base run number outside the findings.
    When the feature run rule requires a finding after permitted retries, return `do not ship` and add one ordinary finding whose heading includes `Missing test evidence`.
    State `Verification run: <number>` of the latest attempt in that finding, as a standalone line, list item, or sentence, with the outstanding selection and the original `feature_reader_modules` from that run, including an empty list.

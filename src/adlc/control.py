@@ -5805,6 +5805,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     merge_command.add_argument("slug")
     merge_command.add_argument("--continuation", default="", help=argparse.SUPPRESS)
+    merge_command.add_argument("--delivery-budget", default="", help=argparse.SUPPRESS)
     merge_command.add_argument(
         "--execute",
         action="store_true",
@@ -5825,13 +5826,14 @@ def build_parser() -> argparse.ArgumentParser:
     merge_command.add_argument(
         "--json", action="store_true", help="print the prepare result as JSON"
     )
-    # Set only by the prepare that built the merge candidate and hands the
-    # rest to the candidate's own `./adlc`: that command counted the attempt.
+    # The parent recorded the command. A delivery budget means the child
+    # still needs to count the candidate after admission.
     merge_command.add_argument(
         "--attempt-counted", action="store_true", help=argparse.SUPPRESS
     )
-    # Set only by outer delivery holding `heavy_run` across Git writes so it
-    # releases the lock before `post-completion` and `regression.start_full_run`.
+    # Earlier launchers retain the lease and handle completion themselves.
+    # Keep their two-step prepare/execute protocol until those parents can
+    # no longer start this version as a candidate.
     merge_command.add_argument(
         "--stop-after-push", action="store_true", help=argparse.SUPPRESS
     )
@@ -6835,6 +6837,20 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 "a counted child command needs its saved continuation",
                 "restart the outer merge command; its approval remains",
             )
+        if args.delivery_budget:
+            if not args.attempt_counted or args.execute or args.stop_after_push:
+                raise StateError(
+                    "invalid candidate delivery continuation",
+                    f"run `./adlc merge {args.slug}` to refresh delivery",
+                )
+            outcome = merge_operation.continue_delivery(
+                ws, args.continuation, args.delivery_budget, args.summary or None
+            )
+            if isinstance(outcome, merge_operation.Executed):
+                print(json.dumps(outcome.to_dict()))
+                return 1 if outcome.retryable else 0
+            print(outcome.as_json())
+            return 0 if outcome.eligible or outcome.delivered else 1
         if not args.attempt_counted:
             merge_operation.record_attempt(ws)
         if args.execute:

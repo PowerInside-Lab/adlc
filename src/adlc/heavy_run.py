@@ -579,6 +579,12 @@ def _nested_progress_target() -> tuple[int, str, str, Path] | None:
     return holder_pid, process_start, ownership_id, directory
 
 
+def report_step(operation: str, *, suite: str = "merge") -> None:
+    """Tell the caller, and any waiters on a slot this process owns."""
+    print(f"ADLC {suite} — {operation}", file=sys.stderr, flush=True)
+    update_progress(suite, operation, 0.0, operation, time.monotonic())
+
+
 def update_progress(
     suite: str,
     operation: str,

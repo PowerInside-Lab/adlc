@@ -4,6 +4,32 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.54 — 2026-12-23
+
+### New
+
+- ADLC prefixes the default Orca workspace name with the linked Linear issue key.
+  You can search for the key or the feature slug without changing the branch or directory.
+  ADLC keeps custom workspace names.
+- Final checks with `selection: true` receive `purpose: before-delivery` or `purpose: delivery`.
+  A project can select affected tests before delivery and include failed cases from the last delivery attempt in the repair.
+  See [project test selection](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#project-test-selection-selection-true).
+
+### Changed
+
+- `./adlc merge` requires full coverage for each applicable final check with `selection: true`.
+  It can reuse a full pass on equivalent inputs.
+  Verification output and review briefs show when full coverage is still due.
+- `./adlc merge` and `./adlc verify <slug> --debug --feature` reuse test selection work across checks of the same inputs and report progress during preparation.
+
+### Fixed
+
+- `./adlc sync` and `./adlc merge` can activate a release after the Lead moves to another terminal.
+  Saved questions, answers and terminal wait indicators no longer hold the old release in place.
+- `./adlc merge` prepares the candidate and selects tests before it takes the local test slot and reserves the target branch.
+  Other features can run tests and other machines can deliver during preparation.
+  If the target changes while the merge waits, ADLC refreshes the candidate without spending a test attempt.
+
 ## 0.2.53 — 2026-12-23
 
 ### New

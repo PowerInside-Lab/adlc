@@ -534,9 +534,6 @@ def answer(
     try:
         slug = _slug(root) if terminal else ""
         if slug:
-            from adlc import install
-
-            install.preserve_lease_on_answer(root, slug)
             _close(root, slug, terminal, session, orca)
     except HOOK_FAILURES as error:
         _report("recording the operator's answer", error)

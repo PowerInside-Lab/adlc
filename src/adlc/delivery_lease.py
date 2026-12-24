@@ -788,6 +788,7 @@ def held(
         with heavy_run.forwarding_signals() as received:
             while True:
                 with heavy_run.held("./adlc merge", slug, budget=budget) as waited:
+                    heavy_run.report_step(f"acquiring the delivery lease for {target_ref}")
                     budget.registration = waited.registration
                     handle, holder = _try_acquire(root, slug, target_ref)
                     if handle is not None:

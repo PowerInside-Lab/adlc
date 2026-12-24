@@ -504,24 +504,15 @@ def _setup_closed_feature(
     )
     monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout, s: [])
     monkeypatch.setattr(verify, "has_delivery_policy", lambda *args, **kwargs: True)
+    monkeypatch.setattr(merge, "_final_evidence_matches", lambda *a, **kw: True)
     monkeypatch.setattr(
         merge,
         "_prepare_in_candidate",
-        lambda checkout, s, before, continuation="": merge.prepare(
-            state.load(checkout, s),
-            continuation=continuation,
-            candidate=True,
-        ),
-    )
-    monkeypatch.setattr(
-        merge,
-        "_execute_in_candidate",
-        lambda w, prepared, invocation, summary, *, stop_after_push=False: merge.execute(
-            w,
-            summary=summary,
-            continuation=invocation,
-            candidate=True,
-            stop_after_push=stop_after_push,
+        lambda checkout, s, before, continuation="", **kw: (
+            merge._deliver(state.load(checkout, s), continuation, **kw)
+            if kw else merge.prepare(
+                state.load(checkout, s), continuation=continuation, candidate=True
+            )
         ),
     )
     return primary, feature_wt
@@ -775,6 +766,7 @@ def test_delivery_hold_attached_during_heavy_run_wait_releases_lock_without_cand
 
     def spy_merge_run(*args: Any, **kwargs: Any) -> verify.Report:
         nonlocal merge_runs
+        verify.admit_delivery()
         merge_runs += 1
         return real_merge_run(*args, **kwargs)
 

@@ -31,7 +31,7 @@ from adlc import git_common_dir, resources, workspace
 from adlc.state import StateError
 
 if TYPE_CHECKING:
-    from adlc import coordination, orca_cli
+    from adlc import orca_cli
 
 #: Closed metadata fields persisted in gitignored `.adlc/local/state.json`.
 STATE_FIELDS: tuple[str, ...] = (
@@ -1235,71 +1235,12 @@ def _optional_orca_client() -> Any:
         return None
 
 
-def _antigravity_wait_hold(
-    assignment: coordination.Assignment | None,
-    assigned_terminal: str,
-    orca: Any,
-) -> str:
-    """Return a hold reason when an Antigravity author has an active or unknown Orca wait."""
-    dispatch_id = str(getattr(assignment, "dispatch_id", "") or "")
-    task_id = str(getattr(assignment, "task_id", "") or "")
-    assigned_handle = str(getattr(assignment, "terminal", "") or "")
-    terminal = assigned_handle or assigned_terminal
-    if not dispatch_id and not terminal:
-        return ""
-    client = _optional_orca_client() if orca is None else orca
-    shown = None
-    closed = False
-    if client is not None and dispatch_id:
-        try:
-            shown = client.worker_show(dispatch_id)
-        except Exception:
-            shown = None
-    if client is not None and terminal:
-        try:
-            closed = not any(t.handle == terminal for t in client.terminal_list())
-        except Exception:
-            closed = False
-    if closed:
-        return ""
-    if shown is not None:
-        shown_dispatch = str(getattr(shown, "dispatch_id", "") or "")
-        shown_task = str(getattr(shown, "task_id", "") or "")
-        shown_terminal = str(getattr(shown, "terminal", "") or "")
-        matches = (
-            (not shown_dispatch or shown_dispatch == dispatch_id)
-            and (not task_id or not shown_task or shown_task == task_id)
-            and (not terminal or not shown_terminal or shown_terminal == terminal)
-        )
-        receipt = getattr(shown, "receipt", None) or {}
-        if matches and isinstance(receipt, dict):
-            # A proved process exit releases the Antigravity wait hold.
-            from adlc import coordination
-
-            if coordination._agent_exit_proved(shown):
-                return ""
-            observation = receipt.get("observation") or {}
-            if isinstance(observation, dict) and "agentWait" in observation:
-                if observation.get("agentWait") is not None:
-                    return "antigravity agentWait active"
-                return ""
-    return "antigravity agentWait unknown"
-
-
 def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[str]:
-    """Return every active hold reason keeping `active_pin` locked in `.adlc/local/state.json`.
-
-    Owns the complete stage-boundary hold rule:
-    1. Driven worker assignment open or unaccepted in `.driver.json`, or accepted
-       assignment still running an open hook turn or surviving writer child.
-    2. Manual stage run open in `adlc.yml`.
-    3. Operator question unanswered or awaiting the answering turn's completion
-       (`.operator-question.json` open/unended entry, or Antigravity Orca
-       `observation.agentWait` active/unknown prior to terminal closure or proved exit).
-    """
+    """Keep the runtime for work in progress. Question history does not
+    identify a writer and stays in the checkout across release switches."""
     from types import SimpleNamespace
 
-    from adlc import coordination, operator_record, worker_observation
+    from adlc import coordination, worker_observation
 
     local_state = read_local_state(root)
     feature_slug = slug or str(local_state.get("slug") or "")
@@ -1346,32 +1287,6 @@ def lease_hold_reasons(root: Path, *, slug: str = "", orca: Any = None) -> list[
         except Exception:
             # Fail closed: an existing but unreadable stage record keeps the hold.
             reasons.append("unreadable stage record")
-
-    entries = operator_record._read_entries(root, feature_slug)
-    if any(operator_record._is_open(entry) for entry in entries):
-        reasons.append("unanswered operator question")
-    if any(
-        entry.get("answered")
-        and not entry.get("exited")
-        and not operator_record._turn_ended(root, entry)
-        for entry in entries
-    ):
-        reasons.append("answering turn in progress")
-
-    assigned_tool = str(
-        (assignment.tool if assignment is not None else "")
-        or local_state.get("assigned_tool")
-        or ""
-    )
-    assigned_terminal = str(
-        (assignment.terminal if assignment is not None else "")
-        or local_state.get("assigned_terminal")
-        or ""
-    )
-    if assigned_tool == "antigravity":
-        ag_reason = _antigravity_wait_hold(assignment, assigned_terminal, orca)
-        if ag_reason:
-            reasons.append(ag_reason)
 
     if assignment is not None and assignment.accepted:
         try:
@@ -1603,7 +1518,7 @@ def _resolve_pin_env_dir(root: Path, pin_name: str) -> Path | None:
 def release_lease_if_idle(
     root: Path, *, slug: str = "", orca: Any = None
 ) -> dict[str, Any]:
-    """Release an assignment lease once all three hold conditions clear.
+    """Release the assignment lease when the checkout is idle.
 
     Atomically switches `.adlc/local/bin/adlc` and `.adlc/local/share/adlc/` to
     `staged_pin` (or `.adlc/lock` after a single-assignment `ADLC_BIN` override)
@@ -1896,57 +1811,8 @@ def lock_differs_from_local(root: Path) -> bool:
     return bool(active_pin and current_pin and active_pin != current_pin)
 
 
-def _lead_owns_question_entries(
-    root: Path, slug: str, ws: Any, *, answered: bool
-) -> bool:
-    """Whether every question entry of one kind for `slug` belongs to `ws`'s Lead owner.
-
-    `answered` selects the answered entries whose turn has not ended; otherwise
-    the entries that the operator has not answered.
-    """
-    from adlc import collector, lead, operator_record, orca_cli
-
-    owner = (ws.state.get("lead") or {}).get("owner") or {}
-    lead_tool = str(owner.get("tool") or "")
-    lead_digest = str(owner.get("session_digest") or "")
-    if not lead_tool or not lead_digest:
-        return False
-    lead_terminal = str(lead.local(ws).get("terminal") or orca_cli.in_orca_terminal() or "")
-    active = [
-        entry
-        for entry in operator_record._read_entries(root, slug)
-        if (
-            entry.get("answered")
-            and not entry.get("exited")
-            and not operator_record._turn_ended(root, entry)
-            if answered
-            else operator_record._is_open(entry)
-        )
-    ]
-    if not active:
-        return True
-    if not lead_terminal:
-        return False
-    for entry in active:
-        entry_session = str(entry.get("session") or "")
-        entry_terminal = str(entry.get("terminal") or "")
-        if not entry_session or not entry_terminal:
-            return False
-        if collector.session_digest(lead_tool, entry_session) != lead_digest:
-            return False
-        if entry_terminal != lead_terminal:
-            return False
-    return True
-
-
-def _lead_writer_exemptions(
-    root: Path, slug: str, ws: Any, assignment: Any
-) -> set[str]:
-    """The hold reasons that the calling Lead writer's own session causes.
-
-    The caller has proved that it is the current Lead writer of `ws` and that
-    no child of that Lead runs or is unresolved.
-    """
+def _lead_writer_exemptions(root: Path, assignment: Any) -> set[str]:
+    """The verified Lead can switch its own runtime between commands."""
     exempt = {"Lead writer or child remains active or unresolved"}
     if assignment is not None and not assignment.accepted:
         from types import SimpleNamespace
@@ -1957,16 +1823,6 @@ def _lead_writer_exemptions(
         ctx = SimpleNamespace(root=root, orca=_optional_orca_client())
         if worker_observation._exit_evidence(ctx, assignment).status == "completed":
             exempt.add("open driven assignment")
-            assignment = None
-    if assignment is None:
-        if _lead_owns_question_entries(root, slug, ws, answered=True):
-            exempt.add("answering turn in progress")
-        owner = (ws.state.get("lead") or {}).get("owner") or {}
-        if owner.get("tool") == "antigravity":
-            exempt |= {
-                "antigravity agentWait active",
-                "antigravity agentWait unknown",
-            }
     return exempt
 
 
@@ -1989,10 +1845,8 @@ def _lead_writer_hold_reasons(
         ws.directory / coordination.STATE_FILE, slug, str(root.resolve())
     ).assignment
     # Each child is named below, in place of the reason that covers them all.
-    exempt = _lead_writer_exemptions(root, slug, ws, assignment)
+    exempt = _lead_writer_exemptions(root, assignment)
     exempt.add("open stage run")
-    if _lead_owns_question_entries(root, slug, ws, answered=False):
-        exempt.add("unanswered operator question")
     return [
         f"child {request_id} runs or its exit is not proved"
         for request_id in lead.unsettled_children(ws)
@@ -2006,16 +1860,8 @@ def _lead_writer_hold_reasons(
 def _candidate_merge_hold_reasons(
     root: Path, *, slug: str, previous: dict[str, Any]
 ) -> list[str]:
-    """Hold reasons that block candidate-merge activation.
-
-    Builds on `lease_hold_reasons`, exempting only `slug`'s own unaccepted `close`
-    delivery worker (including its in-progress merge-approval answering turn and
-    Antigravity wait while that worker runs `./adlc merge`), or `slug`'s closed
-    Lead owner running its own delivery (including answering turns proven to
-    belong solely to that Lead owner). An unanswered operator question, a foreign
-    answering turn, an open stage run, an unreadable record, an accepted worker
-    with an active wait/turn/child, or a foreign `active_pin` lease holds.
-    """
+    """The close worker or the current Lead can activate the candidate pin
+    when no other assignment or stage needs the old runtime."""
     from adlc import coordination
 
     leased_slug = str(previous.get("slug") or "")
@@ -2058,14 +1904,9 @@ def _candidate_merge_hold_reasons(
         return reasons
     exempt: set[str] = set()
     if exempt_close:
-        exempt |= {
-            "open driven assignment",
-            "answering turn in progress",
-            "antigravity agentWait active",
-            "antigravity agentWait unknown",
-        }
+        exempt.add("open driven assignment")
     if lead_ws is not None:
-        exempt |= _lead_writer_exemptions(root, feature_slug, lead_ws, assignment)
+        exempt |= _lead_writer_exemptions(root, assignment)
     return [reason for reason in reasons if reason not in exempt]
 
 
@@ -2197,26 +2038,6 @@ def acquire_lease(
                 updates["open_stage"] = loaded_stage
                 updates["open_tool"] = loaded_tool
     return update_local_state(root, **updates)
-
-
-def preserve_lease_on_answer(root: Path, slug: str = "") -> None:
-    """Keep `active_pin` held through the answering turn after `hook operator-answer`.
-
-    `hook operator-answer` must never drop the assignment lease mid-turn; the
-    answering turn's `./adlc approve`, `./adlc question answer`, and completion
-    commands continue under Pin A until the turn and assignment finish.
-    """
-    if not (root / ".adlc").is_dir():
-        return
-    local_state = read_local_state(root)
-    if local_state.get("active_pin"):
-        return
-    current_pin = _current_materialized_pin(root)
-    if current_pin:
-        updates: dict[str, Any] = {"active_pin": current_pin}
-        if slug:
-            updates["slug"] = slug
-        update_local_state(root, **updates)
 
 
 def install_pin(root: Path, lock_path: Path | None = None) -> Path:

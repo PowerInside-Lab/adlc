@@ -207,26 +207,21 @@ def checkouts(
             suites=_empty_suites(),
         )
 
+    real_match = merge._final_evidence_matches
+    monkeypatch.setattr(
+        merge, "_final_evidence_matches",
+        lambda *a, **kw: merge._merge_run is _pass_run or real_match(*a, **kw),
+    )
     monkeypatch.setattr(merge, "_merge_run", _pass_run)
     monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout, slug: [])
     monkeypatch.setattr(
         merge,
         "_prepare_in_candidate",
-        lambda checkout, slug, before, continuation="": merge.prepare(
-            state.load(checkout, slug),
-            continuation=continuation,
-            candidate=True,
-        ),
-    )
-    monkeypatch.setattr(
-        merge,
-        "_execute_in_candidate",
-        lambda ws, prepared, invocation, summary, *, stop_after_push=False: merge.execute(
-            ws,
-            summary=summary,
-            continuation=invocation,
-            candidate=True,
-            stop_after_push=stop_after_push,
+        lambda checkout, slug, before, continuation="", **kw: (
+            merge._deliver(state.load(checkout, slug), continuation, **kw)
+            if kw else merge.prepare(
+                state.load(checkout, slug), continuation=continuation, candidate=True
+            )
         ),
     )
     return primary, feature
@@ -1074,7 +1069,8 @@ class _Checks:
         self.calls: list[dict[str, Any]] = []
 
     def __call__(self, root: Path, slug: str, **kwargs: Any) -> verify.Report:
-        self.calls.append({"root": root, **kwargs})
+        verify.admit_delivery()
+        self.calls.append({"root": root, "held": _lock_is_held(), **kwargs})
         tree = affected.tree_hash(root, slug)
         if self.trees == "unknown":
             kwargs["tree_before"] = tree = "unknown"
@@ -2927,13 +2923,30 @@ def test_zero_python_case_final_run_records_delivery_proof_for_candidate_handoff
     prepare->execute handoff recovers it via `_prepared_from_evidence` without
     rerunning the full browser suite, while a separate outer merge still refuses
     to carry a non-deferred final command check across invocations."""
-    _, feature = checkouts
+    primary, feature = checkouts
+    monkeypatch.setattr(merge, "_merge_run", REAL_MERGE_RUN)
+    cfg = yaml.safe_load((feature / ".adlc/config.yml").read_text())
+    cfg.setdefault("checks", {})["commands"] = [{
+        "name": "browser-e2e", "scope": "final", "command": ["make", "test-e2e"],
+        "selection": True, "results_json": "report/browser.json",
+    }]
+    _write(feature, ".adlc/config.yml", yaml.safe_dump(cfg, sort_keys=False))
+    _git(feature, "add", ".adlc/config.yml")
+    _git(feature, "commit", "-qm", "require browser coverage")
+    _reclose_at_head(feature)
     ws = state.load(feature, SLUG)
     tree = affected.tree_hash(feature, SLUG)
     head = _git(feature, "rev-parse", "HEAD")
     target = _git(feature, "rev-parse", "origin/main")
     suites = _empty_suites()
-    browser_check = verify.Check("browser-e2e", "make test-e2e", returncode=0)
+    test_id = "web/login.spec.ts::login"
+    browser_check = verify.Check(
+        "browser-e2e", "make test-e2e", returncode=0,
+        selection={
+            "mode": "changed", "scope": "full", "status": "valid",
+            "selected": [test_id], "cases": [{"id": test_id, "status": "passed"}],
+        },
+    )
     report = verify.Report(
         started="2026-12-12T00:00:00Z",
         finished="2026-12-12T00:10:00Z",
@@ -2952,11 +2965,6 @@ def test_zero_python_case_final_run_records_delivery_proof_for_candidate_handoff
         final_result="passed",
         suites=suites,
     )
-    monkeypatch.setattr(
-        verify,
-        "_final_command_check_names",
-        lambda _root=None: frozenset({"browser-e2e"}),
-    )
     proof = verify._delivery_proof(feature, SLUG, target, report, [])
     assert proof is not None
     assert proof["version"] == 1
@@ -2969,8 +2977,6 @@ def test_zero_python_case_final_run_records_delivery_proof_for_candidate_handoff
     row = verify._record_entry(report, 1)
     path = workspace.verification_path(ws.root, ws.slug)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(verify._records_text([row]), encoding="utf-8")
-
     found = merge.Prepared("demo", head, "main", target)
     monkeypatch.setattr(
         merge,
@@ -2978,17 +2984,22 @@ def test_zero_python_case_final_run_records_delivery_proof_for_candidate_handoff
         lambda _ws: (None, {"invocation": {"count": 1, "pair": [head, target]}}),
     )
     monkeypatch.setattr(merge, "approval_status", lambda _ws, prepared: prepared)
+    # Item 1: an older candidate could have passed with a focused check.
+    # Neither that row nor one without the check permits recovery.
+    check = row["checks"][0]
+    focused = {**check, "selection": {**check["selection"], "scope": "focused"}}
+    origin = primary.parent / "origin.git"
+    for checks in ([], [focused]):
+        path.write_text(verify._records_text([{**row, "checks": checks}]), encoding="utf-8")
+        assert merge._prepared_from_evidence(ws, found) is None
+        assert _git(origin, "rev-parse", "main") == target
+    path.write_text(verify._records_text([row]), encoding="utf-8")
     recovered = merge._prepared_from_evidence(ws, found)
     assert recovered is not None
 
     # Control: a separate outer merge must still NOT carry a non-deferred final
     # command check (browser-e2e) through `_reuse_delivery`.
     decision, _ = verify._request(SLUG, "reach", feature, target, predict=False)
-    monkeypatch.setattr(
-        verify,
-        "_selected_final_checks",
-        lambda *_a, **_k: (types.SimpleNamespace(name="browser-e2e"),),
-    )
     reused, _ = verify._reuse_delivery(ws, target, tree, [row], decision)
     assert reused is None
 
@@ -3060,7 +3071,7 @@ def test_candidate_subprocesses_pass_use_lock_pin_and_bypass_leased_pin(
         command: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
         seen_commands.append(list(command))
-        if "--execute" in command:
+        if "--delivery-budget" in command:
             payload = json.dumps(
                 dataclasses.asdict(merge.Executed(merge_commit="a" * 40))
             )
@@ -3085,15 +3096,11 @@ def test_candidate_subprocesses_pass_use_lock_pin_and_bypass_leased_pin(
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
     monkeypatch.setattr(merge.heavy_run, "run_holder", fake_run_holder)
-    monkeypatch.setattr(
-        merge, "_worktrees", lambda root: {"refs/heads/demo": str(tmp_path)}
-    )
-    ws = state.Workspace(
-        root=tmp_path, slug="demo", path=tmp_path / "adlc.yml", state={}
-    )
     prepared = merge._prepare_in_candidate(tmp_path, "demo", "0" * 40)
     assert prepared.eligible is True
-    executed = merge._execute_in_candidate(ws, prepared, "inv-1", "go")
+    executed = merge._prepare_in_candidate(
+        tmp_path, "demo", "0" * 40, "inv-1", budget=heavy_run.AdmissionBudget(), summary="go"
+    )
     assert executed.merge_commit == "a" * 40
     monkeypatch.setattr(merge.subprocess, "run", fake_subprocess_run)
     assert merge._candidate_record_problems(tmp_path, "demo") == []
@@ -3227,31 +3234,14 @@ def test_post_close_code_repair_refuses_merge_until_independent_review_and_resol
             suites=_empty_suites(),
         )
 
+    passing_run = merge._merge_run
     monkeypatch.setattr(merge, "_merge_run", _failed_run)
     failed = merge.prepare(state.load(feature, SLUG))
     assert not failed.eligible
     assert failed.proposal == first.proposal
     assert failed.approval == "valid for this refresh"
 
-    # Restore a passing merge check for subsequent assertions.
-    def _passed_run(checkout: Path, slug: str, target: str) -> verify.Report:
-        tree = affected.tree_hash(checkout, slug)
-        return verify.Report(
-            [],
-            _git(checkout, "rev-parse", "HEAD"),
-            "2026-09-22T00:00:00Z",
-            [],
-            tree_before=tree,
-            tree_after=tree,
-            test_group="adlc",
-            selection_mode="reach",
-            reused_from=7,
-            scope="final",
-            final_result="passed",
-            suites=_empty_suites(),
-        )
-
-    monkeypatch.setattr(merge, "_merge_run", _passed_run)
+    monkeypatch.setattr(merge, "_merge_run", passing_run)
 
     # 2. Commit a post-close repair on `src/app.py` and record `delivery-repair`
     # under a distinct delivery producer (`codex` / `openai`, while `close` was
@@ -4101,6 +4091,46 @@ def test_ad642_post_wait_invalidation_releases_lock_without_building_candidate(
         assert _remote(primary, "main") == after.merge_commit
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_reused_delivery_rechecks_local_evidence_at_admission(
+    checkouts: tuple[Path, Path],
+    merge_run: _Checks,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: bool,
+) -> None:
+    """AD-726. A newly failed result must displace an otherwise reusable pass."""
+    primary, feature = checkouts
+    monkeypatch.setattr(merge.linear, "client", _no_linear_read)
+    proposed = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(proposed, merge.Prepared)
+    assert _answer(feature, proposed.proposal) == 0
+    _record_selected_pass(feature)
+    path = workspace.verification_path(feature, SLUG)
+    acquire = delivery_lease._try_acquire
+    admissions: list[int] = []
+
+    def race(*args: Any, **kwargs: Any) -> Any:
+        assert _lock_is_held()
+        admissions.append(len(merge_run.calls))
+        if changed and len(admissions) == 1:
+            rows = verify.delivery_inputs(state.load(feature, SLUG))
+            suites = _empty_suites()
+            suites["unit"]["cases"]["tests/test_app.py::test_app"] = {"outcome": "failed"}
+            rows.append({
+                **rows[-1], "seq": 2, "passed": False,
+                "final_result": "failed", "suites": suites,
+            })
+            verify._save_records(path, rows)
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(delivery_lease, "_try_acquire", race)
+    delivered = merge.deliver(state.load(feature, SLUG))
+    assert isinstance(delivered, merge.Executed)
+    assert admissions == ([0, 0] if changed else [0])
+    assert len(merge_run.calls) == int(changed)
+    assert delivered.merge_commit == _remote(primary, "main")
+
+
 def test_ad642_lock_spans_through_push_main_and_releases_before_completion(
     checkouts: tuple[Path, Path],
     merge_run: _Checks,
@@ -4123,7 +4153,7 @@ def test_ad642_lock_spans_through_push_main_and_releases_before_completion(
     real_start_full = regression.start_full_run
 
     def spy_merge_run(checkout: Path, slug: str, target: str) -> verify.Report:
-        lock_states.append(("verify", _lock_is_held()))
+        lock_states.append(("prepare", _lock_is_held()))
         return real_merge_run(checkout, slug, target)
 
     def spy_push(root: Path, sha: str, branch: str, recovery: str) -> str:
@@ -4150,7 +4180,8 @@ def test_ad642_lock_spans_through_push_main_and_releases_before_completion(
     assert delivered.merge_commit == _remote(primary, "main")
     assert not _lock_is_held()
     by_phase = dict(lock_states)
-    assert by_phase["verify"] is True
+    assert by_phase["prepare"] is False
+    assert merge_run.calls[0]["held"] is True
     assert by_phase["publish-branch"] is True
     assert by_phase["push-main"] is True
     assert by_phase["start-full-run"] is False

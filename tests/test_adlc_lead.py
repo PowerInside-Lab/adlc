@@ -1520,48 +1520,39 @@ def test_lead_writer_sync_switches_release_during_open_feature(
     assert local_state["active_pin"] == "pin-b"
     assert not local_state.get("adlc_bin")
 
-    # The Lead's own question entries, answered or not, do not hold its switch.
+    # A restored session can switch releases after its old terminal closed
+    # without sending a Stop event. The question and its answer stay intact.
     runtime = lead.local(feature)
-    runtime["terminal"] = "term-lead"
+    runtime["terminal"] = "new-terminal"
     lead.save_local(feature, runtime)
-    feature.state["lead"]["owner"]["session_digest"] = collector.session_digest(
-        "codex", "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31"
-    )
-    _write_record(feature)
-    monkeypatch.setattr(
-        lead,
-        "caller",
-        lambda tool: (collector.session_digest("codex", "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31"), 100, "start-a"),
-    )
-    own = {
-        "terminal": "term-lead",
+    path = operator_record.record_path(root, feature.slug)
+    entry = {
+        "terminal": "old-terminal",
         "session": "7f2c1a9e-3b54-4d86-9c1f-2a6e0b8d4f31",
         "harness": "codex",
         "role": "worker",
-        "reason": "question",
         "shown": "2026-12-14T03:05:00Z",
         "answered": "2026-12-14T03:06:00Z",
         "turn_ended": "",
-        "exited": "",
     }
-    monkeypatch.setattr(operator_record, "_turn_ended", lambda _root, _entry: False)
-    for entries in ([own], [{**own, "answered": ""}]):
-        monkeypatch.setattr(
-            operator_record, "_read_entries", lambda _root, _slug, e=entries: e
-        )
-        result = switch_from_pin_a()
-        assert result["status"] == "synced", result
+    digest = collector.session_digest("codex", entry["session"])
+    feature.state["lead"]["owner"]["session_digest"] = digest
+    _write_record(feature)
+    monkeypatch.setattr(lead, "caller", lambda tool: (digest, 100, "start-a"))
+    for question in (entry, {**entry, "answered": ""}):
+        original = json.dumps({"entries": [question], "checks": {}, "wakes": []})
+        path.write_text(original)
+        assert switch_from_pin_a()["status"] == "synced"
+        assert path.read_text() == original
 
-    # A question entry of another session holds it.
-    for foreign in (
-        {**own, "session": "0d9b6c2e-51a7-4e3f-8a40-7c1e5f2b9d63"},
-        {**own, "session": "0d9b6c2e-51a7-4e3f-8a40-7c1e5f2b9d63", "answered": ""},
-    ):
-        monkeypatch.setattr(
-            operator_record, "_read_entries", lambda _root, _slug, e=foreign: [own, e]
-        )
-        assert switch_from_pin_a()["status"] == "staged"
-        assert install.read_local_state(root)["active_pin"] == "pin-a"
+    feature.state.update(status="closed", execution=[])
+    _write_record(feature)
+    path.write_text(json.dumps({"entries": [entry], "checks": {}, "wakes": []}))
+    snapshot = path.read_bytes()
+    install.update_local_state(root, active_pin="pin-a")
+    assert install.activate_merged_lock_pin(root, slug=feature.slug)["status"] == "synced"
+    assert install.read_local_state(root)["active_pin"] == "pin-b"
+    assert path.read_bytes() == snapshot
 
 
 def test_lead_writer_sync_waits_for_child_and_foreign_caller(

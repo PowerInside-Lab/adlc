@@ -2593,6 +2593,8 @@ def check_review_evidence(
             status = "passed" if run.get("passed") else "failed"
         elif run.get("required_selection_complete") is not True:
             status = "incomplete"
+        elif verify.review_check_gaps(run):
+            status = "failed"
         else:
             status = run.get("result") or "incomplete"
         evidence.append({"seq": seq, "scope": run["scope"], "result": status})

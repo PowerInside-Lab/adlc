@@ -504,6 +504,7 @@ def _stub_fast_merge_checks(monkeypatch: pytest.MonkeyPatch, on_verify=None) -> 
     calls: list[str] = []
 
     def fake_merge_run(checkout: Path, slug: str, target: str) -> verify.Report:
+        verify.admit_delivery()
         calls.append(f"{slug}:{target}")
         if on_verify is not None:
             on_verify(checkout, slug, target)
@@ -525,25 +526,16 @@ def _stub_fast_merge_checks(monkeypatch: pytest.MonkeyPatch, on_verify=None) -> 
 
     monkeypatch.setattr(merge, "_candidate_record_problems", lambda checkout, s: [])
     monkeypatch.setattr(merge, "_merge_run", fake_merge_run)
+    monkeypatch.setattr(merge, "_final_evidence_matches", lambda *a, **kw: True)
     monkeypatch.setattr(verify, "has_delivery_policy", lambda *a, **kw: True)
     monkeypatch.setattr(
         merge,
         "_prepare_in_candidate",
-        lambda checkout, s, before, continuation="": merge.prepare(
-            state.load(checkout, s),
-            continuation=continuation,
-            candidate=True,
-        ),
-    )
-    monkeypatch.setattr(
-        merge,
-        "_execute_in_candidate",
-        lambda ws, prep, inv, summ, *, stop_after_push=False: merge.execute(
-            ws,
-            summary=summ,
-            continuation=inv,
-            candidate=True,
-            stop_after_push=stop_after_push,
+        lambda checkout, s, before, continuation="", **kw: (
+            merge._deliver(state.load(checkout, s), continuation, **kw)
+            if kw else merge.prepare(
+                state.load(checkout, s), continuation=continuation, candidate=True
+            )
         ),
     )
     return calls
@@ -564,6 +556,7 @@ def _spawn_merge(
         "merge._candidate_record_problems = lambda checkout, s: []\n"
         "verify.has_delivery_policy = lambda *a, **kw: True\n"
         "def _run(checkout, s, target):\n"
+        "    verify.admit_delivery()\n"
         "    t = affected.tree_hash(checkout, s)\n"
         "    return verify.Report(\n"
         "        [], merge._rev(checkout, 'HEAD'), '2026-12-15T10:20:00Z', [],\n"
@@ -571,11 +564,9 @@ def _spawn_merge(
         "        reused_from=1, scope='final', final_result='passed', suites=suites,\n"
         "    )\n"
         "merge._merge_run = _run\n"
-        "merge._prepare_in_candidate = lambda checkout, s, before, continuation='': merge.prepare(\n"
-        "    state.load(checkout, s), continuation=continuation, candidate=True,\n"
-        ")\n"
-        "merge._execute_in_candidate = lambda ws, prep, inv, summ, *, stop_after_push=False: merge.execute(\n"
-        "    ws, summary=summ, continuation=inv, candidate=True, stop_after_push=stop_after_push,\n"
+        "merge._final_evidence_matches = lambda *a, **kw: True\n"
+        "merge._prepare_in_candidate = lambda checkout, s, before, continuation='', **kw: merge._deliver(\n"
+        "    state.load(checkout, s), continuation, **kw,\n"
         ")\n"
         "ws = state.load(root, slug)\n"
         "out = merge.deliver(ws) if sys.argv[4] == 'deliver' else merge.execute(ws, summary='Deliver')\n"
@@ -616,6 +607,87 @@ def _is_flock_held(lock_dir: Path) -> bool:
         else:
             fcntl.flock(handle, fcntl.LOCK_UN)
             return False
+
+
+@pytest.mark.parametrize("entry", ["deliver", "execute"])
+def test_other_work_can_finish_during_selection_and_only_fresh_checks_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """AD-726. A ready peer can push before our first test, forcing a new selection."""
+    bare, clone_a, clone_b = _make_bare_and_two_clones(tmp_path)
+    _configure_origin_for_merge(bare, clone_a)
+    feature = _add_closed_feature_worktree(
+        clone_a, tmp_path / "wt-a", slug="feat-a", file_name="a.py", file_content="A = 1\n"
+    )
+    peer = _add_closed_feature_worktree(
+        clone_b, tmp_path / "wt-b", slug="feat-b", file_name="b.py", file_content="B = 2\n"
+    )
+    local = tmp_path / "heavy-a"
+    monkeypatch.setenv(heavy_run.DIRECTORY_VARIABLE, str(local))
+    monkeypatch.delenv(heavy_run.HOLDER_VARIABLE, raising=False)
+    ref = delivery_lease.lease_ref("main")
+    prior = _git(bare, "rev-parse", "main")
+    landed: list[str] = []
+    prepared: list[str] = []
+    tested: list[str] = []
+    original = merge._merge_run
+    match = merge._final_evidence_matches
+    acquire = delivery_lease._try_acquire
+    changed_settings = False
+
+    def acquire_lease(*args: Any, **kwargs: Any) -> Any:
+        nonlocal changed_settings
+        result = acquire(*args, **kwargs)
+        if entry == "execute" and len(prepared) == 2:
+            # Even with the new target unchanged, a different execution
+            # environment must force fresh preparation outside the slot.
+            monkeypatch.setenv("PYTHONHASHSEED", "1" if os.getenv("PYTHONHASHSEED") != "1" else "2")
+            changed_settings = True
+        return result
+
+    monkeypatch.setattr(delivery_lease, "_try_acquire", acquire_lease)
+    # The fixture has no launcher. Continue in-process with the same invocation,
+    # but use the real preparation, admission, recording and publication paths.
+    _stub_fast_merge_checks(monkeypatch)
+    monkeypatch.setattr(merge, "_merge_run", original)
+    monkeypatch.setattr(merge, "_final_evidence_matches", match)
+    monkeypatch.setattr(
+        verify, "run_check", lambda name, command, *a, **kw: verify.Check(name, " ".join(command))
+    )
+    prepare_cases = verify.prepare_selected_cases
+    run_cases = verify.run_selected_cases
+
+    def prepare(*args: Any, **kwargs: Any) -> verify.PreparedCases:
+        assert not _is_flock_held(local)
+        assert not _remote_oid(clone_a, ref)
+        with heavy_run.held("peer tests", "local-peer"):
+            assert _is_flock_held(local)
+        cases = prepare_cases(*args, **kwargs)
+        prepared.append(cases.decision.baseline)
+        if not landed:
+            proc = _spawn_merge(tmp_path, peer, "feat-b", tmp_path / "heavy-b")
+            landed.append(_merge_result(proc)["merge_commit"])
+            assert landed[0] == _git(bare, "rev-parse", "main")
+        return cases
+
+    def run_checks(*args: Any, **kwargs: Any) -> tuple[dict, str, list]:
+        assert _is_flock_held(local) and _remote_oid(clone_a, ref)
+        holder = json.loads(heavy_run.lock_path().read_text())
+        assert holder["progress"]["operation"] in heavy_run._progress_description(holder)
+        tested.append(kwargs["prepared"].decision.baseline)
+        return run_cases(*args, **kwargs)
+
+    monkeypatch.setattr(verify, "prepare_selected_cases", prepare)
+    monkeypatch.setattr(verify, "run_selected_cases", run_checks)
+    ws = state.load(feature, "feat-a")
+    result = merge.deliver(ws) if entry == "deliver" else merge.execute(ws, summary="Deliver")
+    assert isinstance(result, merge.Executed)
+    assert changed_settings == (entry == "execute")
+    assert prepared == [prior, *landed, *(landed if changed_settings else [])]
+    assert tested == landed
+    assert result.merge_commit == _git(bare, "rev-parse", "main")
+    assert merge._is_ancestor(clone_a, landed[0], result.merge_commit)
+    assert not _is_flock_held(local) and not _remote_oid(clone_a, ref)
 
 
 def test_two_host_concurrent_merge_deliver_serializes_without_starvation(

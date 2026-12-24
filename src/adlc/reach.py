@@ -40,12 +40,15 @@ import os
 import re
 import subprocess
 import zlib
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property, lru_cache
 from pathlib import Path
 
-from adlc import config, resolve_repo_root, state
+from adlc import config, resolve_repo_root, state, workspace
 
 #: Where a run leaves its recording, and where the merged map lives. Gitignored:
 #: it is a local, per-checkout observation of a local run, and committing it
@@ -80,7 +83,7 @@ class ReachMap:
         """The test modules that executed `path`."""
         return {module for module, files in self.modules.items() if path in files}
 
-    @property
+    @cached_property
     def files(self) -> set[str]:
         """Every repository file any test module executed."""
         seen: set[str] = set()
@@ -307,12 +310,32 @@ def load(root: Path) -> ReachMap:
     return _read(root)
 
 
+_map_parser: ContextVar[Callable[[bytes], ReachMap] | None] = ContextVar(
+    "map_parser", default=None
+)
+
+
+@contextmanager
+def share_reader_map() -> Iterator[None]:
+    """Parse identical map bytes once across the per-path reader queries.
+
+    Still read the file on each query so a folded shard or a replacement
+    takes effect immediately. Keep only the current version for this pass.
+    """
+    token = _map_parser.set(lru_cache(maxsize=1)(_parse_reach_bytes))
+    try:
+        yield
+    finally:
+        _map_parser.reset(token)
+
+
 def _read(root: Path) -> ReachMap:
     """Read the map file exactly as it is on disk."""
     target = map_path(root)
     if not target.exists():
         raise ReachError("no reachability map has been recorded yet")
-    return _parse_reach_bytes(target.read_bytes())
+    parse = _map_parser.get() or _parse_reach_bytes
+    return parse(target.read_bytes())
 
 
 def _recorded_instant(value: str) -> datetime | None:
@@ -558,11 +581,16 @@ def is_test_module(path: str, *, root: Path | None = None) -> bool:
     execute or import it are its readers. Excluded opt-in tiers are never
     collected by a selected run.
     """
+    root = root if root is not None else resolve_repo_root()
+    return _is_test_module(
+        path, _test_map(root), config.load_config(root).pytest_direct_opt_ins.paths
+    )
+
+
+def _is_test_module(
+    path: str, tm: config.TestMapConfig, opt_in_paths: Iterable[str]
+) -> bool:
     normalized = path.removeprefix("./")
-    tm = _test_map(root)
-    opt_in_paths = config.load_config(
-        root if root is not None else resolve_repo_root()
-    ).pytest_direct_opt_ins.paths
     return (
         bool(tm.test_trees)
         and _in_trees(normalized, tm.test_trees)
@@ -703,7 +731,23 @@ class SourceIndex:
     complete: bool = True
     root: Path | None = None
 
+    @cached_property
+    def test_modules(self) -> tuple[str, ...]:
+        assert self.root is not None
+        return self.tests_at(self.root)
 
+    def tests_at(self, root: Path) -> tuple[str, ...]:
+        tm = _test_map(root)
+        opt_ins = config.load_config(root).pytest_direct_opt_ins.paths
+        return tuple(path for path in self.names if _is_test_module(path, tm, opt_ins))
+
+    @cached_property
+    def tables(self) -> dict[str, str]:
+        assert self.root is not None
+        return known_tables(self.root, self)
+
+
+@workspace.defer_cycle_collection()
 def source_index(
     root: Path,
     *,
@@ -1037,6 +1081,7 @@ def reading_test_modules(index: SourceIndex, path: str) -> tuple[str, ...] | Non
     return tuple(sorted(m for m in reached if is_test_module(m, root=index.root))) or None
 
 
+@workspace.defer_cycle_collection()
 def content_readers(
     index: SourceIndex, candidates: dict[str, Iterable[str]]
 ) -> tuple[str, ...]:
@@ -1411,13 +1456,14 @@ def table_readers(
     direct: the application factory imports every module, so a transitive
     closure would select every test.
     """
-    tables = known_tables(root, index)
+    tables = index.tables if index.root == root else known_tables(root, index)
     words = set(re.findall(r"[A-Za-z0-9_]+", source))
     named = [table for table in tables if table in words]
     if not named:
         return None
     readers: set[str] = set()
     repositories_tree = _test_map(root).schema_trees.repositories
+    tests = index.test_modules if index.root == root else index.tests_at(root)
     for table in named:
         model = _module_name(tables[table])
         imported = {model}
@@ -1431,9 +1477,8 @@ def table_readers(
             )
         readers.update(
             module
-            for module in index.names
-            if is_test_module(module, root=root)
-            and (table in index.names[module] or index.imports[module] & imported)
+            for module in tests
+            if table in index.names[module] or index.imports[module] & imported
         )
     return tuple(sorted(readers))
 

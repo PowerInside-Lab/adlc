@@ -763,9 +763,8 @@ _delivery_request: ContextVar[_DeliveryRequest | None] = ContextVar(
 _carried_checks: ContextVar[Mapping[str, Check]] = ContextVar(
     "carried_checks", default=MappingProxyType({})
 )
-#: Requests since the last full pass of a check (`_requests_since_full_pass`), by
-#: name. Only `run_debug_cases` sets them: a delivery or `--full` run shares the
-#: code that starts the command, and must describe the whole feature.
+#: Debug requests by check, including changes since a full pass or failed
+#: delivery cases. Explicit full runs and delivery never use these overrides.
 _full_pass_requests: ContextVar[Mapping[str, _CheckSelectionContext]] = ContextVar(
     "full_pass_requests", default=MappingProxyType({})
 )
@@ -773,9 +772,10 @@ _full_pass_requests: ContextVar[Mapping[str, _CheckSelectionContext]] = ContextV
 
 @contextlib.contextmanager
 def delivery_selections() -> Iterator[None]:
-    """Share classification and reader analysis for the lifetime of one merge command."""
+    """Share classification and reader analysis for one preparation and its admission checks."""
 
     @functools.cache
+    @config.selection_inputs()
     def classify(
         root: Path, slug: str, target: str, tree: str
     ) -> tuple[affected.Decision, str, affected.ReachResolution]:
@@ -810,6 +810,8 @@ def _request(
     root: Path | None = None,
     target: str | None = None,
     predict: bool = True,
+    *,
+    tree: str | None = None,
 ) -> tuple[affected.Decision, str]:
     try:
         select = _delivery_request.get()
@@ -819,7 +821,8 @@ def _request(
             and root is not None
             and target is not None
         ):
-            tree = affected.tree_hash(root, slug)
+            if tree is None:
+                tree = affected.tree_hash(root, slug)
             if tree != "unknown":
                 return select(root.resolve(), slug, target, tree, predict)
         return affected.decide(
@@ -1047,6 +1050,9 @@ class _CheckSelectionContext:
     #: The full run whose tree is `baseline`; None when the request describes
     #: the whole feature.
     full_run: int | None = None
+    purpose: str | None = None
+    repair_run: int | None = None
+    failed_tests: tuple[str, ...] = ()
 
     @property
     def changed_paths_sha256(self) -> str | None:
@@ -1066,6 +1072,7 @@ def _build_check_selection_context(
     tree: str = "",
     root: Path | None = None,
     slug: str | None = None,
+    purpose: str | None = None,
 ) -> _CheckSelectionContext:
     """Build the request context for opted-in checks from the selecting decision.
 
@@ -1077,9 +1084,10 @@ def _build_check_selection_context(
     decision_baseline = decision.baseline
     effective_base = selection_base or decision_baseline
     resolved_tree = tree or "unknown"
-    if selection_mode == "full":
+    if selection_mode == "full" or purpose == "delivery":
         return _CheckSelectionContext(
             mode="full",
+            purpose=purpose,
             baseline=effective_base or "unresolved",
             tree=resolved_tree,
             changed_paths=None,
@@ -1097,6 +1105,7 @@ def _build_check_selection_context(
         )
         return _CheckSelectionContext(
             mode="unavailable",
+            purpose=purpose,
             baseline=unavailable_base,
             tree=resolved_tree,
             changed_paths=None,
@@ -1125,6 +1134,7 @@ def _build_check_selection_context(
     )
     return _CheckSelectionContext(
         mode="changed",
+        purpose=purpose,
         baseline=effective_base,
         tree=resolved_tree,
         changed_paths=paths,
@@ -1248,7 +1258,8 @@ def _selection_scope_label(selection: Mapping[str, Any]) -> str:
         return scope
     full_run = selection.get("full_run")
     since = f"; changes since full run {full_run}" if full_run is not None else ""
-    return f"focused (not full coverage{since})"
+    due = "; full suite due at delivery" if selection.get("purpose") == "before-delivery" else ""
+    return f"focused (not full coverage{since}{due})"
 
 
 def _format_selection_ids(items: Sequence[str], slug: str) -> str:
@@ -1275,6 +1286,10 @@ def _base_selection_record(
     problem: str | None = None,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {"mode": context.mode}
+    if context.purpose:
+        record["purpose"] = context.purpose
+    if context.repair_run is not None:
+        record["repair_run"] = context.repair_run
     sha = context.changed_paths_sha256
     if sha is not None:
         record["changed_paths_sha256"] = sha
@@ -1601,7 +1616,9 @@ def _run_configured_command_check(
             check.summaries.append(counts)
         check.execution_fingerprint = execution_fingerprint
         return check
-    context = _full_pass_requests.get().get(cfg_check.name, selection_context)
+    context = selection_context
+    if context.purpose == "before-delivery" and context.mode == "changed":
+        context = _full_pass_requests.get().get(cfg_check.name, context)
     request_id = uuid.uuid4().hex
     payload: dict[str, Any] = {
         "version": 1,
@@ -1616,6 +1633,10 @@ def _run_configured_command_check(
             else None
         ),
     }
+    if context.purpose:
+        payload["purpose"] = context.purpose
+    if context.failed_tests:
+        payload["failed_tests"] = list(context.failed_tests)
     with tempfile.TemporaryDirectory(prefix="adlc-check-selection-") as temp_dir:
         input_path = Path(temp_dir) / "input.json"
         input_path.write_text(
@@ -1668,12 +1689,14 @@ def run_browser_suites(
     slug: str | None = None,
     deferred: bool | None = True,
     include_disabled: bool = False,
+    purpose: str | None = None,
 ) -> list[Check]:
     """Run configured final-scope checks selected by `decision`."""
     context = _build_check_selection_context(
         decision,
         selection_mode=selection_mode,
         selection_base=selection_base or decision.baseline,
+        purpose=purpose,
         tree=tree,
         root=root,
         slug=slug,
@@ -1867,6 +1890,39 @@ def describe_machine(described: dict[str, Any]) -> str:
     return f"{host} — {', '.join(parts)}" if parts else host
 
 
+_delivery_admission: ContextVar[Callable[[], None] | None] = ContextVar(
+    "delivery_admission", default=None
+)
+
+
+@contextlib.contextmanager
+def delivery_admission(admit: Callable[[], None]) -> Iterator[None]:
+    """Let the merge owner keep both resources from execution through push."""
+    token = _delivery_admission.set(admit)
+    try:
+        yield
+    finally:
+        _delivery_admission.reset(token)
+
+
+def admit_delivery() -> None:
+    if admit := _delivery_admission.get():
+        admit()
+
+
+def delivery_identity(root: Path, slug: str) -> str:
+    """Include local evidence and the reader map even on a fully reused pass."""
+    def digest(path: Path) -> str | None:
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+    return _fingerprint({
+        "tree": affected.tree_hash(root, slug),
+        "environment": _normalized_execution_environment(root),
+        "records": digest(_records_path(root, slug)),
+        "readers": digest(reach.map_path(root)),
+    })
+
+
 class StalePreparation(Exception):
     """Admission observed changed inputs; release and prepare at a fresh position."""
 
@@ -1939,6 +1995,8 @@ def _prepare_unchanged(
         "retain_from": retain_from,
         "delivery_shape": delivery_shape,
     }
+    if _delivery_admission.get() or delivery_shape:
+        heavy_run.report_step("comparing earlier test results", suite="verification")
     identity = _preparation_identity(root, slug, arguments, initial=True)
     prepared = prepare_selected_cases(
         root,
@@ -1968,6 +2026,8 @@ def _prepare_unchanged(
             )
             if digest == records_snapshot.get("digest"):
                 return True
+            if _delivery_admission.get():
+                return False
             snapshot: dict[str, str | None] = {}
             current, _ = _load_records(path, snapshot=snapshot)
             if records_valid is not None and not records_valid(current):
@@ -1984,6 +2044,9 @@ def _prepare_unchanged(
             ):
                 return False
             runs[:] = current
+            # A new failure may add required subjects even when all previously
+            # retained profiles are still equivalent.
+            prepared.subjects = None
             records_snapshot.update(snapshot)
             return True
 
@@ -2025,6 +2088,27 @@ def _readiness_check(root: Path, suite: str) -> Check | None:
     )
 
 
+def _can_prove_all(prepared: PreparedCases) -> bool:
+    """Avoid a trial collection when a named case has no possible proof.
+
+    A module can collect no cases and a previous failure can disappear.
+    Leave those to collection. Execution still collects and assesses every
+    required case, including the cases with potential proof.
+    """
+    if prepared.subjects is None:
+        return True
+    required, prior_failures = prepared.subjects
+    covered = {
+        (suite, node.split("::", 1)[0]) for suite, node in prepared.retention_profiles
+    }
+    return all(
+        (suite, subject.split("::", 1)[0]) in covered
+        for suite, subjects in required.items()
+        for subject in subjects
+        if "::" in subject and subject not in prior_failures[suite]
+    )
+
+
 def _copy_prepared_for_proof(prepared: PreparedCases) -> PreparedCases:
     """Clone mutable preparation state while keeping the immutable `facts` cache."""
     return PreparedCases(
@@ -2038,6 +2122,7 @@ def _copy_prepared_for_proof(prepared: PreparedCases) -> PreparedCases:
         retained_result=prepared.retained_result,
         retention_profiles=dict(prepared.retention_profiles),
         selection=dict(prepared.selection),
+        subjects=prepared.subjects,
     )
 
 
@@ -2088,11 +2173,12 @@ def _prepared_lock(
         raise StalePreparation
     required = {suite: list(scope["modules"]) for suite, scope in prepared.scopes.items()}
     if prepared.settings is not None:
-        required, _ = _required_delivery_subjects(
+        prepared.subjects = _required_delivery_subjects(
             root, decision, prepared.scopes, prepared.additions,
             prepared.settings.source_audits, runs, retain_from,
-            delivery_shape=delivery_shape,
+            delivery_shape=delivery_shape, index=decision.index_for(root, prepared.tree),
         )
+        required, _ = prepared.subjects
     final_checks = []
     if not cases and not keyword and not marker:
         final_checks = _selected_final_checks(root, decision, mode, deferred=False)
@@ -2106,13 +2192,18 @@ def _prepared_lock(
         and not final_checks
         and affected.python_independent_paths(decision.changed, root=root)
     ):
+        admit_delivery()
         if not unchanged():
             raise StalePreparation
         yield None, prepared
         return
     if prerequisite_results is not None:
         prepared.prerequisite_results = prerequisite_results
-    if prepared.retention_profiles and (retain_from == "final" or final_checks):
+    if (
+        prepared.retention_profiles
+        and (retain_from == "final" or final_checks)
+        and _can_prove_all(prepared)
+    ):
         # Reuse pytest proof only while unchanged() covers its exact inputs.
         # A command check may still need admission even if no cases must run.
         try:
@@ -2128,6 +2219,9 @@ def _prepared_lock(
             if proof[1] == "passed" and unchanged():
                 prepared.retained_result = proof
                 if not final_checks:
+                    admit_delivery()
+                    if not unchanged():
+                        raise StalePreparation
                     yield None, prepared
                     return
     cfg = config.load_config(root)
@@ -2168,13 +2262,18 @@ def _prepared_lock(
     needs_lock = not parts or any(
         part is None or part.lock == config.MACHINE_LOCK for part in parts
     )
+    admit_delivery()
     with (
         heavy_run.held(command, slug, on_wait=on_wait, budget=budget)
         if needs_lock
         else heavy_run.owned_processes()
     ) as waited:
+        if waited is not None:
+            heavy_run.report_step("checking prepared inputs", suite="verification")
         if not unchanged():
             raise StalePreparation
+        if waited is not None:
+            heavy_run.report_step("starting selected checks", suite="verification")
         yield waited, prepared
 
 
@@ -2468,6 +2567,7 @@ def run_all(
                         full_context = _build_check_selection_context(
                             decision,
                             selection_mode="full",
+                            purpose="before-delivery",
                             selection_base=selection_base,
                             tree=tree_before,
                             root=root,
@@ -2486,6 +2586,7 @@ def run_all(
                             root,
                             decision,
                             "full",
+                            purpose="before-delivery",
                             prerequisite_results=prereq_results,
                             selection_base=selection_base,
                             tree=tree_before,
@@ -2498,6 +2599,8 @@ def run_all(
                 waited = None
                 suites, final_result, test_checks = scopes, "incomplete", [error.check]
             except StalePreparation:
+                if _delivery_admission.get():
+                    raise
                 # A carried result was proved for the tree before the change.
                 _carried_checks.set({})
                 return run_all(
@@ -2513,6 +2616,8 @@ def run_all(
                     acquisition_budget=acquisition_budget,
                 )
             except heavy_run.AcquisitionExpired as error:
+                if _delivery_admission.get():
+                    raise
                 waited = error.waited
                 suites, final_result, test_checks = _expired_selection(scopes, error)
             finally:
@@ -3728,6 +3833,7 @@ def _carried_check_environment(root: Path, check: Check) -> dict[str, Any] | Non
     return None
 
 
+@config.selection_inputs()
 def _delivery_proof(
     root: Path, slug: str, target: str, report: Report, runs: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -3742,6 +3848,25 @@ def _delivery_proof(
         report.suites, root=root
     ):
         return None
+    @functools.cache
+    def origin_requests(sequence: int | None) -> dict[str, Any]:
+        # Fingerprint a potentially long collection once per origin. Apply the
+        # cached entries in case order to preserve precedence for shared keys.
+        origin = next((r for r in runs if r.get("seq") == sequence), None)
+        requests: dict[str, Any] = {}
+        if origin is not None:
+            for suite in origin.get("suites", {}).values():
+                for invocation, request in suite.get("requests", {}).items():
+                    profile = origin.get("execution_profiles", {}).get(invocation)
+                    if valid_execution_profile(profile):
+                        requests[_fingerprint(request)] = {
+                            "request": request,
+                            "profile": profile,
+                        }
+            for item in (origin.get("delivery_proof") or {}).get("invocations", []):
+                requests[_fingerprint(item["request"])] = item
+        return requests
+
     invocations: dict[str, Any] = {}
     for value in report.suites.values():
         for invocation, request in value.get("requests", {}).items():
@@ -3752,20 +3877,7 @@ def _delivery_proof(
                     "profile": profile,
                 }
         for case in value.get("cases", {}).values():
-            origin = next(
-                (r for r in runs if r.get("seq") == case.get("origin_run")), None
-            )
-            if origin is not None:
-                for origin_suite in origin.get("suites", {}).values():
-                    for invocation, request in origin_suite.get("requests", {}).items():
-                        profile = origin.get("execution_profiles", {}).get(invocation)
-                        if valid_execution_profile(profile):
-                            invocations[_fingerprint(request)] = {
-                                "request": request,
-                                "profile": profile,
-                            }
-                for item in (origin.get("delivery_proof") or {}).get("invocations", []):
-                    invocations[_fingerprint(item["request"])] = item
+            invocations.update(origin_requests(case.get("origin_run")))
     corpus = {
         node: _fingerprint(inputs) if inputs is not None else None
         for value in report.suites.values()
@@ -3878,6 +3990,7 @@ def _selection_covers(recorded: Any, context: _CheckSelectionContext) -> bool:
     return (
         recorded.get("scope") == "focused"
         and context.mode == "changed"
+        and recorded.get("repair_run") == context.repair_run
         and recorded.get("full_run") == context.full_run
         and (
             context.full_run is not None
@@ -4190,9 +4303,10 @@ def _requests_since_full_pass(
     tree: str,
     decision: affected.Decision,
     slug: str,
+    *,
+    rerun: bool = False,
 ) -> dict[str, _CheckSelectionContext]:
-    """Requests that describe only the change since the last full pass, for each
-    opted-in `scope: final` check whose records permit it.
+    """Per-check debug requests after a full pass or a failed delivery.
 
     A check without an entry keeps the whole-feature request. A focused pass is
     passed over, so the changes accumulate until the next full pass. A failed or
@@ -4208,6 +4322,24 @@ def _requests_since_full_pass(
             continue
         full = _last_full_pass(runs, cfg_check)
         if full is None:
+            repair = _failed_delivery_cases(runs, cfg_check)
+            if repair:
+                seq, failed = repair
+                requests[cfg_check.name] = replace(
+                    _build_check_selection_context(
+                        decision,
+                        selection_mode="reach",
+                        selection_base=decision.baseline,
+                        tree=tree,
+                        root=root,
+                        slug=slug,
+                        purpose="before-delivery",
+                    ),
+                    repair_run=seq,
+                    failed_tests=failed,
+                )
+            continue
+        if rerun:
             continue
         run, check = full
         start = run.get("tree_after")
@@ -4233,6 +4365,7 @@ def _requests_since_full_pass(
             _build_check_selection_context(
                 replace(decision, baseline=start, changed=tuple(changed)),
                 selection_mode="reach",
+                purpose="before-delivery",
                 selection_base=start,
                 tree=tree,
                 root=root,
@@ -4241,6 +4374,43 @@ def _requests_since_full_pass(
             full_run=int(run["seq"]),
         )
     return requests
+
+
+def _failed_delivery_cases(
+    runs: list[dict[str, Any]], cfg_check: config.CheckConfig
+) -> tuple[int, tuple[str, ...]] | None:
+    """Include failures from other screens until a clean full execution.
+
+    Use the complete redacted case list. The printed failed_tests list can
+    omit cases and a copied result is not another attempt.
+    """
+    latest = None
+    failed: set[str] = set()
+    for run in reversed(runs):
+        if not _eligible_check_reuse_run(run) or run.get("reused_from") is not None:
+            continue
+        for entry in _configured_check_entries(run):
+            if entry.get("name") != cfg_check.name or entry.get("origin_run") is not None:
+                continue
+            check = _check_from_dict(entry)
+            selection = check.selection or {}
+            if check.command != " ".join(cfg_check.command):
+                continue
+            if (
+                selection.get("scope") == "full"
+                and run.get("tree_before") == run.get("tree_after")
+                and run.get("tree_after") not in (None, "", "unknown")
+                and not _check_record_failed_or_incomplete(check, cfg_check)
+            ):
+                return (latest, tuple(sorted(failed))) if latest is not None else None
+            if run.get("scope") != "final" or selection.get("purpose") != "delivery":
+                continue
+            for case in selection.get("cases") or []:
+                if isinstance(case, dict) and case.get("status") == "failed":
+                    failed.add(case["id"])
+                    if latest is None:
+                        latest = run["seq"]
+    return (latest, tuple(sorted(failed))) if latest is not None else None
 
 
 def _last_full_pass(
@@ -4264,6 +4434,8 @@ def _last_full_pass(
                 and run.get("reused_from") is None
                 and (check.selection or {}).get("scope") == "full"
             ):
+                if run.get("tree_before") != run.get("tree_after"):
+                    return None
                 return run, check
     return None
 
@@ -4277,6 +4449,7 @@ def _covered_checks(
     slug: str | None = None,
     scopes: Sequence[str] = ("static", "final"),
     include_deferred: bool = True,
+    delivery: bool = False,
     requests: Mapping[str, _CheckSelectionContext] = MappingProxyType({}),
 ) -> dict[str, Check]:
     """Configured checks whose latest clean passing execution still covers `tree`.
@@ -4300,8 +4473,8 @@ def _covered_checks(
       matches the check's triggers (`paths` outside `exclude_paths`),
       `invalidate_on` (including inside `exclude_paths`), or `.adlc/config.yml`;
       and
-    - `_selection_covers` holds when `selection: true`, for the whole-feature
-      request or for the check's entry in `requests`.
+    - `_selection_covers` holds when `selection: true`. Delivery requires
+      full coverage for each selected final check.
 
     A check without `paths` states no inputs and is never covered. Every other
     doubt leaves the check out so it executes normally.
@@ -4430,12 +4603,18 @@ def _covered_checks(
             origin_check.execution_fingerprint is None
             and origin.get("scope") == "final"
         )
+        request = requests.get(cfg_check.name, context)
+        if delivery and cfg_check.scope == "final" and cfg_check.selection:
+            request = replace(context, mode="full", changed_paths=None)
+        # A whole-feature pass still covers the narrower delta, but never
+        # a repair that also asks for failures from a different screen.
+        acceptable = (request, context) if request.full_run is not None else (request,)
         if (
             origin_check.command != expected_cmd
             or not fingerprint_matches
             or not any(
-                _check_result_passed_cleanly(origin_check, cfg_check, request)
-                for request in (context, requests.get(cfg_check.name, context))
+                _check_result_passed_cleanly(origin_check, cfg_check, candidate)
+                for candidate in acceptable
             )
         ):
             continue
@@ -4574,6 +4753,7 @@ def _reuse_delivery(
                 ):
                     return None, probes
         profiles: dict[str, Any] = {}
+        executions: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         probe_checks: list[Check] = []
         invocations = proof.get("invocations")
         if not isinstance(invocations, list):
@@ -4590,6 +4770,9 @@ def _reuse_delivery(
                 return None, probes
         if invocations and affected.tree_hash(root, slug) != tree:
             return None, probes
+        settings = (
+            _execution_settings(root) if invocations and _delivery_admission.get() else None
+        )
         for item in invocations:
             request = item["request"]
             check, profile = _configuration_probe(root, slug, request)
@@ -4599,49 +4782,54 @@ def _reuse_delivery(
                 item.get("profile"), profile
             ):
                 return None, probes
-            profiles[_fingerprint(request)] = profile
+            key = _fingerprint(request)
+            profiles[key] = profile
+            if not request.get("collect"):
+                ids = request.get("collected_ids") or []
+                if not isinstance(ids, list) or not all(isinstance(n, str) for n in ids):
+                    return None, probes
+                for node in ids:
+                    executions.setdefault(node, []).append((key, item["profile"]))
         if invocations and affected.tree_hash(root, slug) != tree:
             return None, probes
         facts = GitChangeFacts(root)
         retained: dict[str, dict[str, Any]] = {}
         valid = True
-        for suite, value in previous["suites"].items():
-            retained[suite] = {}
-            for node, case in value.get("cases", {}).items():
-                origin = next(
-                    (r for r in runs if r.get("seq") == case.get("origin_run")), {}
-                )
-                original_profile = origin.get("execution_profiles", {}).get(
-                    case.get("invocation")
-                )
-                current_profile = next(
-                    (
-                        profiles[_fingerprint(item["request"])]
-                        for item in invocations
-                        if node in (item["request"].get("collected_ids") or [])
-                        and not item["request"].get("collect")
-                        and equivalent_execution_profiles(
-                            original_profile,
-                            item["profile"],
-                            node.split("::", 1)[0],
-                        )
-                    ),
-                    None,
-                )
-                result = retain_completed_case(
-                    facts,
-                    suite,
-                    node,
-                    runs,
-                    tree,
-                    current_profile=current_profile,
-                )
-                if result is None:
-                    valid = False
+        origins = {run["seq"]: run for run in runs}
+        with config.selection_inputs():
+            for suite, value in previous["suites"].items():
+                retained[suite] = {}
+                for node, case in value.get("cases", {}).items():
+                    origin = origins.get(case.get("origin_run"), {})
+                    original_profile = origin.get("execution_profiles", {}).get(
+                        case.get("invocation")
+                    )
+                    current_profile = next(
+                        (
+                            profiles[key]
+                            for key, saved_profile in executions.get(node, ())
+                            if equivalent_execution_profiles(
+                                original_profile,
+                                saved_profile,
+                                node.split("::", 1)[0],
+                            )
+                        ),
+                        None,
+                    )
+                    result = retain_completed_case(
+                        facts,
+                        suite,
+                        node,
+                        runs,
+                        tree,
+                        current_profile=current_profile,
+                    )
+                    if result is None:
+                        valid = False
+                        break
+                    retained[suite][node] = result
+                if not valid:
                     break
-                retained[suite][node] = result
-            if not valid:
-                break
         if not valid or affected.tree_hash(root, slug) != tree:
             return None, probes
         report = _report_from_record(previous, [], state.now(), slug=slug, root=root)
@@ -4661,6 +4849,10 @@ def _reuse_delivery(
             "reason": "identical tree and target with unchanged selection, case inputs, audit corpora, configured profiles, and carried check environments",
             "probe_checks": probes,
         }
+        if settings is not None:
+            admit_delivery()
+            if _execution_settings(root) != settings:
+                raise StalePreparation
         report.finished = state.now()
         return report, probes
     return None, probes
@@ -4705,13 +4897,15 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
     This runs after close, outside the lifecycle execution window.
     """
     root, slug = ws.root, ws.slug
+    heavy_run.report_step("selecting tests and readers")
     tree = affected.tree_hash(root, slug)
-    decision, base = _request(slug, "reach", root, target, predict=False)
+    decision, base = _request(slug, "reach", root, target, predict=False, tree=tree)
+    heavy_run.report_step("checking earlier verification evidence")
     records_path = _records_path(root, slug)
     records_snapshot: dict[str, str | None] = {}
     runs, warning = _load_records(records_path, snapshot=records_snapshot)
     try:
-        carried = _covered_checks(root, runs, tree, decision, slug=slug)
+        carried = _covered_checks(root, runs, tree, decision, slug=slug, delivery=True)
     except (
         OSError,
         ValueError,
@@ -4756,6 +4950,7 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
         if report is not None:
             if carried_static:
                 report.checks = _merge_carried_checks(report.checks, carried_static)
+            admit_delivery()
             _apply_outer_admission(report)
             report.record_warning = warning
             _record(ws, report)
@@ -4770,12 +4965,18 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
             )
             if carried_static:
                 report.checks = _merge_carried_checks(report.checks, carried_static)
+            admit_delivery()
             report.reused_from = int(match["seq"])
             report.record_warning = warning
+            # Publication validates the latest row. An intervening unrelated
+            # check must not send a valid zero-case reuse into a refresh loop.
+            if _delivery_admission.get() and match is not runs[-1]:
+                _apply_outer_admission(report)
+                _record(ws, report)
             return report
 
     def _delivery_carried_valid(current: list[dict[str, Any]]) -> bool:
-        updated = _covered_checks(root, current, tree, decision, slug=slug)
+        updated = _covered_checks(root, current, tree, decision, slug=slug, delivery=True)
         if not all(name in updated for name in carried):
             return False
         for name in carried:
@@ -4795,7 +4996,7 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
             holder_command="./adlc merge",
             scope="final",
             runs=runs,
-            records_snapshot=records_snapshot if carried else None,
+            records_snapshot=records_snapshot,
             records_valid=_delivery_carried_valid if carried else None,
         )
         # Empty when a stale preparation started the run again on a new tree.
@@ -4809,6 +5010,8 @@ def run_for_merge(ws: Workspace, target: str) -> Report:
         carried.values(),
         preserve_executed=True,
     )
+    admit_delivery()
+    heavy_run.report_step("recording verification evidence")
     _apply_outer_admission(report)
     report.record_warning = warning
     if report.one_tree and report.final_result == "passed":
@@ -5088,13 +5291,15 @@ def _should_include_qualified_readers(
     return False
 
 
+@config.selection_inputs()
 def _active_qualified_readers(
-    root: Path, decision: affected.Decision
+    root: Path, decision: affected.Decision, *, tree: str = "unknown"
 ) -> dict[str, list[str]]:
     """Non-slow qualified content readers in suites configured for `reach`."""
     by_suite: dict[str, list[str]] = {suite: [] for suite in SUITES}
+    index = decision.index_for(root, tree)
     for module in decision.qualified_readers:
-        if affected.is_slow_case(root, module):
+        if affected.is_slow_case(root, module, index=index):
             continue
         suite = _module_suite(module, root)
         if (
@@ -5130,6 +5335,7 @@ def _with_qualified_readers(
     decision: affected.Decision,
     *,
     workspace_prefix: str = "",
+    source_facts: Callable[[bool], reach.SourceIndex] | None = None,
 ) -> affected.Decision:
     """Populate `decision.qualified_readers` for observable non-workspace paths."""
     relevant = [
@@ -5143,7 +5349,7 @@ def _with_qualified_readers(
     if not relevant:
         return decision
     computed = affected.qualified_readers(
-        root, relevant, head=affected._head(root)
+        root, relevant, head=affected._head(root), source_facts=source_facts
     )
     if not computed:
         return decision
@@ -5241,6 +5447,8 @@ def run_debug_cases(
             f"name the cases with `./adlc verify {slug} --debug <node-id>`",
         )
     phase = _attributed_phase(ws.state.get("execution") or [], run)
+    if feature:
+        heavy_run.report_step("loading verification evidence", suite="debug")
     started = acquisition_budget.requested
     head = state.head(root)
     tree_before = affected.tree_hash(root, slug)
@@ -5252,11 +5460,17 @@ def run_debug_cases(
         if run.get("stage") == "resolve":
             _resolve_feature_permission(ws, run, runs, readers)
         cases: dict[str, list[str]] = {}
-        decision = _select_cases_of_feature(root, slug, tree_before)
-        if decision is not None and _should_include_qualified_readers(ws, run):
-            decision = _with_qualified_readers(
-                root, decision, workspace_prefix=ws.prefix
-            )
+        heavy_run.report_step("selecting tests and readers", suite="debug")
+        with config.selection_inputs():
+            source_index: list[reach.SourceIndex] = []
+            decision = _select_cases_of_feature(root, slug, tree_before, source_index)
+            if decision is not None and _should_include_qualified_readers(ws, run):
+                decision = _with_qualified_readers(
+                    root, decision, workspace_prefix=ws.prefix,
+                    source_facts=_cached_source_facts(root, source_index),
+                )
+            if decision is not None and source_index:
+                decision = replace(decision, indexed=(tree_before, source_index[0]))
     else:
         cases = _group_named_cases(root, ids, slug)
         decision = (
@@ -5292,12 +5506,12 @@ def run_debug_cases(
         return None
     carried: dict[str, Check] = {}
     requests: dict[str, _CheckSelectionContext] = {}
-    if not rerun and not environment and not cases and not keyword and not marker:
+    if not environment and not cases and not keyword and not marker:
         try:
             requests = _requests_since_full_pass(
-                root, runs, tree_before, decision, slug
+                root, runs, tree_before, decision, slug, rerun=rerun
             )
-            carried = _covered_checks(
+            carried = {} if rerun else _covered_checks(
                 root,
                 runs,
                 tree_before,
@@ -5435,10 +5649,12 @@ def run_debug_cases(
 
     def _check_evidence_holds(current: list[dict[str, Any]]) -> bool:
         if (
-            _requests_since_full_pass(root, current, tree_before, decision, slug)
+            _requests_since_full_pass(root, current, tree_before, decision, slug, rerun=rerun)
             != requests
         ):
             return False
+        if rerun:
+            return True
         updated = _covered_checks(
             root,
             current,
@@ -5469,7 +5685,7 @@ def run_debug_cases(
         frontend_tests = bool(selected_final_checks)
         suites = resolve_suite_scopes(root, decision, "reach")
         extra_readers = (
-            _active_qualified_readers(root, decision) if delivery_shape else {}
+            _active_qualified_readers(root, decision, tree=tree_before) if delivery_shape else {}
         )
         for suite in SUITES:
             extra = [*readers.get(suite, ()), *extra_readers.get(suite, ())]
@@ -5549,6 +5765,7 @@ def run_debug_cases(
                     debug_context = _build_check_selection_context(
                         decision,
                         selection_mode="reach",
+                        purpose="before-delivery",
                         selection_base=decision.baseline,
                         tree=prepared.tree if prepared is not None else tree_before,
                         root=root,
@@ -6852,10 +7069,8 @@ def missing_evidence_citation_problems(
 ) -> list[str]:
     """Problems of a review report's `Missing test evidence` citations.
 
-    A finding must cite a feature run with an unexplained failure or one that
-    stopped with an incomplete required selection. A passed run has completed
-    its required selection, so a finding on it would cost the covered resolve
-    a rerun that only confirms the pass.
+    A finding needs an unexplained failure or a gap in required evidence.
+    A project command can exit zero while reporting a failed case.
     """
     if imported is not None:
         _link_review_runs(imported)
@@ -6879,12 +7094,10 @@ def missing_evidence_citation_problems(
             )
         elif original is not None and not (
             original.get("result") == "failed"
+            or review_check_gaps(original)
             or (
                 original.get("result") == "incomplete"
-                and (
-                    original.get("required_selection_complete") is not True
-                    or review_check_gaps(original)
-                )
+                and original.get("required_selection_complete") is not True
             )
         ):
             problems.append(
@@ -7192,6 +7405,9 @@ def _resolved_test_evidence(
             and str(candidate.get("started", "")) >= str((run or {}).get("started", ""))
         ):
             continue
+        # An older pass on the same tree cannot clear a later project failure.
+        if review_check_gaps(candidate):
+            return None
         suites = candidate.get("suites") or {}
         matched = _matched_base_failures(ws.root, runs, suites, base, moved, input_scopes)
         if not (
@@ -7422,7 +7638,7 @@ def _group_test_modules(root: Path, paths: list[str]) -> dict[str, list[str]]:
 
 
 def _select_cases_of_feature(
-    root: Path, slug: str, tree: str
+    root: Path, slug: str, tree: str, source_index: list[reach.SourceIndex] | None = None
 ) -> affected.Decision | None:
     """The bounded selection for the feature's own change: from the merge base
     with the default branch to `tree`, so work that merges of the default
@@ -7435,7 +7651,9 @@ def _select_cases_of_feature(
             f"name the cases with `./adlc verify {slug} --debug <node-id>`",
         )
     base = _merge_base(root, slug)
-    decision, paths = select_bounded_readers_of_change(root, base, tree)
+    decision, paths = select_bounded_readers_of_change(
+        root, base, tree, current_index=source_index
+    )
     return replace(
         decision,
         baseline=base,
@@ -8449,6 +8667,39 @@ def _audits_hold(
     )
 
 
+def _has_full_project_checks(
+    root: Path, decision: affected.Decision, run: dict[str, Any]
+) -> bool:
+    """A saved candidate must cover every applicable opted-in final command.
+
+    A previous delivery can predate the full-suite rule, including when
+    no Python cases ran. Preserve genuine prerequisite deferrals.
+    """
+    required = [
+        check for check in _selected_final_checks(root, decision, "reach")
+        if check.selection
+    ]
+    if not required:
+        return True
+    entries = {c.get("name"): c for c in _configured_check_entries(run)}
+    for cfg in required:
+        check = _check_from_dict(entries.get(cfg.name, {}))
+        if not check.passed or check.command != " ".join(cfg.command):
+            return False
+        if check.skipped is not None:
+            if _carried_check_environment(root, check) is not None:
+                continue
+            return False
+        selection = check.selection or {}
+        if (
+            selection.get("scope") != "full"
+            or not selection.get("selected")
+            or _project_selection_unrun(selection)
+        ):
+            return False
+    return True
+
+
 def has_delivery_policy(
     run: dict[str, Any],
     root: Path | None = None,
@@ -8458,7 +8709,7 @@ def has_delivery_policy(
     slug: str | None = None,
     target: str | None = None,
 ) -> bool:
-    """Final evidence proves current content obligations and audits."""
+    """Final evidence proves current project checks, content obligations and audits."""
     if slug is not None and target is not None:
         if decision is None:
             decision, _ = _request(slug, "reach", root, target, predict=False)
@@ -8476,6 +8727,8 @@ def has_delivery_policy(
         ):
             return False
     resolved_root = root or affected.repository_root()
+    if decision is not None and not _has_full_project_checks(resolved_root, decision, run):
+        return False
     safe_audits = _safe_input_audits(resolved_root, decision)
     missing_map_units = (
         ()
@@ -9387,10 +9640,14 @@ def select_bounded_readers_of_change(
     root: Path,
     start: str,
     tree: str,
+    *,
+    current_index: list[reach.SourceIndex] | None = None,
 ) -> tuple[affected.Decision, list[str]]:
     """The paths a check can observe that differ between `start` and `tree`,
     and the bounded reader selection for them."""
-    return _bounded_readers_of_paths(root, _observable_changes(root, start, tree))
+    return _bounded_readers_of_paths(
+        root, _observable_changes(root, start, tree), current_index=current_index
+    )
 
 
 def _feature_base(
@@ -9806,6 +10063,7 @@ class CaseDecision:
     waits: bool
 
 
+@config.selection_inputs()
 def decide_cases(
     collected: Mapping[str, SuiteCases],
     runs: list[dict[str, Any]],
@@ -9858,8 +10116,10 @@ class PreparedCases:
         default_factory=dict
     )
     selection: dict[str, str] = field(default_factory=dict)
+    subjects: tuple[dict[str, list[str]], dict[str, set[str]]] | None = None
 
 
+@config.selection_inputs()
 def prepare_selected_cases(
     root: Path,
     slug: str,
@@ -9889,6 +10149,10 @@ def prepare_selected_cases(
     additions: dict[str, list[str]] = {}
     settings = None
     facts = GitChangeFacts(root)
+    tree = affected.tree_hash(root, slug)
+    index = decision.index_for(root, tree)
+    if index is not None:
+        facts.current_source_index.append(index)
     if (
         mode == "reach"
         and (retain_from == "final" or delivery_shape)
@@ -9965,12 +10229,11 @@ def prepare_selected_cases(
                                 m
                                 for m in decision.qualified_readers
                                 if _module_suite(m, root) == suite
-                                and not affected.is_slow_case(root, m)
+                                and not affected.is_slow_case(root, m, index=index)
                             ),
                         ]
                     )
                 )
-    tree = affected.tree_hash(root, slug)
     # Share immutable-tree and module comparisons across cases, only for this run.
     prepared = PreparedCases(
         decision, scopes, additions, settings, tree, facts
@@ -10400,6 +10663,7 @@ def run_selected_cases(
         retained_context = _build_check_selection_context(
             decision,
             selection_mode=mode,
+            purpose="delivery" if retain_from == "final" else "before-delivery",
             selection_base=decision.baseline,
             tree=tree,
             root=root,
@@ -10421,6 +10685,7 @@ def run_selected_cases(
                     root,
                     decision,
                     mode,
+                    purpose=retained_context.purpose,
                     owned=True,
                     prerequisite_results=prepared.prerequisite_results,
                     selection_base=decision.baseline,
@@ -10589,7 +10854,10 @@ def run_selected_cases(
                 scopes,
                 additions,
                 readers,
-                settings.source_audits,
+                prepared.subjects or _required_delivery_subjects(
+                    root, decision, scopes, additions, settings.source_audits,
+                    runs, retain_from, delivery_shape=True,
+                ),
                 runs,
                 tree,
                 retain_from,
@@ -10797,6 +11065,7 @@ def run_selected_cases(
         return scopes, result, checks
 
 
+@config.selection_inputs()
 def _required_delivery_subjects(
     root: Path,
     decision: affected.Decision,
@@ -10807,6 +11076,7 @@ def _required_delivery_subjects(
     retain_from: str = "final",
     *,
     delivery_shape: bool = False,
+    index: reach.SourceIndex | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     required = {suite: list(additions[suite]) for suite in SUITES}
     if retain_from == "final" or delivery_shape:
@@ -10882,12 +11152,12 @@ def _required_delivery_subjects(
     # in the batch run (`regression.run`), or by hand with `-m slow`.
     for suite in SUITES:
         required[suite] = [
-            node for node in required[suite] if not affected.is_slow_case(root, node)
+            node for node in required[suite] if not affected.is_slow_case(root, node, index=index)
         ]
         prior_failures[suite] = {
             node
             for node in prior_failures[suite]
-            if not affected.is_slow_case(root, node)
+            if not affected.is_slow_case(root, node, index=index)
         }
     return required, prior_failures
 
@@ -10898,7 +11168,7 @@ def _run_delivery_cases(
     scopes: dict[str, Any],
     additions: dict[str, list[str]],
     readers: dict[str, list[str]],
-    audits: dict[str, tuple[str, ...]],
+    subjects_by_suite: tuple[dict[str, list[str]], dict[str, set[str]]],
     runs: list[dict[str, Any]],
     tree: str,
     retain_from: str,
@@ -10919,16 +11189,7 @@ def _run_delivery_cases(
     interruption or an execution error.
     """
     refinements = facts.refinements
-    required, prior_failures = _required_delivery_subjects(
-        root,
-        decision,
-        scopes,
-        additions,
-        audits,
-        runs,
-        retain_from,
-        delivery_shape=True,
-    )
+    required, prior_failures = subjects_by_suite
     for suite, scope in scopes.items():
         subjects = list(dict.fromkeys(required[suite]))
         scope["modules"] = sorted({subject.split("::", 1)[0] for subject in subjects})
@@ -11342,6 +11603,7 @@ def _run_delivery_cases(
     delivery_context = _build_check_selection_context(
         decision,
         selection_mode="reach",
+        purpose="delivery" if retain_from == "final" else "before-delivery",
         selection_base=decision.baseline,
         tree=tree,
         root=root,
@@ -11362,6 +11624,7 @@ def _run_delivery_cases(
             root,
             decision,
             "reach",
+            purpose=delivery_context.purpose,
             owned=True,
             prerequisite_results=prerequisite_results,
             selection_base=decision.baseline,

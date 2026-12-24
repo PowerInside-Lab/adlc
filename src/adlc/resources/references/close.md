@@ -136,7 +136,11 @@ The end of the run, in order:
 3. Run `./adlc merge {{feature_slug}}`: it fetches the feature branch and the selected target branch from origin, takes the feature's selected origin branch as the target commit, and reports the conflicts `git merge-tree` finds.
    When the effective workflow requires merge approval for the remaining writes, and without a valid saved merge answer, it then records the delivery proposal and stops before any check: it names the source commit, the remote state of both branches, the delivery writes that remain, origin's batch regression state at the target, and the proposed operation, and it prints the command that records the answer.
    It builds no candidate, runs no check and takes no test lock because the target can change while the operator decides.
-   With a valid saved `go`, or when the effective workflow requires no merge approval for the remaining writes, the same command acquires the machine-wide heavy-run lock before building a candidate whenever `merge` or `push-main` remains, re-fetches and re-checks eligibility, conflicts, regression state, and approval upon acquisition, builds the merge candidate (the target merged into the feature branch), validates the candidate's records with the candidate's own `./adlc validate` and stops before the delivery check when one is invalid, runs the delivery check of the candidate against that target commit, commits the run's evidence, delivers through `push-main` while holding the lock, and releases the lock before Linear completion and any full batch run.
+   With a valid saved `go`, or when the effective workflow requires no merge approval for the remaining writes, the same command merges the target into the feature branch if needed.
+   The candidate's own ADLC validates its records, selects the checks and compares previous results while the Mac and target remain available.
+   Before it starts tests or uses a fully reused result, it takes the local slot and remote lease and checks the target, checkout, verification inputs, review and approval again.
+   It refreshes stale work outside both reservations.
+   It holds both through `push-main` and releases them before Linear completion and any full batch run.
    It reads and writes no checkout of the selected target branch, so an unrelated file in the primary checkout never stops a delivery.
    It writes to the feature branch only — the candidate's merge commit and the evidence commit — so the candidate commits are published by the delivery's first write.
    The retrospective is final before the first `./adlc merge {{feature_slug}}`; avoid unnecessary author commits after close, because a second prepare only to refresh the retrospective repeats the delivery check.
@@ -174,7 +178,7 @@ The end of the run, in order:
    Without an active delivery hold, target-pushing `./adlc merge {{feature_slug}}` acquires a fail-open remote Git delivery lease (`refs/adlc/delivery-lease/<branch>-<hash>`) on `origin` after it has its local `heavy_run` slot, and, when another workstation holds the lease, releases the slot, waits, and returns to its place in the local line (`300 s` TTL, `60 s` heartbeat renewal, `15 s` poll, `4500 s` acquisition budget), reclaiming expired or malformed leases automatically via CAS, fencing `push-main` and refreshing cleanly if ownership is lost, releasing both locks before post-completion and full batch runs, failing open with a warning when `origin` forbids `refs/adlc/delivery-lease/*`, and refusing at once with the Git error when local Git cannot write the lease object or `origin` denies this computer every write.
    Already-merged features still complete remaining post-completion work without taking a remote lease or `heavy_run`.
    It uses the closed result and saved retrospective.
-   Internal counted preparation returns its candidate to its caller; the existing explicit execute command remains usable.
+   The candidate process continues delivery and also supports the separate prepare and execute calls from older launchers.
    The operator reads the delivery in the end report.
    A failed verification, a conflict, unreadable batch results, or any other problem stops an unattended delivery exactly as it stops every other: the delivery does not run until the repair above succeeds, and the worker reports `worker_done --outcome failed` only for a blocked check it cannot repair, naming it, so the coordinator repairs it or tells the operator.
    An open batch-regression failure on the selected target branch is printed in the prepared output and does not block an unattended delivery.
@@ -206,7 +210,9 @@ The end of the run, in order:
    For a damaged record, preserve the exact ref named in the refusal message so unconfirmed publication proof or an explicit `stop` is not lost; inspect that ref's commits and repair its invalid transition before retrying without touching another branch's ref (read-only observation treats an invalid record as absent).
    One explicit `go` authorizes delivering this feature to its chosen repository and target branch through technical repairs, conflict fixes, review and test fixes, failed or retried checks, moving target branches, ADLC version and policy-format changes (including existing saved records), configuration and regression-status changes, restarts, contention, and routine metadata updates.
    The tool refreshes normal target advances automatically, with exact current candidate checks and the existing case-retention rules.
-   Each outer invocation permits at most three candidate attempts, shared with candidate subprocesses; exhaustion exits 1 with a retryable result and retains the approval.
+   Each outer invocation permits at most three candidate attempts across processes.
+   A candidate counts only after admission confirms it is current.
+   Exhaustion exits 1 with a retryable result and retains the approval.
    Retry the printed command after a technical refusal; a valid saved approval asks no new question.
    A failed write leaves earlier writes standing; recovery reads Git and Linear and performs only remaining authorized writes, after reading back an uncertain response.
    Only a genuinely new operator decision requires asking again: a different feature, a respecification (`respecify`) for a changed requirement, a different destination branch or remote push destination, write escalation beyond the approved writes, an explicit `stop`, a repair that changes agreed product intent (asked as its specific `product` or `security` question), or a new paid operation.

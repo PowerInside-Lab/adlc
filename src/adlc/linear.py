@@ -1000,7 +1000,7 @@ def create(
             raise _uncertain(argv, command, again, "retry") from None
     issue = _issue(result)
     try:
-        orca.worktree_link(issue.url, worktree=worktree)
+        orca.worktree_link(issue.url, worktree=worktree, slug=slug)
     except orca_cli.OrcaError as error:
         raise _unavailable(
             f"link {issue.identifier} to the feature's worktree", error
@@ -1090,6 +1090,7 @@ def start_issue(orca: orca_cli.Orca, ws: Workspace) -> list[str]:
     reports that the issue is already there.
     """
     issue, _ = _current(orca, ws, "start the issue", ())
+    orca.label_linked_worktree(ws.root, ws.slug)
     return _move(
         orca,
         issue,
