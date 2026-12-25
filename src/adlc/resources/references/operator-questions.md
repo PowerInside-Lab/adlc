@@ -78,7 +78,7 @@ A passed Claude Code check records the display: in a feature worktree under Orca
 A passed Codex check records nothing yet, because it runs before the question is on the screen: it saves only a digest of the question, and the record opens when the turn ends with that question as one line of its last message.
 Structural validity does not prove clarity, factual accuracy, one meaningful decision, or complete consequences; instruction evaluation and review assess those properties.
 Trial freezing, evidence fingerprints, part bindings, and answer-recording prerequisites remain in lifecycle commands.
-[Harness hooks](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20Orca.md#harness-hooks-and-manual-codex-sessions) covers ordinary sessions and the coordinator's hook loading.
+[Harness hooks](orca.md#harness-hooks-and-manual-codex-sessions) covers ordinary sessions and the coordinator's hook loading.
 
 ## Show the question and wait for the answer
 

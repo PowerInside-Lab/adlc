@@ -172,7 +172,7 @@ The acceptance stage owns cleanup: complete verdicts or an explicit end with cle
 Each feature has USD 50 when the operator's configuration file is absent.
 Read `$XDG_CONFIG_HOME/adlc/budget.toml`, or `~/.config/adlc/budget.toml` when unset, on every start and status query.
 The root value `feature_budget_usd` is a finite non-negative integer or TOML decimal; zero is a spending limit, and an invalid or unreadable file refuses a start.
-See the operator [configuration procedure](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#feature-budget-on-a-workstation).
+See the [configuration procedure](configuration.md#feature-budget-on-a-workstation).
 The operator owns increases: an agent asks the over-budget question instead of editing this file or changing `XDG_CONFIG_HOME` for a start.
 Record that decision through the existing question and wait procedure.
 

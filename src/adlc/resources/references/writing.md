@@ -29,7 +29,8 @@ Do not claim formal conformance; exact conformance requires the official specifi
 - Use the same word for the same meaning and avoid idioms, metaphors, slang, and vague pronouns.
 - Prefer simple verbs over noun phrases and use lists for procedures and multiple conditions.
 - Preserve exact code, identifiers, commands, API names, quoted error text, and necessary software terminology.
-- Assume the reader is a senior architect and software SME; explain uncommon or project-specific terms.
+- In plans, reviews, technical documents, and code text, assume the reader is a senior architect and software SME; explain uncommon or project-specific terms.
+- In a guide for the people who use the product, assume a reader who does not write code; follow the repository's own rules for its guides.
 - State material assumptions, risks, tradeoffs, and validation results directly.
 - Use semantic line breaks in Markdown: break after every sentence and keep blank lines between paragraphs.
 

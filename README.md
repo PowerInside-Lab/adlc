@@ -10,64 +10,40 @@ One Product Owner can direct dozens — and across multiple machines, hundreds �
   By default, Orca opens a separate Git worktree and branch for each feature.
   The same AI agent plans the work, writes the code, brings in reviewers, and asks you for decisions in one conversation.
 - **The change determines the process (from 0 to 3 human checkpoints).**
-  A built-in AI classifier sets the stage route and the human stops: below high risk, `direct` or `plan` runs implementation and code review without intermediate document reviews, bookkeeping runs with `no-stops`, an exact ticket pauses once at merge (`end-only`), and an open-ended feature pauses at direction, acceptance, and merge (`start-and-end`).
-  Setting `workflow.unattended_merge: true` in `.adlc/config.yml` lets low- and medium-risk work merge unattended (`no-stops` or `start-only`), while high risk and `protected_branches` retain merge approval automatically.
-- **Critics work in separate sessions.**
-  Lead mode prefers a different provider and can use the same provider when it is the only eligible option.
-  Critics review code — plus specifications, plans, and security boundaries when risk or the selected route includes them — against real evidence, and UI changes run live browser prototypes when the request names a design reference or repository rules require mockups.
-- **Git holds shared memory, standing rules, and deterministic checks.**
-  Every stage reads from and writes to a structured feature folder in Git rather than relying on fragile chat context, while standing rules and CLI checks verify test evidence, approvals, and scope boundaries before anything merges.
+  A built-in AI classifier evaluates scope clarity, design decisions, and risk at start: clear bug fixes and exact tickets can run zero-touch or pause once at merge, while open-ended product features pause at direction, interactive acceptance, and merge, and high-risk changes add dedicated security review.
+- **Authors and critics come from different AI providers whenever possible.**
+  Independent critics review code — and, for riskier changes, specifications, plans, and security boundaries — against real evidence, and UI changes with a design reference build live browser prototypes inspected against rendered DOM geometry before backend wiring.
+- **Git holds shared memory, standing rules, and deterministic gates.**
+  Every stage reads from and writes to a structured feature folder in Git rather than relying on fragile chat context, while standing rules and CLI gates verify test evidence, approvals, and scope boundaries before anything merges.
 - **Two-way Linear sync and measurable KPIs.**
   ADLC moves issue status, posts stage-by-stage progress, files classified child follow-up issues, and records wall-clock duration, rework cycles, human checkpoints, and spend so delivery and roadmap planning stay predictable.
 
-## Prerequisites (`v0.2.54`)
+## What you need
 
-- **OS and toolchain:** macOS or Linux, `git` and `uv >= 0.11.14` on `PATH` (or set via `UV`), and CPython 3.12–3.14 (or network access for `uv` to install CPython 3.13).
-- **Orca 1.4.246+:** repository opened as an Orca project so ADLC can open the Lead terminal and show you when a decision is due.
-- **Linear connected in Orca:** `.adlc/config.yml` names `linear.team` (or uses the single connected Orca team when omitted, plus `started_state` and `completed_state` when the team defines multiple states of a type); `project_id`, `areas`, and `kinds` are optional, and an individual feature can start `--unlinked` while still using the Linear connection when `close` searches or files follow-ups.
-- **At least one supported agent harness.** Codex (GPT-6.3 Astra), Claude Code (Opus 5.6), and Antigravity (Gemini 4 Neon) can lead a feature.
-  ADLC selects critics separately.
-  You can explicitly choose Grok for review.
-- **Direct push permission on the target branch:** `v0.1` delivers verified merge commits by direct push to the default branch or the feature's `--base-branch` (`protected_branches` always require operator merge approval).
-- **Local verification storage:** full verification logs live on the recording workstation under `<git common dir>/adlc/verification/<slug>.yml`; fresh clones rerun required cases when local evidence is absent.
+- **Orca** on a Mac or Linux computer — [the app](https://www.onorca.dev/docs/install) where your agents work and where you see that a decision is waiting for you.
+- **Claude Code, Codex, and Antigravity**, signed in — agents from different providers check each other's work.
+  ADLC also runs with only one of them, but all three work best.
+- **Your project in a Git repository** where you are allowed to push directly to the main branch.
+- **Linear**, if you plan your work there — connect it in the Orca settings.
 
-## Quick Start (`v0.2.54`)
+## Quick Start
 
-Give an agent this request in your repository:
+Open your project in Orca and give an agent this request:
 
 > Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.54/adlc-0.2.54-py3-none-any.whl and follow the bundled setup procedure.
 > Show the configuration diff and wait for my approval before committing it or starting the first feature.
 
-The agent discovers repository settings and eligible tests, records reach data, and proves setup in an Orca worktree.
-You supply unresolved choices, complete sign-in and the Linear connection, and set the three Orca app settings.
-Initialization installs no Codex allow rule.
-Optional installation requires separate informed consent because allowed ADLC commands can execute repository-modified code outside the sandbox and read or transmit workstation credentials.
-The optional rule retains prompts for `heavy-run` and `spend run`, with or without `--use-lock-pin`.
-Other ADLC commands can still execute code.
-Declining keeps existing command approvals.
+The agent studies your repository, installs what is missing, proposes the configuration, and asks you only about the choices it cannot make itself.
+[ADLC setup](docs/ADLC%20-%20setup.md) lists the few steps that only you can do.
 
-To upgrade an existing ADLC repository to a later release, read the entries of [CHANGELOG.md](CHANGELOG.md) since the pinned release, then run:
+Then start your first feature in plain words: *"start ADLC feature: let customers export citations as CSV"*.
 
-```sh
-./adlc upgrade --version 0.2.54
-```
-
-`./adlc upgrade` without `--version` pins the latest release.
-From 0.1.6 or earlier, first run `./adlc upgrade --requirements-url https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.54/adlc-0.2.54-requirements.txt --requirements-sha256 866d72a0038cc01a31ba114051d4c795210c5e9a8181e859650f616b791d4d49` without `--update-hooks`, then run the versioned command above.
-Commit the pin, rewritten hooks, project settings, and required YAML migrations together.
-New features fetch the selected remote base branch (`origin/HEAD` or `--base-branch`) at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and an idle open stage can synchronize after a manual base-branch merge without a reset.
-The requirements file of this release is https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.54/adlc-0.2.54-requirements.txt, with SHA-256 `866d72a0038cc01a31ba114051d4c795210c5e9a8181e859650f616b791d4d49`.
-
-[ADLC setup](docs/ADLC%20-%20setup.md) lists the one-time machine and repository steps (person-only settings, sign-in, the Linear connection, and approval of the configuration) and the upgrade procedure, also for features that already run.
-[ADLC configuration](docs/ADLC%20-%20configuration.md) states each key of `.adlc/config.yml` and `.adlc/test-map.yml`.
+When a new release comes out, tell an agent: *"upgrade ADLC to the latest release"*.
 
 ## Documentation
 
-- [ADLC Overview](docs/ADLC%20-%20overview.md) — why ADLC exists, how a feature flows from plain-language intent to verified merge, architecture, safety checks, KPIs, and the full 10-stage reference map.
-- [ADLC setup](docs/ADLC%20-%20setup.md) — install, one-time machine and repository setup for Orca, the agent harnesses, and Linear, and the upgrade procedure.
-- [ADLC configuration](docs/ADLC%20-%20configuration.md) — `.adlc/config.yml`, `.adlc/test-map.yml`, stage rules, and templates, with a first configuration to copy.
-- [ADLC in Orca](docs/ADLC%20-%20Orca.md) — how a feature starts, runs, recovers, and finishes in Orca, and the Orca behaviors that matter to ADLC.
+- [ADLC Overview](docs/ADLC%20-%20overview.md) — why ADLC exists and how a feature flows from plain-language intent to verified merge.
 - [ADLC Operator Guide](docs/ADLC%20-%20guide.md) — daily Product Owner handbook for launching, steering, overriding, and delivering features in Orca.
-- [Working with ADLC from Linear](docs/ADLC%20-%20Linear%20guide.md) — two-minute guide for requesting work, giving feedback, triaging, and following delivery purely from Linear.
-- [Feature workspaces](src/adlc/resources/references/feature-workspaces.md) — the files that each feature keeps in Git, local verification storage, and archives.
-- [Stage instructions and command reference](src/adlc/resources/) — `SKILL.md` and `references/` are the executable contract that agents follow; they win when a guide disagrees.
+- [Working with ADLC and Linear](docs/ADLC%20-%20Linear%20guide.md) — what to ask agents to do in Linear, and how to read an issue: its status, its dependencies, and its progress.
+- [ADLC setup](docs/ADLC%20-%20setup.md) — what to do once, before the first feature.
+- [Changelog](CHANGELOG.md) — what changed in each release.

@@ -1,17 +1,19 @@
 # Agent-Driven Development Lifecycle (ADLC)
 
+*Last updated: 2026-12-25*
+
 **When AI agents can write code quickly, human attention becomes the bottleneck in software delivery.**
 ADLC is an operating model built around a single human **Product Owner** — a product manager, founder, or technical lead — that turns one person's product judgment into the output of an entire engineering team.
 
 ADLC sits above modern coding harnesses (Claude Code, Codex, Grok, Antigravity) and multi-machine orchestration (Orca ADE).
-It lets one Product Owner steer **dozens — and in some cases hundreds — of features in parallel** and matches human involvement to each task: three checkpoints on an open-ended feature, one checkpoint on an exact ticket, and no checkpoints on bookkeeping.
-AI agents handle architecture, coding, review in a separate session, browser-measured UI critique, and recovery.
+It lets one Product Owner steer **dozens — and in some cases hundreds — of features in parallel** and matches human involvement to each task: from three focused human checkpoints on an open-ended feature to a zero-touch merge on a well-defined issue.
+AI agents handle architecture, coding, independent review, browser-measured UI critique, and recovery.
 They interrupt the human only where product taste or a real trade-off requires a person.
 
 All shared memory lives in Git, and every feature records hard **KPIs**: human interruptions, wait time, review rounds, duration, and exact token and API spend.
 That makes AI delivery **measurable, predictable, and continuously tunable**: you can drive human load down and forecast timelines and costs from real data rather than guesswork.
 
-For day-to-day usage, see the [ADLC guide](ADLC%20-%20guide.md) and [Working with ADLC from Linear](ADLC%20-%20Linear%20guide.md).
+For day-to-day usage, see the [ADLC guide](ADLC%20-%20guide.md) and [Working with ADLC and Linear](ADLC%20-%20Linear%20guide.md).
 
 **Contents**
 
@@ -20,7 +22,7 @@ For day-to-day usage, see the [ADLC guide](ADLC%20-%20guide.md) and [Working wit
   - [The core idea: one Product Owner and a disciplined team of AI agents](#the-core-idea-one-product-owner-and-a-disciplined-team-of-ai-agents)
   - [What it feels like in practice](#what-it-feels-like-in-practice)
   - [What ADLC delivers for a team and a business](#what-adlc-delivers-for-a-team-and-a-business)
-  - [Outside a single feature: roadmaps and open-ended research](#outside-a-single-feature-roadmaps-and-open-ended-research)
+  - [Above a single feature: roadmaps and multi-feature planning](#above-a-single-feature-roadmaps-and-multi-feature-planning)
 - **[Part 2 — Under the hood](#part-2--under-the-hood)** *(~8 min, routing and engineering architecture)*
   - [Automatic routing: AI sizes the process, not the human](#automatic-routing-ai-sizes-the-process-not-the-human)
   - [The feature lifecycle: Spec, Plan, Code](#the-feature-lifecycle-spec-plan-code)
@@ -53,7 +55,7 @@ Even with strong modern harnesses, running autonomous agents across a real produ
    Without clear boundaries, you either babysit routine questions and parallel branches or risk silent changes to customer behavior, pricing, or security.
 2. **Same-harness review leaves blind spots.**
    Built-in reviewer subagents help, but they share the author's model family and assumptions, and agents can write tests that confirm their own mistakes.
-   Without independent review and a clear acceptance process, verifying the work falls back on a human.
+   Without independent cross-provider review and a clean handoff to acceptance, verifying the work falls back on a human.
 3. **Harness memory is siloed, and prompt rules can slip.**
    Built-in memory stays tied to one tool and one machine, while long sessions gradually lose track of Markdown rules.
    Multi-feature products need shared Git-backed memory and deterministic tooling, so that any harness follows the same state and decisions.
@@ -71,16 +73,14 @@ Only the Product Owner is a human; every other role below is an AI agent.
   Some engineering literacy helps when weighing technical trade-offs, but how technical the Product Owner is stays flexible by design, because AI agents handle architecture, coding, testing, and tooling.
   As Product Owner, you do not babysit edits or approve every step of a pipeline, and no agent asks you to run a command, repair tooling, or verify a technical fact it can check itself.
   You step in only where product judgment changes the outcome: confirming what the feature should do, settling product or security forks, trying the finished result, and approving the merge.
-- **Lead Author (AI agent) — takes your request through delivery.**
-  Each feature has its own workspace and branch.
-  The Lead writes the specification, plans the work when needed, implements the change, and runs the checks.
-  It can delegate part of the coding to another agent.
-  You discuss the feature and make decisions in the same conversation with the Lead.
-- **Independent critics (AI agents) — check the work.**
-  Each critic works in a separate session, checks the author’s claims against the code, and reports defects to the Lead.
-  ADLC prefers a different AI provider for review.
-  If only the author’s provider is eligible, the review still runs.
-  The Lead addresses the findings.
+- **Lead (AI agent) — takes your request through delivery.**
+  Each feature runs in its own isolated copy of the repository on its own branch.
+  One Lead writes the specification, plans the work, builds the code, answers review findings, and recovers stuck agents automatically.
+  Only the Lead talks to you, so every question you see comes from the one agent that owns the feature, and it asks only when a decision belongs to a person.
+- **Independent critics (AI agents) — check and report.**
+  Every review runs in a fresh session, on a **different AI provider** from the author's whenever possible.
+  A critic assumes nothing, verifies claims against the real code, checks security and simplicity, writes a structured verdict, and exits without touching the code.
+  Errors are caught before they ever reach you.
 
 ## What it feels like in practice
 
@@ -94,7 +94,7 @@ Everywhere else, the agents keep working without you.
 
 | Your request | Human checkpoints | What happens |
 | --- | --- | --- |
-| Bookkeeping whose risk is not high, or any change you ask to run with no stops | 0 | ADLC goes from the request through review, verification, and merge with no human checkpoint, as long as reviews are clean, checks pass, and no product or security decision stays open. |
+| Low-risk record keeping that changes no code, or any well-written issue you ask to run without checkpoints | 0 | **Zero-touch autonomous run.** ADLC goes from the issue through independent review, verification, and merge with no human involvement, as long as reviews are clean, checks pass, and no product or security fork surfaces. |
 | A clear issue that already describes the exact expected behavior and checks | 1 | ADLC skips the upfront direction check and the manual trial, and calls you once, before merging. |
 | An open-ended product idea | 3 | You confirm direction up front, try the finished result, and approve the merge. |
 
@@ -104,22 +104,17 @@ Take the fullest path — say, *"Let customers pause a scheduled monitor without
 Of its five steps, only three need you:
 
 1. **You write the request in plain words** (or point at an issue).
-   ADLC opens an isolated workspace and one continuing Lead on its own branch.
+   ADLC spins up an isolated workspace and a Lead on its own branch, without touching anyone else's work.
 2. **Direction check (human checkpoint 1).**
    Before writing code or a full plan, the Lead shows you the concrete customer experience, confirms what stays out of scope, and asks any product questions one at a time — before spending tokens on building the wrong thing.
-3. **Autonomous design, build, and review.**
-   Behind the scenes, the Lead plans the work, requests the required reviews, implements the change in phases, runs automated checks, and addresses code review findings.
-   Critics review the work in separate sessions, using a different AI provider when possible.
-   The Lead recovers stalled or rate-limited agents automatically.
+3. **Autonomous design, build, and independent review.**
+   Behind the scenes, the Lead takes the feature through planning, phased implementation, automated verification, independent code review, and a fix pass, recovering stuck or rate-limited agents on its own.
 4. **Acceptance trial (human checkpoint 2).**
-   The Lead verifies the objective checklist and presents only the observed result, plus any checks it could not run, for your verdict.
+   The Lead verifies the objective checklist itself and presents only the observed result, plus any checks it could not run, for your verdict.
    If a defect is fixed, you re-check only what changed.
 5. **Clean close and merge (human checkpoint 3).**
-   ADLC reconciles documentation, writes a short retrospective with measured costs and follow-up tickets, and asks whether to merge.
-   You choose `Merge` or `Do not merge yet`.
-   When a full regression run is due, the third option is `Merge, then start the full run`, and an explanation is free text rather than a button.
-   ADLC then runs the final merge check against the remote default branch and delivers if it passes.
-   A failed check merges nothing.
+   ADLC reconciles documentation, writes a short retrospective with measured costs and follow-up tickets, and asks one plain-language question: *May I merge this?*
+   It then runs the final merge check against the latest integration branch and delivers automatically if it passes; if any check fails, nothing merges until the Lead fixes it.
 
 ## What ADLC delivers for a team and a business
 
@@ -129,12 +124,11 @@ Of its five steps, only three need you:
   On runs with zero to two checkpoints, the ceiling is no longer human attention but compute capacity and choosing tasks that do not overwrite the same code at the same time.
 - **Built-in quality, simplicity, and security.**
   Every review checks whether added complexity is justified.
-  High-risk changes (authentication, permissions, payments, sensitive data) get a code-level security review.
-  When the route includes a plan, they also get a threat model and an authorization matrix.
+  High-risk changes (authentication, permissions, payments, sensitive data) automatically get a code-level security review and, when the feature has a plan, a threat model and an authorization matrix.
 - **Visual UI design built into the loop.**
   Visual design is notoriously hard for AI agents to get right on their own.
-  When the request names a design reference or repository rules require mockups, ADLC preserves that reference or builds the required live prototype before data connection.
-  A design critic measures it in a browser against the repository's design rubric, and you review the candidate before data connection.
+  When your request names a design reference, or your project requires mockups, ADLC builds a live interactive prototype in code and filters it through an independent design critic that measures real browser layout and behavior.
+  Only passing candidates reach you, to annotate directly in the browser.
 - **KPIs designed to reduce human load, plus transparent economics.**
   ADLC treats the Product Owner's attention as a measurable KPI, not an afterthought.
   Every feature tracks how many times it interrupted you (**stops**), how long work waited on a human answer (**human wait**), how often you overrode an agent's default (**override rate**), and how many review findings were rejected.
@@ -142,30 +136,31 @@ Of its five steps, only three need you:
   The numbers let you keep optimizing the process — lowering human dependency, cutting unnecessary interruptions — and see where time and budget go instead of guessing.
 - **End-to-end Linear integration.**
   ADLC reads issues and comments directly from Linear, or creates and classifies a new issue when you start from a plain-language idea.
-  It checks open blockers, fills in missing labels, and moves work to the team's started state (In Progress on a default Linear workflow).
+  It checks open blockers, fills in missing labels, and moves work to *In Progress*.
   As agents work, ADLC posts a concise comment after every completed stage and fix pass, processes new human comments left mid-flight, and files deferred work — bugs, improvements, chores, and follow-up studies — as properly labeled child issues, after checking the backlog for duplicates.
-  When the feature merges, ADLC posts the retrospective, a **KPI table**, and the **execution timetable** onto the Linear issue and moves it to the team's completed state (Done on a default Linear workflow), so teammates working only in Linear get full visibility without touching Git.
+  When the feature merges, ADLC posts the retrospective, a **KPI table**, and the **execution timetable** onto the Linear issue and marks it *Done*, so teammates working only in Linear get full visibility without touching Git.
 - **Zero lock-in to one model or harness.**
   ADLC's shared memory — state, decisions, plans, and reviews — lives as plain files in Git rather than inside one harness's private memory or chat history, so any supported coding harness or model can pick up a feature mid-flight.
 
-## Outside a single feature: roadmaps and open-ended research
+## Above a single feature: roadmaps and multi-feature planning
 
-ADLC focuses on delivering **one concrete feature at a time**, cleanly and reliably.
-Two kinds of work purposefully run outside the single-feature lifecycle:
+ADLC focuses on delivering **one feature at a time**, cleanly and reliably.
+It does not build roadmaps, release schedules, or portfolio management into the feature lifecycle itself.
 
-- **Multi-feature planning and roadmaps.**
-  Higher-level planning belongs to a **dedicated planning agent** running outside any single feature, in direct conversation with the Product Owner.
-  ADLC stores every past feature's records, decisions, and measured statistics in Git and exposes a uniform CLI and orchestration layer.
-  A planning agent with full knowledge of ADLC and that delivery history can therefore:
-  - **Break down large initiatives** into a sequence of issues and phases, mapping dependencies and the critical path.
-  - **Estimate timelines, token cost, complexity, and product risk** — calibrated against your real ADLC history rather than pre-AI human sprints.
-  - **Present the plan visually** as charts, diagrams, schedules, and tables on demand.
-  - **Track progress and trigger the next wave** — monitoring in-flight features, updating the Product Owner when needed, and launching (or asking to launch) dependent features as soon as their predecessors finish.
-- **Open-ended research (`Kind: Research`).**
-  Work is research when nobody can yet state its expected outcome and how to check that outcome.
-  Opening a feature specification for unknown findings only guesses the result, and no critic can verify merged product code against an unstated outcome.
-  Research therefore runs outside the lifecycle — opening no feature and merging no product code — with one strong agent and the Product Owner from `templates/research-task.md`.
-  Trial code edits stay in disposable worktrees, paid or quota-limited model series begin with a stated budget and one pilot run (stopping at the first limit error), and the study ends on its issue with retained evidence plus either a new concrete issue (stating the expected result and check) or "do nothing".
+That higher-level planning belongs to a **dedicated planning agent** running outside any single feature, in direct conversation with the Product Owner.
+ADLC stores every past feature's records, decisions, and measured statistics in Git and exposes a uniform CLI and orchestration layer.
+A planning agent with full knowledge of ADLC and that delivery history can therefore:
+
+- **Break down large initiatives** into a sequence of issues and phases, mapping dependencies and the critical path.
+- **Estimate timelines, token cost, complexity, and product risk** — calibrated for ADLC rather than for pre-AI human sprints.
+  Out of the box, LLMs estimate software work the way human teams worked before AI, often quoting weeks for work that agents finish in hours.
+  Once a repository has a few dozen completed ADLC features on record, the planning agent calibrates its estimates against your real ADLC history, so they match how your agents deliver.
+- **Present the plan visually** as charts, diagrams, schedules, and tables on demand.
+- **Track progress and trigger the next wave** — monitoring in-flight features, updating the Product Owner when needed, and launching (or asking to launch) dependent features as soon as their predecessors finish.
+
+**Open-ended research** also runs outside a feature.
+When nobody can yet say what the result should be, one strong agent studies the question with you.
+The study changes no product code and ends with evidence plus either a concrete new issue or "do nothing".
 
 ---
 
@@ -186,7 +181,7 @@ If code inspection uncovers ambiguity, they add human checkpoints automatically,
 The **Lead** reads the codebase and answers two yes/no questions to determine which reviews run:
 
 1. *Does this change a rule of the product (what a user gets, pays, sees, or is allowed to do)?*
-2. *Does it contain a design decision (a schema migration, a public API/contract change, multi-phase work, or a new standing rule for agents)?*
+2. *Does it contain a design decision (a schema migration, a public API/contract change, or multi-phase work)?*
 
 | Product rule changes? | Design decision? | Route below high risk | Route at high risk |
 | --- | --- | --- | --- |
@@ -195,29 +190,33 @@ The **Lead** reads the codebase and answers two yes/no questions to determine wh
 | Yes | No | `direct` | `spec-reviewed` |
 | Yes | Yes | `plan` | `all-reviews` |
 
-`direct` runs implementation, code review, and close.
-`plan` adds a plan, without an intermediate review.
-`plan-reviewed` also reviews that plan; `spec-reviewed` adds specification review to `direct`; `all-reviews` includes both intermediate reviews.
-High risk adds the applicable security critics independently.
-Explicit choices remain effective; the legacy `secured` alias requires high risk, while `all-reviews` is valid at every risk.
-Select stages at startup with `./adlc orca start <slug> --route <entry>`; `--critic` selects reviewer harnesses instead.
+| Route | Stages that run after the specification |
+| --- | --- |
+| `direct` | `implement` → `code-review` → `close` |
+| `plan` | `plan` → `implement` → `code-review` → `close` |
+| `plan-reviewed` | `plan` → `plan-review` → `implement` → `code-review` → `close` |
+| `spec-reviewed` | `spec-review` → `implement` → `code-review` → `close` |
+| `all-reviews` | `spec-review` → `plan` → `plan-review` → `implement` → `code-review` → `close` |
+| `doc-only` | `spec-review` → `close`, for a design proposal or decision record that changes no code |
 
-A design proposal, architecture decision record, or non-code analysis whose deliverable and verification check are already defined uses the `doc-only` route (`specification` → `spec-review` → `close`); open-ended research whose outcome cannot yet be stated runs outside the feature lifecycle.
-If implementation later uncovers an unexpected design decision, the Lead records it and follows the plan and reviews required by the effective route.
+If implementation later uncovers an unexpected design decision, the Lead records it and follows the plan and reviews that the route requires rather than improvising.
 
 ### 2. Human-in-the-loop (HITL) stops
 
 Independently of the review route, ADLC's built-in **AI classifier** reads the request, and re-checks the finished spec, to set how much human-in-the-loop oversight the feature needs.
 ADLC calls a human checkpoint a **stop**, and the setting a **stop level**.
-The zero, one, and three checkpoints of Part 1 are the first three levels below.
+The zero, one, and three checkpoints of Part 1 are `no-stops`, `end-only`, and `start-and-end`.
 
 | Stop level | When it applies | Where the Product Owner steps in |
 | --- | --- | --- |
-| `no-stops` | Automatic below high risk for bookkeeping, and for exact requests when `workflow.unattended_merge` is enabled (below high risk on the default branch, and at any risk on unprotected non-default branches); selectable explicitly | Nowhere, except merge approval on protected branches |
-| `start-only` | Automatic for open-ended requests when `workflow.unattended_merge` is enabled (below high risk on the default branch, and at any risk on unprotected non-default branches); selectable explicitly | Direction agreement and confirmation at the start; no acceptance trial or final merge answer on unprotected branches |
-| `end-only` | Automatic for exact requests when `workflow.unattended_merge` is off, or at high risk targeting the default branch or a protected branch | The final merge approval |
-| `start-and-end` | Automatic for open-ended requests when `workflow.unattended_merge` is off, or at high risk targeting the default branch or a protected branch | Direction check at the start; acceptance trial and merge approval at the end |
+| `no-stops` | Automatic for low-risk bookkeeping, and selectable whenever the Product Owner wants a well-written issue to run zero-touch | Nowhere: the feature runs through merge when reviews and delivery checks pass |
+| `start-only` | Automatic for open-ended requests when the project allows unattended merge | Direction check at the start |
+| `end-only` | Automatic when the request already states exact behavior and checks | The final merge approval |
+| `start-and-end` | Automatic for open-ended requests | Direction check at the start; acceptance trial and merge approval at the end |
 | `every-stop` | Manual high-oversight mode | Adds explicit spec and plan approvals, structural engineering questions, and the finding decisions reserved for the Product Owner |
+
+A project can turn on **unattended merge**.
+Low- and medium-risk features then merge without the acceptance trial and the final approval, high-risk features still need it before they reach the main branch, and protected branches such as `prod` always need it.
 
 Even under `end-only` or `no-stops`, decisions that belong to the Product Owner stay protected: product and security forks, scope expansions or wrong-requirement findings (`Scope revision`), explicit pause points, visual UI prototype approvals, and close-out feedback that requires human judgment.
 
@@ -238,8 +237,8 @@ Spec (AI author ↔ AI critic)  →  Plan (AI author ↔ AI critic)  →  Code (
 Four rules keep interactions clean across all three objects:
 
 - **Authors converse; critics report.**
-  A critic inspects the change in a separate session and writes a report without editing product files.
-  The Lead talks to the Product Owner and applies fixes in a single `resolve` pass after all critics finish.
+  A critic works in a separate session, writes structured findings, and exits without editing anything.
+  Only the Lead talks to the Product Owner, and it applies fixes in a single `resolve` pass after all critics finish.
 - **The Product Owner approves objects, not individual stages.**
   Whenever a feature's stop level includes an approval, it happens once at the end of an object — never after every internal step.
 - **The Product Owner can steer at any moment.**
@@ -258,31 +257,23 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   Orca manages isolated git worktrees, agent sessions (viewable as clean chats or raw terminals), native attention notifications, issue-tracker integration, and worker dispatch.
   It runs feature workspaces across multiple machines, and the Product Owner operates the entire swarm of in-flight features from a single interface.
   ADLC therefore scales horizontally past one laptop's compute limits.
-- **One continuing Lead per new feature.**
-  On compatible 0.2 runners, startup defaults to Lead mode after the matched delivery and recovery pilot.
-  It assesses request need once, then jointly recommends a Lead, optional delegate, and separately launched critic using active work, complete quota readings, repository preferences, and existing policy order.
-  Unknown quota stays unknown; the startup recommendation reserves no future child capacity and changes no spending limit.
-  The saved Lead remains the author through stage changes, while actual children recheck launch eligibility and contributing providers.
-  <a name="what-a-review-protects"></a>
-  If a review fails, the Lead passes the findings to the replacement critic.
-  A later product edit needs a review of the new tree, even if the original report approved the earlier version.
-  See the [Operator Guide](ADLC%20-%20guide.md#models-harnesses-and-critics) for other execution modes and how to select them.
-  New features fetch the remote default branch at `./adlc orca start`, final delivery synchronizes any newer release brought in by `./adlc merge`, and idle open stages can synchronize without a reset.
-- **A deterministic CLI and agent-driven setup.**
-  One repository CLI owns everything that has a single deterministic answer: agent-led repository initialization and diagnostics (`./adlc init`, `./adlc doctor` without installing unapproved command-allow rules), next-stage derivation, state validation, record writes, timeline rendering, test selection (with static-reader fallback whenever AI prediction is unavailable or returns unknown paths), and merge-candidate assembly.
+- **One Lead per feature.**
+  One agent takes a feature from the request to the merge, so it keeps the context of every decision.
+  It can give a bounded coding task to another agent, and it starts each critic in a separate session.
+  If its session is interrupted, it resumes from the saved state.
+  You can also ask for a separate coordinator, which gives each stage to a new agent; see the [Operator Guide](ADLC%20-%20guide.md#models-harnesses-and-critics).
+- **A deterministic CLI.**
+  One repository CLI owns everything that has a single deterministic answer: next-stage derivation, state validation, record writes, timeline rendering, test selection, and merge-candidate assembly.
   Agents keep the judgment.
-  ADLC treats worker output, issue comments, and any other external text as untrusted data, which protects it from prompt injection.
-- **Harnesses, models, and review.**
+  ADLC treats the output of other agents, issue comments, and any other external text as untrusted data, which protects it from prompt injection.
+- **Harnesses, models, and cross-provider review.**
   ADLC treats an agent as **Model + Harness**.
-  ADLC selects the Lead from the initial request.
-  When selecting critics, ADLC checks quota and prefers a provider that did not contribute to the work.
+  It rates how demanding the work is and picks a model and an effort to match.
+  For reviews, it prefers a different provider from the author's, and it avoids a subscription that is almost used up.
 
-  - **Codex** uses GPT-6.3 Astra for authors and critics, and GPT-6.2 Sol for light work.
-  - **Claude Code** uses Opus 5.6 for authors and reviews, Fable 5.2 for exceptional requests, and Sonnet 5.6 for light work and trivial plan reviews.
-  - **Antigravity** uses Gemini 4 Neon for authors, code reviews, and complex document reviews.
-    Gemini 4 Carbon reviews trivial and standard specifications and plans.
-    Claude through Antigravity counts as Anthropic for provider independence.
-  - **Grok** (Grok 4.7) can serve as an explicitly selected critic.
+  In our production setup, ADLC runs across four harnesses:
+  - **Claude Code** (Anthropic), **Codex** (OpenAI), and **Antigravity** (Google) lead features and review each other's work.
+  - **Grok** (xAI) is a critic that you can choose yourself.
 
 - **Two-way Linear sync.**
   Orca holds the Linear credentials and binds each worktree to one verified issue, so agents never touch raw API tokens.
@@ -292,22 +283,20 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   - It fills in missing `Area` and `Kind` labels.
   - It posts stage-progress comments idempotently: a repeated post never duplicates a comment.
   - It searches open issues before it creates a follow-up ticket (a bug, improvement, chore, or research task) as a child of the feature's issue.
-  - On verified merge, it posts the final retrospective, the KPI table, and the execution timetable, then moves the issue to its completed state.
+  - On verified merge, it posts the final retrospective, the KPI table, and the execution timetable, then moves the issue to *Done*.
 
 ### 2. Memory and context
 
 - **Git-backed shared memory.**
   An agent's **context window** is short-term working memory for one run.
   Durable **memory** lives in Git, in the feature's workspace directory: state, decisions, review reports, observations, the delivery note, the retrospective, and a generated single-page timeline.
-  Full verification logs stay in local storage on the workstation that recorded them, and the workspace keeps only the sequence number of the last verification.
   Choices that outlive one feature go into an append-only decision log for the whole repository.
   A harness's private memory may hold only pointers to these records, and session transcripts are archives, not the source of truth.
   Any harness can therefore resume a feature cleanly.
   When a feature is finished, its whole workspace folder can move to a read-only archive, so the complete record of the feature stays in one place.
   A feature's name (its slug) stays unique across active and archived features, so a name always points to exactly one feature.
-  Stage briefs surface bounded summaries and targeted references instead of scanning historical feature directories, keeping prompt size bounded as repository history grows.
 - **Skills for progressive disclosure.**
-  Stage instructions, templates, and standing rules ship in the ADLC release as **agent skills**; `./adlc sync` installs them into the repository's local skill directory.
+  Stage instructions, templates, and standing rules ship with ADLC as **agent skills** and are installed into the repository.
   Every harness loads the same instructions, and loads them only when a stage needs them.
   The static system prompt stays small, which avoids context rot.
 
@@ -323,8 +312,8 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   The full list is in [The fifteen standing rules](#the-fifteen-standing-rules).
 - **Review convergence and scope protection.**
   Reviews are built to finish, not loop forever.
-  A code critic groups all matching occurrences of one defect class across the reviewed diff into a single finding, every critic on an object reports before the author runs one `resolve` pass, and the author fixes every occurrence in the feature's changed files.
-  A critic that returns after a fix does not start a fresh critique: it checks that its earlier findings were closed and examines only the repair.
+  Every critic on an object reports before the author runs one `resolve` pass.
+  A critic that returns after a fix does not start a fresh critique: it checks that its earlier findings were closed and examines only the repair and the code it affects.
   It can raise a new finding only when a required result is still unmet or the repair itself broke something.
   Minor wording tweaks and optional suggestions never block, so only real defects can stop progress.
 
@@ -333,24 +322,24 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   - it asks to add something new, in which case the default is "do not add" and only the Product Owner can decide otherwise;
   - it exposes a wrong requirement, which sends the feature back to `specification`.
 - **Visual UI design loop.**
-  This loop applies when the request or linked issue names a design reference, or repository rules explicitly require a mockup phase, including under `no-stops`.
-  With neither trigger, screen work uses ordinary routing and behavior checks without compulsory mockups or visual approval.
+  When the request names a design reference, or the project requires mockups, ADLC treats a screen's visual design as a formal, verifiable step, even under `no-stops`.
   The agent builds a working prototype in code, using the shared design system, for every screen state, theme, and screen size.
-  A design critic then opens the running page in a real browser (Playwright) and measures it against the repository's design rubric.
+  An independent design critic then opens the running page in a real browser.
+  It scores the page against the project's design rubric from measured layout and styles, not from visual guesswork, and the agent iterates until the rubric passes.
   Only a passing candidate reaches the Product Owner, who clicks and comments directly on live elements in the browser, through Orca Design Mode or interactive browser annotations.
   Product Owner verdicts calibrate the critic over time.
   The approved design becomes the contract for later code review and visual regression checks.
 - **Incremental acceptance (`accept`).**
   The Product Owner gets no long manual test checklist.
-  The Lead runs the objective checks from the specification and shows you the **real result** and any **gaps** it could not verify.
+  The Lead runs the objective checks from the specification itself and shows two things: the **real result** produced by real code, and any **gaps** it could not verify.
   After a defect fix, the Product Owner re-checks only what changed.
 - **Verification and spending budgets.**
   Verification deepens stage by stage:
   - **Implementation** runs fast static checks for each phase, then tests selected from the diff when the Lead finishes the implementation.
   - **Code review** runs one focused regression check.
   - **Merge preparation** runs the full set of required tests, including tests that read changed content, with no artificial time cutoff.
-    A case that fails here blocks the merge and stays owed until it passes, and any non-inert code repair committed after `close` requires fresh `code-review` (plus `code-security-review` at high risk) before delivery can proceed.
-  - **After delivery**, full-repository regression runs in batches.
+    A case that fails here blocks the merge and stays owed until it passes, and a code fix made at this point gets a new review.
+  - **After delivery**, full-repository regression runs in batches, when you decide to start it.
 
   Each feature also has a configurable spending budget for metered runs: runs that spend paid provider calls.
   ADLC pauses for approval only when that budget is exhausted.
@@ -422,8 +411,8 @@ graph TB
 
 How to read the diagram:
 
-- The Lead handles the dark slate author stages and the teal `close` stage.
-  Critics handle the slate blue reviews and the dashed rose security reviews for high-risk changes.
+- The Lead does the dark slate stages and the teal `close`.
+  Critics do the slate blue reviews and the dashed rose security reviews for high-risk changes.
 - The violet pill, `accept`, is the only human stage.
   Depending on the stop level, the Product Owner also approves objects and the merge.
 - A dotted arrow shows `resolve`, which returns findings to the author.
@@ -437,7 +426,7 @@ How to read the diagram:
 | Stage | Purpose | Key output |
 | --- | --- | --- |
 | `specification` | Check request origin, align on the literal customer outcome, bound scope, classify security risk, and answer the two routing questions | Feature spec, workspace, feature branch, risk class |
-| `spec-review` | Verify the spec against the request, product rules, and user path. The brief carries the Linear request that `specification` already read; this critic does not read the tracker again. `close` reads new comments | Verdict and findings |
+| `spec-review` | Verify the spec against the original request, product rules, and user path | Verdict and findings |
 | `plan` | Produce feature-wide impact, simplicity proof, and dependency-ordered implementation phases | Executable phased plan |
 | `plan-review` | Start by asking "What will fail" to challenge unverified premises, then verify coverage, sequencing, and simplicity | Verdict and findings |
 | `plan-security-review` | High risk only: analyze trust boundaries, threats, and authorization before code is written | Threat model, authZ matrix, verdict |
@@ -454,9 +443,9 @@ Every stage obeys fifteen rules that the executable skill enforces.
 Cite a rule by its name, not its number, so that a renumbered list never sends a citation to the wrong rule.
 
 1. `approval-stops` — stop only where the feature's workflow, confirmation, plan-declared stop, or manual model handover requires the Product Owner; continue everywhere else.
-2. `question-policy` — every decision has a class (`product`, `security`, `engineering-structural`, `engineering-local`) that determines whether the Product Owner answers or the agent decides and reports; the Lead asks the Product Owner directly when a decision requires their judgment.
+2. `question-policy` — every decision has a class (`product`, `security`, `engineering-structural`, `engineering-local`) that determines whether the Product Owner answers or the agent decides and reports; a blocked agent asks the Product Owner directly rather than failing silently.
 3. `operator-decides` — the Product Owner decides and agents establish facts; no agent asks a person to run a command, repair tooling, or verify technical state, and only a closed list of human decisions reaches the Product Owner.
-4. `scope-discipline` — change only what the stage asks, record any necessary deviation with its reason, check what exists before creating anything new, and inspect repository product source whenever assigned work needs it while leaving the pinned `.adlc/local/` runner and hooks outside the scope of repairs.
+4. `scope-discipline` — change only what the stage asks, record any necessary deviation with its reason, and check what exists before creating anything new.
 5. `branching` — one branch per feature from the integration head; implementation and code-changing resolves never run on the integration branch.
 6. `verify-dont-trust` — only authoritative specifications and the real code are proof (notes, plans, state files, memory, and transcripts are claims); a failing test counts as pre-existing only with reusable base proof.
 7. `verification-evidence` — automated evidence always matches the tested code state, and every skipped check is reported with its reason.
@@ -467,15 +456,4 @@ Cite a rule by its name, not its number, so that a renumbered list never sends a
 12. `security-classification` — risk class is set at `specification` from the security controls and boundaries the feature actually changes (such as authentication, permissions, billing, or secrets), not just which files or folders it touches; security findings follow one deterministic severity standard where only `act` blocks approval.
 13. `plain-language` — every question to the Product Owner opens with one clear question in ordinary words, states only facts that change the answer (including anything unchecked or failed), and omits internal codes, run numbers, and commit hashes.
 14. `process-budget` — any change that adds a rule, stop, stage, or record obligation must remove one or prove the time it saves on measured runs.
-15. `model-and-provider-policy` — match harness, model, and effort to each stage's role and feature complexity, prefer a different provider for Lead reviews, never ask the Product Owner to identify a harness or model, and record effective identity and deviations.
-
-Route inputs accept `--route` (`--reviews` alias); critic inputs accept `--critic` (`--review` alias).
-Legacy route names remain readable: `document` → `doc-only`, `phased` → `plan`, `planned` → `plan-reviewed`, and `reviewed` or high-risk `secured` → `all-reviews`.
-Stops own finding-decision thresholds; existing `secured` finding decisions remain effective.
-
-Optional repository workflow defaults reduce repeated feature flags.
-An explicit feature choice overrides a repository default; otherwise the built-in calculation applies.
-With unattended merge enabled, a request below high risk that needs direction agreement uses `start-only`: initial agreement remains, then required reviews and checks run before delivery without a final merge answer.
-High risk keeps merge approval unless the operator makes an explicit feature override.
-The brief names the source of each choice.
-See the [configuration guide](ADLC%20-%20configuration.md#workflow).
+15. `model-and-provider-policy` — match harness, model, and effort to each stage's role and feature complexity, prefer a different provider for reviews, never ask the Product Owner to identify a harness or model, and record effective identity and deviations.

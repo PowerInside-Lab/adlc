@@ -1,134 +1,93 @@
 # ADLC setup
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-25*
 
-Ask an agent to install and configure ADLC for your repository.
-The agent discovers the repository settings, runs the checks, and shows the actual configuration for your approval before committing it or starting the first feature.
-You make the remaining choices and complete sign-in and app settings.
-The [README](../README.md) lists supported tools and versions.
-The bundled [agent setup procedure](../src/adlc/resources/references/setup.md) owns discovery and execution.
+You set up ADLC once for each repository, and an agent does almost all of it.
+It studies your repository, proposes the configuration, and shows it to you before it commits anything.
+This page covers the part that only you can do: sign in, change three settings in Orca, answer a few questions, and approve the result.
 
-## Prepare the workstation
+- [Before you start](#before-you-start)
+- [Install ADLC](#install-adlc)
+- [Approve the result](#approve-the-result)
+- [Upgrade ADLC](#upgrade-adlc)
 
-Install the harnesses required by the [model policy](../src/adlc/resources/references/model-policy.yml), start them, and sign in.
-Codex, Claude Code, and Antigravity provide automatic authors and critics; Grok supplies headless reviews and an optional coordinator.
-The agent checks installed commands and supported sign-in status without starting authentication or paid provider calls.
+---
 
-In the Orca desktop app, set these three settings once on each machine:
+## Before you start
 
-1. **Workspace Directory:** use an absolute directory outside every checkout and keep **Nest Workspaces** on.
-   Worktrees inside a checkout change its tree hash and prevent reuse of verification results.
-2. **Branch Prefix:** choose **None** and turn **auto-rename branch from work** off.
-   A feature's branch must keep its slug.
-3. **Ask Before Deleting Workspaces:** turn it on.
-   Deletion removes the worktree and its branch.
+### Sign in to your coding agents
 
-The agent sets the repository base ref, installs the Orca skills, and checks the worktree settings by creating a disposable worktree.
-It reports any app setting that it cannot establish programmatically.
-It changes no global Orca or Codex settings.
+Install all three, start each one, and sign in:
 
-## Connect Linear
+1. **Claude Code**
+2. **Codex**
+3. **Antigravity**
 
-When this repository uses Linear, connect it in **Orca Settings → Integrations → Linear** and select the workspace.
-Orca holds the credential; ADLC holds no Linear token.
-The agent reads available teams, projects, states, and labels, then asks only for choices you have not supplied.
-An empty project is supported.
-The selected team goes in `linear.team`; ambiguous state types need `started_state` or `completed_state`.
-The [Linear reference](../src/adlc/resources/references/linear.md) owns issue operations.
+Together they work best: agents from different providers check each other's work, and ADLC spreads the work across your subscriptions.
 
-## Request installation
+### Change three settings in Orca
 
-Open the [latest release](https://github.com/PowerInside-Lab/adlc/releases/latest) and give its wheel URL to an agent in the repository:
+Do this once on each computer:
 
-> Install ADLC in this repository using this release wheel: <wheel URL>.
+| Setting | Choose | Why |
+| --- | --- | --- |
+| **Workspace Directory** | A folder outside your repository, with **Nest Workspaces** on | Workspaces inside the repository prevent ADLC from reusing test results. |
+| **Branch Prefix** | **None**, with **auto-rename branch from work** off | ADLC finds a feature by the name of its branch. |
+| **Ask Before Deleting Workspaces** | On | Deleting a workspace deletes the unsaved work in it. |
+
+### Connect Linear
+
+If you plan your work in Linear, open **Orca Settings → Integrations → Linear**, connect it, and select your workspace.
+Orca keeps the credential, so no agent ever sees it.
+If you do not use Linear, skip this step and tell the agent so.
+When you start a feature, add *"without a Linear issue"*.
+
+---
+
+## Install ADLC
+
+Open the [latest release](https://github.com/PowerInside-Lab/adlc/releases/latest), copy the link to the file that ends with `.whl`, and give this request to an agent in your repository:
+
+> Install ADLC in this repository using this release wheel: PASTE THE LINK HERE.
 > Follow the bundled setup procedure, show me the configuration diff, and wait for my approval before committing it and starting a test feature.
 
-Supply any choices you already know: Linear destination and labels, authoritative specifications, eligible test tiers, and a change from the default USD 50 feature budget.
-The agent discovers checks, test trees, environments, declared readers, regression commands, and project worktree prerequisites.
-It runs the eligible tests once to record reach data and preserves paid or excluded tiers.
-You do not need to edit YAML or run setup commands.
+The agent finds out most things by itself and asks you only about the rest.
+If you already know the answers, add them to the request:
 
-`adlc init` pins the supplied release and verifies its requirements digest.
-It writes the wrapper, lock, skill stubs, and harness hooks, preserves existing YAML configuration, and merges project settings.
-The [configuration guide](ADLC%20-%20configuration.md) describes the current keys and budget-file format.
+- **Linear** — which team and project new issues go to.
+- **Product documents** — which documents say how your product must behave.
+- **Tests** — which tests cost money or must not run on their own.
+- **Budget** — whether the default limit of USD 50 per feature for paid test runs suits you.
 
-| File | Purpose | Commit it? |
-| --- | --- | --- |
-| `adlc`, `.adlc/bootstrap.py`, `.adlc/lock` | Wrapper and verified release pin | Yes |
-| `.adlc/config.yml`, `.adlc/test-map.yml` | Repository checks, paths, Linear choices, and test selection | Yes |
-| `.agents/skills/adlc/SKILL.md`, `.claude/skills/adlc/SKILL.md` | Pointers to the installed skill and setup procedure | Yes |
-| Managed `.claude/` and `.codex/` hook files | Questions, answers, events, and lifecycle checks | Yes |
-| `orca.yaml` | Preserved project actions plus ADLC setup/archive actions and `wait-for-setup` | Yes |
-| `.codex/config.toml` | Repository dialog settings, with unrelated settings preserved | Yes |
-| `.codex/rules/adlc.rules` | Optional rule, only after separate informed consent | If approved |
-| `.adlc/local/`, `.adlc-cache/`, user-local consent and Git-local verification data | Workstation runtime and evidence | No |
+### Choose the optional Codex rule
 
-Initialization sets `features.default_mode_request_user_input=false` and `include_collaboration_mode_instructions=false` in repository `.codex/config.toml`.
-A fresh trusted manual Codex session then asks required ADLC questions in text, with no form timeout.
-An untrusted directory can ignore project settings; the agent reports that result and asks for a trust decision when needed.
-[ADLC in Orca](ADLC%20-%20Orca.md#harness-hooks-and-manual-codex-sessions) owns hook and session details.
+If you use Codex, the agent asks one separate question: may Codex run ADLC commands without asking you each time?
 
-## Choose the optional Codex rule
+- **If you say no,** nothing changes: Codex keeps asking, and the setup continues.
+- **If you say yes,** you confirm less often, but these commands then run outside the protection of the Codex sandbox and can execute code from the repository.
+  If someone puts malicious code there, it can read the passwords and keys on your computer and send them out.
+  Once the rule is committed, it applies to everyone who trusts this repository in Codex.
 
-Initialization installs no allow rule.
-The agent asks separately whether to install one for manual Codex sessions.
-Allowed `./adlc` commands run outside the Codex sandbox and can execute repository-modified runner, configured checks, or tests.
-Malicious changes can read or transmit workstation credentials.
-A committed rule applies to every person who trusts the repository in Codex.
-The optional rule retains prompts for `heavy-run` and `spend run`, with or without `--use-lock-pin`.
-Other ADLC commands can still execute code.
-For an older rule, use the prompt repair in the installed `references/setup.md` and restart Codex before you use `spend run`.
+If you are not sure, say no.
 
-You can decline and continue setup with existing command approvals.
-Draft approval is separate and grants no rule permission.
-Silence, a timeout, cancellation, or an explanation request installs no rule and leaves this choice pending.
-The installer can reuse the same-rule answer on the same workstation, including linked worktrees.
-It stores answers under `~/.codex/adlc/consent/`, keyed by the repository's canonical Git common directory.
-Codex protects that user directory from ordinary workspace sandbox writes.
-The installer does not reuse older answers inside `.git`; setup asks once again if no answer exists in the user directory.
-No rule is installed or expanded merely because another rule already exists.
+---
 
-## Approve and verify the draft
+## Approve the result
 
-The agent shows the actual diff, chosen destinations and documents, excluded tests, budget, and doctor results.
-After you approve that draft, it commits the setup and proves worktree placement, branch naming, setup ordering, and the test feature's configured execution mode and issue link.
-On a compatible 0.2 runner, omitted mode starts one continuing Lead terminal with no separate coordinator.
-The trial also checks explicit coordinator selection and resume of saved modes.
-It removes only its disposable trial resources after checking ownership and completion.
-`./adlc doctor` distinguishes completed checks, unresolved required checks, warnings, and person-only actions.
-A declined optional rule is not a required setup failure.
-A missing connection or sign-in stays unresolved until you complete it.
+The agent shows you exactly what it wants to add to the repository and what it could not check.
+Nothing is committed until you approve.
+
+After your approval, the agent commits the setup and runs a small test feature to prove that everything works.
+If something still needs you, such as a missing sign-in, it says so.
+
+Now you can start your first real feature: see the [ADLC guide](ADLC%20-%20guide.md#start-a-feature).
+
+---
 
 ## Upgrade ADLC
 
-Read the release's **Action needed** notes before upgrading.
-Finish active worktrees on the previous pin before activating `workflow.execution_mode` or repository `lead` preferences.
-These keys require a compatible 0.2 runner; validate them in a candidate installation until a compatible release is published.
-Existing Lead and coordinator features retain their saved mode and owner after a default change.
-Implementing these keys does not publish a release or upgrade a repository pin.
-Ask the agent to upgrade on the default branch and include the release pin, rewritten hooks, project settings, and required YAML migrations in one reviewable commit.
-It runs `./adlc upgrade --version <version>`; `./adlc upgrade` selects the latest published release.
-The command verifies the target before changing tracked files and rewrites managed hooks while retaining unrelated settings.
-Configuration migrations named by the release remain part of the same commit.
+Tell an agent: *"upgrade ADLC to the latest release"*.
+It reads the [changelog](../CHANGELOG.md), makes the changes that the release needs, and puts everything into one commit that you can review.
 
-From **0.1.6 or earlier**, use the two commands below, with the real URL, digest, and version supplied by the target release:
-
-```sh
-./adlc upgrade --requirements-url <url> --requirements-sha256 <sha256>
-./adlc upgrade --version <version>
-```
-
-Do not add `--update-hooks` to the first command: those older releases can duplicate hooks.
-The second command runs the new release, records its version, and rewrites the hooks.
-Validate the migrated configuration before committing.
-Release tags are immutable; never invent a public URL for an unpublished candidate.
-
-After the upgraded pin reaches the target branch, `./adlc orca start` fetches the selected remote base branch before creating new feature worktrees, and `./adlc merge` synchronizes `.adlc/local/` when merging the target branch advances `.adlc/lock`.
-Running features otherwise keep their worktree's pinned release across stage transitions.
-
-For an open stage whose worker turn has ended and whose commands have stopped, `./adlc sync` can activate a merged pin without resetting the stage or discarding uncommitted work.
-Active turns, running commands, and unavailable idle evidence keep the target staged.
-A running harness keeps its loaded hooks until a new session starts.
-An agent does not interrupt work to change the release.
-
-To return to earlier tracked release files, revert the upgrade commit and synchronize; this restores the wrapper, pin, and hooks together.
+You do not have to stop the features that are already running; they can pick up the new version when they merge.
+If the new version causes trouble, ask the agent to revert the upgrade.

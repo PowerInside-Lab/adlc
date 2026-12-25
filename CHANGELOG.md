@@ -13,7 +13,7 @@ Read the entry of each release between the pinned one and the new one before you
   ADLC keeps custom workspace names.
 - Final checks with `selection: true` receive `purpose: before-delivery` or `purpose: delivery`.
   A project can select affected tests before delivery and include failed cases from the last delivery attempt in the repair.
-  See [project test selection](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#project-test-selection-selection-true).
+  See [project test selection](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#project-test-selection-selection-true).
 
 ### Changed
 
@@ -291,7 +291,7 @@ Read the entry of each release between the pinned one and the new one before you
 - When only registered source audits read a safe input, list their case names in `reverse_map.<path>.audit_cases` in `.adlc/test-map.yml`.
   Keep each module in `readers` and each case in `source_audits.all`.
   For changes confined to that input, ADLC can run just those cases and skip unrelated audits and application smoke tests.
-  See the [configuration guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#delivery-extras).
+  See the [configuration guide](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#delivery-extras).
 
 ### Changed
 
@@ -381,7 +381,7 @@ Read the entry of each release between the pinned one and the new one before you
 
 ### New
 
-- Added the `lock` key (`machine` by default, or `none`) on `checks.pytest.<suite>` and `checks.commands` entries in `.adlc/config.yml` (documented in [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#the-machine-wide-test-lock)).
+- Added the `lock` key (`machine` by default, or `none`) on `checks.pytest.<suite>` and `checks.commands` entries in `.adlc/config.yml` (documented in [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#the-machine-wide-test-lock)).
   When every suite and final check that `./adlc verify` or `./adlc merge` starts declares `lock: none`, the run skips waiting on `heavy-run.lock` while preserving stale-input checks and owned-process tracking.
 - Added the read-only `./adlc findings` command (`--since`, `--after-commit`, `--at-commit`) and the bundled `references/review-findings-audit.md` procedure to extract confirmed review findings across active and archived feature records into tab-separated rows for recurring-defect analysis.
 - Added an opt-in `selection: true` contract on `checks.commands` entries in `.adlc/config.yml` (requiring `results_json`, documented in [ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md)).
@@ -724,9 +724,9 @@ Read the entry of each release between the pinned one and the new one before you
 ### New
 
 - `--route <entry>` (`--reviews` alias) on `./adlc orca start` and `./adlc workflow` selects the stage route (`direct`, `plan`, `plan-reviewed`, `spec-reviewed`, `all-reviews`, or `doc-only`, while legacy `document`, `phased`, `planned`, `reviewed`, and high-risk `secured` remain readable), and `--critic` (`--review` alias) on `./adlc orca start`, `./adlc workflow`, and `./adlc runners` selects critic harnesses; conflicting alias pairs fail closed before creating a worktree or writing the record.
-- `workflow.route`, `workflow.stops`, and `workflow.unattended_merge` in `.adlc/config.yml` configure repository-wide workflow defaults, and the `start-only` stop level keeps initial direction agreement while omitting `accept` and the final `merge` prompt ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#workflow)).
+- `workflow.route`, `workflow.stops`, and `workflow.unattended_merge` in `.adlc/config.yml` configure repository-wide workflow defaults, and the `start-only` stop level keeps initial direction agreement while omitting `accept` and the final `merge` prompt ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#workflow)).
   When `workflow.unattended_merge` is `true`, automatic exact requests below high risk use `no-stops` and requests needing direction agreement use `start-only`; transitioning into high risk promotes `no-stops` to `end-only` and `start-only` to `start-and-end`, including explicit stops chosen before risk classification.
-- `--base-branch <branch>` on `./adlc orca start` and `./adlc begin specification`, together with optional `base_branch` and `protected_branches` (default `[prod, production]`) in `.adlc/config.yml`, cuts feature worktrees from, runs diffs, test selection, critic briefs, and batch regression checks against, and delivers verified merges into a full remote branch without changing `origin/HEAD` ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20configuration.md#base-and-protected-branches) and [ADLC Operator Guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20guide.md#branching-parallel-waves-and-production-hotfixes)).
+- `--base-branch <branch>` on `./adlc orca start` and `./adlc begin specification`, together with optional `base_branch` and `protected_branches` (default `[prod, production]`) in `.adlc/config.yml`, cuts feature worktrees from, runs diffs, test selection, critic briefs, and batch regression checks against, and delivers verified merges into a full remote branch without changing `origin/HEAD` ([ADLC configuration](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#base-and-protected-branches) and [ADLC Operator Guide](https://github.com/PowerInside-Lab/adlc/blob/main/src/adlc/resources/references/configuration.md#branching-parallel-waves-and-production-hotfixes)).
   Protected destinations retain operator `merge` approval across workflow overrides and target refreshes, and `./adlc orca start` verifies that completed same-repository Linear blockers reached the dependent feature's target branch.
 
 ### Changed
