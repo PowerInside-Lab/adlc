@@ -63,7 +63,6 @@ _CONFIG_TOP_KEYS = frozenset(
         "spending",
         "browser",
         "regression",
-        "coordinator",
         "lead",
         "workflow",
         "base_branch",
@@ -209,7 +208,6 @@ class WorkflowConfig:
     route: str = ""
     stops: str = ""
     unattended_merge: bool = False
-    execution_mode: str = "lead"
 
 
 @dataclass(frozen=True)
@@ -230,9 +228,6 @@ class ProjectConfig:
     spending: SpendingConfig | None = None
     browser: bool = False
     regression: RegressionConfig | None = None
-    #: The project's coordinator choice: `tool`, and optional `model` and
-    #: `effort`; empty when absent.
-    coordinator: dict[str, str] = field(default_factory=dict)
     lead: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
@@ -1129,22 +1124,6 @@ def _parse_regression(
     )
 
 
-def _parse_coordinator(raw: Any, source: str) -> dict[str, str]:
-    """The shape alone: a later release's policy can refuse a value that the
-    release of an earlier commit allowed, and a verification also parses the
-    configuration of an earlier commit (the rule of `retired_keys`), so
-    `./adlc validate` and the coordinator start check the policy."""
-    if raw is None:
-        return {}
-    data = _require_string_map(raw, source, "coordinator")
-    unknown = sorted(set(data) - {"tool", "model", "effort"})
-    if unknown:
-        raise _fail(source, f"unknown `coordinator` key(s): {', '.join(unknown)}")
-    if "tool" not in data:
-        raise _fail(source, "`coordinator.tool` must name the coordinator harness")
-    return data
-
-
 def _parse_lead(raw: Any, source: str) -> dict[str, dict[str, str]]:
     data = _require_mapping(raw, source, "lead")
     for key in data:
@@ -1165,19 +1144,10 @@ def _parse_workflow(raw: Any, source: str) -> WorkflowConfig:
     from adlc import stops
 
     data = _require_mapping(raw, source, "workflow")
-    unknown = sorted(
-        set(data) - {"route", "stops", "unattended_merge", "execution_mode"}
-    )
+    unknown = sorted(set(data) - {"route", "stops", "unattended_merge"})
     if unknown:
         raise _fail(source, f"unknown `workflow` key(s): {', '.join(unknown)}")
     selected: dict[str, Any] = {}
-    if "execution_mode" in data:
-        mode = _require_string(
-            data["execution_mode"], source, "workflow.execution_mode"
-        )
-        if mode not in ("lead", "coordinator"):
-            raise _fail(source, "workflow.execution_mode must be lead or coordinator")
-        selected["execution_mode"] = mode
     for part in ("route", "stops"):
         if part not in data:
             continue
@@ -1246,7 +1216,6 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
     spending = _parse_spending(data.get("spending"), source, root)
     browser = _parse_browser(data.get("browser"), source)
     regression = _parse_regression(data.get("regression"), source, root)
-    coordinator = _parse_coordinator(data.get("coordinator"), source)
     workflow = (
         _parse_workflow(data["workflow"], source)
         if "workflow" in data
@@ -1267,7 +1236,6 @@ def _parse_config_text(text: str, root_str: str) -> ProjectConfig:
         spending=spending,
         browser=browser,
         regression=regression,
-        coordinator=coordinator,
         lead=_parse_lead(data["lead"], source) if "lead" in data else {},
     )
 
@@ -1759,8 +1727,7 @@ def _derive_inputs(root: Path, declarations: TestMapConfig) -> TestMapConfig:
     code_files = (
         "adlc", "AGENTS.md", "CLAUDE.md",
         *(tree + "README.md" for tree in records),
-        ".claude/adlc-coordinator.settings.json",
-        ".codex/adlc-worker.hooks.json", ".codex/adlc-coordinator.hooks.json",
+        ".codex/adlc-worker.hooks.json",
         ".codex/rules/adlc.rules",
     )
     always = {

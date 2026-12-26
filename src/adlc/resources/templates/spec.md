@@ -48,7 +48,7 @@ The abstract form "The owner gets an email that names the person and the change.
 
 <The checks the operator can run in the real environment to see that the feature is done: the local environment or `./adlc` on a real record.
 Write one bullet or numbered item for each check, stating what the operator does and what they see.
-The section needs at least one item, because the acceptance worker tries each item and specification completion refuses a section without one.
+The section needs at least one item, because the Lead tries each item and specification completion refuses a section without one.
 Take the items from the Linear issue's "Done when" list and make each checkable; move every other goal and security need of the issue into this specification.
 Preserve applicable supplied values and name each source: the issue URL and request passage, or the recorded operator answer's decision id.
 For an improvement without a value, measure before and after on the same input and record both values, with no minimum.
@@ -74,7 +74,7 @@ Omit it for a feature that no model evaluation checks. -->
 <Each case of the evaluation: its situation and, under it, what a good reply does in that situation.
 The conversation of `Steps` is the first case.
 Write a criterion under its own case only; a criterion of one case does not apply to a case with a different situation.
-The plan, the implement worker, and the code review take the cases and criteria from here and add none; a case that the work needs later enters this section first, under `### Changes after agreement`.>
+The plan, the implementation, and the code review take the cases and criteria from here and add none; a case that the work needs later enters this section first, under `### Changes after agreement`.>
 
 <!-- Insert Screen contract only when the request or linked issue names a design reference,
 or repository rules explicitly require a mockup phase.

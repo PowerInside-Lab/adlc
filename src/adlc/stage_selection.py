@@ -544,9 +544,6 @@ class Selection:
     need: str = ""
     source: str = ""
     label: str = ""
-    #: The quota line of the candidates this selection judged, when the
-    #: caller passed a reading; the driver prints it beside the choice.
-    quota: str = ""
 
     @property
     def cell(self) -> str:
@@ -577,10 +574,9 @@ def select_stage(
     as_of: workflow_rules.AsOf | None = None,
     extra_producers: tuple[tuple[str, str], ...] = (),
     reading: quota.Reading | None = None,
-    operator_build: str = "",
     review_preference: dict[str, str] | None = None,
 ) -> Selection | None:
-    """One shared selector for the brief, the completion advice, and the driver.
+    """One shared selector for the brief, the completion advice, and the Lead.
 
     A review takes the eligible reviewer the feature has used least; `build`
     and `light` take the build harness; `resolve` is the author's return, so it
@@ -592,10 +588,9 @@ def select_stage(
     specification, and a writing resolve of its reviews under a saved
     selection, take the specification selection (`_specification`).
 
-    Only the driver passes `reading`, the quota of its command: a reviewer
-    or an automatic author at the cutoff yields (`_select_reviewer`,
-    `_move`). Without it the brief, the advice, the timeline, and the audit
-    select as before and never start `orca`.
+    Only a critic launch passes `reading`, the quota of its command: a
+    reviewer at the cutoff yields (`_select_reviewer`). Without it the brief,
+    the advice, the timeline, and the audit never start `orca`.
     """
     if not stage:
         return None
@@ -615,23 +610,16 @@ def select_stage(
             reading=reading,
             preference=review_preference,
         )
-    return _move(
+    return _select_author(
         table,
         state,
         stage,
-        _select_author(
-            table,
-            state,
-            stage,
-            runners,
-            build,
-            reviews=reviews,
-            review_text=review_text,
-            as_of=as_of,
-            extra_producers=extra_producers,
-        ),
-        reading,
-        operator_build,
+        runners,
+        build,
+        reviews=reviews,
+        review_text=review_text,
+        as_of=as_of,
+        extra_producers=extra_producers,
     )
 
 
@@ -647,7 +635,7 @@ def _select_author(
     as_of: workflow_rules.AsOf | None,
     extra_producers: tuple[tuple[str, str], ...],
 ) -> Selection | None:
-    """The selection of a stage that is not a critic, before the quota."""
+    """The selection of a stage that is not a critic."""
     if stage in runners.stages:
         return _at(table, state, stage, STAGE_CLASSES.get(stage, "build"), build)
     if stage == workflow_rules.ACCEPT:
@@ -748,77 +736,10 @@ def _specification(
     )
 
 
-def selection_at(
-    table: policy.Policy,
-    state: dict[str, Any],
-    stage: str,
-    stage_class: str,
-    tool: str,
-    *,
-    reading: quota.Reading | None = None,
-    operator_build: str = "",
-) -> Selection | None:
-    """The record's current cell of `stage_class` on a harness already chosen:
-    an author's own harness when its session is reopened, and the light cell
-    of that harness for a launch whose only job is presenting an approval.
-    With the driver's `reading`, an automatic harness at the cutoff yields as
-    in `select_stage`."""
-    return _move(
-        table,
-        state,
-        stage,
-        _at(table, state, stage, stage_class, tool),
-        reading,
-        operator_build,
-    )
-
-
 def is_installed(table: policy.Policy, tool: str) -> bool:
     """Whether `tool` is a policy harness whose executable is on PATH."""
     harness = table.harness(tool)
     return bool(harness and which(harness.command))
-
-
-def build_pairs(
-    table: policy.Policy,
-    state: dict[str, Any],
-    stage_class: str,
-    excluded: tuple[str, ...],
-    *,
-    need: str = "",
-    installed_only: bool = False,
-    reading: quota.Reading | None = None,
-) -> list[tuple[str, str]]:
-    """Each build harness outside `excluded`, in policy order, with its model
-    of the record's `stage_class` cell, or of the specification `need`, after
-    its quota route under `reading`."""
-    return [
-        (tool, candidate.model)
-        for tool in table.build_harness
-        if tool not in excluded
-        and (not installed_only or is_installed(table, tool))
-        and (
-            candidate := _cell_candidate(
-                table, state, tool, stage_class, need, reading=reading
-            )
-        )
-    ]
-
-
-def _cell_candidate(
-    table: policy.Policy,
-    state: dict[str, Any],
-    tool: str,
-    stage_class: str,
-    need: str,
-    *,
-    reading: quota.Reading | None = None,
-) -> policy.Candidate | None:
-    if need:
-        candidate = table.specification_candidate(tool, need)
-    else:
-        candidate = table.candidate(tool, stage_class, policy.complexity_of(state))
-    return routed(table, tool, candidate, reading)
 
 
 def routed(
@@ -868,131 +789,6 @@ def _route_selection(
             for part in (chosen.reason, f"{chosen.model} is at the cutoff ({over}); quota route")
             if part
         ),
-    )
-
-
-def most_quota(
-    table: policy.Policy,
-    state: dict[str, Any],
-    stage_class: str,
-    reading: quota.Reading,
-    excluded: tuple[str, ...],
-    *,
-    need: str = "",
-) -> str:
-    """The build harness outside `excluded` with the most remaining quota
-    below the cutoff, each judged at its own candidate of the cell (of the
-    `need`, for a specification); "" when none remains.
-
-    When one of them has no reading, the first in policy order below the
-    cutoff, because a missing reading keeps today's order (`model-policy.md`,
-    "Quota"); equal quota also goes to the policy order.
-    """
-    below = [
-        pair
-        for pair in build_pairs(
-            table,
-            state,
-            stage_class,
-            excluded,
-            need=need,
-            installed_only=True,
-            reading=reading,
-        )
-        if not reading.at_cutoff(*pair)
-    ]
-    if not below:
-        return ""
-    return reading.order(below)[0][0]
-
-
-def _move(
-    table: policy.Policy,
-    state: dict[str, Any],
-    stage: str,
-    chosen: Selection | None,
-    reading: quota.Reading | None,
-    operator_build: str,
-) -> Selection | None:
-    """`chosen`, or, when it is automatic and its harness and model are at the
-    quota cutoff, the same cell (or need) on the build harness with the most
-    quota left; None when none is below the cutoff.
-
-    The move saves no exclusion: a reading is a fact of one command, so the
-    harness is a candidate again when its window ends. An operator's choice
-    launches also at the cutoff (`_chosen_by_operator`).
-    """
-    if chosen is None or reading is None:
-        return chosen
-    runners = policy.runners_of(state)
-    pairs = build_pairs(
-        table,
-        state,
-        chosen.stage_class,
-        runners.excluded,
-        need=chosen.need,
-        installed_only=True,
-        reading=reading,
-    )
-    text = reading.text([*pairs, (chosen.tool, chosen.model)])
-    over = reading.at_cutoff(chosen.tool, chosen.model)
-    installed = is_installed(table, chosen.tool)
-    if _chosen_by_operator(runners, stage, chosen, operator_build) or (
-        not over and installed
-    ):
-        return replace(chosen, quota=text)
-    tool = most_quota(
-        table, state, chosen.stage_class, reading, runners.excluded, need=chosen.need
-    )
-    candidate = _cell_candidate(
-        table, state, tool, chosen.stage_class, chosen.need, reading=reading
-    )
-    if candidate is None:
-        return None
-    move_reason = (
-        f"{chosen.tool} is at the quota cutoff ({over}); the most quota left"
-        if over
-        else f"{chosen.tool} executable is unavailable on PATH; the most quota left"
-    )
-    return replace(
-        chosen,
-        tool=tool,
-        model=candidate.model,
-        effort=candidate.effort,
-        reason="; ".join(
-            part
-            for part in (
-                chosen.reason,
-                move_reason,
-            )
-            if part
-        ),
-        quota=text,
-    )
-
-
-def _chosen_by_operator(
-    runners: policy.Runners, stage: str, chosen: Selection, operator_build: str
-) -> bool:
-    """Whether an operator's choice produced `chosen`: its harness is the
-    operator's build, or an exact stage choice, an explicit light or plan
-    model, or an operator's specification model names it while that harness
-    is not excluded (`_at` moves an excluded one to the effective build)."""
-    if operator_build and chosen.tool == operator_build:
-        return True
-    explicit = runners.stages.get(stage) or (
-        runners.light
-        if chosen.stage_class == "light"
-        else runners.plan
-        if chosen.stage_class == "plan"
-        else None
-    )
-    if explicit is None and chosen.source == "operator":
-        explicit = runners.specification
-    return (
-        explicit is not None
-        and explicit.tool == chosen.tool
-        and explicit.tool not in runners.excluded
     )
 
 
@@ -1096,8 +892,6 @@ def _reviewer_refusal(
     runners: policy.Runners,
     tool: str,
     candidate: policy.Candidate | None,
-    runs: tuple[tuple[str, str], ...],
-    *, lead: bool = False,
 ) -> str:
     """The ordered eligibility checks shared by selection and its hold reason."""
     harness = table.harness(tool)
@@ -1111,13 +905,6 @@ def _reviewer_refusal(
         return f"reviewer executable {harness.command} is unavailable on PATH"
     if candidate is None or not harness.supports(candidate.model, candidate.effort):
         return f"reviewer {tool} has no supported model/effort pair"
-    if lead:
-        return ""
-    provider = table.provider_of(tool, candidate.model)
-    if provider == policy.UNKNOWN:
-        return f"reviewer {tool} model provider is unknown"
-    if _shares_producer(table, tool, candidate.model, provider, runs):
-        return f"reviewer {tool} shares a producer's provider ({provider})"
     return ""
 
 
@@ -1152,7 +939,6 @@ def _select_reviewer(
         extra_producers=extra_producers,
         table=table,
     )
-    lead = state.get("execution_mode") == "lead"
     unproved = _has_unbounded_producer(table, runs)
 
     def independent(tool: str, model: str) -> bool:
@@ -1163,8 +949,8 @@ def _select_reviewer(
 
     if selected := runners.stage_selection(stage):
         candidate = policy.Candidate(selected.model, selected.effort)
-        reason = _reviewer_refusal(table, runners, selected.tool, candidate, runs, lead=lead)
-        if reason or (lead and reading and reading.at_cutoff(selected.tool, selected.model)):
+        reason = _reviewer_refusal(table, runners, selected.tool, candidate)
+        if reason or (reading and reading.at_cutoff(selected.tool, selected.model)):
             return None
         return _at(
             table,
@@ -1175,13 +961,13 @@ def _select_reviewer(
             override=selected,
             independent=independent(selected.tool, selected.model),
             reason="" if independent(selected.tool, selected.model) else (
-                "producer overlap or unknown provider" if lead else "a producer is unknown, so independence is unproved"
+                "producer overlap or unknown provider"
             ),
         )
-    eligible = _independent_reviewers(
-        table, runners, stage_class, complexity, runs, preference=preference, reading=reading, lead=lead
+    eligible = _eligible_reviewers(
+        table, runners, stage_class, complexity, preference=preference, reading=reading
     )
-    if lead and stage_class == "review" and not runners.review:
+    if stage_class == "review" and not runners.review:
         configured = table.lead_order("review", table.reviewers)
         eligible.sort(key=lambda pair: configured.index(pair[0]))
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
@@ -1195,14 +981,11 @@ def _select_reviewer(
         )
         for tool, _model in eligible
     }
-    text = ""
     if reading is not None:
-        text = reading.text(eligible)
         eligible = [pair for pair in eligible if not reading.at_cutoff(*pair)]
     if not eligible:
         return None
-    if lead:
-        eligible = [pair for pair in eligible if independent(*pair)] or eligible
+    eligible = [pair for pair in eligible if independent(*pair)] or eligible
     chosen = (
         reading.order(eligible, used=used, preferred=(preference or {}).get("tool", ""))
         if reading is not None
@@ -1216,7 +999,7 @@ def _select_reviewer(
         chosen,
         independent=independent(chosen, dict(eligible)[chosen]),
         reason="" if independent(chosen, dict(eligible)[chosen]) else (
-            "producer overlap or unknown provider" if lead else "a producer is unknown, so independence is unproved"
+            "producer overlap or unknown provider"
         ),
         override=(
             policy.ModelSelection(
@@ -1236,8 +1019,7 @@ def _select_reviewer(
     )
     if selection and preference and chosen == preference.get("tool"):
         selection = replace(selection, label="repository critic preference")
-    selection = _route_selection(table, selection, reading)
-    return replace(selection, quota=text) if selection and text else selection
+    return _route_selection(table, selection, reading)
 
 
 def _reviewer_candidate(
@@ -1256,20 +1038,17 @@ def _reviewer_candidate(
     )
 
 
-def _independent_reviewers(
+def _eligible_reviewers(
     table: policy.Policy,
     runners: policy.Runners,
     stage_class: str,
     complexity: str,
-    runs: tuple[tuple[str, str], ...],
     *,
-    preference: dict[str, str] | None = None,
-    reading: quota.Reading | None = None,
-    lead: bool = False,
+    preference: dict[str, str] | None,
+    reading: quota.Reading | None,
 ) -> list[tuple[str, str]]:
     """The configured reviewers that pass `_reviewer_refusal`, with their
-    model of the cell after its quota route, in list order: independence is
-    judged on the model that would run."""
+    model of the cell after its quota route, in list order."""
     return [
         (tool, candidate.model)
         for tool in runners.review or table.reviewers
@@ -1278,7 +1057,7 @@ def _independent_reviewers(
                 table, tool, stage_class, complexity, preference, reading
             )
         )
-        and not _reviewer_refusal(table, runners, tool, candidate, runs, lead=lead)
+        and not _reviewer_refusal(table, runners, tool, candidate)
     ]
 
 
@@ -1311,82 +1090,30 @@ def preferred_candidate(
 def selection_hold_reason(
     table: policy.Policy,
     state: dict[str, Any],
-    stage: str = "",
+    stage: str,
     *,
-    phases: tuple[str, ...] = (),
-    target: str = "",
-    extra_producers: tuple[tuple[str, str], ...] = (),
     reading: quota.Reading | None = None,
     review_preference: dict[str, str] | None = None,
 ) -> str:
-    """Why the selection of `stage` (else the record's next stage) with the
-    same arguments chose no harness. Every reason starts `usage-limit: `,
+    """Why the selection of `stage` with the same arguments chose no harness.
+    With a build harness left, only a critic stage has none. Every reason starts `usage-limit: `,
     because each names harnesses that are excluded, at the quota cutoff, or
     unavailable."""
     runners = policy.runners_of(state)
     if not policy.effective_build(table, runners):
         return "usage-limit: every build harness is excluded"
-    if not stage:
-        following = workflow_rules.derive_next_stage(state)
-        stage, phases = following.stage, following.phases
-    if stage not in workflow_rules.CRITIC_STAGES:
-        # With a build harness left, only the quota move chooses none.
-        base = select_stage(table, state, stage, phases=phases, target=target)
-        stage_class = base.stage_class if base else ""
-        pairs = build_pairs(
-            table,
-            state,
-            "light" if stage == "present" else stage_class,
-            runners.excluded,
-            need=base.need if base else "",
-            installed_only=True,
-            reading=reading,
-        )
-        return (
-            "usage-limit: every automatic build harness is excluded, unavailable, or "
-            f"at the cutoff ({(reading or quota.Reading()).text(pairs)})"
-        )
-    runs = producer_runs(
-        state, stage, phases, target, extra_producers=extra_producers, table=table
-    )
     selected = runners.stage_selection(stage)
-    if state.get("execution_mode") == "lead":
-        reasons = []
-        for tool in ([selected.tool] if selected else runners.review or table.reviewers):
-            candidate = policy.Candidate(selected.model, selected.effort) if selected else _reviewer_candidate(
-                table, tool, STAGE_CLASSES[stage], policy.complexity_of(state), review_preference, reading
-            )
-            refusal = _reviewer_refusal(table, runners, tool, candidate, runs, lead=True)
-            if not refusal and candidate and reading and (over := reading.at_cutoff(tool, candidate.model)):
-                refusal = f"{tool} {candidate.model} is at the quota cutoff ({over})"
-            if refusal:
-                reasons.append(refusal)
-        return "usage-limit: " + (", ".join(reasons) or "no eligible critic under the selected model restrictions")
-    if selected:
-        reason = _reviewer_refusal(
-            table,
-            runners,
-            selected.tool,
-            policy.Candidate(selected.model, selected.effort),
-            runs,
+    reasons = []
+    for tool in ([selected.tool] if selected else runners.review or table.reviewers):
+        candidate = policy.Candidate(selected.model, selected.effort) if selected else _reviewer_candidate(
+            table, tool, STAGE_CLASSES[stage], policy.complexity_of(state), review_preference, reading
         )
-        if reason:
-            return f"usage-limit: {reason}"
-    reason = (
-        "usage-limit: every eligible reviewer is excluded, unavailable, lacks "
-        "headless support, or shares a producer's provider"
-    )
-    independent = _independent_reviewers(
-        table,
-        runners,
-        STAGE_CLASSES[stage],
-        policy.complexity_of(state),
-        runs,
-        reading=reading,
-    )
-    if reading is None or not independent:
-        return reason
-    return f"{reason}, or is at the cutoff ({reading.text(independent)})"
+        refusal = _reviewer_refusal(table, runners, tool, candidate)
+        if not refusal and candidate and reading and (over := reading.at_cutoff(tool, candidate.model)):
+            refusal = f"{tool} {candidate.model} is at the quota cutoff ({over})"
+        if refusal:
+            reasons.append(refusal)
+    return "usage-limit: " + (", ".join(reasons) or "no eligible critic under the selected model restrictions")
 
 
 def _at(

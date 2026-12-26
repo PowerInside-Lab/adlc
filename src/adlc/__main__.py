@@ -5,9 +5,8 @@ virtual environment with `.agents/skills/adlc/scripts` on `PYTHONPATH`, so the
 command runs against the checked-out tooling and not against whatever `python`
 happens to be first on the operator's path.
 
-`hook record-event` and `hook pre-tool-use` decide before `adlc.control` is
-imported: that import costs several times either hook's own start, and both run
-for every tool call of every worker.
+`hook pre-tool-use` decides before `adlc.control` is imported: that import costs
+several times the hook's own start, and it runs for every edit of every agent.
 """
 
 from __future__ import annotations
@@ -65,10 +64,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(arguments: list[str]) -> int:
-    if arguments[:2] == ["hook", "record-event"]:
-        from adlc import events
-
-        return events.main(arguments[2:])
     if arguments == ["hook", "pre-tool-use"]:
         code = _pre_tool_use()
         if code is not None:

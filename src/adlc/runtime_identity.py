@@ -54,15 +54,12 @@ class RuntimeIdentity:
 
 _UNKNOWN_IDENTITY = RuntimeIdentity(UNKNOWN, UNKNOWN, UNKNOWN)
 
-#: The variables a driven worker receives from the driver: the harness it was
+#: The variables an agent receives from its launch: the harness it was
 #: launched as, and the model and effort of that launch. They are the fallback
 #: after measurement, never a replacement for it.
 LAUNCH_TOOL = "ADLC_LAUNCH_TOOL"
 LAUNCH_MODEL = "ADLC_LAUNCH_MODEL"
 LAUNCH_EFFORT = "ADLC_LAUNCH_EFFORT"
-#: Set in a driven worker's environment: the Orca run the driver bound. Its
-#: presence is what tells a completion that the driver makes the next hop.
-DRIVER_RUN = "ADLC_DRIVER_RUN"
 #: Set when ADLC launches Grok with an explicit `--session-id` or `--resume`.
 GROK_SESSION = "ADLC_GROK_SESSION_ID"
 #: Set by a headless runner so Grok's ancestor-PID walk stops before the
@@ -91,7 +88,7 @@ def resolve(
     """The effective identity for ``tool``, in the policy's resolver order.
 
     Each of ``model`` and ``effort`` takes the first source that supplies it:
-    the session measurement, the driver's launch values, then the explicit
+    the session measurement, ADLC's launch values, then the explicit
     arguments. The provider always comes from the policy's family mapping; a
     measured Codex provider that disagrees with it leaves ``unknown``.
     Completion can retain the matching open run only when no current source
@@ -218,7 +215,7 @@ def _measured(
 
 
 def _launched(tool: str, environment: Mapping[str, str]) -> RuntimeIdentity:
-    """The driver's launch values, only when they were launched for this tool."""
+    """ADLC's launch values, only when they were launched for this tool."""
     if environment.get(LAUNCH_TOOL, "") != tool:
         return _UNKNOWN_IDENTITY
     return RuntimeIdentity(

@@ -498,11 +498,6 @@ class LeaseHandle:
             return self._active and not self._lost and not self._closed
 
     @property
-    def lost(self) -> bool:
-        with self._lock:
-            return self._lost
-
-    @property
     def held_oid(self) -> str:
         with self._lock:
             return self._held_oid

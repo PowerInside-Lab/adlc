@@ -79,17 +79,11 @@ COMMAND_REFERENCES: tuple[tuple[str, str], ...] = (
         "tool-invocation.md",
         "consult for a browser trial page or a process that still runs",
     ),
-)
-#: The one command reference that depends on the execution mode.
-LEAD_REFERENCE = (
-    "lead-ownership.md",
-    "Lead mode: consult before you delegate work, launch a critic, or recover "
-    "this session",
-)
-WORKER_REFERENCE = (
-    "worker-reports.md",
-    "coordinator mode: follow when an `./adlc` command fails and for your "
-    "completion report",
+    (
+        "lead-ownership.md",
+        "consult before you delegate work, launch a critic, or recover this "
+        "session, and when an `./adlc` command fails",
+    ),
 )
 #: The "Read at" cell of a stage that reads every section of the file.
 WHOLE_FILE = ("whole file",)
@@ -111,10 +105,10 @@ def evaluate(
     target: str = "",
 ) -> stage_selection.Verdict:
     """Read the running configuration against the policy, for this stage."""
-    from adlc import coordination
+    from adlc import driver_state
 
     table = policy.load(root)
-    extra_producers = coordination.delivery_repair_producers(ws, table, stage=stage)
+    extra_producers = driver_state.delivery_repair_producers(ws, table, stage=stage)
     return stage_selection.verdict_of(
         table,
         ws.state,
@@ -287,9 +281,9 @@ def _derived_target(
                 True,
                 phase_coverage.pending,
             )
-        if ws.state.get("execution_mode") == "lead" and not plan:
+        if not plan:
             return Target(str(declared.get("feature_spec") or declared.get("spec") or "the approved request"), True)
-        return Target(plan or "no plan is declared yet", True, _declared_phases(ws))
+        return Target(plan, True, _declared_phases(ws))
     if stage in ("code-review", "code-security-review"):
         from adlc import merge
 
@@ -583,7 +577,6 @@ def render(
     completion: str,
     applied: list[str] | None = None,
     identity_source: str = "",
-    request: str = "",
     lead_critic: dict[str, Any] | None = None,
 ) -> str:
     """The whole brief for one stage run."""
@@ -621,7 +614,7 @@ def render(
             *_operator_decision_lines(parsed),
             "Use the guide for review criteria and the template for report structure. "
             "The Lead alone runs lifecycle commands, tests and commits, and handles operator decisions. "
-            "Skip those worker steps in the references. Read the checkout without modifying it "
+            "Skip those steps in the references. Read the checkout without modifying it "
             "except for the assigned outputs. Include process notes in the report.",
             *summary_lines(root, parsed, ws.slug),
             *_reading_lines(root, parsed, stage, verdict, target.phases, lead_critic=True),
@@ -650,7 +643,7 @@ def render(
     if parsed.get("execution_mode") == "lead":
         choice = parsed["lead"]["selection"]
         lines += [
-            "  Execution mode: Lead Author; this session owns lifecycle writes.",
+            "  Lead Author: this session owns lifecycle writes.",
             f"  Saved Lead: {choice['tool']} {choice['model']} effort {choice['effort']}.",
             "  Keep this author through the selected lifecycle and present operator decisions here.",
             "  Checkpoint before waits; reconcile with `./adlc lead resume` after interruption.",
@@ -664,8 +657,8 @@ def render(
         lines += ["", "Applied:", *(f"  - {line}" for line in applied)]
     lines += ["", f"Next ids: {next_ids(parsed)}"]
     lines += ["", *summary_lines(root, parsed, ws.slug)]
-    # coordination imports this module; defer the reverse import until render.
-    from adlc.coordination import browser_brief
+    # `browser` imports modules that import this one.
+    from adlc.browser import browser_brief
 
     browser_lines = browser_brief(root, ws.slug)
     if browser_lines:
@@ -683,10 +676,10 @@ def render(
     if stage == "plan-review":
         lines += plan_check_lines(root, parsed)
     lines += ["", *_policy_lines(verdict, model, effort, identity_source)]
-    from adlc import coordination
+    from adlc import driver_state
 
     table = policy.load(root)
-    extra_producers = coordination.delivery_repair_producers(ws, table, stage=stage)
+    extra_producers = driver_state.delivery_repair_producers(ws, table, stage=stage)
     selection = stage_selection.select_stage(
         table,
         parsed,
@@ -705,9 +698,6 @@ def render(
                 table,
                 parsed,
                 stage,
-                phases=target.phases,
-                target=target.text,
-                extra_producers=extra_producers,
             )
         )
     lines += [
@@ -726,7 +716,6 @@ def render(
                 complexity=verdict.complexity,
                 label=verdict.label,
             ),
-            request,
         ),
     ]
     if stage == "resolve":
@@ -780,7 +769,7 @@ def render(
 
 def implementation_phase_ids(ws: Workspace, target: Target) -> tuple[str, ...]:
     """Use the run's phase target, or suggest an identifier without saving it."""
-    if ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state) and not target.phases:
+    if not lifecycle.has_inventory(ws.state) and not target.phases:
         return ()
     run = lifecycle.open_run(ws.state)
     persisted = tuple(str(phase) for phase in (run or {}).get("phases") or ())
@@ -790,7 +779,7 @@ def implementation_phase_ids(ws: Workspace, target: Target) -> tuple[str, ...]:
 def _implementation_sequence(ws: Workspace, target: Target) -> list[str]:
     """Print phase commands at the existing code-and-test completion boundary."""
     run = lifecycle.open_run(ws.state)
-    direct = ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state) and not target.phases
+    direct = not lifecycle.has_inventory(ws.state) and not target.phases
     if ((run or {}).get("repair") is True or target.text == "post-acceptance repair"
         or direct):
         return [
@@ -924,7 +913,6 @@ def restriction_lines(
     stage: str,
     target: str,
     selection: stage_selection.Selection | None,
-    request: str = "",
 ) -> list[str]:
     """Derive executor instructions from the existing settings and decisions."""
     table = policy.load(root)
@@ -934,15 +922,7 @@ def restriction_lines(
         "critic: assessment only; write the assigned review and commit it; "
         "the object's author presents questions and approvals"
         if critic
-        else (
-            "presentation: present the existing approval; run no stage"
-            if stage == "present"
-            else (
-                "delivery: prepare and verify the merge; the operator decides its approval"
-                if stage == "delivery"
-                else "author: complete only the assigned stage and phases; present its required questions and approvals"
-            )
-        )
+        else "author: complete only the assigned stage and phases; present its required questions and approvals"
     )
     build = policy.effective_build(table, runners)
     reviewers = tuple(
@@ -981,11 +961,6 @@ def restriction_lines(
             "  Completion: preserve saved completion proof and verify before acceptance; exclusions never authorize an uncertain-start retry or a second editor.",
             *_operator_decision_lines(record),
         ]
-        if request:
-            lines += [
-                "  Saved feature request (scope and restrictions; current settings and later operator decisions take precedence; perform only this assignment):",
-                request,
-            ]
         return lines
     lines += [
         f"  Build harness: {build or 'none eligible'} ({'feature setting' if runners.build else 'inherited policy'}).",
@@ -1042,15 +1017,10 @@ def restriction_lines(
         f"  Chooser executors: {', '.join(chooser_tools) or 'none eligible'} (inherited policy, subject to saved operator restrictions).",
         "  Prediction executor: existing prediction settings, subject to feature exclusions and saved operator restrictions; no feature prediction override is stored.",
         f"  Other models and efforts: current {policy.POLICY_PATH} cells; no additional feature model restriction unless stated in the operator decisions below.",
-        f"  Intermediate formal verification: {_verification_checks(stage)}; {_test_runs(stage, str(record.get('slug')))}; a direct pytest start is refused in a worker session. Final selected tests run during merge preparation after close and retain valid completed cases.",
+        f"  Intermediate formal verification: {_verification_checks(stage)}; {_test_runs(stage, str(record.get('slug')))}; a direct pytest start is refused in an agent session of an open stage. Final selected tests run during merge preparation after close and retain valid completed cases.",
         "  Completion: preserve saved completion proof and verify before acceptance; exclusions never authorize an uncertain-start retry or a second editor.",
     ]
     lines += _operator_decision_lines(record)
-    if request:
-        lines += [
-            "  Saved feature request (scope and restrictions; current settings and later operator decisions take precedence; perform only this assignment):",
-            request,
-        ]
     return lines
 
 
@@ -1097,7 +1067,7 @@ def process_note_lines(slug: str) -> list[str]:
     """When a stage agent records a process note, and the command.
 
     Every harness reads the brief first, so the instruction reaches a critic
-    on any tool. The assessment is the coordinator's kind, and the delivery
+    on any tool. The assessment is no stage agent's kind, and the delivery
     repair is the close procedure's note for a failed delivery check, so
     neither is offered.
     """
@@ -1301,10 +1271,8 @@ def _command_reference_lines(
     A Lead critic gets none: the Lead imports its report and runs the record
     commands. A file without a row for the stage is not listed.
     """
-    lead = parsed.get("execution_mode") == "lead"
-    references = (*COMMAND_REFERENCES, LEAD_REFERENCE if lead else WORKER_REFERENCE)
     lines = []
-    for reference, condition in references:
+    for reference, condition in COMMAND_REFERENCES:
         sections = read_at(root, reference, stage.replace("-", " "))
         if not sections:
             continue
@@ -2185,7 +2153,7 @@ def _standing_stop_lines(
 ) -> list[str]:
     """The operator's standing stops on the covered reviews, and what to do.
 
-    Identify stopped findings so the worker does not repeat a spending
+    Identify stopped findings so the Lead does not repeat a spending
     question the operator stopped. An ordinary resolve works only the
     unstopped findings. A disposition resolve only records the operator's
     decision on each stopped finding.
@@ -2244,7 +2212,7 @@ def _standing_stop_lines(
     if _is_disposition(parsed, target):
         return [
             *lines,
-            "Disposition: every remaining finding is stopped, so no worker can "
+            "Disposition: every remaining finding is stopped, so no agent can "
             "complete it. This run does only these actions:",
             *_disposition_actions(slug, waits, blocks),
         ]
@@ -2381,7 +2349,7 @@ def _policy_lines(
 
     A mismatch is a deviation the record carries; no agent can change the model
     it runs on, so a question here would spend the operator's attention on a
-    choice the driver or the next terminal makes anyway.
+    choice the next terminal makes anyway.
     """
     lines = [
         f"Model: {model} ({verdict.provider}, effort {effort}) for the "

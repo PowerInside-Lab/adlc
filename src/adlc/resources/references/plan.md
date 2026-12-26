@@ -37,7 +37,7 @@ Method (in order)
    Open every phase's body with one line `Estimate: <n> min`, the phase's agent working time in whole minutes, and state the total in the dependencies section: the inventory freeze stores each estimate and refuses a phase without one, and `timeline.md` compares it with the measured phase time. Start from the measured phase times the brief prints for earlier features of the same complexity.
    The freeze also reads `Estimate:` in any letter case, with bold markers, a trailing period, and the units `mins`, `minutes`, `m`, `h`, and `hours`, and stores whole hours as minutes.
    When a phase needs work that is not merged yet, put one line directly after its estimate: `Precondition: branch <name> merged` or `Precondition: issue <KEY> done`.
-   The coordinator checks it before it starts the phase's worker and waits while it is false.
+   The Lead checks it before it begins the phase and waits while it is false (`implement.md`).
    The freeze also reads the label in any letter case, one pair of backticks around the name or key, and a trailing period, and refuses the line in any other form.
    A remediation phase uses `ph<number>r-<meaningful-name>` and sits directly after its numbered parent: it completes work the parent phase already owns, so it takes no number of its own and shifts no later phase. `r` is the only suffix; no other letter has a defined meaning.
    Put example phase headings inside a code fence or an HTML comment so the parser ignores them.

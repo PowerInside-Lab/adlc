@@ -10,16 +10,24 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_adlc_coordination import _limited_worker
+from _lifecycle_double import ANTIGRAVITY_LEAD, replace_lead
 
-from adlc import control, coordination, orca_cli, policy, stage_selection, state
+from adlc import (
+    control,
+    driver_state,
+    policy,
+    stage_selection,
+    startup,
+    state,
+)
 from adlc.state import StateError
 
 
-def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
+def test_ad597_unknown_producer_makes_possible_providers_dependent(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AD-597, keep-list 7: unknown Antigravity authors cannot receive overlap."""
+    """AD-597, keep-list 7: a critic that can overlap an unknown Antigravity
+    author is not independent."""
     monkeypatch.setattr(stage_selection, "which", lambda command: command)
     table = policy.load(repo)
     author = dict(
@@ -34,11 +42,12 @@ def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
         history=[author],
         runners={"review": ["antigravity", "claude-code"]},
     )
-    assert stage_selection.select_stage(table, record, "code-review") is None
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and not chosen.independent
     # Change only attribution: a known Google author permits the Anthropic critic.
     author["model"] = "gemini-4-neon"
     chosen = stage_selection.select_stage(table, record, "code-review")
-    assert chosen and chosen.tool == "claude-code"
+    assert chosen and chosen.tool == "claude-code" and chosen.independent
     author["model"] = "claude-sonnet-5-5"
     chosen = stage_selection.select_stage(table, record, "code-review")
     assert chosen and table.provider_of(chosen.tool, chosen.model) == "google"
@@ -59,8 +68,8 @@ def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
     record["runners"]["stages"] = {
         "code-review": {"tool": "codex", "model": "gemini-4-neon", "effort": "high"}
     }
-    assert stage_selection.select_stage(table, record, "code-review") is None
-    assert stage_selection.selection_hold_reason(table, record, "code-review")
+    chosen = stage_selection.select_stage(table, record, "code-review")
+    assert chosen and not chosen.independent
     verdict = stage_selection.verdict_of(
         table, record, "code-review", tool="codex", model="unknown", effort="high"
     )
@@ -68,6 +77,7 @@ def test_ad597_unknown_producer_excludes_possible_providers_and_holds(
     record["runners"]["stages"]["code-review"]["model"] = "gpt-6.1-sol"
     chosen = stage_selection.select_stage(table, record, "code-review")
     assert chosen and table.provider_of(chosen.tool, chosen.model) == "openai"
+    assert chosen.independent
 
 
 def _stage_choice(repo: Path, stage: str, **options: object) -> None:
@@ -77,46 +87,40 @@ def _stage_choice(repo: Path, stage: str, **options: object) -> None:
 
 
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
-def test_explicit_claude_subscription_launches_only_its_stage(
+def test_explicit_claude_subscription_selects_only_its_stage(
     repo: Path, model: str
 ) -> None:
     """Keep-list 3: a stored stage choice authorizes only its own provider call."""
-    from _coordination_double import FakeOrca, _adlc, _plan_worker, _review_worker
-    from test_adlc_coordination import context
+    from _lifecycle_double import _adlc, complete_plan, complete_review
 
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
     ws = state.load(repo, "demo")
     ws.state["workflow"] = {"reviews": "reviewed", "stops": "start-and-end"}
     state.save(ws)
-    _plan_worker(repo, tool="codex")(FakeOrca())
-    _review_worker(repo, tool="claude-code")(FakeOrca())
+    complete_plan(repo, tool="codex")
+    complete_review(repo, tool="claude-code")
     _stage_choice(
         repo, "implement", harness="antigravity", model=model, effort="medium"
     )
-    ctx = context(repo)
-    launched = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
-    assert launched["action"] == "await", launched
-    call = next(c for c in ctx.orca.calls if c[0] == "worker_start")
-    assert call[5:8] == ("antigravity", model, "medium")
-    assignment = ctx.driver.assignment
-    assert assignment and (assignment.tool, assignment.model, assignment.effort) == (
+    table = policy.load(repo)
+    record = state.load(repo, "demo").state
+    chosen = stage_selection.select_stage(table, record, "implement")
+    assert chosen and (chosen.tool, chosen.model, chosen.effort) == (
         "antigravity",
         model,
         "medium",
     )
-    reloaded = coordination.WorkerCoordinator(repo, "demo", orca=ctx.orca)
-    record = state.load(repo, "demo").state
     for stage in ("plan", "resolve", "close", "accept"):
-        selected = stage_selection.select_stage(reloaded.policy, record, stage)
+        selected = stage_selection.select_stage(table, record, stage)
         assert selected and not (
             selected.tool == "antigravity" and selected.model == model
         )
     other = state.create(repo, "other", state.now()).state
-    selected = stage_selection.select_stage(ctx.policy, other, "implement")
+    selected = stage_selection.select_stage(table, other, "implement")
     assert selected and (selected.tool, selected.model) != ("antigravity", model)
     _stage_choice(repo, "implement", clear_stage=True)
     cleared = stage_selection.select_stage(
-        ctx.policy, state.load(repo, "demo").state, "implement"
+        table, state.load(repo, "demo").state, "implement"
     )
     assert cleared and (cleared.tool, cleared.model) != ("antigravity", model)
 
@@ -124,9 +128,9 @@ def test_explicit_claude_subscription_launches_only_its_stage(
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_claude_native_and_headless_launch_arguments(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, model: str, effort: str
+    repo: Path, model: str, effort: str
 ) -> None:
-    """Keep-list 3: both launch boundaries use the authorized subscription pair."""
+    """Keep-list 3: the launch uses the authorized subscription pair."""
     table = policy.load(repo)
     selected = policy.resolve_model_selection(
         table,
@@ -140,44 +144,20 @@ def test_claude_native_and_headless_launch_arguments(
     assert harness
     argv = harness.headless_argv(selected.model, selected.effort, "Review the object.")
     assert argv[argv.index("--model") + 1] == f"{model}-{effort}"
-    captured = []
-    client = orca_cli.Orca()
-
-    def call(*args):
-        captured.extend(args)
-        return {
-            "dispatchId": "dispatch",
-            "taskId": "task",
-            "runId": "run",
-            "state": "running",
-            "effects": [],
-        }
-
-    monkeypatch.setattr(client, "_call", call)
-    client.worker_start(
-        "Write the object.",
-        "Author",
-        worktree="path:fixture",
-        timeout_ms=1000,
-        agent=selected.tool,
-        model=selected.model,
-        effort=selected.effort,
-    )
-    assert captured[captured.index("--model") + 1] == f"{model}-{effort}"
-    assert "--effort" not in captured
+    argv = harness.launch_argv(selected.model, selected.effort)
+    assert argv[argv.index("--model") + 1] == f"{model}-{effort}"
+    assert "--effort" not in argv
 
 
-def test_stage_unsupported_effort_preserves_record_and_starts_nothing(
+def test_stage_unsupported_effort_preserves_the_record(
     repo: Path,
 ) -> None:
-    """Keep-list 3: refusal prevents an unsupported provider call; supported control writes and launches."""
-    from _coordination_double import _adlc
-    from test_adlc_coordination import context
+    """Keep-list 3: refusal prevents an unsupported provider call; the supported control is saved."""
+    from _lifecycle_double import _adlc
 
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
     ws = state.load(repo, "demo")
     before = ws.path.read_bytes()
-    ctx = context(repo)
     with pytest.raises(StateError):
         control.set_runners(
             ws,
@@ -188,15 +168,16 @@ def test_stage_unsupported_effort_preserves_record_and_starts_nothing(
             effort="xhigh",
         )
     assert ws.path.read_bytes() == before
-    assert not ctx.orca.calls
     _stage_choice(
         repo, "plan", harness="antigravity", model="claude-opus-5-5", effort="high"
     )
-    result = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
-    assert result["action"] == "await", result
-    assert any(
-        c[0] == "worker_start" and c[5:8] == ("antigravity", "claude-opus-5-5", "high")
-        for c in ctx.orca.calls
+    chosen = stage_selection.select_stage(
+        policy.load(repo), state.load(repo, "demo").state, "plan"
+    )
+    assert chosen and (chosen.tool, chosen.model, chosen.effort) == (
+        "antigravity",
+        "claude-opus-5-5",
+        "high",
     )
 
 
@@ -206,8 +187,7 @@ def test_unqualified_claude_never_redirects_to_antigravity(
     repo: Path, setting: str, model: str
 ) -> None:
     """Keep-list 3: exclusions or reviewer restrictions grant no subscription switch."""
-    from _coordination_double import _adlc
-    from test_adlc_coordination import context
+    from _lifecycle_double import _adlc
 
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
     ws = state.load(repo, "demo")
@@ -234,14 +214,14 @@ def test_unqualified_claude_never_redirects_to_antigravity(
     )
     assert ws.state["runners"][setting]["tool"] == "claude-code"
     state.save(ws)
-    ctx = context(repo)
+    table = policy.load(repo)
     stage = {
         "specification": "specification",
         "plan": "plan",
         "light": "close",
         "review_model": "plan-review",
     }[setting]
-    chosen = stage_selection.select_stage(ctx.policy, ws.state, stage)
+    chosen = stage_selection.select_stage(table, ws.state, stage)
     assert chosen is None or not (
         chosen.tool == "antigravity" and chosen.model.startswith("claude-")
     )
@@ -249,10 +229,10 @@ def test_unqualified_claude_never_redirects_to_antigravity(
     ws.state["runners"].pop("excluded")
     ws.state["runners"]["review"] = ["claude-code"]
     ws.state["history"] = [{"stage": "plan", "tool": "codex", "provider": "openai"}]
-    selected = stage_selection.select_stage(ctx.policy, ws.state, stage)
+    selected = stage_selection.select_stage(table, ws.state, stage)
     assert selected and selected.tool == "claude-code"
     assert (
-        ctx.policy.harness(selected.tool).launch_argv(selected.model, selected.effort)[
+        table.harness(selected.tool).launch_argv(selected.model, selected.effort)[
             0
         ]
         == "claude"
@@ -262,7 +242,8 @@ def test_unqualified_claude_never_redirects_to_antigravity(
 def test_explicit_reviewer_independence_and_provider_audit(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep-lists 2 and 3: producer identity blocks the call and wrong-provider execution cannot pass."""
+    """Keep-lists 2 and 3: a critic on the producer's provider is not independent
+    and wrong-provider execution cannot pass."""
     monkeypatch.setattr(stage_selection, "which", lambda command: command)
     _stage_choice(
         repo,
@@ -276,11 +257,12 @@ def test_explicit_reviewer_independence_and_provider_audit(
     record["history"] = [
         {"stage": "plan", "tool": "antigravity", "provider": "anthropic"}
     ]
-    assert stage_selection.select_stage(table, record, "plan-review") is None
-    # Only the producer provider changes, so this proves the independence refusal.
+    chosen = stage_selection.select_stage(table, record, "plan-review")
+    assert chosen and not chosen.independent
+    # Only the producer provider changes, so this proves the overlap was read.
     record["history"][0]["provider"] = "openai"
     chosen = stage_selection.select_stage(table, record, "plan-review")
-    assert chosen
+    assert chosen and chosen.independent
     assert "claude-opus-5-5-medium" in table.harness(chosen.tool).headless_argv(
         chosen.model, chosen.effort, "Review."
     )
@@ -336,118 +318,30 @@ def test_explicit_reviewer_independence_and_provider_audit(
     assert weaker.proved_mismatch  # The same-provider default still applies.
 
 
-@pytest.mark.parametrize(
-    "actual,wanted,exact,reusable",
-    [
-        (("gemini-4-carbon", "high"), ("claude-opus-5-5", "high"), True, False),
-        (("claude-opus-5-5", "high"), ("gemini-4-neon", "medium"), False, False),
-        (("claude-opus-5-5", "high"), ("claude-sonnet-5-5", "medium"), True, False),
-        (("claude-opus-5-5", "high"), ("claude-opus-5-5", "medium"), True, False),
-        (("claude-opus-5-5", "medium"), ("claude-opus-5-5", "medium"), True, True),
-    ],
-)
-def test_author_continuation_honors_provider_and_exact_choice(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    actual: tuple[str, str],
-    wanted: tuple[str, str],
-    exact: bool,
-    reusable: bool,
-) -> None:
-    """Keep-list 3: an open worker cannot absorb another provider or exact pair."""
-    from test_adlc_coordination import context
-
-    ctx = context(repo)
-    ws = state.load(repo, "demo")
-    if exact:
-        control.set_runners(
-            ws,
-            state.now(),
-            stage="resolve",
-            harness="antigravity",
-            model=wanted[0],
-            effort=wanted[1],
-        )
-    chosen = stage_selection.Selection(
-        stage="resolve" if exact else "present",
-        stage_class="light",
-        tool="antigravity",
-        model=wanted[0],
-        effort=wanted[1],
-    )
-    ctx.driver.authors["plan"] = {
-        "tool": "antigravity",
-        "model": actual[0],
-        "effort": actual[1],
-        "session": "term_author",
-        "terminal": "term_author",
-    }
-    checked = []
-    monkeypatch.setattr(
-        ctx,
-        "open_author_terminal",
-        lambda author: checked.append(author) or "term_author",
-    )
-    selected, _argv, terminal, reason = ctx.author_launch(
-        ws, "plan", resolve=(chosen, "resolve-key")
-    )
-    assert checked
-    assert bool(terminal) is reusable
-    assert (selected.model, selected.effort) == wanted
-    if not reusable:
-        assert reason == "ineligible-open-model-or-effort"
-
-
-def test_claude_replacement_never_promotes_to_gemini(repo: Path) -> None:
-    """Keep-list 3: retries retain the explicit provider; automatic retries cannot enter it."""
-    table = policy.load(repo)
-    for model in ("claude-sonnet-5-5", "claude-opus-5-5"):
-        assert coordination._stronger(table, "antigravity", model, "medium") == (
-            model,
-            "high",
-        )
-        assert coordination._stronger(table, "antigravity", model, "high") is None
-    default = stage_selection.select_stage(
-        table, {"runners": {"build": "antigravity"}}, "implement"
-    )
-    assert default and default.model.startswith("gemini-")
-    promoted = coordination._stronger(
-        table, default.tool, default.model, default.effort
-    )
-    assert promoted is None or promoted[0].startswith("gemini-")
-
-
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5"])
-def test_startup_choice_dispatches_before_record_and_survives_import(
+def test_startup_choice_survives_import(
     repo: Path, model: str
 ) -> None:
-    """Keep-list 3: the saved startup subscription owns the very first launch."""
+    """Keep-list 3: the saved startup subscription owns the first specification."""
     import shutil
 
-    from test_adlc_coordination import context
 
     shutil.rmtree(repo / "docs/features/demo")
     (repo / "docs/features/demo").mkdir()
-    ctx = context(repo)
     choice = {"tool": "antigravity", "model": model, "effort": "medium"}
-    ctx.driver.start = {
+    start = {
         "title": "Demo",
         "description": "Write a small specification.",
         "build": "codex",
         "stages": {"specification": choice},
     }
-    ctx.driver.save(ctx.state_path)
+    path = repo / "docs/features/demo" / driver_state.STATE_FILE
+    saved = driver_state.DriverState("demo", str(repo))
+    saved.start = start
+    saved.save(path)
     assert not (repo / "docs/features/demo/adlc.yml").exists()
-    temporary = coordination._feature_record(repo, "demo", ctx.driver.start)
+    temporary = startup._feature_record(repo, "demo", start)
     assert temporary.state["runners"]["stages"]["specification"] == choice
-    plan = coordination.next_assignment(repo, "demo", context=ctx)
-    assert plan["action"] == "start" and plan["stage"] == "specification", plan
-    launched = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
-    assert launched["action"] == "await", launched
-    assert any(
-        c[0] == "worker_start" and c[5:8] == ("antigravity", model, "medium")
-        for c in ctx.orca.calls
-    )
     # First begin calls this importer; it must keep the already resolved triple.
     imported = state.create(repo, "demo", state.now())
     control._import_start_selection(imported, "specification", state.now())
@@ -457,69 +351,18 @@ def test_startup_choice_dispatches_before_record_and_survives_import(
     }
     later = {**choice, "effort": "low"}
     imported.state["runners"]["stages"]["specification"] = later
-    coordination.apply_start_selection(imported.state, ctx.driver.start)
+    startup.apply_start_selection(imported.state, start)
     control._import_start_selection(imported, "specification", state.now())
     assert imported.state["runners"]["stages"]["specification"] == later
-
-
-def test_excluded_stage_recovery_keeps_effective_fallback(repo: Path) -> None:
-    """Keep-list 3: recovering an excluded explicit author starts no duplicate."""
-    from _coordination_double import _adlc
-    from test_adlc_coordination import context
-
-    assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
-    _stage_choice(
-        repo, "plan", harness="antigravity", model="claude-opus-5-5", effort="medium"
-    )
-    ws = state.load(repo, "demo")
-    ws.state["runners"]["excluded"] = ["antigravity"]
-    state.save(ws)
-    ctx = context(repo)
-    ctx.orca.fail_start = orca_cli.OrcaError(
-        ("worker-start",), exit_code=1, code="unavailable"
-    )
-    coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
-    assignment = ctx.driver.assignment
-    assert assignment and assignment.tool != "antigravity"
-    ctx.orca.fail_start = None
-    recovered = coordination.launch(repo, "demo", orca=ctx.orca, context=ctx)
-    assert recovered["action"] == "await", recovered
-    assert (
-        state.load(repo, "demo").state["runners"]["stages"]["plan"]["tool"]
-        == "antigravity"
-    )
-    assert len([c for c in ctx.orca.calls if c[0] == "worker_start"]) <= 2
-
-
-def test_close_stage_choice_does_not_select_delivery_or_presentation(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 3: close's exact subscription cannot authorize another role."""
-    from test_adlc_coordination import context
-
-    _write_antigravity_close_record(repo)
-    _stage_choice(
-        repo, "close", harness="antigravity", model="claude-opus-5-5", effort="high"
-    )
-    ctx = context(repo)
-    monkeypatch.setattr("adlc.merge.observe", ctx.orca.observe)
-    coordination._save_delivery(ctx)
-    assignment = ctx.driver.assignment
-    assert assignment and assignment.phases == [coordination.DELIVERY]
-    assert assignment.model.startswith("gemini-")
-    selected, _argv, _terminal, _reason = ctx.author_launch(
-        state.load(repo, "demo"), "close", presenting=True
-    )
-    assert not (selected.tool == "antigravity" and selected.model.startswith("claude-"))
 
 
 def test_committed_claude_antigravity_author_keeps_anthropic_identity(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep-lists 2 and 3: committed provider identity prevents a later self-review."""
-    import _coordination_double as workers
+    """Keep-lists 2 and 3: committed provider identity marks a later self-review."""
+    import _lifecycle_double as workers
     import yaml
-    from _coordination_double import FakeOrca, _adlc, _git, _plan_worker
+    from _lifecycle_double import _adlc, _git, complete_plan
 
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
     _stage_choice(
@@ -530,7 +373,7 @@ def test_committed_claude_antigravity_author_keeps_anthropic_identity(
         "antigravity",
         ("--model", "claude-opus-5-5", "--effort", "high"),
     )
-    _plan_worker(repo, tool="antigravity")(FakeOrca())
+    complete_plan(repo, tool="antigravity")
     committed = yaml.safe_load(_git(repo, "show", "HEAD:docs/features/demo/adlc.yml"))
     author = committed["history"][-1]
     assert (author["tool"], author["model"], author["effort"], author["provider"]) == (
@@ -547,157 +390,10 @@ def test_committed_claude_antigravity_author_keeps_anthropic_identity(
         effort="medium",
     )
     monkeypatch.setattr(stage_selection, "which", lambda command: command)
-    assert (
-        stage_selection.select_stage(
-            policy.load(repo), state.load(repo, "demo").state, "plan-review"
-        )
-        is None
+    chosen = stage_selection.select_stage(
+        policy.load(repo), state.load(repo, "demo").state, "plan-review"
     )
-
-
-def test_lt973_completion_requires_the_assigned_terminal(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 2: another terminal cannot claim the author's completion."""
-    from _coordination_double import SLUG, _adlc, _git, _plan_worker
-    from test_adlc_coordination import _bound_report, context
-
-    assert _adlc(repo, "approve", SLUG, "--answer", "go") == 0
-    ctx = context(repo)
-    ctx.orca.last_dispatch = "ctx_plan"
-    assignment = coordination.Assignment(
-        stage="plan",
-        tool="antigravity",
-        terminal="term_plan",
-        dispatch_id="ctx_plan",
-        head=state.head(repo),
-        dirt=ctx.dirt(),
-        record_position=coordination._record_position(state.load(repo, SLUG).state),
-    )
-    ctx.driver.assignment = assignment
-    ctx.orca.dispatches["ctx_plan"] = orca_cli.Dispatch(
-        "ctx_plan", terminal="term_plan", liveness="exited"
-    )
-    ctx.driver.save(ctx.state_path)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_other")
-    report = _plan_worker(repo, tool="antigravity")(ctx.orca).messages[0]
-    ws = state.load(repo, SLUG)
-    assert coordination.completion_trailers(ws) == ()
-    report = _bound_report(ctx, replace(report, body="commit: HEAD"))
-    refused = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        report=report,
-        read_delivery=False,
-    )
-    assert not refused.accepted
-    assert ctx.driver.assignment is not None
-    assert not ctx.driver.assignment.accepted
-    _git(repo, "reset", "--soft", assignment.head)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", assignment.terminal)
-    assert _adlc(repo, "commit", SLUG, "--message", "plan(demo): planned") == 0
-    accepted = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        report=_bound_report(ctx, report),
-        read_delivery=False,
-    )
-    assert accepted.accepted, accepted.reasons
-    assert ctx.driver.authors["plan"]["session"] == assignment.terminal
-
-
-@pytest.mark.parametrize("waiting", [True, False])
-def test_lt973_reset_preserves_a_native_operator_wait(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, waiting: bool
-) -> None:
-    """Keep-list 5: a reset must preserve an author that awaits an answer."""
-    from test_adlc_reset import Clock, _approved, _calls, _plan_attempt, _reset
-
-    clock = Clock()
-    monkeypatch.setattr(state, "now", clock)
-    ctx = _approved(repo, clock)
-    ws = state.load(repo, "demo")
-    control.set_runners(ws, state.now(), build="antigravity")
-    state.save(ws)
-    old = _plan_attempt(repo, monkeypatch, ctx)
-    shown = ctx.orca.worker_show(old.dispatch_id)
-    ctx.orca.shown[old.dispatch_id] = replace(
-        shown,
-        receipt={
-            **shown.receipt,
-            "observation": {
-                "agentWait": {"kind": "question"} if waiting else None,
-            },
-        },
-    )
-    before = state.load(repo, "demo").state
-    result = _reset(repo, ctx, clock, "the author stopped answering")
-    if waiting:
-        assert result["action"] == "held"
-        entry = coordination._shown_question(ctx, old)
-        assert entry and not entry.get("unknown")
-        assert not _calls(ctx, "worker_stop")
-        assert state.load(repo, "demo").state == before
-    else:
-        assert result["action"] == "await"
-        assert ("worker_stop", old.dispatch_id) in ctx.orca.calls
-
-
-@pytest.mark.parametrize("unavailable", ["field", "dispatch", "read", "client"])
-def test_lt973_unknown_native_wait_releases_after_terminal_closure(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
-) -> None:
-    """Keep-list 5: unavailable wait evidence preserves work and permits recovery."""
-    from test_adlc_coordination import context
-
-    from adlc import worker_observation
-
-    monkeypatch.setattr(worker_observation, "_processes", lambda: {})
-    ctx = context(repo)
-    client = ctx.orca
-    assignment = coordination.Assignment(
-        stage="plan", tool="antigravity", terminal="term_author", dispatch_id="dispatch"
-    )
-    ctx.driver.assignment = assignment
-    ctx.driver.save(ctx.state_path)
-    client.terminals[assignment.terminal] = orca_cli.Terminal(assignment.terminal)
-    shown = orca_cli.Dispatch(
-        "other" if unavailable == "dispatch" else "dispatch",
-        terminal=assignment.terminal,
-        receipt={"observation": {}},
-    )
-    client.shown[assignment.dispatch_id] = shown
-    if unavailable == "read":
-        client.fail_show[assignment.dispatch_id] = orca_cli.OrcaError(
-            ("worker-show",), exit_code=1, code="unavailable"
-        )
-    if unavailable == "client":
-        ctx.orca = None
-    pending = coordination._shown_question(ctx, assignment)
-    assert pending and pending["unknown"]
-    assert coordination._operator_wait(ctx, assignment)
-    planned = coordination.next_assignment(repo, "demo", context=ctx)
-    assert planned["action"] == "held" and planned["reason"] == pending["reason"]
-    refused, _receipt = coordination._stop_attempt(ctx, assignment)
-    assert refused and not any(c[0] == "worker_stop" for c in client.calls)
-    assignment.accepted = True
-    assert coordination._shown_question(ctx, assignment) is None
-    assignment.accepted = False
-    ctx.orca = client
-    client.terminals.clear()
-    assert coordination._shown_question(ctx, assignment) is None
-    refused, receipt = coordination._stop_attempt(ctx, assignment)
-    assert not refused and receipt.get("closed_terminal") == assignment.terminal
-    client.terminals[assignment.terminal] = orca_cli.Terminal(assignment.terminal)
-    client.fail_show.clear()
-    client.shown[assignment.dispatch_id] = replace(
-        shown, state="settled", liveness="exited"
-    )
-    assert coordination._shown_question(ctx, assignment) is None
+    assert chosen and not chosen.independent
 
 
 def test_lt973_explicit_author_survives_exhausted_rotation(repo: Path) -> None:
@@ -714,353 +410,6 @@ def test_lt973_explicit_author_survives_exhausted_rotation(repo: Path) -> None:
     assert selected is not None and selected.tool == "antigravity"
 
 
-@pytest.mark.parametrize("codex_excluded", [False, True])
-def test_lt973_claude_quota_preserves_an_explicit_antigravity_build(
-    repo: Path, codex_excluded: bool
-) -> None:
-    """Keep-list 3: an exhausted model override grants no different build."""
-    ctx, _old = _limited_worker(repo)
-    ws = state.load(repo, "demo")
-    control.set_runners(
-        ws,
-        state.now(),
-        build="antigravity",
-        plan_model="claude-opus-5-5",
-        plan_effort="medium",
-    )
-    if codex_excluded:
-        ws.state["runners"]["excluded"] = ["codex"]
-    state.save(ws)
-    ctx.driver.start.update(build="antigravity", build_source="explicit --build")
-    ctx.driver.save(ctx.state_path)
-    answer = coordination.switch_after_usage_limit(
-        repo, "demo", orca=ctx.orca, context=ctx
-    )
-    assert answer["action"] == "await"
-    assert state.load(repo, "demo").state["runners"]["build"] == "antigravity"
-    assert ctx.driver.start["build"] == "antigravity"
-    assert ctx.driver.start["build_source"] == "explicit --build"
-    assert (
-        ctx.driver.assignment is not None
-        and ctx.driver.assignment.tool == "antigravity"
-    )
-
-
-def _antigravity_close_context(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> coordination.WorkerCoordinator:
-    from test_adlc_coordination import context
-
-    from adlc import merge
-
-    ctx = context(repo)
-    ctx.orca.last_dispatch = "ctx_close"
-    ctx.driver.assignment = coordination.Assignment(
-        stage="close",
-        tool="antigravity",
-        terminal="term_close",
-        task_id="task_close",
-        dispatch_id="ctx_close",
-        head=state.head(repo),
-        record_position=coordination._record_position(state.load(repo, "demo").state),
-        dirt=ctx.dirt(),
-    )
-    ctx.orca.dispatches["ctx_close"] = orca_cli.Dispatch(
-        "ctx_close",
-        state="settled",
-        liveness="exited",
-        terminal="term_close",
-        task_id="task_close",
-    )
-    ctx.orca.shown["ctx_close"] = ctx.orca.dispatches["ctx_close"]
-    ctx.orca.delivered = True
-    ctx.driver.save(ctx.state_path)
-    monkeypatch.setattr(merge, "observe", ctx.orca.observe)
-    monkeypatch.setattr(merge, "verified_merge", ctx.orca.verified_merge)
-    return ctx
-
-
-def _write_antigravity_close_record(repo: Path) -> int:
-    from _coordination_double import SLUG, _write
-
-    ws = state.load(repo, SLUG)
-    seq = state.next_seq(ws.state)
-    ws.state.update(status="closed", stage="close", execution=[])
-    ws.state["history"].append(
-        {
-            **ws.state["history"][0],
-            "seq": seq,
-            "stage": "close",
-            "tool": "antigravity",
-            "verdict": "closed",
-        }
-    )
-    ws.state["history"][-1].pop("workflow_calculation", None)
-    report = f"docs/features/{SLUG}/retrospective.md"
-    ws.state["documents"]["retrospective"] = report
-    _write(
-        repo,
-        report,
-        "# Retrospective\n\n## Summary\n\nClosed.\n\n## Problems\n\nNone.\n\n"
-        "## Follow-ups\n\nNone.\n\n## What happened\n\nClosed.\n\n## Measures\n\nUnavailable.\n",
-    )
-    state.save(ws)
-    return seq
-
-
-def _deliver_feature_to_default_branch(
-    repo: Path,
-    *,
-    main_file: str = "docs/unrelated-main.md",
-    advance_after_merge: bool = True,
-) -> tuple[str, str, str]:
-    """Advance the default branch, merge it into the feature, add a merge-candidate
-    verification commit, and merge the feature into the default branch (`--no-ff`)
-    with `origin/<default>` updated."""
-    from _coordination_double import SLUG, _git, _write
-
-    from adlc import commit, workspace
-
-    default = workspace.default_branch_head(repo)
-    assert default is not None
-    branch, _ = default
-    feature = _git(repo, "branch", "--show-current")
-
-    _git(repo, "checkout", "-q", branch)
-    _write(repo, main_file, "unrelated default-branch change\n")
-    _git(repo, "add", "--", main_file)
-    _git(repo, "commit", "-qm", "unrelated main change before delivery")
-    pre_delivery_main = state.head(repo)
-
-    _git(repo, "checkout", "-q", feature)
-    _git(repo, "merge", "-q", "--no-ff", "--no-edit", branch)
-    evidence = f"docs/features/{SLUG}/verification.yml"
-    _write(repo, evidence, "runs: []\n")
-    commit.commit_paths(
-        repo,
-        [evidence],
-        f"verify({SLUG}): reach verification of the merge candidate",
-        trailers=commit.feature_trailers(state.load(repo, SLUG), [evidence]),
-    )
-    candidate_head = state.head(repo)
-
-    _git(repo, "checkout", "-q", branch)
-    _git(repo, "merge", "-q", "--no-ff", "-m", f"Merge {feature}", feature)
-    merge_commit = state.head(repo)
-    if advance_after_merge:
-        _write(repo, "docs/after-delivery.md", "later feature on main\n")
-        _git(repo, "add", "--", "docs/after-delivery.md")
-        _git(repo, "commit", "-qm", "subsequent main commit")
-    _git(repo, "update-ref", f"refs/remotes/origin/{branch}", state.head(repo))
-    _git(repo, "checkout", "-q", feature)
-    assert state.head(repo) == candidate_head
-    return pre_delivery_main, merge_commit, candidate_head
-
-
-def test_lt1081_delivered_antigravity_close_retains_completion_proof_after_merge(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 7 (LT-1081 / community-sources-read-speed merge 6069cb45c):
-    a delivered close whose commits are already reachable from `main` and
-    `origin/main` retains its owned `ADLC-Completion` proof and excludes
-    pre-delivery default-branch history."""
-    from _coordination_double import SLUG, _adlc, _done
-    from test_adlc_coordination import _bound_report
-
-    ctx = _antigravity_close_context(repo, monkeypatch)
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", assignment.terminal)
-    _write_antigravity_close_record(repo)
-    assert _adlc(repo, "commit", SLUG, "--message", "close(demo): close record") == 0
-    close_commit = state.head(repo)
-
-    _pre_main, _merge_commit, candidate_head = _deliver_feature_to_default_branch(repo)
-    changed = coordination._changed_by_commit(repo, assignment.head, candidate_head)
-    assert close_commit in changed
-    assert candidate_head in changed
-    assert all("docs/unrelated-main.md" not in paths for paths in changed.values())
-
-    report = _bound_report(
-        ctx, _done(assignment.dispatch_id, "commit: HEAD").messages[0]
-    )
-    verdict = coordination.verify_completion(
-        repo, SLUG, orca=ctx.orca, context=ctx, report=report
-    )
-    assert verdict.accepted and not verdict.execution_failure, verdict.reasons
-    assert ctx.driver.assignment is not None and ctx.driver.assignment.accepted
-    assert ctx.driver.assignment.delivery_result.get("status") == "delivered"
-
-    # Re-verifying the accepted delivered close exercises `_completed_verdict`.
-    rechecked = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert rechecked.accepted and not rechecked.execution_failure, rechecked.reasons
-
-    # Also verify `after_wake` accepts the same delivered close from an unaccepted state.
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_coordinator")
-    ctx.driver.assignment.accepted = False
-    ctx.driver.assignment.settlement = {}
-    ctx.driver.assignment.delivery_result = {}
-    ctx.driver.assignment.report = None
-    ctx.driver.assignment.report_outcome = ""
-    ctx.driver.save(ctx.state_path)
-    ctx.orca.inbox.append(_done(assignment.dispatch_id, "commit: HEAD"))
-    wake = coordination.after_wake(repo, SLUG, orca=ctx.orca)
-    assert not wake.get("stopped_at"), wake
-    assert wake["verdict"]["accepted"], wake
-    assert wake["action"]["action"] == "done", wake
-
-
-@pytest.mark.parametrize("field", ["terminal", "task", "dispatch", "entry", "session"])
-def test_lt1081_delivered_antigravity_close_refuses_mismatched_proof(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, field: str
-) -> None:
-    """Keep-list 2 & 7 (LT-1081): preserving delivered close commits never
-    weakens Task, Dispatch, terminal, session, or entry ownership. Control step
-    proves the matching proof on the identical delivered topology is accepted."""
-    from _coordination_double import SLUG, _done, _git
-    from test_adlc_coordination import _bound_report
-
-    from adlc import commit
-
-    ctx = _antigravity_close_context(repo, monkeypatch)
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    seq = _write_antigravity_close_record(repo)
-
-    proof: dict[str, object] = {
-        "entry": seq,
-        "task": assignment.task_id,
-        "dispatch": assignment.dispatch_id,
-        "terminal": assignment.terminal,
-        "session": assignment.terminal,
-    }
-    bad_proof = dict(proof)
-    bad_proof[field] = seq + 99 if field == "entry" else f"wrong_{field}"
-    ws_dir = f"docs/features/{SLUG}"
-    trailers = (
-        *commit.feature_trailers(state.load(repo, SLUG), [ws_dir]),
-        f"{commit.COMPLETION_TRAILER}: {json.dumps(bad_proof)}",
-    )
-    commit.commit_paths(
-        repo, [ws_dir], "close(demo): mismatched proof", trailers=trailers
-    )
-    pre_main, _merge_commit, _candidate = _deliver_feature_to_default_branch(
-        repo, advance_after_merge=False
-    )
-
-    report = _bound_report(
-        ctx, _done(assignment.dispatch_id, "commit: HEAD").messages[0]
-    )
-    refused = coordination.verify_completion(
-        repo, SLUG, orca=ctx.orca, context=ctx, report=report
-    )
-    assert not refused.accepted
-    assert ctx.driver.assignment is not None and not ctx.driver.assignment.accepted
-
-    # Control step (Refusal proof): restore pre-delivery default branch and
-    # commit the same delivered close with all ownership fields matching.
-    from adlc import workspace
-
-    default = workspace.default_branch_head(repo)
-    assert default is not None
-    branch, _ = default
-    _git(repo, "branch", "-f", branch, pre_main)
-    _git(repo, "update-ref", f"refs/remotes/origin/{branch}", pre_main)
-    _git(repo, "reset", "--hard", assignment.head)
-    _write_antigravity_close_record(repo)
-    good_trailers = (
-        *commit.feature_trailers(state.load(repo, SLUG), [ws_dir]),
-        f"{commit.COMPLETION_TRAILER}: {json.dumps(proof)}",
-    )
-    commit.commit_paths(
-        repo, [ws_dir], "close(demo): matching proof", trailers=good_trailers
-    )
-    _deliver_feature_to_default_branch(
-        repo, main_file="docs/unrelated-main-2.md", advance_after_merge=False
-    )
-    ctx.driver.assignment.report = None
-    ctx.driver.assignment.report_outcome = ""
-    ctx.driver.save(ctx.state_path)
-    accepted = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-        report=_bound_report(
-            ctx, _done(assignment.dispatch_id, "commit: HEAD").messages[0]
-        ),
-    )
-    assert accepted.accepted and not accepted.execution_failure, accepted.reasons
-    assert ctx.driver.assignment is not None and ctx.driver.assignment.accepted
-
-
-def test_lt1081_delivered_close_keeps_path_accounting_for_side_branch_edits(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 2 & 7 (LT-1081): merging a delivered close into `main` does
-    not hide an unauthorized non-default side-branch edit made before delivery,
-    while unrelated `main` commits remain excluded."""
-    from _coordination_double import SLUG, _adlc, _git, _write
-
-    ctx = _antigravity_close_context(repo, monkeypatch)
-    assignment = ctx.driver.assignment
-    assert assignment is not None
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", assignment.terminal)
-    _write_antigravity_close_record(repo)
-    assert _adlc(repo, "commit", SLUG, "--message", "close(demo): close record") == 0
-
-    # Merge a non-default side branch with an unauthorized non-workspace edit.
-    feature = _git(repo, "branch", "--show-current")
-    _git(repo, "checkout", "-qb", "side-unauthorized")
-    _write(repo, "src/unauthorized.py", "x = 1\n")
-    _git(repo, "add", "--", "src/unauthorized.py")
-    _git(repo, "commit", "-qm", "unauthorized side-branch edit")
-    _git(repo, "checkout", "-q", feature)
-    _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side-unauthorized")
-
-    pre_main, _merge_commit, candidate_head = _deliver_feature_to_default_branch(
-        repo, advance_after_merge=False
-    )
-    refs = coordination._target_branch_exclusions(
-        repo, assignment.head, candidate_head
-    )
-    changed = coordination._changed_by_commit(
-        repo, assignment.head, candidate_head, refs=refs
-    )
-    coordination._drop_target_branch_conflicts(repo, changed, SLUG, refs=refs)
-    assert any("src/unauthorized.py" in paths for paths in changed.values())
-    assert all("docs/unrelated-main.md" not in paths for paths in changed.values())
-
-    # Without a success report, uncommitted/unaccounted branch edits outside the
-    # workspace must still be refused even after delivery to `main`.
-    refused = coordination.verify_completion(repo, SLUG, orca=ctx.orca, context=ctx)
-    assert not refused.accepted
-    assert ctx.driver.assignment is not None and not ctx.driver.assignment.accepted
-
-    # Control step (Refusal proof): the same delivered close without the
-    # unauthorized side branch is accepted on completion evidence alone.
-    from adlc import workspace
-
-    default = workspace.default_branch_head(repo)
-    assert default is not None
-    branch, _ = default
-    _git(repo, "branch", "-f", branch, pre_main)
-    _git(repo, "update-ref", f"refs/remotes/origin/{branch}", pre_main)
-    _git(repo, "reset", "--hard", assignment.head)
-    _write_antigravity_close_record(repo)
-    assert _adlc(repo, "commit", SLUG, "--message", "close(demo): clean close") == 0
-    _deliver_feature_to_default_branch(
-        repo, main_file="docs/unrelated-main-2.md", advance_after_merge=False
-    )
-    accepted = coordination.verify_completion(
-        repo,
-        SLUG,
-        orca=ctx.orca,
-        context=ctx,
-    )
-    assert accepted.accepted and not accepted.execution_failure, accepted.reasons
-
-
 def test_ad597_antigravity_transcript_records_served_model_and_blocks_provider_overlap(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1069,13 +418,13 @@ def test_ad597_antigravity_transcript_records_served_model_and_blocks_provider_o
     fail closed on workspace mismatch or malformed session logs."""
     import sqlite3
 
-    from _coordination_double import FakeOrca, _adlc, _plan_worker, _review_worker
+    from _lifecycle_double import _adlc, complete_plan, complete_review
 
     from adlc import lifecycle, runtime_identity
 
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
-    _plan_worker(repo, tool="codex")(FakeOrca())
-    _review_worker(repo, tool="codex")(FakeOrca())
+    complete_plan(repo, tool="codex")
+    complete_review(repo, tool="codex")
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
 
     app_dir = tmp_path / "agy-data"
@@ -1405,9 +754,11 @@ def test_ad734_antigravity_answered_waits_record_exact_times_reasons_and_no_text
     """Keep-list 2, 4, 7 (AD-734, AD-733): answered Antigravity waits write exact
     UTC human-wait rows across question, confirmation, and approval reasons,
     deduplicate across saves, reduce active time, and store no question text."""
-    from _coordination_double import _adlc
+    from _lifecycle_double import _adlc, import_review
 
     from adlc import execution, kpi, lifecycle
+
+    replace_lead(monkeypatch, repo, ANTIGRAVITY_LEAD)
 
     ws = state.load(repo, "demo")
     ws.state["created"] = "2026-12-25T20:52:38Z"
@@ -1600,29 +951,7 @@ def test_ad734_antigravity_answered_waits_record_exact_times_reasons_and_no_text
 
     # Complete plan-review (critic) so plan approval is owed under plan-reviewed / every-stop.
     monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:14:52Z")
-    assert _adlc(repo, "begin", "plan-review", "demo", "--tool", "claude-code") == 0
-    (repo / "docs/features/demo/plan-review.md").write_text(
-        "# Plan review — demo\n\n## Request check\n\nMeets the request: yes\n\n"
-        "Defects: none.\nCan be removed: nothing.\n\n## Findings\n\nNone.\n\n## Verdict\n\napprove\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:14:55Z")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            "demo",
-            "--tool",
-            "claude-code",
-            "--verdict",
-            "approve",
-            "--notes",
-            "plan approved",
-            "--review",
-            "docs/features/demo/plan-review.md",
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", tool="claude-code")
 
     # Plan approval wait (40s) recorded with reason "approval" on `approve --answer go`.
     steps += [
@@ -1727,24 +1056,7 @@ def test_ad734_antigravity_answered_waits_record_exact_times_reasons_and_no_text
         == 0
     )
     monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:14:52Z")
-    assert _adlc(repo, "begin", "plan-review", "demo", "--tool", "claude-code") == 0
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:14:55Z")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            "demo",
-            "--tool",
-            "claude-code",
-            "--verdict",
-            "approve",
-            "--notes",
-            "plan approved",
-            "--review",
-            "docs/features/demo/plan-review.md",
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", tool="claude-code")
     _write_jsonl(transcript, steps)
     monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:15:45Z")
     assert _adlc(repo, "approve", "demo", "--answer", "go") == 0
@@ -1764,6 +1076,8 @@ def test_ad734_antigravity_skips_cancelled_unanswered_and_acceptance_overlaps(
     """Keep-list 2, 7 (AD-734): skipped, cancelled, errored, unanswered, and
     acceptance-overlapping dialogs add no duplicate or phantom wait rows."""
     from adlc import execution, operator_record
+
+    replace_lead(monkeypatch, repo, ANTIGRAVITY_LEAD)
 
     ws = state.load(repo, "demo")
     ws.state["created"] = "2026-12-25T20:55:00Z"
@@ -1897,9 +1211,11 @@ def test_ad734_unreadable_antigravity_legacy_and_grok_report_unavailable(
     Grok critics keep Claude/Codex measured."""
     import sqlite3
 
-    from _coordination_double import _adlc
+    from _lifecycle_double import _adlc
 
     from adlc import execution, kpi, lifecycle, operator_record, runtime_identity
+
+    replace_lead(monkeypatch, repo, ANTIGRAVITY_LEAD)
 
     # 1. Fail-closed transcript checks: missing env, empty, blank, unrelated JSON,
     # corrupt JSON, later corrupt record, format drift, foreign workspace, symlink.
@@ -2192,6 +1508,7 @@ def test_ad734_unreadable_antigravity_legacy_and_grok_report_unavailable(
     assert approval_decision["question_waits"] == {
         "status": "unavailable",
         "reason": "approval",
+        "session_digest": ws2.state["lead"]["owner"]["session_digest"],
     }
     assert ws2.state["history"][1]["resolution"][0]["question_waits"] == "measured"
     assert ws2.state["history"][2]["resolution"][0]["question_waits"] == "measured"
@@ -2207,7 +1524,7 @@ def test_ad734_claude_and_codex_records_stay_unchanged(
     """Keep-list 2, 7 (AD-734): Claude Code and Codex keep hook-recorded waits
     and write no question_waits key even when a stale ANTIGRAVITY_CONVERSATION_ID
     (readable or unreadable) is present in the environment."""
-    from _coordination_double import _adlc
+    from _lifecycle_double import _adlc
 
     from adlc import execution, lifecycle, operator_record
 
@@ -2602,14 +1919,14 @@ def test_ad734_question_waits_validator_refusal_with_control(
     )
     (lead_root / ".gitignore").write_text(".driver.json\n.lead.json\n.adlc-locks/\n")
     (lead_root / "docs/features/demo").mkdir(parents=True)
-    saved = coordination.DriverState("demo", str(lead_root))
+    saved = driver_state.DriverState("demo", str(lead_root))
     saved.start = {
         "title": "Demo",
         "description": "Owned Codex Lead refusal proof",
         "execution_mode": "lead",
         "lead": {"tool": "codex", "model": "gpt-6.1-sol", "effort": "xhigh"},
     }
-    saved.save(lead_root / "docs/features/demo" / coordination.STATE_FILE)
+    saved.save(lead_root / "docs/features/demo" / driver_state.STATE_FILE)
     session_id = "70000000-0000-4000-8000-000000000001"
     monkeypatch.setenv("CODEX_THREAD_ID", session_id)
     monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_701")
@@ -2652,599 +1969,6 @@ def test_ad734_question_waits_validator_refusal_with_control(
     assert lifecycle.validate(state.load(lead_root, "demo").state) == []
 
 
-def test_ad734_antigravity_replacement_run_survives_readability_flips(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list 2, 5, 7 (AD-734): changing transcript readability on an
-    Antigravity replacement run does not break run-intent checks, while a wrong
-    run_seq is still refused."""
-    from _coordination_double import PLAN, SLUG, FakeOrca, _adlc, _write
-
-    from adlc import lifecycle
-
-    ws = state.load(repo, SLUG)
-    ws.state["created"] = "2026-12-25T20:50:00Z"
-    ws.state["updated"] = "2026-12-25T20:51:00Z"
-    ws.state["decisions"] = []
-    ws.state["history"] = [
-        {
-            **ws.state["history"][0],
-            "started": "2026-12-25T20:50:00Z",
-            "finished": "2026-12-25T20:50:30Z",
-        },
-        {
-            **ws.state["history"][1],
-            "started": "2026-12-25T20:50:30Z",
-            "finished": "2026-12-25T20:51:00Z",
-        },
-    ]
-    ws.state["execution"] = []
-    ws.state["runners"] = {"build": "antigravity", "review": ["claude-code"]}
-    state.save(ws)
-
-    agy_root = tmp_path.parent / f"{tmp_path.name}-agy"
-    agy_root.mkdir(exist_ok=True)
-    _, transcript = _antigravity_transcript_env(repo, agy_root, monkeypatch)
-    _write_jsonl(transcript, [_planner_step(0)])
-    monkeypatch.setattr(stage_selection, "which", lambda command: command)
-
-    assert _adlc(repo, "approve", SLUG, "--answer", "go") == 0
-    ctx = coordination.WorkerCoordinator(repo, SLUG, orca=FakeOrca())
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx.orca)
-    assert (
-        coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)["action"] == "await"
-    )
-    old = ctx.driver.assignment
-    assert old is not None and old.tool == "antigravity"
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", old.terminal)
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "antigravity") == 0
-    assert (
-        _adlc(
-            repo,
-            "question",
-            "add",
-            SLUG,
-            "Proceed with plan?",
-            "--class",
-            "product",
-            "--default",
-            "Proceed",
-        )
-        == 0
-    )
-    ctx.driver = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    old = ctx.driver.assignment
-    assert old is not None and old.run_seq
-    old.report, old.report_outcome = "Interrupted", "failed"
-    ctx.driver.save(ctx.state_path)
-    ctx.orca.shown[old.dispatch_id] = replace(
-        ctx.orca.dispatches[old.dispatch_id],
-        state="failed",
-        liveness="exited",
-    )
-
-    # Launch replacement Antigravity worker on a new terminal.
-    assert (
-        coordination.launch(repo, SLUG, orca=ctx.orca, context=ctx)["action"] == "await"
-    )
-    replacement = ctx.driver.assignment
-    assert (
-        replacement is not None
-        and replacement.terminal != old.terminal
-        and replacement.tool == "antigravity"
-    )
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", replacement.terminal)
-    for identifier in old.decision["question_ids"]:
-        assert (
-            _adlc(
-                repo,
-                "question",
-                "answer",
-                SLUG,
-                identifier,
-                "--decision",
-                "Proceed",
-                "--by",
-                "user",
-                "--default-accepted",
-                "true",
-            )
-            == 0
-        )
-
-    # Replacement opens with readable transcript -> question_waits='measured'.
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:00:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "antigravity") == 0
-    opened = lifecycle.open_run(state.load(repo, SLUG).state)
-    assert opened is not None and opened["question_waits"] == "measured"
-
-    # Corrupt transcript during the run -> decide flips open run to 'unavailable',
-    # and require_replacement_run still accepts the same replacement run.
-    transcript.write_text("{corrupt\n", encoding="utf-8")
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:01:00Z")
-    assert (
-        _adlc(
-            repo,
-            "decide",
-            SLUG,
-            "--question",
-            "scope detail",
-            "--decision",
-            "keep minimal",
-            "--by",
-            "user",
-            "--class",
-            "product",
-        )
-        == 0
-    )
-    after_corrupt = lifecycle.open_run(state.load(repo, SLUG).state)
-    assert after_corrupt is not None and after_corrupt["question_waits"] == "unavailable"
-    coordination.require_replacement_run(state.load(repo, SLUG))
-
-    # Restore readable transcript with an answered wait -> finish and commit succeed.
-    _write_jsonl(
-        transcript,
-        [
-            _planner_step(0, [{"name": "ask_question", "args": {}}]),
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": (
-                    "Created At: 2026-12-25T16:00:10-05:00\n"
-                    "Completed At: 2026-12-25T16:00:50-05:00\n"
-                    "A1: Keep minimal"
-                ),
-            },
-        ],
-    )
-    _write(repo, f"docs/features/{SLUG}/plan.md", PLAN)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:02:00Z")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            SLUG,
-            "--verdict",
-            "planned",
-            "--notes",
-            "Recovered plan",
-            "--tool",
-            "antigravity",
-            "--document",
-            f"plan=docs/features/{SLUG}/plan.md",
-        )
-        == 0
-    )
-    assert _adlc(repo, "commit", SLUG, "--message", "plan(demo): recover plan") == 0
-
-    ctx.driver = coordination.DriverState.load(ctx.state_path, SLUG, str(repo))
-    replacement = ctx.driver.assignment
-    assert replacement is not None
-    # Refusal proof: wrong run_seq raises Stop without accepting or mutating driver state;
-    # exact replacement run succeeds.
-    before_driver = ctx.state_path.read_bytes()
-    wrong_assignment = replace(replacement, run_seq=old.run_seq)
-    with pytest.raises(coordination.Stop) as wrong_run:
-        ctx._accept_completion_evidence(state.load(repo, SLUG), wrong_assignment)
-    assert not isinstance(wrong_run.value, coordination.CommitPending)
-    assert not wrong_assignment.accepted
-    assert ctx.state_path.read_bytes() == before_driver
-    ctx._accept_completion_evidence(state.load(repo, SLUG), replacement)
-    assert replacement.accepted
-
-    final_state = state.load(repo, SLUG).state
-    assert final_state["history"][-1]["question_waits"] == "measured"
-    waits = [r for r in final_state["execution"] if r.get("kind") == "human-wait"]
-    assert [(r["started"], r["ended"], r["reason"]) for r in waits] == [
-        ("2026-12-25T21:00:10Z", "2026-12-25T21:00:50Z", "question")
-    ]
-
-    # F17: In coordinator mode with two distinct worker transcripts, if the first
-    # author records an answer with an unreadable transcript and exits, the
-    # replacement worker answering the pending question before `begin` and
-    # completing a fresh run must keep the feature unavailable across answer,
-    # begin, and completion while retaining only the replacement's 45s wait.
-    from adlc import execution, kpi
-
-    # Reset feature to approved spec-review and launch first worker on conv_old.
-    ws_f17 = state.load(repo, SLUG)
-    ws_f17.state["stage"] = "spec-review"
-    ws_f17.state["history"] = ws_f17.state["history"][:2]
-    ws_f17.state["decisions"] = [ws_f17.state["decisions"][0]]
-    ws_f17.state["execution"] = []
-    ws_f17.state["open_questions"] = []
-    ws_f17.state["updated"] = "2026-12-25T21:05:00Z"
-    ws_f17.state["documents"].pop("plan", None)
-    state.save(ws_f17)
-    (repo / f"docs/features/{SLUG}/plan.md").unlink(missing_ok=True)
-    ctx.state_path.unlink(missing_ok=True)
-
-    agy_f17 = tmp_path.parent / f"{tmp_path.name}-agy-f17"
-    agy_f17.mkdir(exist_ok=True)
-    _, t_old = _antigravity_transcript_env(
-        repo, agy_f17, monkeypatch, conv_id="81000000-0000-4000-8000-000000000001"
-    )
-    _write_jsonl(t_old, [_planner_step(0)])
-
-    ctx2 = coordination.WorkerCoordinator(repo, SLUG, orca=FakeOrca())
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx2.orca)
-    assert (
-        coordination.launch(repo, SLUG, orca=ctx2.orca, context=ctx2)["action"] == "await"
-    )
-    old2 = ctx2.driver.assignment
-    assert old2 is not None and old2.tool == "antigravity"
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", old2.terminal)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:06:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "antigravity") == 0
-
-    # First author saves an answer while its transcript is unreadable, opens Q1, and exits.
-    t_old.write_text("{corrupt\n", encoding="utf-8")
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:06:30Z")
-    assert (
-        _adlc(
-            repo,
-            "decide",
-            SLUG,
-            "--question",
-            "first worker choice",
-            "--decision",
-            "yes",
-            "--by",
-            "user",
-            "--class",
-            "product",
-        )
-        == 0
-    )
-    assert (
-        _adlc(
-            repo,
-            "question",
-            "add",
-            SLUG,
-            "Proceed after interruption?",
-            "--class",
-            "product",
-            "--default",
-            "Proceed",
-        )
-        == 0
-    )
-    ctx2.driver = coordination.DriverState.load(ctx2.state_path, SLUG, str(repo))
-    old2 = ctx2.driver.assignment
-    assert old2 is not None and old2.run_seq
-    old2.report, old2.report_outcome = "Interrupted", "failed"
-    ctx2.driver.save(ctx2.state_path)
-    ctx2.orca.shown[old2.dispatch_id] = replace(
-        ctx2.orca.dispatches[old2.dispatch_id],
-        state="failed",
-        liveness="exited",
-    )
-
-    # Replacement worker launches on a new terminal with a DIFFERENT readable transcript (45s wait).
-    assert (
-        coordination.launch(repo, SLUG, orca=ctx2.orca, context=ctx2)["action"] == "await"
-    )
-    rep2 = ctx2.driver.assignment
-    assert rep2 is not None and rep2.terminal != old2.terminal
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", rep2.terminal)
-    _, t_new = _antigravity_transcript_env(
-        repo, agy_f17, monkeypatch, conv_id="81000000-0000-4000-8000-000000000002"
-    )
-    _write_jsonl(
-        t_new,
-        [
-            _planner_step(0, [{"name": "ask_question", "args": {}}]),
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": (
-                    "Created At: 2026-12-25T16:07:00-05:00\n"
-                    "Completed At: 2026-12-25T16:07:45-05:00\n"
-                    "A1: Proceed"
-                ),
-            },
-        ],
-    )
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:07:50Z")
-    for identifier in old2.decision["question_ids"]:
-        assert (
-            _adlc(
-                repo,
-                "question",
-                "answer",
-                SLUG,
-                identifier,
-                "--decision",
-                "Proceed",
-                "--by",
-                "user",
-                "--default-accepted",
-                "true",
-            )
-            == 0
-        )
-
-    # After replacement answer (old run still open): unavailable, old run stays unavailable.
-    after_ans = state.load(repo, SLUG).state
-    assert lifecycle.open_run(after_ans)["question_waits"] == "unavailable"
-    assert execution.summarize(after_ans).split.human_wait is None
-
-    # After replacement begin (old run abandoned, new run opened): still unavailable.
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:08:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "antigravity") == 0
-    after_begin = state.load(repo, SLUG).state
-    assert execution.summarize(after_begin).split.human_wait is None
-
-    # After replacement finish: still unavailable, with only the replacement's 45s wait visible.
-    _write(repo, f"docs/features/{SLUG}/plan.md", PLAN)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:09:00Z")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            SLUG,
-            "--verdict",
-            "planned",
-            "--notes",
-            "Replacement plan",
-            "--tool",
-            "antigravity",
-            "--document",
-            f"plan=docs/features/{SLUG}/plan.md",
-        )
-        == 0
-    )
-    after_finish = state.load(repo, SLUG).state
-    assert lifecycle.validate(after_finish) == []
-    assert execution.summarize(after_finish).split.human_wait is None
-    assert kpi.compute(after_finish).human_wait is None
-    waits_f17 = [r for r in after_finish["execution"] if r.get("kind") == "human-wait"]
-    assert [(r["started"], r["ended"], r["reason"]) for r in waits_f17] == [
-        ("2026-12-25T21:07:00Z", "2026-12-25T21:07:45Z", "question")
-    ]
-
-    # F18: Cross-harness coordinator replacement before `begin` uses the active
-    # replacement terminal assignment rather than the interrupted open run's tool.
-    from adlc import operator_record
-
-    ws_f18 = state.load(repo, SLUG)
-    ws_f18.state["stage"] = "spec-review"
-    ws_f18.state["history"] = ws_f18.state["history"][:2]
-    ws_f18.state["decisions"] = [ws_f18.state["decisions"][0]]
-    ws_f18.state["execution"] = []
-    ws_f18.state["open_questions"] = []
-    ws_f18.state["updated"] = "2026-12-25T21:10:00Z"
-    ws_f18.state["documents"].pop("plan", None)
-    ws_f18.state["runners"] = {"build": "antigravity", "review": ["claude-code"]}
-    state.save(ws_f18)
-    (repo / f"docs/features/{SLUG}/plan.md").unlink(missing_ok=True)
-    ctx2.state_path.unlink(missing_ok=True)
-
-    # 1. Antigravity opens plan cleanly (measured) and exits with Q1 pending ->
-    # Codex replacement answers Q1 before `begin` with a 30s hook entry.
-    _write_jsonl(t_new, [_planner_step(0)])
-    ctx3 = coordination.WorkerCoordinator(repo, SLUG, orca=FakeOrca())
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx3.orca)
-    assert coordination.launch(repo, SLUG, orca=ctx3.orca, context=ctx3)["action"] == "await"
-    old3 = ctx3.driver.assignment
-    assert old3 is not None and old3.tool == "antigravity"
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", old3.terminal)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:11:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "antigravity") == 0
-    assert (
-        _adlc(
-            repo,
-            "question",
-            "add",
-            SLUG,
-            "Switch to Codex?",
-            "--class",
-            "product",
-            "--default",
-            "Proceed",
-        )
-        == 0
-    )
-    ctx3.driver = coordination.DriverState.load(ctx3.state_path, SLUG, str(repo))
-    old3 = ctx3.driver.assignment
-    assert old3 is not None and old3.run_seq
-    old3.report, old3.report_outcome = "Interrupted", "failed"
-    ctx3.driver.save(ctx3.state_path)
-    ctx3.orca.shown[old3.dispatch_id] = replace(
-        ctx3.orca.dispatches[old3.dispatch_id],
-        state="failed",
-        liveness="exited",
-    )
-
-    # Switch build runner to codex so recovery selects Codex as the replacement.
-    ws_switch = state.load(repo, SLUG)
-    ws_switch.state["runners"] = {"build": "codex", "review": ["claude-code"]}
-    state.save(ws_switch)
-    assert coordination.launch(repo, SLUG, orca=ctx3.orca, context=ctx3)["action"] == "await"
-    rep3 = ctx3.driver.assignment
-    assert rep3 is not None and rep3.tool == "codex" and rep3.terminal != old3.terminal
-
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
-    monkeypatch.setenv("ADLC_LAUNCH_TOOL", "codex")
-    monkeypatch.setenv("CODEX_THREAD_ID", "82000000-0000-4000-8000-000000000001")
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", rep3.terminal)
-    hook_f18 = operator_record.record_path(repo, SLUG)
-    hook_f18.parent.mkdir(parents=True, exist_ok=True)
-    hook_f18.write_text(
-        json.dumps(
-            {
-                "entries": [
-                    {
-                        "terminal": rep3.terminal,
-                        "session": "82000000-0000-4000-8000-000000000001",
-                        "harness": "codex",
-                        "role": "worker",
-                        "reason": "question",
-                        "shown": "2026-12-25T21:11:10Z",
-                        "answered": "2026-12-25T21:11:40Z",
-                        "turn_ended": "2026-12-25T21:11:41Z",
-                        "exited": "",
-                        "copied": False,
-                    }
-                ],
-                "checks": {},
-                "wakes": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:11:45Z")
-    for identifier in old3.decision["question_ids"]:
-        assert (
-            _adlc(
-                repo,
-                "question",
-                "answer",
-                SLUG,
-                identifier,
-                "--decision",
-                "Proceed",
-                "--by",
-                "user",
-                "--default-accepted",
-                "true",
-            )
-            == 0
-        )
-
-    # Immediately after Codex replacement answers: no gap on decision, 30s hook copied, total measured 30s.
-    after_codex_ans = state.load(repo, SLUG).state
-    assert "question_waits" not in after_codex_ans["decisions"][-1]
-    assert execution.summarize(after_codex_ans).split.human_wait == 30
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:12:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "codex") == 0
-    _write(repo, f"docs/features/{SLUG}/plan.md", PLAN)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:13:00Z")
-    assert (
-        _adlc(
-            repo,
-            "finish",
-            SLUG,
-            "--verdict",
-            "planned",
-            "--notes",
-            "Codex replacement plan",
-            "--tool",
-            "codex",
-            "--document",
-            f"plan=docs/features/{SLUG}/plan.md",
-        )
-        == 0
-    )
-    after_codex_done = state.load(repo, SLUG).state
-    assert execution.summarize(after_codex_done).split.human_wait == 30
-    assert kpi.compute(after_codex_done).human_wait == 30
-
-    # 2. Reverse coordinator transfer: Codex opens plan + Q1 and exits -> Antigravity
-    # replacement answers Q1 before `begin` and reads its own 35s transcript wait immediately.
-    ws_f18_rev = state.load(repo, SLUG)
-    ws_f18_rev.state["stage"] = "spec-review"
-    ws_f18_rev.state["history"] = ws_f18_rev.state["history"][:2]
-    ws_f18_rev.state["decisions"] = [ws_f18_rev.state["decisions"][0]]
-    ws_f18_rev.state["execution"] = []
-    ws_f18_rev.state["open_questions"] = []
-    ws_f18_rev.state["updated"] = "2026-12-25T21:14:00Z"
-    ws_f18_rev.state["documents"].pop("plan", None)
-    ws_f18_rev.state["runners"] = {"build": "codex", "review": ["claude-code"]}
-    state.save(ws_f18_rev)
-    (repo / f"docs/features/{SLUG}/plan.md").unlink(missing_ok=True)
-    ctx3.state_path.unlink(missing_ok=True)
-
-    ctx4 = coordination.WorkerCoordinator(repo, SLUG, orca=FakeOrca())
-    monkeypatch.setattr(orca_cli, "Orca", lambda: ctx4.orca)
-    assert coordination.launch(repo, SLUG, orca=ctx4.orca, context=ctx4)["action"] == "await"
-    old4 = ctx4.driver.assignment
-    assert old4 is not None and old4.tool == "codex"
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", old4.terminal)
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:15:00Z")
-    assert _adlc(repo, "begin", "plan", SLUG, "--tool", "codex") == 0
-    assert (
-        _adlc(
-            repo,
-            "question",
-            "add",
-            SLUG,
-            "Switch to Antigravity?",
-            "--class",
-            "product",
-            "--default",
-            "Proceed",
-        )
-        == 0
-    )
-    ctx4.driver = coordination.DriverState.load(ctx4.state_path, SLUG, str(repo))
-    old4 = ctx4.driver.assignment
-    assert old4 is not None and old4.run_seq
-    old4.report, old4.report_outcome = "Interrupted", "failed"
-    ctx4.driver.save(ctx4.state_path)
-    ctx4.orca.shown[old4.dispatch_id] = replace(
-        ctx4.orca.dispatches[old4.dispatch_id],
-        state="failed",
-        liveness="exited",
-    )
-
-    ws_sw4 = state.load(repo, SLUG)
-    ws_sw4.state["runners"] = {"build": "antigravity", "review": ["claude-code"]}
-    state.save(ws_sw4)
-    assert coordination.launch(repo, SLUG, orca=ctx4.orca, context=ctx4)["action"] == "await"
-    rep4 = ctx4.driver.assignment
-    assert rep4 is not None and rep4.tool == "antigravity" and rep4.terminal != old4.terminal
-
-    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", rep4.terminal)
-    _, t_ag4 = _antigravity_transcript_env(
-        repo, agy_f17, monkeypatch, conv_id="82000000-0000-4000-8000-000000000002"
-    )
-    _write_jsonl(
-        t_ag4,
-        [
-            _planner_step(0, [{"name": "ask_question", "args": {}}]),
-            {
-                "step_index": 1,
-                "type": "GENERIC",
-                "status": "DONE",
-                "content": (
-                    "Created At: 2026-12-25T16:15:10-05:00\n"
-                    "Completed At: 2026-12-25T16:15:45-05:00\n"
-                    "A1: Proceed"
-                ),
-            },
-        ],
-    )
-    monkeypatch.setattr(state, "now", lambda: "2026-12-25T21:15:50Z")
-    for identifier in old4.decision["question_ids"]:
-        assert (
-            _adlc(
-                repo,
-                "question",
-                "answer",
-                SLUG,
-                identifier,
-                "--decision",
-                "Proceed",
-                "--by",
-                "user",
-                "--default-accepted",
-                "true",
-            )
-            == 0
-        )
-    after_ag_ans = state.load(repo, SLUG).state
-    assert [(r["started"], r["ended"], r["reason"]) for r in after_ag_ans["execution"] if r.get("kind") == "human-wait"] == [
-        ("2026-12-25T21:15:10Z", "2026-12-25T21:15:45Z", "question")
-    ]
-    assert execution.summarize(after_ag_ans).split.human_wait == 35
-
-
 def test_ad734_antigravity_two_session_handover_preserves_waits_and_gaps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3255,7 +1979,7 @@ def test_ad734_antigravity_two_session_handover_preserves_waits_and_gaps(
     import sqlite3
     import subprocess
 
-    from _coordination_double import PLAN
+    from _lifecycle_double import PLAN
 
     from adlc import execution, lead, lifecycle, worker_observation
 
@@ -3281,7 +2005,7 @@ def test_ad734_antigravity_two_session_handover_preserves_waits_and_gaps(
         (root / ".gitignore").write_text(".driver.json\n.lead.json\n.adlc-locks/\n")
         feature_dir = root / "docs/features/demo"
         feature_dir.mkdir(parents=True)
-        saved = coordination.DriverState("demo", str(root))
+        saved = driver_state.DriverState("demo", str(root))
         saved.start = {
             "title": "Demo",
             "description": "Handover test",
@@ -3292,7 +2016,7 @@ def test_ad734_antigravity_two_session_handover_preserves_waits_and_gaps(
                 "effort": "xhigh",
             },
         }
-        saved.save(feature_dir / coordination.STATE_FILE)
+        saved.save(feature_dir / driver_state.STATE_FILE)
         app_dir = tmp_path / f"agy-{name}"
         app_dir.mkdir()
         db_path = app_dir / "conversation_summaries.db"
@@ -4026,14 +2750,14 @@ def test_ad734_antigravity_two_session_handover_preserves_waits_and_gaps(
         (root / ".gitignore").write_text(".driver.json\n.lead.json\n.adlc-locks/\n")
         feature_dir = root / "docs/features/demo"
         feature_dir.mkdir(parents=True)
-        saved = coordination.DriverState("demo", str(root))
+        saved = driver_state.DriverState("demo", str(root))
         saved.start = {
             "title": "Demo",
             "description": "Reverse mixed handover test",
             "execution_mode": "lead",
             "lead": {"tool": "codex", "model": "gpt-6.1-sol", "effort": "xhigh"},
         }
-        saved.save(feature_dir / coordination.STATE_FILE)
+        saved.save(feature_dir / driver_state.STATE_FILE)
         app_dir = tmp_path / f"agy-{name}"
         app_dir.mkdir()
         db_path = app_dir / "conversation_summaries.db"
@@ -4413,9 +3137,11 @@ def test_ad734_post_close_unmeasured_resolve_keeps_closed_window_measured(
     """Keep-list 2, 7 (AD-734): an open or completed post-close resolve (whether
     unmeasured or readable with uncovered pre-close dialogs) keeps the closed
     feature window's active time, human wait, and wait buckets unchanged."""
-    from _coordination_double import _adlc
+    from _lifecycle_double import _adlc
 
     from adlc import execution, kpi, lifecycle, operator_record
+
+    replace_lead(monkeypatch, repo, ANTIGRAVITY_LEAD)
 
     ws = state.load(repo, "demo")
     base_commit = ws.state["base_commit"]
@@ -4625,8 +3351,8 @@ def test_ad734_post_close_unmeasured_resolve_keeps_closed_window_measured(
     assert _adlc(repo, "begin", "resolve", "demo", "--tool", "antigravity") == 0
 
     # F19: A temporary transcript read failure on `decide --review` inside the open
-    # post-close resolve records a matching-session decision gap; restoring the same
-    # transcript before `resolve-pass` clears THAT resolve gap (yielding 45s on the
+    # post-close resolve marks its run; restoring the same transcript before
+    # `resolve-pass` clears THAT resolve gap (yielding 45s on the
     # pass) while keeping pre-close decisions/waits untouched (still 120s closed).
     transcript.write_text("{corrupt\n", encoding="utf-8")
     monkeypatch.setattr(state, "now", lambda: "2026-12-25T20:11:50Z")
@@ -4649,7 +3375,7 @@ def test_ad734_post_close_unmeasured_resolve_keeps_closed_window_measured(
         == 0
     )
     mid_post = state.load(repo, "demo").state
-    assert mid_post["decisions"][-1]["question_waits"]["status"] == "unavailable"
+    assert lifecycle.open_run(mid_post)["question_waits"] == "unavailable"
     assert execution.summarize(mid_post).split.human_wait == 120
 
     # Restore transcript with both the pre-close 60s dialog and post-close 45s dialog.

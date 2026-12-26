@@ -4,8 +4,8 @@ Orca once in one command.
 
 AD-606 recorded heavy stages sent to harnesses with 1–2% of their quota left
 while another had 95% or more. The reports below are invented; this module
-is the one that the conftest fixture leaves on the real reader, which every
-test here points at the fake `orca`.
+is the one that the conftest fixture leaves on the real reader, which the
+tests here point at the fake `orca`.
 """
 
 from __future__ import annotations
@@ -18,13 +18,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from _coordination_double import SLUG, _adlc
+from _lifecycle_double import SLUG
 from _orca_double import Fake
 
 from adlc import (
-    collector,
-    control,
-    coordination,
     lead,
     policy,
     quota,
@@ -213,10 +210,7 @@ def test_quota_reading_keeps_no_account_identity(
     )
     reading = quota.read()
     assert reading.at_cutoff("claude-code", "claude-opus-5-5")
-    shown = repr(reading) + reading.text(
-        [("claude-code", "claude-opus-5-5"), ("codex", "gpt-6.1-sol")]
-    )
-    assert not any(secret in shown for secret in secrets)
+    assert not any(secret in repr(reading) for secret in secrets)
 
 
 def _reading(
@@ -241,117 +235,13 @@ def _reading(
     )
 
 
-def _plan_next(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, reading: quota.Reading
-) -> None:
-    """The fixture feature, approved, with the plan next on its automatic
-    build Claude Code, and `reading` as every command's quota."""
-    monkeypatch.setattr(quota, "read", lambda: reading)
-    assert _adlc(repo, "approve", SLUG, "--answer", "go") == 0
-
-
-@pytest.mark.parametrize(
-    "provenance", ["automatic", "start --build", "runner override", "stage choice"]
-)
-def test_author_moves_off_an_automatic_harness_at_the_cutoff(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, provenance: str
-) -> None:
-    """AD-606: a heavy stage went to a harness with 1–2% left while another had
-    95% or more. An automatic author at the cutoff launches on the harness
-    with the most quota left, and the record keeps no exclusion; the
-    operator's build, before or after the first `begin`, and an exact stage
-    choice launch also at the cutoff."""
-    _plan_next(repo, monkeypatch, _reading(claude=99, codex=12, gemini=55))
-    ws = state.load(repo, SLUG)
-    if provenance == "start --build":
-        path = ws.directory / coordination.STATE_FILE
-        saved = coordination.DriverState.load(path, SLUG, str(repo))
-        saved.start = {"build": "claude-code", "build_source": "explicit --build"}
-        saved.save(path)
-    elif provenance == "runner override":
-        control.set_runners(ws, state.now(), build="claude-code")
-    elif provenance == "stage choice":
-        control.set_runners(
-            ws,
-            state.now(),
-            stage="plan",
-            harness="claude-code",
-            model="claude-opus-5-5",
-            effort="xhigh",
-        )
-    state.save(ws)
-    answer = coordination.next_assignment(repo, SLUG)
-    assert answer["action"] == "start", answer
-    moved = provenance == "automatic"
-    assert answer["tool"] == ("codex" if moved else "claude-code")
-    assert "codex 88% left" in answer["quota"]
-    assert not state.load(repo, SLUG).state["runners"].get("excluded")
-
-
-@pytest.mark.parametrize("codex", [98, 97])
-def test_every_automatic_author_at_the_cutoff_holds(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, codex: float
-) -> None:
-    """AD-606: with every automatic build harness at the cutoff the driver
-    selects no worker and holds with a `usage-limit` reason; the control step
-    leaves one harness below the cutoff, and the plan starts on it."""
-    _plan_next(repo, monkeypatch, _reading(claude=99, codex=codex, gemini=99))
-    answer = coordination.next_assignment(repo, SLUG)
-    if codex >= quota.CUTOFF:
-        assert answer["action"] == "held"
-        assert answer["reason"].startswith("usage-limit: ")
-        assert "tool" not in answer
-    else:
-        assert (answer["action"], answer["tool"]) == ("start", "codex")
-
-
-@pytest.mark.parametrize("worker", ["specification", "present", "delivery"])
-def test_specification_presenter_and_delivery_move_off_the_cutoff(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, worker: str
-) -> None:
-    """AD-606: the specification keeps its assessed need on the harness it
-    moves to, and the presenter and the delivery worker move the same way."""
-    monkeypatch.setattr(quota, "read", lambda: _reading(claude=99, codex=12, gemini=55))
-    table = policy.load(repo)
-    ws = state.load(repo, SLUG)
-    if worker == "specification":
-        ws.state["runners"]["specification"] = {
-            "tool": "claude-code",
-            "model": "claude-fable-5-2",
-            "effort": "high",
-            "need": "substantial",
-            "source": "assessment",
-        }
-        chosen = stage_selection.select_stage(
-            table, ws.state, "specification", reading=quota.read()
-        )
-        assert chosen and (chosen.tool, chosen.need) == ("codex", "substantial")
-        assert (
-            chosen.model == table.specification_candidate("codex", "substantial").model
-        )
-        return
-    chosen = stage_selection.selection_at(
-        table,
-        ws.state,
-        worker,
-        "light" if worker == "present" else "build",
-        "claude-code",
-        reading=quota.read(),
-    )
-    assert chosen and chosen.tool == "codex"
-    assert (
-        chosen.model
-        == table.candidate("codex", chosen.stage_class, chosen.complexity).model
-    )
-
-
 def test_critic_independence_survives_the_quota_order(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AD-606: a critic goes to the independent reviewer with the most quota
-    left, never to a reviewer of a producer's provider, and holds with a
-    `usage-limit` reason when every independent reviewer is at the cutoff.
-    Without a reading the least-used reviewer of today is chosen."""
+    left. A reviewer of a producer's provider is only the last choice and is
+    not independent, and the selection holds with a `usage-limit` reason when
+    every reviewer is at the cutoff. Without a reading the least-used reviewer of today is chosen."""
     table = policy.load(repo)
     ws = state.load(repo, SLUG)
 
@@ -371,7 +261,7 @@ def test_critic_independence_survives_the_quota_order(
     # has more left than the least-used Antigravity, while Grok is outside the
     # automatic reviewer pool unless explicitly selected.
     assert review(_reading(claude=1, codex=50, gemini=60, grok=10)) == "codex"
-    held = review(_reading(claude=1, codex=99, gemini=99, grok=10))
+    held = review(_reading(claude=99, codex=99, gemini=99, grok=10))
     assert held.startswith("usage-limit: ")
     # The control step: only Codex is below the cutoff, and it is chosen.
     assert review(_reading(claude=1, codex=97, gemini=99, grok=10)) == "codex"
@@ -389,16 +279,14 @@ def test_critic_independence_survives_the_quota_order(
     }
     reading = _reading(claude=1, codex=99, gemini=1, grok=98)
     before = ws.path.read_bytes()
-    assert (
-        stage_selection.select_stage(
-            table,
-            ws.state,
-            "spec-review",
-            reading=reading,
-            review_preference=preference,
-        )
-        is None
+    dependent = stage_selection.select_stage(
+        table,
+        ws.state,
+        "spec-review",
+        reading=reading,
+        review_preference=preference,
     )
+    assert dependent is not None and not dependent.independent
     assert ws.path.read_bytes() == before
     # Only independent Codex capacity changes in the permitted control.
     selected = stage_selection.select_stage(
@@ -409,132 +297,6 @@ def test_critic_independence_survives_the_quota_order(
         review_preference=preference,
     )
     assert selected is not None and selected.tool == "codex" and selected.independent
-
-
-def _harnesses_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every harness executable is found, so the start judges all three."""
-    which = coordination.shutil.which
-    commands = {h.command for h in policy.load(Path.cwd()).harnesses.values()}
-    monkeypatch.setattr(
-        coordination.shutil,
-        "which",
-        lambda command, *args, **kwargs: (
-            command if command in commands else which(command, *args, **kwargs)
-        ),
-    )
-
-
-@pytest.mark.parametrize(
-    ("used", "chosen"),
-    [
-        ({"claude": 50, "codex": 12, "gemini": 55}, "codex"),
-        ({"claude": 40, "codex": 40, "gemini": 40}, "claude-code"),
-        ({"claude": 40, "codex": 99, "gemini": 40}, "claude-code"),
-        ({"claude": 50, "codex": 12}, "claude-code"),
-    ],
-    ids=["most-left", "equal-least-used", "equal-policy-order", "no-reading"],
-)
-def test_start_build_prefers_the_most_remaining_quota(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    used: dict[str, float],
-    chosen: str,
-) -> None:
-    """AD-606: a feature without `--build` starts on the build harness with
-    the most quota left; equal quota goes to the least used of the last ten
-    features, then to the policy order, and a harness without a reading
-    restores the rotation of today."""
-    _harnesses_installed(monkeypatch)
-    # One earlier feature built on Codex, so the rotation alone avoids it.
-    earlier = tmp_path / "docs/features/earlier/adlc.yml"
-    earlier.parent.mkdir(parents=True)
-    earlier.write_text(
-        "slug: earlier\ncreated: '2026-12-01T00:00:00Z'\nrunners: {build: codex}\n"
-    )
-    limits = {
-        "claude": {"status": "ok", "weekly": _window(used["claude"])},
-        "codex": {"status": "ok", "weekly": _window(used["codex"])},
-    }
-    if "gemini" in used:
-        limits["antigravity"] = {
-            "status": "ok",
-            "buckets": [_bucket("gemini-weekly", used["gemini"])],
-        }
-    tool, counts, reason, text = coordination.choose_start_build(
-        tmp_path, "new-thing", policy.load(tmp_path), quota.parse(limits)
-    )
-    assert (tool, counts["codex"]) == (chosen, 1)
-    assert ("most remaining quota" in reason) is ("gemini" in used)
-    assert ("antigravity unavailable" in text) is ("gemini" not in used)
-
-
-def test_a_start_reads_the_quota_once_and_records_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AD-606: the start reads Orca once for its build and its new
-    coordinator, prints one quota line, and saves the quota of each build
-    harness in the source that the start decision records."""
-    from test_adlc_coordination import StartOrca, start_fixture
-
-    reads: list[quota.Reading] = []
-    reading = _reading(claude=99, codex=12, gemini=55)
-    monkeypatch.setattr(quota, "read", lambda: reads.append(reading) or reading)
-    _harnesses_installed(monkeypatch)
-    fake = StartOrca(tmp_path)
-    code, out = start_fixture(fake, title="New thing", description="Request.")
-    assert code == 0
-    assert len(reads) == 1
-    assert len([line for line in out.splitlines() if " quota: " in line]) == 1
-    saved = coordination.DriverState.load(
-        fake.path / "docs/features/new-thing" / coordination.STATE_FILE,
-        "new-thing",
-        str(fake.path),
-    )
-    assert saved.start["build"] == "codex"
-    for left in ("codex 88% left", "antigravity 45% left", "claude-code 1% left"):
-        assert left in saved.start["build_source"]
-
-
-@pytest.mark.parametrize(
-    ("gemini_used", "expected_action"),
-    [(99, "held"), (20, "start")],
-    ids=["remaining-installed-at-cutoff", "remaining-installed-below-cutoff"],
-)
-def test_ad608_quota_fallback_skips_uninstalled_build_harnesses(
-    repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    gemini_used: float,
-    expected_action: str,
-) -> None:
-    """ADLC keep-list items 3 and 5 (AD-608): when the automatic build harness
-    hits the 98% cutoff and another policy build harness is uninstalled (and
-    therefore absent from the quota report), automatic selection skips the
-    uninstalled executable: holding when the remaining installed harness is also
-    at the cutoff, and moving to the installed harness when it has quota."""
-    monkeypatch.setattr(
-        stage_selection,
-        "which",
-        lambda cmd: f"/fixture/bin/{cmd}" if cmd in ("claude", "agy") else None,
-    )
-    reading = quota.parse(
-        {
-            "claude": {"status": "ok", "weekly": _window(99), "extraUsage": DISABLED},
-            "antigravity": {
-                "status": "ok",
-                "buckets": [
-                    _bucket("gemini-weekly", gemini_used),
-                    _bucket("gemini-5h", gemini_used),
-                ],
-            },
-        }
-    )
-    _plan_next(repo, monkeypatch, reading)
-    answer = coordination.next_assignment(repo, SLUG)
-    assert answer["action"] == expected_action, answer
-    if expected_action == "held":
-        assert "tool" not in answer
-    else:
-        assert answer["tool"] == "antigravity"
 
 
 def _pools(**used: float) -> dict[str, Any]:
@@ -630,59 +392,3 @@ def test_ad634_unreadable_operator_cutoffs_refuse_the_reading(
     monkeypatch.setenv("PATH", str(tmp_path / "no-orca"))
     assert quota.read().at_cutoff("antigravity", "gemini-4-neon")
 
-
-def test_the_stronger_executor_uses_no_further_quota_window(repo: Path) -> None:
-    """Keep-list 3: the selection judged the windows of the Opus cell only, so
-    a promotion to Fable would spend a pool that the operator can have blocked."""
-    table = policy.load(repo)
-    for model, effort, stronger in (
-        ("claude-opus-5-5", "medium", ("claude-opus-5-6", "medium")),
-        ("claude-opus-5-6", "medium", ("claude-opus-5-6", "high")),
-        ("claude-opus-5-6", "max", None),
-    ):
-        assert coordination._stronger(table, "claude-code", model, effort) == stronger
-
-
-@pytest.mark.parametrize("blocked", [False, True])
-def test_an_open_fable_session_yields_when_its_own_pool_is_blocked(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, blocked: bool
-) -> None:
-    """Keep-list 3: the resolve cell names Opus, whose windows are free, while
-    the saved author's open session spends the Fable pool."""
-    from test_adlc_coordination import context
-
-    session = "0b0f7c1e-5d0a-4c57-9d6e-2f8f6f1c9a11"
-    ctx = context(repo)
-    monkeypatch.setattr(
-        ctx,
-        "_reading",
-        quota.Reading(cutoffs={"claude-code:fable": 0} if blocked else {}),
-    )
-    monkeypatch.setattr(ctx, "open_author_terminal", lambda author: "term_author")
-    monkeypatch.setattr(
-        collector, "context_log", lambda *args, **kwargs: collector.ContextLog((), 0)
-    )
-    monkeypatch.setattr(
-        collector, "context_check", lambda *args: {"decision": collector.CONTINUE}
-    )
-    monkeypatch.setattr(collector, "context_text", lambda check: "")
-    ctx.driver.authors["plan"] = {
-        "tool": "claude-code",
-        "model": "claude-fable-5-2",
-        "effort": "medium",
-        "session": session,
-        "terminal": "term_author",
-    }
-    chosen = stage_selection.Selection(
-        stage="resolve",
-        stage_class="build",
-        tool="claude-code",
-        model="claude-opus-5-6",
-        effort="medium",
-    )
-    selected, _argv, terminal, _reason = ctx.author_launch(
-        state.load(repo, SLUG), "plan", resolve=(chosen, "resolve-key")
-    )
-    assert (selected.model, terminal) == (
-        ("claude-opus-5-6", "") if blocked else ("claude-fable-5-2", "term_author")
-    )

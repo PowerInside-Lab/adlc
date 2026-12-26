@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from adlc import chooser, coordination, lead, policy, quota, workspace
+from adlc import chooser, driver_state, lead, policy, quota, workspace
 
 
 def _no_jev_key(directory: Path) -> dict[str, str]:
@@ -150,12 +150,12 @@ def test_lead_retry_never_spends_a_second_assessment(
             name,
         )
     monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
-    path = workspace.workspace_dir(tmp_path, "demo") / coordination.STATE_FILE
+    path = workspace.workspace_dir(tmp_path, "demo") / driver_state.STATE_FILE
     path.parent.mkdir(parents=True)
-    saved = coordination.DriverState("demo", str(tmp_path))
+    saved = driver_state.DriverState("demo", str(tmp_path))
     saved.start = {"title": "Update as discussed", "execution_mode": "lead"}
     lead.prepare_start(tmp_path, "demo", saved, orca=None)
-    resumed = coordination.DriverState.load(path, "demo", str(tmp_path))
+    resumed = driver_state.DriverState.load(path, "demo", str(tmp_path))
     lead.prepare_start(tmp_path, "demo", resumed, orca=None)
     assert calls.read_text().splitlines() == ["codex"]
     assert resumed.start["lead_assessment"]["source"] == "fallback"

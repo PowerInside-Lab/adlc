@@ -9,12 +9,7 @@ security_gate: false
 
 Purpose: resolve the findings of one or more reviews.
 `resolve` is not a position in the lifecycle; it is the author's return after an object's critics, on the author's harness: once the object's last applicable critic has reported, one cycle decides every open finding of that object (plan-review with plan-security-review at high risk; code-review with code-security-review at high risk), as `references/stops-and-next.md`, "Deriving `next`", states.
-A specification, plan, or code resolve continues the saved author conversation of the reviewed object once per resolve, because that conversation holds the context in which the object was written.
-It uses the author's open terminal at its own eligible model and effort, or resumes the exact saved conversation in a new terminal at the selected resolve model and effort when the harness supports it.
-The coordinator reports the concrete reason and starts a fresh worker when the saved identity is missing or invalid, its exact log is unavailable, the selected harness differs or is excluded, resumption is unsupported, the open model or effort is ineligible, context capacity is insufficient, or that continuation was already attempted before a reset.
-A possibly active writer or uncertain ownership keeps the existing recovery hold; it permits no second editor.
-Specification and plan resolves keep their ordinary document inputs.
-Either way, the code resolve's brief is narrow: the review reports, the feature's code change since its merge base with the changed files, and the specification, the plan, or the operator note only for a finding that cites one.
+The Lead resolves in its own session, because that conversation holds the context in which the object was written.
 A resolve's record is a **pass** nested under each review it covered, never a history row of its own.
 
 Inputs
@@ -26,7 +21,7 @@ Method
 
 1. **Read the evidence, decide each finding by the workflow, then report.** Read the effective finding-decision rules and structural triggers printed in the brief (`references/stops.yml` remains the command's owner, with workspace `stops` overrides).
    Before presenting a default or asking, read each relevant finding and enough supporting material to explain its behavior, consequences, and any earlier decision that changes the choice.
-   Read [question-writing.md](question-writing.md) in full, and apply it and [Operator questions](operator-questions.md) to the question itself; the brief's compact titles point to evidence, but asking from titles alone made the operator reconstruct facts the worker had not read.
+   Read [question-writing.md](question-writing.md) in full, and apply it and [Operator questions](operator-questions.md) to the question itself; the brief's compact titles point to evidence, but asking from titles alone made the operator reconstruct facts the agent had not read.
    For decisions the workflow assigns to you across specification, plan, and code resolves, apply `SKILL.md` (`scope-discipline`), [Simplicity](simplicity.md#necessity-proof), and `references/security-severity.md` ("Loop rules") to the whole proposal or combined change.
    You can accept a defect and decline the proposed mechanism, or reject an unnecessary or speculative finding in its decision row with the reason (creating no follow-up issue by default).
    When new evidence warrants revisiting an operator decision or agreed scope constraint, raise it through a bound question or `respecify` instead of layering workarounds.
@@ -59,18 +54,18 @@ Method
    Step 1 decides whether to fix, reject, or defer a finding.
    This step applies only when an agreed fix remains unfinished or waits on merge preparation.
    Repeating a `partial` pass without an actionable repair cannot close the finding.
-   - **An agreed fix with a concrete next repair that a worker can complete.**
+   - **An agreed fix with a concrete next repair that the Lead can complete.**
      Finish it in this pass rather than recording an unnecessary `partial` pass.
      If an interruption leaves the finding open, state the next repair in the pass summary so the continuation finishes it.
    - **A repair that this pass tried and for which it has no further repair.**
      The pass summary states, for each finding the pass leaves open, its next repair or that it has none.
      With none, the operator decides, because a new pass would repeat work that already failed.
      Use the route of the next case: `./adlc question add {{feature_slug}} 'Decision for <finding-id> in <review-path>: <what the passes tried, how each ended, and why no repair is left>' --class engineering-structural --default '<close the finding with the result recorded as not produced>'`, and record the pass as `partial --remaining <finding-id> --operator-question <finding-id>=<Q>`.
-     The question offers three answers: accept the result, change the requirement, or continue with a repair that the operator or the worker names.
+     The question offers three answers: accept the result, change the requirement, or continue with a repair that the operator or the Lead names.
      The disposition run records the answer: `all-closed` for the first, `respecify` for the second (the operator's own answer to the question is the confirmation that a changed requirement needs, and the specification's critics review the change), and `partial --remaining <finding-id>` for the third, which makes the next stage an ordinary resolve.
    - **The operator's own action or judgment**, such as a check that needs the operator's sign-in, devices, or accounts, or a human factual review.
      No agent can supply or waive it, so this case applies at every stops entry.
-     Add the bound question: `./adlc question add {{feature_slug}} 'Decision for <finding-id> in <review-path>: <what the finding requires and why no worker can produce it>' --class engineering-structural --default '<close the finding with the result recorded as not produced>'`, with one covered review path.
+     Add the bound question: `./adlc question add {{feature_slug}} 'Decision for <finding-id> in <review-path>: <what the finding requires and why no agent can produce it>' --class engineering-structural --default '<close the finding with the result recorded as not produced>'`, with one covered review path.
      The question asks for a decision and never for a command (the `operator-decides` rule).
      The class is `engineering-structural` also for an `S` finding: `begin` refuses the disposition run while a `product` or `security` question is open, and `engineering-local` is never asked.
      The user-only check of `resolve-pass`, not the class, keeps the decision with the operator.
@@ -120,20 +115,20 @@ Method
    The original reader union, the current resolve interval and known tree, and the source audits still apply; a failure remains failed, and final delivery remains blocked.
    Preserve each original `Verification run:` line and cite the current run and matched base run numbers in each finding's existing `## Confirmed finding decisions` row.
    `resolve-pass` prints those verified citations; report text supplies no closure permission.
-   When sufficient evidence is absent and the workflow permits a request to close without it, the worker that holds the unsuccessful evidence asks the operator in the same resolve run: `./adlc question add {{feature_slug}} 'Close <F><n> in <review-path> without a passed rerun' --class engineering-structural --default '<the closure>'`, then one native question under the `risk-acceptance` key that states the failed run, its cause, and what stays untested ([Operator questions](operator-questions.md)).
+   When sufficient evidence is absent and the workflow permits a request to close without it, the Lead asks the operator in the same resolve run: `./adlc question add {{feature_slug}} 'Close <F><n> in <review-path> without a passed rerun' --class engineering-structural --default '<the closure>'`, then one native question under the `risk-acceptance` key that states the failed run, its cause, and what stays untested ([Operator questions](operator-questions.md)).
    Record the answer with `./adlc question answer {{feature_slug}} <Q> --by user --review <review-path> --default-accepted true|false` and the operator's own words as the decision: `true` only for an acceptance; `false` for a refusal, a postponement, or a condition that this run does not meet.
    Use the latest applicable answer across both subjects as described above; without recorded operator proof, keep the finding open and use the rerun or closure-question route, because any agent can write review text or a default.
-   After an acceptance, the finding keeps its `Verification run:` citation, its row in the report's decision table cites the decision ID, and the worker records the closing pass in the same run.
-   After `false`, the finding stays open, and the worker records one `partial` pass with the reason.
-   An explanation request or no answer records nothing: the question stays open, and the worker repairs the explanation or follows the restoration rules of "Operator questions".
+   After an acceptance, the finding keeps its `Verification run:` citation, its row in the report's decision table cites the decision ID, and the Lead records the closing pass in the same run.
+   After `false`, the finding stays open, and the Lead records one `partial` pass with the reason.
+   An explanation request or no answer records nothing: the question stays open, and the Lead improves the explanation and shows the same question again.
    Follow the verification output's `next action`: the run has no time limit, so when an interruption alone left required work unfinished on one known unchanged tree, invoke the printed repeat inside the same open resolve.
-   Completed cases are retained, so another worker adds dispatch work without adding evidence.
+   Completed cases are retained.
    If the action confirms sufficient current evidence, close the covered evidence finding and cite the matched base proof; the failed result remains failed, and final delivery needs its own successful evidence.
    Otherwise, if the action names a cause because evidence failed, stalled, or is uncertain, keep the finding open, cite the latest attempt, and record one `partial` pass with its reason.
-   Do not reset the stage or repeat other review criteria; a defect follows the existing repair procedure.
+   Do not repeat other review criteria; a defect follows the existing repair procedure.
    For a paid command to fix a finding, use `./adlc spend run <slug> <start options> -- <command> [args...]` so a refused start prevents execution.
    Record the cost with `./adlc spend end` as described in [Feature spending budget](record-protocol.md#feature-spending-budget).
-   Ask a `paid-run:` product question only for a needed increase; a refusal or postponement records `--blocked <finding>=<operator decision ID>` for each stopped finding, so the coordinator derives one disposition decision instead of repeating unchanged passes.
+   Ask a `paid-run:` product question only for a needed increase; a refusal or postponement records `--blocked <finding>=<operator decision ID>` for each stopped finding, so one disposition decision follows instead of repeated unchanged passes.
    Ask no spending question for a finding that the brief lists under "Standing stops" with a decision: the operator already answered it, and a repeated question costs another wait.
    A standing stop that names a pending question instead (step 1a) has no answer yet, and its disposition run asks that question.
    The stop ends only when the operator changes the finding's decision or the finding closes; if its work seems necessary, leave the finding in `--remaining`.
@@ -160,7 +155,7 @@ Verification
 - When Python files need formatting before verification, run `make format`, the project formatter command, and run no other formatter on them.
   Different formatters can rewrite files outside the change.
   If a task names another Python formatter, use `make format` instead and record the deviation in the existing operator note.
-- A code-changing pass runs static and record checks through `./adlc verify {{feature_slug}}` after its last edit and cites its run number; a document-only pass runs `./adlc verify {{feature_slug}}`, which runs only the record check when the pass changed no path an application check reads, and retains existing evidence only while it satisfies the rule (the `verification-evidence` rule). Intermediate remediation requires no test pass: optional debugging runs named selections or change-derived cases through `./adlc verify {{feature_slug}} --debug [<selection> ...]`, and a stage worker's other ordinary-tier pytest start runs as that call (`references/verification.md` owns the selection forms and the pytest argument contract), and merge preparation retains unaffected completed results while it reruns failed, affected, and unfinished cases.
+- A code-changing pass runs static and record checks through `./adlc verify {{feature_slug}}` after its last edit and cites its run number; a document-only pass runs `./adlc verify {{feature_slug}}`, which runs only the record check when the pass changed no path an application check reads, and retains existing evidence only while it satisfies the rule (the `verification-evidence` rule). Intermediate remediation requires no test pass: optional debugging runs named selections or change-derived cases through `./adlc verify {{feature_slug}} --debug [<selection> ...]`, and any other ordinary-tier pytest start of an agent session runs as that call (`references/verification.md` owns the selection forms and the pytest argument contract), and merge preparation retains unaffected completed results while it reruns failed, affected, and unfinished cases.
   A failure called pre-existing cites the base run that proves it; only a failure without a valid proof runs `./adlc verify {{feature_slug}} --debug --base <node-id> ...` once, because a reproduction at each stage repeats the run and leaves no record.
   Verify migrations up → down → up if the schema changed, and re-apply the originating review's criteria, check document cross-references, and confirm that fixes introduced no new findings.
 - Report git state: branch, committed or not, base commit SHA.
@@ -179,7 +174,7 @@ Next → `./adlc next` derives the successor from the flow in `references/stops.
 ## Acceptance after remediation
 
 Keep the completed trial's original part answers as history.
-The next acceptance worker compares each part's named implementation files and trial evidence with that snapshot.
+The next acceptance run compares each part's named implementation files and trial evidence with that snapshot.
 It retains an answered part only with concrete unchanged evidence through `wait open --retain-part`; otherwise it obtains a new answer.
 A retained answer refers to its original decision and wait; a changed part receives a wait bound to the new revision.
 This prevents an earlier answer from approving changed code without asking again about proved unchanged work.

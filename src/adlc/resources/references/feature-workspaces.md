@@ -14,9 +14,7 @@ every lifecycle record carries quoted UTC instants, and one `execution` list hol
 
 **`./adlc` is the writer of every lifecycle record here.**
 It validates the proposed state, writes it once, and regenerates `timeline.md` in the same process.
-Outside Lead mode, edit `adlc.yml` by hand only for a correction that no command supports.
-Run `./adlc validate` afterwards because the edit bypasses validation and timeline generation.
-In Lead mode, return an unsupported correction to the bound Lead and its documented runner-recovery procedure; a hand edit would bypass exclusive ownership and the validated record transaction.
+Return a correction that no command supports to the bound Lead; a hand edit would bypass exclusive ownership and the validated record transaction.
 The `agent` usage rows are the one exception — only a verified collector writes them, because usage comes from the measured runtime boundary and no lifecycle command can declare it.
 Active `timeline.md` files carry a content fingerprint so checks can refresh changed inputs while preserving report edits.
 Normal validation, verification, Stop, and `./adlc timeline --check` refresh safe stale or missing active output and report each written path.
@@ -29,8 +27,8 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
 
 ## Rules
 
-- Optional schema-4 `execution_mode: lead` and `lead` metadata identify an opted-in Lead feature.
-  An absent key preserves the existing manual or coordinator interpretation, and historical schemas remain frozen.
+- `execution_mode: lead` and the `lead` metadata identify the Lead of a feature.
+  A closed record without the key ran without a Lead; it stays valid and readable, and historical schemas remain frozen.
   `lead.selection` saves the harness, model, and effort.
   `lead.owner` saves an opaque ownership ID, actual tool/model/provider/effort, and a session digest.
   `lead.checkpoint` saves HEAD, an input content fingerprint, the pending action and next command, current run reference, open question and wait references, and child request references.
@@ -82,29 +80,27 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   After the archive commit succeeds (including an already-archived rerun), it deletes the feature's local verification file `<git common dir>/adlc/verification/<slug>.yml`.
 - `operator-note.md` is inside the workspace.
   It moves with the workspace and keeps the feature record in one directory.
-- `adlc.yml` is the state file, created at `specification` from `.adlc/local/share/adlc/references/state-template.yml` with `schema: 4`. It records stage, risk class (`low`, `medium`, or `high`; the template's `unclassified` is valid only until `specification` writes its first history entry), the `workflow` (one `route` entry and one `stops` entry of `.adlc/local/share/adlc/references/stops.yml`, each `""` until the specification's completion calculates it), the `stops` override of the shared stops entry (`{}` when the shipped one decides every stop), base commit, the linked Linear issue (`task`), the `documents` map (the workspace paths of the feature spec, the authoritative spec documents, plan, operator note, threat model, and retrospective), the `spec_amendments` supersession set (every authoritative passage the feature changes, with its intended end state, its `effect` of `wording` or `behaviour`, the flow stage it was `declared_in`, and `pending` / `shipped` status), the frozen `phases` completion inventory (each phase with its `estimate_minutes` when the plan stated one), one `history` entry per stage run with a monotonic `seq` (a specification entry may carry a one-line `boundary`, the sentence posted on the Linear issue, and `confirmation: true` when its completion asked the operator's confirmation; every entry's `notes` is its one-line outcome), each review's `findings`, its `simplicity` result (`pass` or `fail`, recorded on every review written since the `Result:` line became required and absent from review entries written before), and nested `resolution` passes, decisions (each with its `class`, and a `default` plus `default_accepted` when it answers a question the agent proposed an answer to), open questions, the `observations` list (each process event recorded when it occurs: an instant, the stage, the source, the tool, a closed kind, a count, and a one-line note for a note kind, whose `delivery-repair` note starts `run <seq>: <repair>[, commit <sha>]: `, a stable error code for `orca-error`, or, for the command kinds `start-hold` and `removed-outside-adlc`, the start's `request` (a request id or empty), and for `start-hold` also `since`, its first held instant, and `result`, how it ended; absent on a record written before the list existed, whose first entry adds a `recording-started` entry), and the `execution` list. The decision metadata, `stops`, and `observations` are optional: a record written before they existed stays valid and reads as unknown, and a frozen workspace is never rewritten to add them. A frozen phase stays visible when a user decision later cancels or transfers it.
+- `adlc.yml` is the state file, created by `./adlc lead resume` from `.adlc/local/share/adlc/references/state-template.yml` with `schema: 4`. It records stage, risk class (`low`, `medium`, or `high`; the template's `unclassified` is valid only until `specification` writes its first history entry), the `workflow` (one `route` entry and one `stops` entry of `.adlc/local/share/adlc/references/stops.yml`, each `""` until the specification's completion calculates it), the `stops` override of the shared stops entry (`{}` when the shipped one decides every stop), base commit, the linked Linear issue (`task`), the `documents` map (the workspace paths of the feature spec, the authoritative spec documents, plan, operator note, threat model, and retrospective), the `spec_amendments` supersession set (every authoritative passage the feature changes, with its intended end state, its `effect` of `wording` or `behaviour`, the flow stage it was `declared_in`, and `pending` / `shipped` status), the frozen `phases` completion inventory (each phase with its `estimate_minutes` when the plan stated one), one `history` entry per stage run with a monotonic `seq` (a specification entry may carry a one-line `boundary`, the sentence posted on the Linear issue, and `confirmation: true` when its completion asked the operator's confirmation; every entry's `notes` is its one-line outcome), each review's `findings`, its `simplicity` result (`pass` or `fail`, recorded on every review written since the `Result:` line became required and absent from review entries written before), and nested `resolution` passes, decisions (each with its `class`, and a `default` plus `default_accepted` when it answers a question the agent proposed an answer to), open questions, the `observations` list (each process event recorded when it occurs: an instant, the stage, the source, the tool, a closed kind, a count, and a one-line note for a note kind, whose `delivery-repair` note starts `run <seq>: <repair>[, commit <sha>]: `, a stable error code for `orca-error`, or, in closed records, for the command kinds `start-hold` and `removed-outside-adlc`, the start's `request` (a request id or empty), and for `start-hold` also `since`, its first held instant, and `result`, how it ended; absent on a record written before the list existed, whose first entry adds a `recording-started` entry), and the `execution` list. The decision metadata, `stops`, and `observations` are optional: a record written before they existed stays valid and reads as unknown, and a frozen workspace is never rewritten to add them. A frozen phase stays visible when a user decision later cancels or transfers it.
   A phase approval decision may also carry `phase_action: proceed|complete-changed|block`.
   The exact phase subject, substantive user answer, and proposed default are required; `proceed` requires true default acceptance, and the other actions require false.
   A blocked implementation report names its target without an execution interval when the operator blocked work before phase start; it leaves the inventory pending.
   That decision is taken with `./adlc phase cancel` or `./adlc phase transfer` inside a resolve cycle and names a review the cycle covers.
   No additional plan review is required; absence from the plan is never a cancellation. Direct deletion, rename, addition, or reorder through the plan is invalid; a resolve pass appends a later phase through `phases_added`. Openness is derived from the history; there is no open-reviews list. It is bookkeeping, not evidence.
-- Coordinator `agent` rows use `coordinator-<session-number>` refs and the session's own `source`, requested model, and measured served model.
+- Closed records can hold `agent` rows with `coordinator-<session-number>` refs, from sessions that managed a feature without writing its stages.
   The optional `effort` on an agent row retains its launch effort; a historical row without it displays unavailable.
-  The collector replaces a session total instead of appending it twice; the current coordinator policy cannot relabel a recorded session.
-- `run` and `abandoned` execution rows allow optional `model`, `provider`, and `effort` tokens.
-  New starts save the resolved identity, continuation preserves it, and abandonment keeps it on that attempt.
+- `run` execution rows allow optional `model`, `provider`, and `effort` tokens, as do the `abandoned` rows of closed records.
+  New starts save the resolved identity, and continuation preserves it.
   Completion uses only the matching open run for the same tool when no current identity source is supplied, then deletes that row.
   Older rows without these fields remain valid and unchanged; their unavailable identity stays `unknown`.
   The retained launch values do not prove the model the provider served.
 - A fact that code decides or knows, and that an analysis will count, is a field of the record; a note is for an event that nobody expected.
 - An `agent` row's optional `session_digest` is the first 16 hexadecimal characters of the SHA-256 digest of its session identity: rows with one digest are one session, and the record never holds the identity.
   A row whose session the collector does not know has no digest.
-  When the coordinator saved the start of a resolve or a presentation at its launch, its row copies it: `session_start` is `continued` (the author's open terminal), `resumed` (the saved session in a new terminal), or `new` (a new worker), and only `new` has a `new_session_reason` from `execution.NEW_SESSION_REASONS`.
-  A resolve pass whose usage is unavailable has a row without `usage` when its assignment saved a start.
+  Closed records can also hold `session_start` (`continued`, `resumed`, or `new`) and, for `new`, a `new_session_reason` from `execution.NEW_SESSION_REASONS`.
 - A `tool-failure` observation's optional `subject` is one of `observations.SUBJECTS`; an entry without it states no subject, which is not `other`.
-- The optional `runners` key stores this feature's selections: `build: <tool>`, `review: [<tool>, ...]`, `specification: {tool, model, effort}`, `plan: {tool, model, effort}`, `light: {tool, model, effort}`, `review_model: {tool, model, effort}`, `coordinator: {tool, model, effort}`, and `excluded: [<tool>, ...]`.
+- The optional `runners` key stores this feature's selections: `build: <tool>`, `review: [<tool>, ...]`, `specification: {tool, model, effort}`, `plan: {tool, model, effort}`, `light: {tool, model, effort}`, `review_model: {tool, model, effort}`, and `excluded: [<tool>, ...]`.
   `stages: {<executable-stage>: {tool, model, effort}}` optionally stores exact-stage choices; an absent or empty map inherits existing behavior.
-  Stage keys include `resolve` and exclude `next`, classes, and presentation roles.
+  Stage keys include `resolve` and exclude `next` and classes.
   `./adlc runners <slug> --stage STAGE [--harness TOOL] --model MODEL [--effort EFFORT] [--review-reason TEXT]` writes one stage choice; an effort-only update retains its existing pair.
   `./adlc runners <slug> --stage STAGE --clear-stage` removes only that stage choice.
   These options do not mix with the broad runner options, and `--review-reason` applies only to critics.
@@ -112,13 +108,13 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   Temporary records and first `begin` merge those stage choices while preserving each already saved stage key; this explicit selection needs no specification assessment.
   Every key is optional; harness ids belong to `.adlc/local/share/adlc/references/model-policy.yml`.
   `specification` can also state `source` (`operator`, `assessment`, or `fallback`) and `need` (`bounded`, `ordinary`, `substantial`, or `exceptional`).
-  A `need` exists exactly for an `assessment` or `fallback` source, so a usage-limit replacement can select the same need on another harness.
+  A `need` exists exactly for an `assessment` or `fallback` source, so a selection on an excluded harness can take the same need on another harness.
   An entry without a `source` is an operator selection, which is the meaning of every record written before these keys.
   `./adlc runners <slug> [--build TOOL] [--critic TOOLS] [--spec-model MODEL] [--spec-effort EFFORT] [--plan-model MODEL] [--plan-effort EFFORT] [--review-model MODEL] [--review-effort EFFORT] [--review-reason TEXT] [--clear-review-model] [--light-model MODEL] [--light-effort EFFORT]` writes overrides and records the decision.
   `review_model` is an explicit critic pair; its optional reason is recorded in the runner decision.
   Clearing this pair retains reviewer lists and exclusions.
   `plan` applies to planning and writing plan resolves, and reports `plan × operator`; an omitted selection uses the separate `plan × <complexity>` policy.
-  A new start saves its chosen build and optional specification override before dispatch; first `begin` imports each once.
+  A start saves an explicit build and specification override; the first `begin` imports each once.
   An older record without a saved build inherits the first eligible policy build without rotation or a write.
   Exclusions take precedence over author and model overrides; an explicit `--build` clears only that tool from `excluded`.
   [Model policy](model-policy.md#build-selection-and-model-overrides) owns rotation, effort defaults, and exhausted-selection holds.
@@ -133,7 +129,7 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   Retry attempts keep their own totals and phase failure details.
   Every run has a tested tree before and after, a target base, `test_group`, `selection_mode`, and `scope: static|final|debug`.
   Ordinary `./adlc verify` records static checks (carrying passing declared-input results under the shared eligibility rule in `verification.md` unless `--rerun` is passed, while always executing built-in `records` validation) and final tests pending.
-  A `debug` run is a stage worker's `./adlc verify <slug> --debug` run: it records `stage`, `phase`, and `result: passed|failed|incomplete` with the same suite and case evidence, starts its selection at `HEAD` in place of a target base, and states `waited_seconds` when it took the heavy-run lock.
+  A `debug` run is a stage's `./adlc verify <slug> --debug` run: it records `stage`, `phase`, and `result: passed|failed|incomplete` with the same suite and case evidence, starts its selection at `HEAD` in place of a target base, and states `waited_seconds` when it took the heavy-run lock.
   A feature-debug entry also retains the separate original `feature_reader_modules` list, including when acquisition expires.
   A debug pass cannot supply a final delivery decision; equivalent completed debug cases can be retained in a current final report.
   The final report still proves the current selection, execution inputs, original-to-candidate changes, and delivery policy.
@@ -165,9 +161,8 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   Its stage, status, history, decisions, findings, and other lifecycle facts stay unchanged.
   Frozen-schema legend: schema 3 had `resolve_timing` (`per_review` resolved after each review; `batch` resolved an object's reviews together) in place of the schema-4 `profile` (itself replaced by `workflow` in place, without a schema change), `clickup_task` (the ClickUp task URL) in place of `task`, `clickup_pending` (an unverified ClickUp delivery), and `link` execution rows (the history sequence a late ClickUp link keyed its catch-up comment on); schema 4 has one flow, in which an object's critics all run before one resolve, and a Linear issue through Orca.
 A `system-wait` with `reason: queue` can carry `queue: {run_seq, pid, process_start}`.
-The complete optional driven identity adds `task_id`, `dispatch_id`, `terminal`, and `request_id`.
-The writer captures the caller's actual terminal or verifies headless process ancestry before attaching that identity.
-This mapping binds an active queue interval to the current waiter and assignment; it supplies no authority to signal a holder.
+This mapping binds an active queue interval to the current waiter; it supplies no authority to signal a holder.
+Closed records can also hold `task_id`, `dispatch_id`, `terminal`, and `request_id` there.
 The interval opens on contention and closes on acquisition, expiry, or cancellation.
 A resolve `run` retains its covered review paths as `reviews`, so a feature-selected evidence repair is bound to its review.
 
@@ -213,12 +208,9 @@ A granted increase is a user `paid-run:` product answer with `spending: {run, ad
 The same question cannot grant twice.
 Historical `authorization`-shaped paid rows and `{run, total, items, extends?}` decisions retain their old validation as evidence only and count toward feature costs.
 An open row counts at its stop; an ended row counts at the reported dollars, including overruns, and an unrecorded dollar amount counts at its known part and stays named as unknown.
-A reset retains paid rows, their decision references, and occupied execution identities from its existing Git snapshot, including when it discards an uncommitted completion.
-Verified merge completion deletes the feature's `refs/adlc/reset/<slug>/` snapshots, because recovery of stopped attempts is no longer needed after merge.
-Snapshots for unmerged features and unrelated refs remain.
-Workspace removal needs no reset-ref cleanup step.
-A `run` or `abandoned` row's optional `replaces` links current-stage completion obligations across replacement workers; all stages share the feature budget.
-An implement `run` or `abandoned` row's optional `context_check` is the decision `./adlc phase end` saved at a phase boundary inside an implementation assignment: `decision` (`continue` or `hand-off`) with the token counts `context`, `growth`, and `limit`, or `{decision: continue, measurement: unavailable}`; `finish` copies it to the implement history entry, and the phase's `ADLC-Completion` trailer carries it.
+All stages share the feature budget.
+In closed records, the optional `replaces` of a `run` or `abandoned` row names the abandoned run of the same stage that it continues.
+Closed records can hold a `context_check` on an implement run or entry, the context decision of an earlier release at a phase boundary.
 
 - Stage documents live in the workspace: `spec.md` (`specification`), one review file per review named by its stage id — `spec-review.md`, `plan-review.md`, `plan-security-review.md`, `code-review.md`, `code-security-review.md` — with a suffix when a review repeats — the first phase it covers (`code-review-ph9-source-provenance-cleanup.md`), or a counter when it covers none (`plan-review-2.md`), and `threat-model.md` (`plan-security-review`, high risk only). The `resolve` cycle writes each confirmed decision table into the review file it resolved; it creates no separate file. The history entry's `review:` key is the pointer to each review file.
 - `timeline.md` is generated from `adlc.yml`, the feature's local verification record (when present), and its review reports by every `./adlc` write; normal validation, verification, Stop, and both timeline targets refresh unchanged active generated output under the record lock, while leaving valid committed `timeline.md` files unmodified on clones without local verification evidence.
@@ -232,7 +224,7 @@ An implement `run` or `abandoned` row's optional `context_check` is the decision
   The source record keeps its UTC instants, while the report displays them in the fixed `America/Toronto` zone with `EST` or `EDT` as applicable.
   The fixed zone makes the generated file identical on every workstation.
   The `Execution record` section comes first and renders elapsed, active, human wait, system wait, paused, unclassified, then the runs, implementation phases, debugging runs, waits, intervals after close, declared models, and runtime agent usage.
-  Runtime models and the optional `Agent (runtime)` section appear only when at least one collector-written `agent` row exists; the section totals the rows by source and lists each row per run — the stage entry, resolve pass, or presentation its `ref` names, and the (class × complexity) cell that run was classified at.
+  Runtime models and the optional `Agent (runtime)` section appear only when at least one collector-written `agent` row exists; the section totals the rows by source and lists each row per run — the stage entry or resolve pass its `ref` names, and the (class × complexity) cell that run was classified at.
   The `Events` section follows the execution record, starts with the scope start instant, lists completed lifecycle events in `seq` order, and states the derived `Next:` value.
   Its `Phases:` report shows the required, implemented, cancelled or transferred, pending, and review-due sets.
   Each displayed execution section names its source — `measured`, `declared`, or `runtime` — and other missing measurements use `unavailable` instead of zero.
@@ -241,10 +233,10 @@ An implement `run` or `abandoned` row's optional `context_check` is the decision
   `After close (measured)` lists the intervals that no total holds: the final verification runs after close, the merge approval wait, and the close-to-merge time, which only `./adlc retrospective <slug>` and `./adlc status <slug>` read from git.
   The `Tests` column is the wall time during which a recorded test command ran; a run with no such row reads `none recorded`, never `0:00:00`, because a test command that the recorder did not start is not in the record.
 - The operator may create `docs/features/<slug>/` on `main` at any time, with `brief.md` and other ordinary files, before the feature starts.
-  `begin specification` adopts a real active directory that has no `adlc.yml` and keeps every file in it, because moving the brief aside by hand splits one feature's request from its record.
+  `./adlc lead resume` adopts a real active directory that has no `adlc.yml` and keeps every file in it, because moving the brief aside by hand splits one feature's request from its record.
   `timeline.md` is the one exception: the record writer always regenerates it, and it does so after the startup's Linear step.
-  Missing or invalid generation evidence, or a symlink, makes `begin` refuse before any Linear or record write.
-  Inspect and move aside or restore that file, then repeat `begin`.
+  Missing or invalid generation evidence, or a symlink, makes it refuse before any record write.
+  Inspect and move aside or restore that file, then repeat the command.
   An unchanged report with a valid marker and fingerprint can be regenerated.
 - The plan and operator note are workspace documents.
   `plan` writes `<workspace>/plan.md`, and `implement` writes `<workspace>/operator-note.md`.
@@ -297,6 +289,10 @@ It is a committed artifact, and no command writes it.
 `./adlc kpi --review-convergence` reads it as the fixed comparison boundary, also in another clone.
 It is not a general per-feature record requirement.
 `./adlc kpi --review-convergence` reports incomplete evidence when this artifact is not committed, not published, or not readable with its Git object.
+The command compares two groups of ten features: the latest ten that closed with a completed code review before the boundary, and the first ten whose specification started after it and chose a code review.
+Stalled and dropped features stay in the second group, because leaving them out would make the result look better.
+Unknown evidence, risk classes, High and Blocking counts, and security actions stay visible for each feature, and a partial summary says that it is partial.
+The comparison is observational and proves no cause.
 
 ## Selected branch identity
 

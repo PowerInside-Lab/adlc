@@ -28,7 +28,6 @@ Ask the owner before you install or update a missing tool.
 
 Discover static checks and their inputs from the repository's actual commands.
 When repository workflow defaults are requested, configure optional `workflow.route`, `workflow.stops`, and Boolean `workflow.unattended_merge`.
-On a compatible 0.2 runner, `workflow.execution_mode` accepts `lead` or `coordinator`; its omitted default is `lead` for new work.
 Offer optional `lead.author`, `lead.delegate`, and `lead.critic` mappings with required `tool` and optional `model`/`effort`, using the example in [configuration.md](configuration.md#lead).
 Validate policy compatibility before the trial; an effort without a model must work for every applicable role cell.
 Explain that these are soft preferences below explicit choices, installed capacity, quota, and independent review.
@@ -181,9 +180,8 @@ Run doctor again and distinguish unverified app settings from observations prove
 If a required sign-in or connection is unavailable, report that person-only action, keep completion unresolved, and resume after the real answer or action.
 
 Start the authorized small test feature with `./adlc orca start`, using the chosen Linear destination and normal ownership checks.
-Check its worktree, selected execution mode, branch, and issue link.
-For default Lead mode, observe one continuing Lead terminal and no separate coordinator; for configured coordinator mode, observe its coordinator.
-Also prove explicit coordinator selection and saved-mode resume without conversion.
+Check its worktree, branch, and issue link.
+Observe one continuing Lead terminal, and prove that `./adlc orca start <slug>` finds that Lead again.
 Clean up only the disposable resources that this setup owns after their agents have settled and their required work is retained; preserve uncertain or unrelated resources and report them.
 Retain the before/after doctor results, exact commands and exits, sanitized diff, actual decisions, reach recording, worktree observations, and cleanup result as setup evidence.
 Report success only for observed results; name any pending person action or trial explicitly.
@@ -200,7 +198,7 @@ These settings create no branches and perform no promotion.
 | `adlc`, `.adlc/bootstrap.py`, `.adlc/lock` | Wrapper and verified release pin | Yes |
 | `.adlc/config.yml`, `.adlc/test-map.yml` | Repository checks, paths, Linear choices, and test selection | Yes |
 | `.agents/skills/adlc/SKILL.md`, `.claude/skills/adlc/SKILL.md` | Pointers to the installed skill and setup procedure | Yes |
-| Managed `.claude/` and `.codex/` hook files | Questions, answers, events, and lifecycle checks | Yes |
+| Managed `.claude/` and `.codex/` hook files | Questions, answers, and lifecycle checks | Yes |
 | `orca.yaml` | Preserved project actions plus ADLC setup/archive actions and `wait-for-setup` | Yes |
 | `.codex/config.toml` | Repository dialog settings, with unrelated settings preserved | Yes |
 | `.codex/rules/adlc.rules` | Optional rule, only after separate informed consent | If approved |
@@ -213,7 +211,7 @@ Run `./adlc upgrade --version <version>` on the default branch; without `--versi
 The command verifies the target before it changes tracked files, and it rewrites the managed hooks while it retains unrelated settings.
 Commit the release pin, rewritten hooks, project settings, and the YAML migrations that the release names together.
 Finish active worktrees on the previous pin before you activate configuration keys that only the new release reads.
-Existing Lead and coordinator features retain their saved mode and owner after a default change.
+A running feature keeps its saved Lead after an upgrade.
 
 From 0.1.6 or earlier, run two commands, with the URL of the requirements file of the target release and its digest from the `SHA256SUMS` file of that release:
 

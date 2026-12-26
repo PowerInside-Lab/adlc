@@ -86,17 +86,11 @@ This optional section supplies repository defaults.
 ```yaml
 version: 1
 workflow:
-  execution_mode: lead
   route: plan
   unattended_merge: true
 ```
 
 `route` selects stages; `stops` can fix an operator-stop preset; `unattended_merge` is a Boolean used only when stops remain automatic.
-`execution_mode` accepts only `lead` or `coordinator` when supplied and defaults to `lead` for new features on a compatible 0.2 runner.
-Saved feature and pending-start modes take precedence, including legacy missing-mode coordinator work.
-For new work, explicit `--lead` or `--execution-mode` takes precedence over this repository default.
-Coordinator-specific startup options imply coordinator mode unless an explicit conflicting mode refuses the request.
-Use `workflow: {execution_mode: coordinator}` to retain coordinator startup for new features in a repository.
 The route and stops names come from the workflow catalog, including its legacy route aliases.
 Unknown keys, unsupported names, a non-map section, and wrong types are configuration errors.
 An absent section or `unattended_merge: false` keeps the built-in calculation.
@@ -118,14 +112,10 @@ Existing stronger automatic stops and pending questions remain effective on resu
 
 ### `lead`
 
-This optional mapping configures soft role preferences for Lead execution.
-It requires a compatible 0.2 runner; finish active old-pin work before upgrading and activating these keys.
-Use an isolated candidate installation until that runner is published.
+This optional mapping configures soft role preferences for the Lead, its delegate, and its critics.
 
 ```yaml
 version: 1
-workflow:
-  execution_mode: lead
 lead:
   author:
     tool: codex
@@ -140,7 +130,7 @@ Each supplied role requires a nonempty policy harness `tool` and accepts optiona
 Author tools need complete author policy cells; delegate tools are `codex` or `antigravity`; critic tools must support review.
 Omitted roles use policy candidates, an omitted model uses the applicable cell, and an omitted effort uses that cell's effort or an explicit model family's default.
 An effort without a model must be supported by every applicable role candidate.
-Unknown keys, wrong types, empty values, and unsupported policy identities fail before a work launch, including an invalid `lead` mapping supplied with coordinator mode.
+Unknown keys, wrong types, empty values, and unsupported policy identities fail before a work launch.
 A recognized uninstalled or quota-limited tool is an unavailable preference, not a malformed configuration.
 
 Startup assesses request need once: bounded uses `specification.bounded` for the Lead and trivial build/review cells for other roles; ordinary uses `specification.ordinary` and standard cells; substantial and exceptional use their specification cells and complex cells.
@@ -527,8 +517,7 @@ A release that does not know the key refuses the configuration, so add the line 
 | `brief.conditional_reads` | `[]` | Extra reading for `implement` and `code-review`: each entry sets `paths` and `skill`, plus optional `catalog`, `owner_table_prefix` (trimmed before owner matching), and `reason`; matching assigned plan-phase paths — or changed branch paths and `spec.md` backtick paths when no plan phases exist — emit `skill` and matching `catalog` rows. |
 | `provenance_exclusions` | `[]` | Each entry has `paths`, `start`, `end`, and `reason`. In those files, `./adlc archive` does not rewrite links between the `start` and `end` markers. |
 | `spending.stop_file` | none | A file that ADLC writes during a paid run and deletes after it, so that the stack of the repository can stop paid calls. |
-| `browser` | `false` | `true` lets the coordinator retain a browser page for a feature (`./adlc orca browser`). |
-| `coordinator` | none | The coordinator of the project's features: `tool`, and optional `model` and `effort`, for example `{tool: codex, model: gpt-6.2-sol, effort: medium}`. A feature's own choice (`./adlc runners <slug> --coordinator TOOL`) wins over it, and it wins over the model policy's `coordinator` list, also when its harness is at the quota cutoff. A feature reads it from its own worktree, so a change reaches an open feature when the feature's branch holds it. `./adlc validate` refuses a harness without a coordinator launch, and a model or an effort that the harness does not list. |
+| `browser` | `false` | `true` lets the Lead retain a browser page for a feature (`./adlc orca browser`). |
 | `regression.runner_script` and `regression.log_directory` | none | The full test run after a merge. ADLC runs the script, as it is at the merged commit, with `bash` in the primary checkout and the commit as its argument, and writes the log to `<parent of the primary checkout>/<log_directory>/`. Without both keys, no full run starts. |
 | `regression.batch_features` | `30` | Merges since the last full run after which the merge question reminds you that a full run is due. |
 | `regression.evening_hour` | `23` | Hour in America/Toronto. After a full run that finished on an earlier day, the reminder starts at this hour. |
@@ -617,7 +606,7 @@ Feature and decision record trees derive from `paths`; static inputs derive from
 
 ## Stage rules and templates
 
-The stage brief of each worker names the project files that apply to its stage:
+The stage brief names the project files that apply to its stage:
 
 - `.adlc/rules/<stage>.md`, for example `.adlc/rules/plan.md` or `.adlc/rules/implement.md`: the rules of the repository for that stage.
 - `.adlc/rules/tests.md`: the test rules of the repository and its product keep list.
@@ -687,7 +676,7 @@ protected_branches: [prod, production]
 ```
 
 `base_branch` is optional and supplies the base and delivery branch for new features.
-An explicit `--base-branch` on `orca start` or first `begin specification` takes precedence; without either setting, ADLC uses `origin/HEAD`.
+An explicit `--base-branch` on `orca start` takes precedence; without either setting, ADLC uses `origin/HEAD`.
 Inputs `batch/wave-1`, `origin/batch/wave-1`, and `refs/heads/batch/wave-1` select the same full remote branch.
 That remote branch must exist, and a failed startup fetch refuses instead of using a stale local branch.
 The saved feature choice overrides later configuration; an empty or absent historical choice continues to use `origin/HEAD`.

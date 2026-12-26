@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _lifecycle_double import lead_session, move_lead
 
 from adlc import record_files, state, timeline, verify
 
@@ -79,6 +80,8 @@ def test_a_reader_sees_a_whole_record_while_the_state_writer_saves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clone_repository(prepared_feature, tmp_path)
+    lead_session(monkeypatch)
+    move_lead(tmp_path)
     ws = state.load(tmp_path, "demo")
     record, report = ws.path, ws.directory / timeline.TIMELINE_FILE
     before = {path: path.read_text("utf-8") for path in (record, report)}

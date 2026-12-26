@@ -261,7 +261,6 @@ Three technical layers do this work: the runtime keeps autonomous agents coordin
   One agent takes a feature from the request to the merge, so it keeps the context of every decision.
   It can give a bounded coding task to another agent, and it starts each critic in a separate session.
   If its session is interrupted, it resumes from the saved state.
-  You can also ask for a separate coordinator, which gives each stage to a new agent; see the [Operator Guide](ADLC%20-%20guide.md#models-harnesses-and-critics).
 - **A deterministic CLI.**
   One repository CLI owns everything that has a single deterministic answer: next-stage derivation, state validation, record writes, timeline rendering, test selection, and merge-candidate assembly.
   Agents keep the judgment.

@@ -13,21 +13,29 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from _coordination_double import _current_review_fixture
+from _lifecycle_double import (
+    _current_review_fixture,
+    _git,
+    claim_lead,
+    lead_session,
+    own_feature,
+    save_start,
+)
 
 from _repo import SRC_ROOT, write_fixture_test_map
 from adlc import (
     affected,
     collector,
     control,
-    coordination,
     critic_process,
     documents,
+    driver_state,
     install,
     lead,
     lifecycle,
@@ -74,14 +82,14 @@ def _prepare_lead(tmp_path: Path, selection: dict[str, str]) -> None:
     directory = tmp_path / "docs/features/demo"
     directory.mkdir(parents=True)
     (tmp_path / ".gitignore").write_text(".driver.json\n.lead.json\n.adlc-locks/\n")
-    saved = coordination.DriverState("demo", str(tmp_path))
+    saved = driver_state.DriverState("demo", str(tmp_path))
     saved.start = {
         "title": "Demo",
         "description": "Trial",
         "execution_mode": "lead",
         "lead": selection,
     }
-    saved.save(directory / coordination.STATE_FILE)
+    saved.save(directory / driver_state.STATE_FILE)
 
 
 @pytest.fixture
@@ -112,6 +120,55 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
     return state.load(tmp_path, "demo")
 
 
+@pytest.mark.parametrize("case", ["no-start", "unclaimed-start", "unowned-record"])
+def test_begin_without_a_lead_opens_no_run(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Keep-list 2 (AD-738): a session that owns no feature could write over the
+    record of a running Lead. The refused command also keeps the pinned release;
+    with the Lead's claim alone added, the same command opens the run."""
+    clone_repository(git_template, tmp_path)
+    _git(tmp_path, "commit", "-q", "--allow-empty", "-m", "start")
+    lead_session(monkeypatch)
+    record = workspace.state_path(tmp_path, "demo")
+    begin = ["begin", "specification", "demo", "--tool", "claude-code", "--unlinked"]
+    begin += ["--title", "Demo"]
+    if case == "unowned-record":
+        own_feature(tmp_path)
+        owned = record.read_bytes()
+        ws = state.load(tmp_path, "demo")
+        del ws.state["execution_mode"], ws.state["lead"]
+        record.write_text(state.dumps(ws.state))
+    elif case == "unclaimed-start":
+        save_start(tmp_path)
+    install.write_local_state(tmp_path, {"active_pin": "0.0.1-fixture"})
+    paths = (
+        record,
+        record.with_name("timeline.md"),
+        install.local_state_path(tmp_path),
+    )
+
+    def contents() -> list[bytes | None]:
+        return [path.read_bytes() if path.is_file() else None for path in paths]
+
+    before = contents()
+    assert control.main(begin, root=tmp_path) == 1
+    assert contents() == before
+    if case == "unowned-record":
+        record.write_bytes(owned)
+    elif case == "unclaimed-start":
+        claim_lead(tmp_path)
+    else:
+        own_feature(tmp_path)
+    assert control.main(begin, root=tmp_path) == 0
+    opened = lifecycle.open_run(state.load(tmp_path, "demo").state)
+    assert opened and opened["stage"] == "specification"
+
+
 def pair(ws: state.Workspace) -> tuple[bytes, bytes]:
     return ws.path.read_bytes(), (ws.directory / "timeline.md").read_bytes()
 
@@ -129,7 +186,7 @@ def test_lead_retains_browser_until_authorized_release(
     config = feature.root / ".adlc/config.yml"
     config.parent.mkdir(exist_ok=True)
     config.write_text("version: 1\nbrowser: true\n")
-    driver = feature.directory / coordination.STATE_FILE
+    driver = feature.directory / driver_state.STATE_FILE
     target = f"path:{feature.root}"
     origin = "http://localhost:5277"
     page = orca_cli.BrowserPage("ef6986f6-cc1c-434a-8200-4db36bf4259e", origin)
@@ -233,7 +290,7 @@ def test_replacement_requires_proved_writer_exit(
     preferences = feature.root / ".adlc/config.yml"
     preferences.parent.mkdir(exist_ok=True)
     preferences.write_text(
-        "version: 1\nworkflow:\n  execution_mode: coordinator\nlead:\n  author:\n    tool: claude-code\n"
+        "version: 1\nlead:\n  author:\n    tool: claude-code\n"
     )
     before = pair(feature)
     owner = feature.state["lead"]["owner"]["id"]
@@ -595,6 +652,9 @@ def completed_child(
 ) -> tuple[state.Workspace, dict[str, Any]]:
     """An exited delegate or critic with exact process evidence."""
     kind = getattr(request, "param", "delegate")
+    no_session = kind == "delegate-no-session"
+    if no_session:
+        kind = "delegate"
     role = "delegate" if kind == "delegate" else "critic"
     stage = {"delegate": "implement", "critic": "spec-review"}.get(kind, kind)
     phases = ["ph1-change"] if stage == "code-security-review" else []
@@ -653,7 +713,7 @@ def completed_child(
     )
     product = feature.root / "product.py"
     product.write_text("before\n")
-    request = "child-trial"
+    request = orca_cli.new_request_id() if no_session else "child-trial"
     result = f"{feature.prefix}/child-{request}.json"
     child = {
         "request_id": request,
@@ -725,8 +785,8 @@ def completed_child(
     )
     measured = {
         "identity": identity,
-        "session": "12345678-1234-1234-1234-123456789abc",
-        "usage": usage,
+        "session": "" if no_session else "12345678-1234-1234-1234-123456789abc",
+        "usage": None if no_session else usage,
     }
     monkeypatch.setattr(lead, "measured_child", lambda *a: copy.deepcopy(measured))
     monkeypatch.setattr(critic_process, "group_runs", lambda pid: False)
@@ -780,6 +840,20 @@ def _commit_concurrent_change(ws: state.Workspace, changed: str) -> None:
          "commit", "-qm", "Concurrent change"],
         cwd=ws.root, check=True,
     )
+
+
+@pytest.mark.parametrize("completed_child", ["delegate-no-session"], indirect=True)
+def test_ad739_accept_child_without_session(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+) -> None:
+    ws, _ = completed_child
+    request = ws.state["lead"]["children"][0]["request_id"]
+    lead.child_command(ws.root, ws.slug, request, "accept")
+    saved = state.load(ws.root, ws.slug)
+    assert not state.problems(saved)
+    accepted = saved.state["lead"]["children"][0]["accepted"]
+    row = next(r for r in saved.state["execution"] if r.get("ref") == accepted["usage_ref"])
+    assert not row.get("session_digest")
 
 
 def test_repeated_acceptance_keeps_one_measured_session(
@@ -970,6 +1044,59 @@ def test_second_delegate_waits_for_child_acceptance(
         files=("product.py",),
     )
     assert result.get("request_id") and started
+
+
+def test_ad609_child_does_not_inherit_the_leads_session(
+    completed_child: tuple[state.Workspace, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list 2 (AD-609): a child that inherits the session variables of its
+    Lead records the Lead's session and effort as its own."""
+    ws, _ = completed_child
+    lead.child_command(ws.root, ws.slug, "child-trial", "accept")
+    launched: list[dict[str, str]] = []
+    popen = subprocess.Popen
+
+    def observed(argv: Any, *args: Any, **kwargs: Any) -> Any:
+        if len(argv) > 1 and str(argv[1]) == str(
+            Path(critic_process.__file__).resolve()
+        ):
+            launched.append(kwargs["env"])
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(lead.subprocess, "Popen", observed)
+    monkeypatch.setattr(lead.quota, "read", lambda: lead.quota.Reading())
+    monkeypatch.setattr(stage_selection, "is_installed", lambda *a: True)
+    monkeypatch.setattr(stage_selection, "which", lambda *a: "/fixture/harness")
+    monkeypatch.setattr(
+        policy.Harness, "headless_argv", lambda *a: (sys.executable, "-c", "pass")
+    )
+    monkeypatch.setattr(
+        lead.orca_cli,
+        "Orca",
+        lambda *a, **kw: SimpleNamespace(executable="/usr/bin/false"),
+    )
+    session = (
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_EFFORT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        runtime_identity.GROK_SESSION,
+        "ORCA_TERMINAL_HANDLE",
+    )
+    for name in (*session, "ADLC_TEST_ORDINARY"):
+        monkeypatch.setenv(name, "of-the-lead")
+    result = lead.launch_child(
+        ws.root,
+        ws.slug,
+        role="delegate",
+        prompt="Change product.py",
+        files=("product.py",),
+    )
+    [environment] = launched
+    assert not set(session) & set(environment)
+    assert environment["ADLC_TEST_ORDINARY"] == "of-the-lead"
+    assert environment[runtime_identity.LAUNCH_TOOL] == result["selection"]["tool"]
 
 
 def test_ad734_antigravity_lead_replacement_collects_pending_delegate_across_wait_flip(
@@ -1326,7 +1453,7 @@ def test_ad623_owner_session_usage_survives_record_save(
         policy.load(feature.root), tool, {"input_tokens": 100}, model, model
     )
     assert usage is not None
-    monkeypatch.setattr(collector, "coordinator_usage", lambda *a, **kw: {"usage": usage})
+    monkeypatch.setattr(collector, "registered_usage", lambda *a, **kw: {"usage": usage})
     lead.collect_owner_usage(feature, owner=owner, session=session)
     state.save(feature)
     feature = state.load(feature.root, feature.slug)
@@ -1464,15 +1591,6 @@ def test_claude_synthetic_api_error_row_does_not_block_lead_usage_extension(
     assert row["usage"]["cached_input_tokens"] == 500
     assert row["usage"]["output_tokens"] == 70
     assert row["usage"]["reasoning_tokens"] == 40
-    turns = collector._claude_turns(
-        transcript,
-        {"CLAUDE_CODE_SESSION_ID": session},
-        "2026-12-11T21:00:00Z",
-        "2026-12-11T21:20:00Z",
-    )
-    assert turns is not None
-    assert turns[1] == "claude-fable-5-2"
-    assert turns[0]["reasoning_tokens"] == 40
 
     unknown_api_error = {
         **zero_api_error,

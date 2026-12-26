@@ -4,6 +4,31 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.56 — 2026-12-26
+
+### Action needed
+
+- Finish any feature that still uses a coordinator or runs stages by hand before upgrading.
+  This release cannot resume those features.
+- Remove the `coordinator` section and `workflow.execution_mode` from `.adlc/config.yml` if present.
+  Commit the removal of obsolete coordinator files and hook entries with the upgrade.
+- Start features with `./adlc orca start <slug>`.
+  Remove `--execution-mode` from launch scripts and replace coordinator commands with the Lead workflow.
+
+### Changed
+
+- One Lead now runs every feature from the request through delivery.
+  The Lead can still delegate implementation tasks and launch independent critics.
+  Only the Lead can open a stage with `./adlc begin`.
+- `./adlc upgrade` removes the old coordinator files and hooks and preserves the project's own hooks.
+  Existing Lead features can continue, and closed records remain readable.
+- The Lead instructions explain how to continue an interrupted stage and when to check a linked issue for new feedback before code review.
+- The [setup guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md) explains which services receive project data and how to limit what you share.
+
+### Fixed
+
+- `./adlc child accept` can record a completed review or delegated task even when the tool reports no session ID.
+
 ## 0.2.55 — 2026-12-26
 
 ### Action needed

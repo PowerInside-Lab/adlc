@@ -7,36 +7,41 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from adlc import (
+    SESSION_ID,
     affected,
+    branch_commits,
     chooser,
     collector,
     config,
-    coordination,
     critic_process,
     delivery_hold,
     documents,
+    driver_state,
     events,
     execution,
     git_common_dir,
     install,
     lifecycle,
+    operator_record,
     orca_cli,
     policy,
     quota,
     review_import,
     runtime_identity,
     stage_selection,
+    startup,
     state,
     worker_observation,
     workflow_rules,
@@ -46,6 +51,14 @@ from adlc import (
 LOCAL_FILE = ".lead.json"
 _claim: ContextVar[tuple[str, str] | None] = ContextVar("lead_claim", default=None)
 _accepting: ContextVar[str] = ContextVar("lead_accepting", default="")
+
+
+def no_lead() -> state.StateError:
+    """The refusal of a Lead action on a feature that no Lead owns."""
+    return state.StateError(
+        "no Lead owns this feature",
+        "start a feature with its Lead through `./adlc orca start`",
+    )
 
 
 def enabled(record: dict[str, Any]) -> bool:
@@ -172,12 +185,19 @@ def require_writer(ws: state.Workspace) -> None:
         )
 
 
+def require_lead(ws: state.Workspace) -> None:
+    """Refuse stage work on a record that the calling Lead does not own."""
+    if not enabled(ws.state):
+        raise no_lead()
+    require_writer(ws)
+
+
 def register_command(ws: state.Workspace) -> None:
     """Keep an exact CLI writer visible if its parent agent exits during work."""
     require_writer(ws)
     if not enabled(ws.state):
         return
-    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
         current = state.load(ws.root, ws.slug)
         require_writer(current)
         runtime = local(current)
@@ -206,14 +226,10 @@ def _remember_children(
         if (observed := processes.get(item["pid"])) is not None
         and worker_observation.start_matches(item["started"], observed[1]) is not False
     ]
-    writer = coordination.Assignment(
-        stage="lead",
-        pid=runtime["pid"],
-        pid_started=runtime["pid_started"],
-        writer_children=kept,
+    worker_observation.remember_children(
+        runtime["pid"], runtime["pid_started"], kept, processes
     )
-    worker_observation.remember_children(writer, processes)
-    runtime["writer_children"] = writer.writer_children
+    runtime["writer_children"] = kept
 
 
 def check_save(ws: state.Workspace) -> dict[str, Any] | None:
@@ -248,7 +264,7 @@ def check_save(ws: state.Workspace) -> dict[str, Any] | None:
                 record.get("history"),
                 record.get("phases"),
                 [
-                    coordination.run_identity_fields(row)
+                    run_identity_fields(row)
                     if row.get("kind") == "run"
                     else row
                     for row in record.get("execution") or []
@@ -347,7 +363,6 @@ def update_card(
     orca: Any = None,
 ) -> None:
     """Publish only confirmed progress. A card failure cannot undo a saved transition."""
-    from adlc import operator_record
 
     if not enabled(ws.state) or not orca_cli.in_orca_terminal():
         return
@@ -381,16 +396,14 @@ def update_card(
                 entry["harness"] == owner["tool"]
                 and collector.session_digest(owner["tool"], entry["session"])
                 == owner["session_digest"]
-                for entry in operator_record.pending(
-                    ws.root, ws.slug, operator_record.never_exited
-                )
+                for entry in operator_record.pending(ws.root, ws.slug)
             )
             comment = _card_comment(
                 ws.state, question=question, delivery_hold_active=hold_active
             )
         if comment:
             client = orca or orca_cli.Orca(
-                cwd=ws.root, timeout=coordination.HOOK_ORCA_TIMEOUT_SECONDS
+                cwd=ws.root, timeout=operator_record.HOOK_ORCA_TIMEOUT_SECONDS
             )
             client.worktree_set(
                 worktree=f"path:{checkout}",
@@ -611,16 +624,12 @@ def delivery_self_hold(ws: state.Workspace) -> bool:
 
 def resume(root: Path, slug: str) -> dict[str, Any]:
     """Claim once after exact writer reconciliation, then return the next action."""
-    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
-    with coordination.coordination_lock(path):
-        saved = coordination.DriverState.load(path, slug, str(root))
-        ws = coordination._feature_record(root, slug, saved.start)
-        if ws.path.is_file() and not enabled(ws.state):
-            raise state.StateError(
-                "an existing feature retains its saved execution mode"
-            )
-        if not enabled(ws.state) and saved.start.get("execution_mode") != "lead":
-            raise state.StateError("this feature did not opt in to Lead mode")
+    path = workspace.workspace_dir(root, slug) / driver_state.STATE_FILE
+    with driver_state.coordination_lock(path):
+        saved = driver_state.DriverState.load(path, slug, str(root))
+        ws = startup._feature_record(root, slug, saved.start)
+        if not enabled(ws.state if ws.path.is_file() else saved.start):
+            raise no_lead()
         if enabled(ws.state):
             try:
                 require_writer(ws)
@@ -1051,7 +1060,7 @@ def ranked_candidates(
         ((c["tool"], c["model"]) for c in candidates),
         preferred=profile.get("tool", ""),
         used=(
-            coordination.choose_start_build(root, str(record.get("slug") or ""), policy.load(root), reading)[1]
+            startup.recent_builds(root, str(record.get("slug") or ""), policy.load(root))
             if role == "author" else None
         ),
     )
@@ -1087,7 +1096,7 @@ def select_pairing(
 
     if not critics:
         raise state.StateError(stage_selection.selection_hold_reason(
-            table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+            table, view, "code-review", reading=reading,
             review_preference=config.load_config(root).lead.get("critic"),
         ))
     preferred = [a for a in authors if independent_critics(a)]
@@ -1207,7 +1216,7 @@ def select_replacement(
     critics = role_candidates(root, view, "critic", reading)
     if not critics:
         raise state.StateError(stage_selection.selection_hold_reason(
-            table, {**view, "execution_mode": "lead"}, "code-review", reading=reading,
+            table, view, "code-review", reading=reading,
             review_preference=config.load_config(root).lead.get("critic"),
         ))
     if explicit_model is not None:
@@ -1283,8 +1292,8 @@ def prepare_start(root: Path, slug: str, saved: Any, *, orca: Any) -> None:
     validate_preferences(root)
     if saved.start.get("lead_assessment"):
         return
-    evidence, available = coordination.request_evidence(slug, saved.start, lambda: orca)
-    record = coordination._feature_record(root, slug, saved.start).state
+    evidence, available = startup.request_evidence(saved.start, orca)
+    record = startup._feature_record(root, slug, saved.start).state
     answer = (
         chooser.assess_request(
             root, evidence, excluded=policy.runners_of(record).excluded
@@ -1308,13 +1317,13 @@ def prepare_start(root: Path, slug: str, saved: Any, *, orca: Any) -> None:
             "; ".join((answer.reason, *answer.candidate_outcomes))
         )
     saved.start["lead_assessment"] = assessment
-    saved.save(workspace.workspace_dir(root, slug) / coordination.STATE_FILE)
+    saved.save(workspace.workspace_dir(root, slug) / driver_state.STATE_FILE)
 
 
 def selection_view(record: dict[str, Any], start: dict[str, Any]) -> dict[str, Any]:
     """Automatic startup choices are recommendations, not explicit restrictions."""
     view = {**record, "runners": dict(record.get("runners") or {})}
-    if not coordination.operator_build(record, start):
+    if not startup.operator_build(record, start):
         view["runners"].pop("build", None)
     specification = view["runners"].get("specification") or {}
     if specification.get("source") in ("assessment", "fallback"):
@@ -1332,7 +1341,7 @@ def start_terminal(
     replace_model: str | None = None,
 ) -> dict[str, Any]:
     """Reuse startup preparation; persist creation intent before launching a Lead."""
-    ws = coordination._feature_record(root, slug, saved.start)
+    ws = startup._feature_record(root, slug, saved.start)
     runtime = local(ws)
     terminals = [
         t
@@ -1423,7 +1432,7 @@ def start_terminal(
                 "need": assessed["need"],
                 "source": assessed["source"],
             }
-        saved.save(ws.directory / coordination.STATE_FILE)
+        saved.save(ws.directory / driver_state.STATE_FILE)
         unavailable = False
     elif enabled(ws.state) and (replace or unavailable):
         selection = select_replacement(
@@ -1460,22 +1469,22 @@ def start_terminal(
     table = policy.load(root)
     argv = table.launch_argv(chosen.tool, chosen.model, chosen.effort)
     if chosen.tool == "codex":
-        argv = coordination.codex_hook_argv(root, argv, coordination.CODEX_WORKER_HOOKS)
+        argv = codex_hook_argv(root, argv)
     elif chosen.tool == "antigravity":
-        argv = coordination.antigravity_trust_argv(root, argv)
+        argv = antigravity_trust_argv(root, argv)
     prompt = (
         f"Use the adlc skill as the Lead Author of {slug}. First run "
         f"`./adlc lead resume {slug}`. Follow its derived action in this session "
         "through the selected lifecycle, with existing questions, approvals, and "
         "merge authority. Only you invoke lifecycle writes. Checkpoint before "
         "operator waits. Resume an open run; never abandon it on recovery. "
-        "Do not open a coordinator or dispatch a stage author."
+        "Do not dispatch a stage author."
     )
     prompt_args = (
         ("--prompt-interactive", prompt) if chosen.tool == "antigravity" else (prompt,)
     )
     terminal = orca.terminal_create(
-        coordination.launch_text(table, chosen, root=root, argv=(*argv, *prompt_args)),
+        launch_text(table, chosen, root=root, argv=(*argv, *prompt_args)),
         title,
         worktree=f"path:{root.resolve()}",
     )
@@ -1504,9 +1513,9 @@ def replace_terminal(
     root: Path, slug: str, *, orca: Any, model: str | None = None
 ) -> dict[str, Any]:
     """Explicitly launch an eligible replacement Lead after writer release."""
-    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
-    with coordination.allocation_lock(root), coordination.coordination_lock(path):
-        saved = coordination.DriverState.load(path, slug, str(root))
+    path = workspace.workspace_dir(root, slug) / driver_state.STATE_FILE
+    with driver_state.allocation_lock(root), driver_state.coordination_lock(path):
+        saved = driver_state.DriverState.load(path, slug, str(root))
         return start_terminal(
             root, slug, orca=orca, saved=saved, replace=True, replace_model=model
         )
@@ -1515,7 +1524,7 @@ def replace_terminal(
 def status(root: Path, slug: str) -> dict[str, Any]:
     ws = state.load(root, slug)
     if not enabled(ws.state):
-        return {"execution_mode": "coordinator"}
+        raise no_lead()
     return {
         "execution_mode": "lead",
         **ws.state["lead"],
@@ -1530,10 +1539,7 @@ def publish_notes(root: Path, slug: str, *, orca: Any = None) -> dict[str, Any]:
 
     ws = state.load(root, slug)
     if not enabled(ws.state):
-        raise state.StateError(
-            "this feature is not in Lead mode",
-            f"use `./adlc orca after-wake {slug} --json` for coordinator features",
-        )
+        raise no_lead()
     return linear.publish_notes(linear.client() if orca is None else orca, ws)
 
 
@@ -1817,7 +1823,7 @@ def child_state(ws: state.Workspace, child: dict[str, Any]) -> str:
 
 
 def input_files(ws: state.Workspace, *, result: str = "") -> dict[str, str]:
-    listed = coordination._git(
+    listed = branch_commits._git(
         ws.root, "ls-files", "--cached", "--others", "--exclude-standard", "-z"
     )
     if listed.returncode:
@@ -1846,8 +1852,7 @@ def file_digest(value: dict[str, str]) -> str:
 def active_assignments(root: Path) -> list[tuple[str, str]]:
     """Use existing local records as reservations; keep uncertain starts active."""
     found = []
-    processes = worker_observation._processes()
-    listed = coordination._git(root, "worktree", "list", "--porcelain")
+    listed = branch_commits._git(root, "worktree", "list", "--porcelain")
     roots = [
         Path(line.removeprefix("worktree "))
         for line in listed.stdout.splitlines()
@@ -1866,7 +1871,7 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
         for directory in directories:
             try:
                 if directory.name != "archive" and directory.is_dir():
-                    found.extend(_feature_assignments(checkout, directory, processes))
+                    found.extend(_feature_assignments(checkout, directory))
             except (
                 state.StateError,
                 OSError,
@@ -1878,25 +1883,10 @@ def active_assignments(root: Path) -> list[tuple[str, str]]:
     return found
 
 
-def _feature_assignments(
-    checkout: Path, directory: Path, processes: Collection[int] | None
-) -> Iterator[tuple[str, str]]:
-    driver = coordination.DriverState.load(
-        directory / coordination.STATE_FILE, directory.name, str(checkout)
+def _feature_assignments(checkout: Path, directory: Path) -> Iterator[tuple[str, str]]:
+    driver = driver_state.DriverState.load(
+        directory / driver_state.STATE_FILE, directory.name, str(checkout)
     )
-    assignment = driver.assignment
-    latest = (driver.coordinator.get("sessions") or [{}])[-1]
-    exited = (
-        processes is not None and latest.get("pid") and latest["pid"] not in processes
-    )
-    delivered = assignment and assignment.delivery_result.get("status") == "delivered"
-    if latest.get("tool") and not latest.get("closed") and not exited and not delivered:
-        yield latest["tool"], latest["model"]
-    if assignment and not assignment.accepted:
-        yield assignment.tool, assignment.model
-    elif not assignment and driver.usage_limit_switch.get("replacement_selection"):
-        choice = driver.usage_limit_switch["replacement_selection"]
-        yield choice["tool"], choice["model"]
     pending_ws = state.Workspace(
         checkout, directory.name, directory / workspace.STATE_FILE, {}
     )
@@ -1999,8 +1989,8 @@ def coding_assistants(root: Path, ws: state.Workspace) -> list[str]:
     if any(c["status"] == "pending" for c in ws.state["lead"]["children"]):
         return ["No coding assistant can start until the earlier child is collected and accepted."]
     try:
-        path = workspace.workspace_dir(root, ws.slug) / coordination.STATE_FILE
-        start = coordination.DriverState.load(path, ws.slug, str(root)).start
+        path = workspace.workspace_dir(root, ws.slug) / driver_state.STATE_FILE
+        start = driver_state.DriverState.load(path, ws.slug, str(root)).start
         reading = quota.with_active(root, quota.read())
         return _assistant_lines(ws.slug, delegate_choices(root, ws, start, reading))
     except (state.StateError, OSError) as error:
@@ -2019,9 +2009,9 @@ def launch_child(
     from adlc import brief, control, linear, verify
 
     linear.refuse_secret_shaped(prompt, "--prompt")
-    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
+    path = workspace.workspace_dir(root, slug) / driver_state.STATE_FILE
     # A critic needs Lead-owned verification in its own run before dispatch.
-    with coordination.allocation_lock(root), coordination.coordination_lock(path):
+    with driver_state.allocation_lock(root), driver_state.coordination_lock(path):
         ws = state.load(root, slug)
         require_writer(ws)
         ensure_children_reconciled(ws)
@@ -2038,7 +2028,7 @@ def launch_child(
             if stage not in workflow_rules.CRITIC_STAGES:
                 raise state.StateError("no critic is due for this feature")
             target = brief.resolve_target(ws, stage, "")
-            extra_producers = coordination.delivery_repair_producers(
+            extra_producers = driver_state.delivery_repair_producers(
                 ws, table, stage=stage
             )
             chosen = stage_selection.select_stage(
@@ -2056,7 +2046,7 @@ def launch_child(
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
                 raise state.StateError(
-                    stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading, review_preference=profile.get("critic"))
+                    stage_selection.selection_hold_reason(table, ws.state, stage, reading=reading, review_preference=profile.get("critic"))
                 )
             if not run:
                 control.start(
@@ -2105,7 +2095,7 @@ def launch_child(
                             report=checked_cases,
                         ),
                     }
-    with coordination.allocation_lock(root), coordination.coordination_lock(path):
+    with driver_state.allocation_lock(root), driver_state.coordination_lock(path):
         ws = state.load(root, slug)
         require_writer(ws)
         ensure_children_reconciled(ws)
@@ -2118,7 +2108,7 @@ def launch_child(
         phases = tuple(run.get("phases") or ())
         stage = run["stage"]
         if role == "delegate":
-            saved = coordination.DriverState.load(path, slug, str(root))
+            saved = driver_state.DriverState.load(path, slug, str(root))
             choices = delegate_choices(
                 root, ws, saved.start, reading, ("light", "build") if choice else ("build",)
             )
@@ -2142,7 +2132,7 @@ def launch_child(
                 }
         else:
             target = brief.resolve_target(ws, stage, "")
-            extra_producers = coordination.delivery_repair_producers(
+            extra_producers = driver_state.delivery_repair_producers(
                 ws, table, stage=stage
             )
             chosen = stage_selection.select_stage(
@@ -2159,7 +2149,7 @@ def launch_child(
                 chosen is None
                 or reading.at_cutoff(chosen.tool, chosen.model)
             ):
-                raise state.StateError(stage_selection.selection_hold_reason(table, ws.state, stage, phases=target.phases, reading=reading, review_preference=profile.get("critic")))
+                raise state.StateError(stage_selection.selection_hold_reason(table, ws.state, stage, reading=reading, review_preference=profile.get("critic")))
         request = orca_cli.new_request_id()
         result = f"{ws.prefix}/child-{request}.json"
         report = (
@@ -2224,7 +2214,7 @@ def launch_child(
         harness = table.harness(chosen.tool)
         argv = harness.headless_argv(chosen.model, chosen.effort, prompt)
         if argv and chosen.tool == "antigravity":
-            argv = coordination.antigravity_trust_argv(root, argv)
+            argv = antigravity_trust_argv(root, argv)
         if not argv:
             raise state.StateError("the selected child has no headless command")
         runtime = local(ws)
@@ -2276,7 +2266,6 @@ def launch_child(
                 "CLAUDE_EFFORT",
                 "ANTIGRAVITY_CONVERSATION_ID",
                 runtime_identity.GROK_SESSION,
-                runtime_identity.DRIVER_RUN,
                 "ORCA_TERMINAL_HANDLE",
             )
         }
@@ -2346,7 +2335,7 @@ def measured_child(ws: state.Workspace, child: dict[str, Any]) -> dict[str, Any]
     identity = runtime_identity.resolve(ws.root, tool, {variable: session}).identity
     usage = None
     if tool in ("codex", "claude-code") and session:
-        measured = collector.coordinator_usage(
+        measured = collector.registered_usage(
             ws.root,
             {"id": session, "tool": tool, "model": child["selection"]["model"]},
             table=policy.load(ws.root),
@@ -2378,8 +2367,8 @@ def artifact_dir(ws: state.Workspace, request: str) -> Path:
 
 def finalize_child(root: Path, slug: str, request: str) -> dict[str, Any]:
     """The exited supervisor writes a request-bound result outside the record."""
-    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
-    with coordination.coordination_lock(path):
+    path = workspace.workspace_dir(root, slug) / driver_state.STATE_FILE
+    with driver_state.coordination_lock(path):
         ws = state.load(root, slug)
         child = child_for(ws, request)
         result = root / child["result"]
@@ -2476,7 +2465,11 @@ def _child_usage(ws: state.Workspace, child: dict[str, Any], result: dict[str, A
                  measured: dict[str, Any]) -> str:
     identity = measured["identity"]
     digest = collector.session_digest(identity["tool"], measured["session"]) or result["session_digest"]
-    ref = session_usage_ref(identity["tool"], digest) if digest else "child-" + child["request_id"]
+    # Without a session, the full request UUID fits the usage ref without hyphens.
+    ref = (
+        session_usage_ref(identity["tool"], digest)
+        if digest else child["request_id"].replace("-", "")
+    )
     store_session_usage(
         ws, ref=ref, tool=identity["tool"], session=measured["session"],
         usage=_cumulative(result["usage"], measured["usage"]),
@@ -2488,8 +2481,8 @@ def _child_usage(ws: state.Workspace, child: dict[str, Any], result: dict[str, A
 def child_command(root: Path, slug: str, request: str, action: str, *, supplement: dict[str, Any] | None = None) -> dict[str, Any]:
     from adlc import control
 
-    path = workspace.workspace_dir(root, slug) / coordination.STATE_FILE
-    with coordination.coordination_lock(path):
+    path = workspace.workspace_dir(root, slug) / driver_state.STATE_FILE
+    with driver_state.coordination_lock(path):
         ws = state.load(root, slug)
         require_writer(ws)
         child = child_for(ws, request)
@@ -2509,14 +2502,12 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
             )
             processes = worker_observation._processes()
             if process and processes is not None:
-                writer = coordination.Assignment(
-                    stage=child["stage"],
-                    pid=process["pid"],
-                    pid_started=process["pid_started"],
-                    writer_children=native.get("writer_children", []),
+                worker_observation.remember_children(
+                    process["pid"],
+                    process["pid_started"],
+                    native.setdefault("writer_children", []),
+                    processes,
                 )
-                worker_observation.remember_children(writer, processes)
-                native["writer_children"] = writer.writer_children
                 save_local(ws, runtime)
         if child["accepted"] is not None:
             path = root / child["result"]
@@ -2663,7 +2654,7 @@ def child_command(root: Path, slug: str, request: str, action: str, *, supplemen
                 effort=identity["effort"],
                 provider=identity["provider"],
                 phases=tuple(child["phases"]),
-                extra_producers=coordination.delivery_repair_producers(
+                extra_producers=driver_state.delivery_repair_producers(
                     ws, table, stage=child["stage"]
                 ),
             )
@@ -2770,7 +2761,7 @@ def collect_owner_usage(
             "",
         )
     )
-    measured = collector.coordinator_usage(
+    measured = collector.registered_usage(
         ws.root,
         {"id": session, "tool": tool, "model": owner["model"]},
         table=policy.load(ws.root),
@@ -2833,7 +2824,7 @@ def store_session_usage(
         started = min(started, previous["started"])
         ended = max(ended, previous["ended"])
     if usage:
-        collector.append_coordinator_row(
+        collector.append_session_total(
             ws.state,
             started=started,
             ended=ended,
@@ -2853,3 +2844,121 @@ def store_session_usage(
             usage=None,
             session=session,
         )
+
+
+def run_identity_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a run row without mutable Antigravity author wait availability."""
+    if (
+        row.get("kind") == "run"
+        and row.get("tool") == "antigravity"
+        and row.get("stage") not in workflow_rules.CRITIC_STAGES
+    ):
+        return {k: v for k, v in row.items() if k != "question_waits"}
+    return dict(row)
+
+
+def launch_text(
+    table: policy.Policy,
+    selection: stage_selection.Selection,
+    *,
+    root: Path,
+    argv: tuple[str, ...] = (),
+) -> str:
+    """The one shell-typed value: the complete argv, quoted once.
+
+    The launch values let `./adlc` name the model and effort a harness cannot
+    report. A Codex launch loads the worker hooks; an explicit argv already
+    holds what it loads.
+    """
+    if not argv:
+        argv = table.launch_argv(selection.tool, selection.model, selection.effort)
+        if selection.tool == "codex":
+            argv = codex_hook_argv(root, argv)
+        elif selection.tool == "antigravity":
+            argv = antigravity_trust_argv(root, argv)
+    grok_session = _grok_session_from_argv(argv) if selection.tool == "grok" else ""
+    prefix = (
+        "env",
+        *((f"{runtime_identity.GROK_SESSION}={grok_session}",) if grok_session else ()),
+        f"{runtime_identity.LAUNCH_TOOL}={selection.tool}",
+        f"{runtime_identity.LAUNCH_MODEL}={selection.model}",
+        f"{runtime_identity.LAUNCH_EFFORT}={selection.effort}",
+    )
+    return shlex.join((*prefix, *argv))
+
+
+def _grok_session_from_argv(argv: tuple[str, ...]) -> str:
+    for index, token in enumerate(argv):
+        if token in ("--session-id", "-s", "--resume", "-r") and index + 1 < len(argv):
+            candidate = argv[index + 1]
+            if SESSION_ID.fullmatch(candidate):
+                return candidate
+        for flag in ("--session-id=", "--resume="):
+            if token.startswith(flag):
+                candidate = token.removeprefix(flag)
+                if SESSION_ID.fullmatch(candidate):
+                    return candidate
+    return ""
+
+
+#: The Codex hooks that `codex_hook_argv` loads for every agent ADLC launches.
+CODEX_WORKER_HOOKS = ".codex/adlc-worker.hooks.json"
+
+
+def _hook_toml(value: Any) -> str:
+    """Encode the native JSON hook definition as an inline TOML CLI value."""
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ",".join(json.dumps(k) + "=" + _hook_toml(v) for k, v in value.items())
+            + "}"
+        )
+    if isinstance(value, list):
+        return "[" + ",".join(_hook_toml(v) for v in value) + "]"
+    return json.dumps(value)
+
+
+def antigravity_trust_argv(root: Path, argv: tuple[str, ...]) -> tuple[str, ...]:
+    """Trust the active worktree for one Antigravity session without writing settings.json.
+
+    Antigravity CLI prompts for workspace trust on every new worktree path
+    (parent-directory trust does not inherit). Passing `--settings` inline
+    grants session-scoped trust for the worktree on both local and remote
+    machines without modifying the operator's permanent trust list.
+    """
+    if (
+        not argv
+        or "--settings" in argv
+        or any(token.startswith("--settings=") for token in argv)
+    ):
+        return argv
+    paths = list(dict.fromkeys((str(root), str(root.resolve()))))
+    payload = json.dumps({"trustedWorkspaces": paths}, separators=(",", ":"))
+    return (argv[0], "--settings", payload, *argv[1:])
+
+
+def codex_hook_argv(root: Path, argv: tuple[str, ...]) -> tuple[str, ...]:
+    """Load the checkout's `CODEX_WORKER_HOOKS` for one Codex invocation. It
+    bypasses hook trust for itself only, so it starts without a hook review;
+    the repository has no Codex project hook, so a manual session shows none
+    either. Only a leading `./adlc` word changes, to the checkout's own
+    executable, so a shell guard after it stays shell text.
+    """
+    root = root.resolve()
+    quoted_launcher = shlex.quote(str(root / ".adlc" / "local" / "bin" / "adlc"))
+    hooks = json.loads((root / CODEX_WORKER_HOOKS).read_text())["hooks"]
+    for groups in hooks.values():
+        for group in groups:
+            for handler in group["hooks"]:
+                command = handler["command"]
+                if command.startswith("./adlc "):
+                    rest = command.removeprefix("./adlc ").strip()
+                    handler["command"] = (
+                        f"if [ -x {quoted_launcher} ]; then "
+                        f"exec {quoted_launcher} {rest}; fi"
+                    )
+    if "--dangerously-bypass-hook-trust" not in argv:
+        argv = (*argv, "--dangerously-bypass-hook-trust")
+    if "features.hooks=true" not in argv:
+        argv = (*argv, "-c", "features.hooks=true")
+    return (*argv, "-c", "hooks=" + _hook_toml(hooks))

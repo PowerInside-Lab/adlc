@@ -11,21 +11,12 @@
 # complexity defaults to `complex` for those candidates. The audit checks
 # both model rank and effort rank against the applicable selection.
 #
-# `launch` is an argument list, never shell text: the driver substitutes
+# `launch` is an argument list, never shell text: ADLC substitutes
 # `{model}` and `{effort}` and quotes the complete argv once at the terminal.
 # `headless` runs a critic as a process with the brief as `{prompt}`, one whole
 # argument; a harness without it cannot be a critic. It streams one event per
-# line where the harness can, so the critic's log grows while it runs. `resume`
-# reopens an author session by `{session}` in a terminal. Both carry the launch
-# flags spelled out.
-
-# The coordinator candidates, in order. A new coordinator session that the
-# operator did not choose (`--coordinator` or the project's `coordinator` key)
-# opens on the first candidate below the quota cutoff, else on the first
-# candidate; a live coordinator is never replaced for quota.
-coordinator:
-  - {tool: claude-code, model: claude-sonnet-5-6, effort: medium}
-  - {tool: codex, model: gpt-6.2-sol, effort: medium}
+# line where the harness can, so the critic's log grows while it runs. It
+# carries the launch flags spelled out.
 
 build_harness: [codex, claude-code, antigravity]
 # Final ties only. Other Lead requests use build_harness order. A code
@@ -35,12 +26,10 @@ lead_tiebreak:
   exceptional: [claude-code, antigravity, codex]
   review: [codex, antigravity, claude-code]
 
-# specification selects the continuing Lead by initial request need.
-# In coordinator mode it selects only the specification author. The plan
-# and build workers have their own cells by feature complexity: a change of
-# a Lead cell changes no plan, build, or delegate choice.
-# A Lead can also delegate bounded coding work using the build candidates.
-# Critics have separate choices in both modes.
+# specification selects the continuing Lead by initial request need. The plan
+# and build cells go by feature complexity: a change of a Lead cell changes no
+# plan, build, or delegate choice. A Lead can also delegate bounded coding work
+# using the build candidates. Critics have separate choices.
 specification_fallback: ordinary
 # Only the initial assessment of the work one Lead will deliver.
 lead_assessors:
@@ -82,20 +71,9 @@ reviewers: [antigravity, codex, claude-code]
 harnesses:
   claude-code:
     specification_default_effort: xhigh
-    # The transcript states no context window; model-policy.md states the source.
-    context_limit: 180000
-    coordinator_launch: ["--agent", "adlc-coordinator", "--settings", ".claude/adlc-coordinator.settings.json", "--session-id", "{session}", "--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]
-    # The model and effort of a coordinator that the operator chose on this
-    # harness without them (the project key or `--coordinator`). A choice
-    # without a model or an effort takes the first `coordinator` candidate of
-    # the same harness, else this default; a harness with neither needs both
-    # values.
-    coordinator_default: {model: claude-sonnet-5-6, effort: medium}
     command: claude
-    orca_agent: claude
     launch: ["--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]
     headless: ["-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions", "{prompt}"]
-    resume: ["--resume", "{session}", "--model", "{model}", "--effort", "{effort}", "--dangerously-skip-permissions"]
     models:
       - {family: claude-haiku-5-5, provider: anthropic}
       - {family: claude-sonnet-5, provider: anthropic}
@@ -138,11 +116,9 @@ harnesses:
       complex: {model: claude-opus-5-6, effort: xhigh}
   codex:
     specification_default_effort: xhigh
-    coordinator_launch: ["-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]
     command: codex
     launch: ["-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]
     headless: ["exec", "--json", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false", "{prompt}"]
-    resume: ["resume", "{session}", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "-c", "features.hooks=true", "-c", "features.default_mode_request_user_input=false", "-c", "include_collaboration_mode_instructions=false", "-c", "check_for_update_on_startup=false"]
     models:
       - {family: gpt-5.6-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra]}
       - {family: gpt-6.1-sol, provider: openai, efforts: [low, medium, high, xhigh, max, ultra], default_effort: medium}
@@ -181,11 +157,9 @@ harnesses:
       standard: {model: gpt-6.3-astra, effort: medium}
       complex: {model: gpt-6.3-astra, effort: xhigh}
   grok:
-    coordinator_launch: ["--agent", ".adlc/local/share/adlc/coordinator/grok.md", "--session-id", "{session}", "-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions"]
     command: grok
     launch: ["-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions"]
     headless: ["--output-format", "streaming-messages-json", "-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions", "-p", "{prompt}"]
-    resume: ["--resume", "{session}", "-m", "{model}", "--reasoning-effort", "{effort}", "--permission-mode", "bypassPermissions"]
     models:
       - {family: grok-4.7, provider: xai}
     efforts: [low, medium, high, xhigh]
@@ -221,7 +195,6 @@ harnesses:
     # one it supports; Claude Opus 5.5 stays available by explicit selection
     # so one Lead session does not exhaust the narrow 5-hour third-party window.
     command: agy
-    orca_agent: antigravity
     specification_default_effort: high
     headless: ["--print", "{prompt}", "--print-timeout", "0", "--input-format", "text", "--output-format", "stream-json", "--model", "{model}-{effort}", "--dangerously-skip-permissions"]
     launch: ["--model", "{model}-{effort}", "--dangerously-skip-permissions"]

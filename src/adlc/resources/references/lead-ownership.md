@@ -1,4 +1,4 @@
-# Default Lead ownership
+# Lead ownership
 
 This reference owns the commands and the ownership rules of a Lead Author.
 
@@ -8,15 +8,10 @@ Close leaves delivery pending until the delivery command confirms success and se
 When an external delivery hold is active (`./adlc delivery-hold <slug>` or `./adlc orca start --hold-delivery`), a closed feature shows `closed · delivery held` on the worktree card and pauses `lead resume` / `lead status` (`next_command: ""`) without creating an operator wait until the external delivery manager releases it with `./adlc delivery-hold <slug> --release`; the held Lead waits for that release and never releases a hold it did not attach.
 If Orca refuses an update, ADLC reports the error and continues because the feature record and terminal still control the work.
 
-`./adlc orca start <slug> --lead [<harness>:]<model>` selects Lead mode and saves the model choice.
-`--execution-mode lead` selects the applicable author choice on first start and retains the saved Lead choice on resume.
+`./adlc orca start <slug> --lead [<harness>:]<model>` saves the model choice; without `--lead`, startup selects the applicable author.
 An omitted harness resolves through installed policy harnesses in policy order; startup prints the chosen harness, model, and effort.
-Startup reuses the existing request, worktree, selected base branch, and setup procedure, then opens one Lead terminal without a coordinator LLM.
-A new start with neither option uses repository `workflow.execution_mode`, then the built-in `lead` default.
-Explicit `--execution-mode coordinator` selects coordinator mode; coordinator-specific options imply it when no conflicting mode is given.
-An existing feature retains its saved mode; contradictory options and active mode conversion refuse before launch.
-Legacy records and saved requests without a mode retain coordinator mode, because applying a new default would change their owner.
-Resume them with `./adlc orca start <slug>` without a conversion option.
+Startup reuses the existing request, worktree, selected base branch, and setup procedure, then opens one Lead terminal.
+An existing feature retains its saved Lead choice on resume.
 
 Startup reads configuration in the target repository and assesses only the request title/description or authorized linked issue fields through the existing chooser.
 It saves `lead_assessment` with need, source, reason, and available chooser identity in the existing start request.
@@ -35,7 +30,7 @@ Actual child launch refreshes quota and prefers an eligible independent provider
   Resume, finish and resolve reconcile interrupted verification waits against the recorded process and start time.
   A live verifier keeps ownership and an exited verifier leaves its elapsed wait on the record.
 - `./adlc lead replace <slug> [--lead <harness[:model]>]` launches an eligible replacement Lead after the previous Lead and any running child have exited, preferring a provider outside prior critic families that preserves an independent review option.
-- `./adlc lead publish-notes <slug>` retries Linear publication of pending post-close observations saved in `.driver.json` for a Lead feature without requiring coordinator assignments, returning publication status and retry details.
+- `./adlc lead publish-notes <slug>` retries Linear publication of pending post-close observations saved in `.driver.json`, returning publication status and retry details.
 - `./adlc orca start <slug>` finds a saved live Lead terminal or starts its replacement with the resume instruction after writer release.
   A lost creation reply retains its creation intent and adopts only the matching new terminal; unresolved evidence starts no second writer.
 
@@ -55,7 +50,7 @@ The Lead uses `begin`, `finish`, `resolve-pass`, `verify`, `approve`, `confirm`,
 For a browser trial, the Lead uses [the retained browser commands](tool-invocation.md#retained-browser-commands).
 The lifecycle validators retain authority over stage prerequisites, approvals, spending, and delivery.
 
-The Lead keeps its selected author through ordinary stage changes; completion creates no coordinator or model-switch wait for a stage recommendation.
+The Lead keeps its selected author through ordinary stage changes; a stage recommendation changes neither the author nor its model.
 For direct work with no phase inventory, the Lead runs implementation and its required critics without inventing phase records.
 
 - `./adlc delegate <slug> [--tool T --model M --effort E] --prompt <task> [--files <path> ...]` checkpoints a bounded coding request and starts one eligible Codex or Antigravity child.
@@ -64,6 +59,7 @@ For direct work with no phase inventory, the Lead runs implementation and its re
   When the named choice cannot start, the command starts nothing and returns `choose-again` with the reason and the current list: choose again or do the work yourself, with no operator question.
   Without a choice it returns `author-directly` if no build assistant is available.
 - `./adlc critic launch <slug>` opens the owed critic run, performs Lead-owned verification, binds that evidence, and launches a separate critic session in the background.
+  Before launching a code critic for a feature with a linked issue, run `./adlc task feedback <slug>` to check for [new comments or changes to the request](linear.md#the-two-reads).
   When a failed prerequisite or readiness check stops the feature verification of a code critic, the command starts no critic and names the check and its command.
   Make that command pass, then repeat the launch; the review run stays open.
   A critic supplies its assigned report and result artifact; a plan security critic also supplies its assigned threat model.
@@ -105,10 +101,18 @@ Resume reconciles a running, completed, failed, or unresolved child before retur
 Run `child collect` to inspect the completed artifact, then `child accept` to import it; collection alone records no acceptance.
 A failed delegate keeps its partial edits until the Lead decides which contribution remains and accepts that evidence.
 For a completed-unaccepted critic, accept the existing report before deriving any further review; a new report would discard the recorded review rather than resolve it.
-After terminal loss, run `orca start` with the saved slug and no mode conversion; it reconciles writer release before opening a replacement Lead.
+After terminal loss, run `orca start` with the saved slug; it reconciles writer release before opening a replacement Lead.
 A CLI command that can outlive its parent is retained as an exact writer, so parent exit cannot release a running verification or commit.
-Launch selection and reservations share one short lock across this repository's worktrees; local Lead and coordinator records hold the reservations.
+Launch selection and reservations share one short lock across this repository's worktrees; local Lead records hold the reservations.
 The lock is released before verification, child waits, and operator waits.
+
+## When an `./adlc` command fails
+
+Follow the next step that the refusal states.
+A syntax or argument error (`unrecognized arguments`, a missing required option, or an invalid value) is the caller's mistake: read `./adlc <command> --help`, correct the call, and retry.
+When a correct command names no next step, or the same refusal repeats twice, stop that action and report it as BLOCKED to the operator with the exact error; continue the work that does not depend on it.
+Do not inspect or change the installed runner, its pin, or its dependencies to pass a refusal, because such a change skips the release that tests it.
+Reading ADLC product source is permitted when the feature's own work needs it, in the ADLC repository too; it does not replace this procedure.
 
 ## Read at
 

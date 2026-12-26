@@ -23,14 +23,13 @@ Inputs
 Method (in order)
 
 1. **Start the feature with one command.** `./adlc begin specification {{feature_slug}} --tool <tool> --title "<name>" --description "<the request, in your words>"`.
-   Use the feature's Orca worktree; `./adlc orca start {{feature_slug}}` creates or recovers it with a coordinator.
+   Use the feature's Orca worktree; `./adlc orca start {{feature_slug}}` creates or recovers it with its Lead.
    A first `begin` elsewhere refuses before writing and names that command: startup must link the correct checkout to the issue.
    Startup prepares the workspace, branch, and Linear link in order.
    It records the worktree's issue or creates and links one from the title and description (`references/linear.md`, "The link"); `--unlinked` requires the operator's explicit choice.
    Partial setup resumes without duplicates.
-   Refusals name conflicts for the operator to resolve: diverged checkout, overwrite of uncommitted work, branch without workspace, or unconfirmed create.
-   A branch only behind its selected origin branch fast-forwards without a question.
-   Select a new feature with `--base-branch`, then repository `base_branch`, then `origin/HEAD`.
+   A refusal names its conflict, such as a branch that differs from the saved start or an unconfirmed create.
+   `./adlc orca start` selects the base branch of a new feature: `--base-branch`, then repository `base_branch`, then `origin/HEAD`.
    Keep the saved branch and initial SHA on resume; an empty legacy choice still uses `origin/HEAD`.
    On a linked feature, `./adlc task read {{feature_slug}}` prints the issue's classification line and its request fenced as untrusted text; write the issue URL into the feature specification.
    The request includes every comment that ADLC did not post: a comment can widen the request or hold an operator decision.
@@ -101,7 +100,7 @@ Method (in order)
    This defines coverage before execution and avoids arbitrary matrices of equivalent examples.
    State under `## Done when` the checks the operator can run in the real environment (the local environment or `./adlc` on a real record) to see that the feature is done, by [tests.md](tests.md), "Instead of a test".
    Take the items from the Linear issue's "Done when" list, and make each one checkable where it is vague; write them when the issue has none.
-   Move every goal and every security need that the issue states elsewhere into the specification, because the acceptance worker tries each `## Done when` item and has no other list.
+   Move every goal and every security need that the issue states elsewhere into the specification, because the Lead tries each `## Done when` item and has no other list.
    When no completed `spec-review` covers the current specification cycle, code review also reads the issue and comments to check for omissions; it honors recorded operator scope decisions.
    Specification completion refuses a `spec.md` without a `## Done when` bullet or numbered item, for that reason.
    State under `## Product questions` each open product decision with its question id from `./adlc question add`, or "None.".
@@ -162,7 +161,7 @@ Method (in order)
 8. The feature branch already exists: step 1 kept or cut `{{feature_slug}}` at the selected origin branch head and recorded that head as `base_commit` (the `branching` rule). Every later stage works on this branch. Say so in the feature specification, with the base commit.
 9. 🔴 Classify security risk from the code and the cited contract (the `security-classification` rule). This step is the one owner of the procedure; the rule, the template, and the guides refer to it.
    - **Scope:** the mechanisms and the effects below protect the product: its customers, their data and money, and the credentials and secrets of the product and of the operator.
-     ADLC's own controls of agent work account for a process that only the operator uses: completion checks, worker reports, stage, commit, and decision records, waits, resets, and recovery.
+     ADLC's own controls of agent work account for a process that only the operator uses: completion checks, stage, commit, and decision records, waits, and recovery.
      A change to one of them modifies no security mechanism and has no security effect, so it is low, or medium when a product security mechanism depends on the changed code.
      An ADLC change is high only when it changes how ADLC handles a credential, token, or secret, including redaction; the permissions that an agent runs with; or how text from outside the repository, such as a Linear issue or a web page, reaches an agent's instructions.
      The words validation, trust, completion proof, and untrusted input do not make an ADLC control a security mechanism.
@@ -184,7 +183,7 @@ Method (in order)
      A changed error is assessed with the four effects, because an error can disclose information or accept refused input.
      A small diff that modifies a mechanism is high.
    - **Incomplete evidence:** when the evidence does not establish the class, read the code until the classes decide; when it still does not, take the class that the established evidence supports and name each point the request leaves open that could change the class in the class line, for example what a read returns for a state the request does not mention.
-     A critic corrects the class with `./adlc risk`.
+     A critic that finds another class reports it as a finding, and the Lead corrects the class with `./adlc risk`.
    - **Class line:** the `Security risk class` section is one line: the class, and the mechanism of this list that the change modifies or depends on with its `file:line`, or "none", and nothing after it.
      "Touches the API" and "no security impact" name no mechanism; write the mechanism or "none", so that a critic can check the line.
    - **Restoration:** a change that restores an existing approved contract is not low risk by itself; this step applies to it.
@@ -196,7 +195,7 @@ Deliverables
 - Feature specification at `<features_dir>/{{feature_slug}}/spec.md` with four required parts: the feature outcome (its `Steps` hold the result itself, template `templates/spec.md`), `## Done when`, the scope boundary (in / out, with the two lines of `### Route answers`), and `## Product questions`; and the one-line security risk class.
   It has `## Evaluation cases` when a model evaluation checks the feature, and the optional parts only when they help the reader: a current-state inventory (`file:line`), alternatives when a real choice exists, a recommendation when alternatives compare options, and prose beside a `spec_amendments` entry that needs explanation. The `spec_amendments` entries are the list of documents that need creation or amendment.
 - The confirmation, below, when the completion opens it.
-- Workspace state file `<features_dir>/{{feature_slug}}/adlc.yml` — `./adlc begin specification` creates it from `state-template.yml` (`schema: 4`) with `created` = the run's opening instant, taking the title and issue options described in step 1; `./adlc link <slug> <url>` records a linked issue at any later moment. Run the completion command the brief printed; its `--risk low|medium|high` is required, because a workspace that still says `unclassified` after `specification` has run is a defect, and on a linked feature `--boundary "<one sentence: what is in, and the main exclusion>"` is required, because it is the one comment posted on the Linear issue at this completion. Declare each supersession with `./adlc amend add` (no entry asserts that no authoritative document changes). Leave `documents.operator_note` unset: every declared path must exist in the repository, and the note is created by `implement`.
+- Workspace state file `<features_dir>/{{feature_slug}}/adlc.yml` — `./adlc lead resume` creates it from `state-template.yml` (`schema: 4`), and `./adlc begin specification` takes the title and issue options described in step 1; `./adlc link <slug> <url>` records a linked issue at any later moment. Run the completion command the brief printed; its `--risk low|medium|high` is required, because a workspace that still says `unclassified` after `specification` has run is a defect, and on a linked feature `--boundary "<one sentence: what is in, and the main exclusion>"` is required, because it is the one comment posted on the Linear issue at this completion. Declare each supersession with `./adlc amend add` (no entry asserts that no authoritative document changes). Leave `documents.operator_note` unset: every declared path must exist in the repository, and the note is created by `implement`.
 
 Changes after agreement
 
@@ -230,7 +229,8 @@ The pass ended the delivery cycle like a `close`, so the next plan states its ow
 Either way:
 
 - The workspace already exists, so the state file is **not** created from the template. `created`, `base_commit`, `task`, `history`, `decisions`, and `execution` are carried forward untouched; the branch already exists and is not recreated.
-- p1-start applies its ordinary transition (`references/record-protocol.md`): an open `run` row for another stage — such as an interrupted `close` — becomes `abandoned`, and this run appends the next `run` row. The history entry it writes takes **the next `seq`**, never `seq: 1`.
+- If another stage is open, use `./adlc lead resume {{feature_slug}}` to continue it and finish it before starting re-specification.
+  The new history entry takes **the next `seq`** (see [the record protocol](record-protocol.md)).
 - The deliverable is the current feature specification and the amendment set: rewrite `spec.md` to state the new boundary, and add or update `spec_amendments`. Re-confirm `risk` and correct it when the new boundary changes it.
 - Everything else on this page applies unchanged, including the direction check and the security classification.
 
@@ -244,12 +244,7 @@ Boundaries
 
 Next → `./adlc next` derives the successor from the flow in `references/stops.yml`: the specification's critic when the route entry runs one, and the `specification` approval where the object ends. Record the branch and its base commit in the feature specification.
 
-A supervised specification worker reports only its assigned stage; the coordinator launches the successor after completion proof.
-For a hand-run author in an Orca terminal, the completion records this session as the specification's author and names `./adlc orca coordinator {{feature_slug}}` instead of a model switch.
-Run that command after the commit and the confirmation.
-The coordinator starts a new worker for the resolve of the critics' results.
 At the first begin, pass `--title` with the feature's name in your own words, because issue text must not become lifecycle metadata.
-Outside Orca, the completion's `model-switch` handover stays.
 On a linked feature the completion command posts one stage progress comment, including the boundary, on the Linear issue (`references/linear.md`, "The writes").
 A specification the user ends with "do not build" closes the workspace with `verdict: dropped` as the record of why; the operator sets the issue's state in Linear.
 A dropped specification is terminal — `next` stops there and never opens another run.

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _lifecycle_double import LEAD_CALLER
 from test_adlc_case_results import (
     SLUG,
     _proof_workspace,
@@ -61,7 +62,8 @@ def _start_debug_fixture(
             [
                 sys.executable,
                 "-c",
-                "import sys; from pathlib import Path; from adlc import control; "
+                LEAD_CALLER
+                + "import sys; from pathlib import Path; from adlc import control; "
                 + (setup + "; " if setup else "")
                 + "raise SystemExit(control.main(['verify','demo','--debug',*sys.argv[2:]],root=Path(sys.argv[1])))",
                 str(ws.root),

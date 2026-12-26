@@ -24,8 +24,8 @@ objects:
   code:
     author: implement
     critics: [code-review, code-security-review]
-    # The operator's own review, after the critics' resolve: a new light
-    # worker on the author's harness runs it, a resolve of its defects returns
+    # The operator's own review, after the critics' resolve: the
+    # Lead prepares it, a resolve of its defects returns
     # to the author, and it ends the object when the operator accepts it; the
     # accepted trial is the object's approval, so no second question follows.
     acceptance: accept

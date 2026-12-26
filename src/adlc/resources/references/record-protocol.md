@@ -6,11 +6,10 @@ This reference owns how `./adlc` changes the feature record: the state and decis
 ## State and decision protocol
 
 `SKILL.md`, section "Record", owns lifecycle writes and their necessity; `p7-agent-usage` below owns the verified-collector exception.
-For a repair no command supports, follow the mode-specific procedure in [Feature workspaces](feature-workspaces.md).
-In Lead mode, return the repair to the bound Lead because a hand edit bypasses the writer check.
+For a repair no command supports, return the repair to the bound Lead ([Feature workspaces](feature-workspaces.md)), because a hand edit bypasses the writer check.
 
 - **Before the stage** (`./adlc begin`)**:** the command reads `<features_dir>/<slug>/adlc.yml` (`schema: 4`) and prints the brief.
-  `specification` creates it from the state template; every later stage requires it — if it is missing, stop and ask.
+  `./adlc lead resume` creates it from the state template when the Lead claims the feature; every stage requires it — if it is missing, claim the feature first.
   A workspace that declares any other schema is closed, frozen history: the tooling ignores it and nothing rewrites it.
   The first `implement`, code-review-class review, or `close` begin after the plan reviews freezes the plan's ordered phase headings into the top-level `phases` inventory when no inventory exists, or when the only inventory is a settled one — frozen for a cycle that a completed `close` or a `respecify` resolve pass ended, on a record later stage work reopened — which the freeze replaces from the new reviewed plan.
   Stage work is a history entry or a `run`, `abandoned`, or `phase` row; a usage row or a wait after the close is bookkeeping and leaves the record closed, because `close` collects its own usage after its entry.
@@ -33,7 +32,7 @@ In Lead mode, return the repair to the bound Lead because a hand edit bypasses t
   A failed implement entry (`--verdict failed`) may name its targeted phase after a closed `phase` row or before `phase start` when no `phase` row opened (an unclosed `phase` row still refuses), requires no derived test run, keeps the phase pending on planned and unplanned records alike, authorizes no `code-review` or `close`, and opens no operator `stop-or-resume` hold so `./adlc commit` preserves selected diagnostic reports and evidence on the feature branch.
   A failed or abandoned run satisfies no obligation, because only a `done` implement entry does.
   A post-acceptance repair (`begin implement <slug> --repair`) writes `repair: true` without `phases` on its `run` row and `history` entry (together with its implementation `tree` digest on the history entry), keeps `stage` and existing confirmations or approvals unchanged, and requires `--verdict done` or `--verdict failed`.
-  A `repair: true` entry with `verdict: failed` keeps `repair_pending` true so `derive_next_stage` and `./adlc orca plan` derive `implement (repair)` and refuse every non-repair stage and `close` until a later `repair: true`, `verdict: done` run completes its derived `--debug` check.
+  A `repair: true` entry with `verdict: failed` keeps `repair_pending` true so `derive_next_stage` derives `implement (repair)`, and `begin` refuses every non-repair stage and `close` until a later `repair: true`, `verdict: done` run completes its derived `--debug` check.
   Every `repair: true` entry (failed or done) above `respecify_floor` counts as a code producer for provider-independent `code-review` and `code-security-review`, and a completed repair marks code review (plus `accept` when applicable and `tree` changed) due before `close`.
 - **After the stage** (`./adlc finish`, or `./adlc resolve-pass` for a resolve cycle)**:** the `history` entry states — `seq` (the next event number), `stage` (a stage id, never `resolve`), `phases` when the stage covered plan phases, `started` (the instant the run's `run` row carries) and `finished` (now), `tool` (`claude-code`, `codex`, `grok`, or `antigravity`), `model`, `provider`, `effort`, `base_commit` (`git rev-parse HEAD`), `verdict`, and one line of notes.
   A review entry also carries `review` (its report path), `findings` (the ids the command read out of that report, `[]` when none), and `simplicity` (`pass` or `fail`, read from the report's `Result:` line).
@@ -74,35 +73,35 @@ The generated timeline turns them into the execution report, which is the only p
 
   | Situation | Transition |
   | --- | --- |
-  | `specification` of a new feature: no state file yet | create `adlc.yml` from the state template with `created: now`; then continue below as "no run in progress", and after the run row exists run the startup order — the branch, then the task create or bind — so the one intermediate save it makes (the `create` marker) is a valid record |
-  | `implement`, `code-review`, `code-security-review`, or `close` with a declared plan and no frozen inventory, or with only a settled one | build the candidate `phases` inventory from the strict plan parser before the crossing check, replacing a settled inventory; save it only after every check passes and the run opens |
-  | an open `human-wait` row: an acceptance part or a manual `model-switch` | set its `ended: now` — always, before anything else |
-  | an open `run` row for the **same stage**, and a `pause` or a `human-wait` just closed | the run continues: set the pause's `ended: now` and keep the `run` row |
-  | an open `run` row for a **different stage**, or no pause or wait just closed | the run was interrupted: set its `kind: abandoned` (its `ended` stays `null` — the real end is unknown) and **delete** its open `system-wait` rows, whose end is equally unknown, and its `phase` rows that no `done` implement entry followed (a closed one too, because the next run of that phase writes the row that the completion check counts); the abandoned row keeps the attempt and its `tool`. An open `agent` row is the collector's to close (p7-agent-usage) |
-  | no run in progress after the rows above | append `{seq, kind: run, stage, tool, model, provider, effort, started: now, ended: null}` with the resolved identity, plus `phases: [<the resolved target>]` on `implement`, `code-review`, and `code-security-review`; an abandoned row keeps these fields |
+  | `specification` of a feature with no history | open the run as "no run in progress" below, then run the startup order — the check of the saved branch and base, then the task create or bind — so the one intermediate save it makes (the `create` marker) is a valid record |
+  | `implement` or `close`, or a code review that `critic launch` opens, with a declared plan and no frozen inventory, or with only a settled one | build the candidate `phases` inventory from the strict plan parser before the crossing check, replacing a settled inventory; save it only after every check passes and the run opens |
+  | an open `human-wait` row: an acceptance part | set its `ended: now` — always, before anything else |
+  | an open `run` row for the **same stage** and target | the run continues under the current Lead: set the `ended: now` of an open pause and keep the `run` row |
+  | an open `run` row for a **different stage** or target | refuse: the open run finishes first |
+  | no run in progress after the rows above | append `{seq, kind: run, stage, tool, model, provider, effort, started: now, ended: null}` with the resolved identity, plus `phases: [<the resolved target>]` on `implement`, `code-review`, and `code-security-review` |
 
-  `begin` closes no wait for a question, a finding decision, or a plan-declared approval stop: the worker shows it inside the open run, records the answer with `question answer`, and the same run continues with no `begin`.
+  `begin` closes no wait for a question, a finding decision, or a plan-declared approval stop: the Lead shows it inside the open run, records the answer with `question answer`, and the same run continues with no `begin`.
   A completion's approval never meets a `run` row: p3-finish deleted it, so "same stage" can only be a run that is still in progress.
-  Ordinary, repair, and replacement starts capture identity; continuation keeps the existing row, and reset or quota-switch abandonment preserves its identity without lending it to a later run.
+  Ordinary and repair starts capture identity, and continuation keeps the existing row.
+  `begin` requires the feature's Lead, and it opens no critic stage: `./adlc critic launch` does.
+  Closed records can also hold `abandoned` rows, the interrupted runs of earlier releases; no command writes them now.
 - **p2-phases.** Record the phase. `implement` appends `{kind: phase, phase: <plan phase id>, started: now, ended: null}` at each phase start, inside its own open `run` row, and sets that row's `ended` when the phase's code and tests are written; the commit's one verification run covers every phase it closes. A `phase` row lies inside one `implement` run, and an open phase inside the run in progress; the validator rejects one that does not.
-- **p3-finish.** Finish the run. Write the history entry or resolve pass with `started` from the `run` row and `finished: now`, **delete** the `run` row (the entry carries the instants now), and set `updated: now`. Three claim rules read the run row's `phases` before it is deleted: an `implement` claims only phases in that target; each claimed phase has a closed `phase` row whose `seq` is greater than the run's, because the record's one monotonic sequence proves the row belongs to this run where a whole-second instant cannot; and a code review claims the target exactly. A run row with no `phases` key, which only a record without an inventory opens, keeps the completion's own checks. A specification completion whose stops entry has the confirmation and whose direction check is unanswered marks its entry `confirmation: true` and prints that the confirmation is owed. Every other completion asks the effective workflow whether it waits, deriving the successor first: one that ends an object the stops entry approves, or reaches a read point, prints that the approval is owed, and an unheld one appends nothing unless the successor's own model policy proves a mismatch for the runtime that just finished, which appends `{kind: human-wait, reason: model-switch, started: now, ended: null}` and prints what to run.
+- **p3-finish.** Finish the run. Write the history entry or resolve pass with `started` from the `run` row and `finished: now`, **delete** the `run` row (the entry carries the instants now), and set `updated: now`. Three claim rules read the run row's `phases` before it is deleted: an `implement` claims only phases in that target; each claimed phase has a closed `phase` row whose `seq` is greater than the run's, because the record's one monotonic sequence proves the row belongs to this run where a whole-second instant cannot; and a code review claims the target exactly. A run row with no `phases` key, which only a record without an inventory opens, keeps the completion's own checks. A specification completion whose stops entry has the confirmation and whose direction check is unanswered marks its entry `confirmation: true` and prints that the confirmation is owed. Every other completion asks the effective workflow whether it waits, deriving the successor first: one that ends an object the stops entry approves, or reaches a read point, prints that the approval is owed, and an unheld one appends nothing.
   No completion opens an operator wait: `begin` derives the owed confirmation and approval from the record and refuses the next stage until `./adlc confirm` or `./adlc approve` records the answer, and the operator waits only from the display of that question ([Operator questions](operator-questions.md)).
   Both completion commands resolve current identity before deletion and use the matching open run's identity only when no current source was supplied for that tool.
   The fallback retains the captured values together; it never fills a current model's missing provider or effort from an earlier model.
-  A driven completion — identified by its saved dispatched assignment or `ADLC_DRIVER_RUN` — appends no `model-switch` row and prints the successor the coordinator launches; its owed approvals remain governed by the workflow.
-  A hand-run completion in an Orca terminal (`ORCA_TERMINAL_HANDLE`) appends no `model-switch` row either: it records the author and prints `./adlc orca coordinator <slug>` (`coordinator-contract.md`).
   The two conditions are `hold_after`, the completed stage, and `hold_before`, the derived successor: the Stop catalog states why one list cannot express both. A specification entry may carry `boundary`, included in its stage comment.
   A phase row may carry `notes`, the local narrative supplied at phase completion; phase rows do not post comments.
 - **p4-explicit-waits.** Record only a wait the stage really waited on.
   `human-wait` is the operator's: `./adlc` writes it closed, from the display to the answer, with the decision that the lifecycle record expected as `reason`: `approval` (a completion the workflow holds), `confirmation` (the operator's one confirmation of the complexity and the workflow after the specification), or `question` (every other shown question: a `question-policy` question, a finding decision, a plan-declared approval stop inside a run, and a close feedback decision).
-  Claude Code and Codex supply those intervals from their shown-question record (`.operator-question.json`) at `finish`, `resolve-pass`, `approve`, `confirm`, `question answer`, `decide`, and `orca record`.
-  An Antigravity Lead or stage author supplies answered `ask_question` UTC timestamps from its verified `transcript.jsonl` at author saves (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, and Lead session handover, with initial availability probed at `begin`; coordinator `orca record` copies only hook entries), skipping cancelled or unanswered dialogs and intervals already covered by a `human-wait` row and storing no question or answer text.
+  Claude Code and Codex supply those intervals from their shown-question record (`.operator-question.json`) at `finish`, `resolve-pass`, `approve`, `confirm`, `question answer`, and `decide`.
+  An Antigravity Lead supplies answered `ask_question` UTC timestamps from its verified `transcript.jsonl` at author saves (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, and Lead session handover, with initial availability probed at `begin`), skipping cancelled or unanswered dialogs and intervals already covered by a `human-wait` row and storing no question or answer text.
   Non-critic Antigravity runs, entries, and resolve passes record `question_waits` (`measured` or `unavailable`), and reports render `unavailable` instead of `0:00:00` whenever any non-critic run in the reported window has unmeasured question waits (including Grok authors, unreadable Antigravity transcripts, and older unmeasured Antigravity records).
-  Three `human-wait` rows come from commands instead: `acceptance` (the operator trying a part of the feature at `accept`), `model-switch` (a continuation into a stage the finishing runtime cannot serve), and `hold` (the operator's hold of the feature, with nothing to approve; its release writes the closed row from the later of the hold and the latest completion, and writes none while a run is open, because a stage that runs keeps its active time).
+  Two `human-wait` rows come from commands instead: `acceptance` (the operator trying a part of the feature at `accept`) and `hold` (the operator's hold of the feature, with nothing to approve; its release writes the closed row from the later of the hold and the latest completion, and writes none while a run is open, because a stage that runs keeps its active time).
   A `system-wait` can name `tests`, `provider`, `quota`, `timer`, `tool`, `queue`, or `other`.
   Use `quota` for a known quota reset and `timer` for a timed delay so the worktree card can distinguish them from other provider waits.
   For example, `./adlc wait open <slug> --kind system-wait --reason quota` shows the wait until `./adlc wait close <slug> --kind system-wait`.
-  Completion records `precondition` from the coordinator's saved interval for a branch or issue prerequisite.
+  Closed records can also hold a `human-wait` with reason `model-switch` and a `system-wait` with reason `precondition`; no command writes them now.
   `pause` when the user stops the stage to continue later.
   **Every other gap stays unclassified** — an unclassified gap is an honest answer, an invented wait is not.
 - **p5-observed-times.** Never estimate an instant. An instant is written when it is observed. A conversion of an existing record with best-known instants happens once, is decided by the user, and is labelled in the operator note with its sources.
@@ -121,19 +120,19 @@ The generated timeline turns them into the execution report, which is the only p
   The validator enforces shape, size, and the declared URL and path rules; it cannot determine whether an otherwise valid token is a secret.
   The agent remains responsible for the content it writes, and the collector (p7-agent-usage) for its rows.
 - **p7-agent-usage.** Leave usage to the collector. `agent` rows are written only by a verified collector, never by hand. Absent usage is unavailable, never zero.
-  `.agents/skills/adlc/scripts/adlc/collector.py` is that collector, and each reader accepts only its own session's evidence: the exact `CLAUDE_CODE_SESSION_ID` transcript's assistant turns inside the run's window, each API response once; the exact `CODEX_THREAD_ID` rollout's cumulative token counts across the window; and, for a headless critic whose session state is not readable in-session, its own `.critic-<stage>.log` under that harness's protocol.
+  `.agents/skills/adlc/scripts/adlc/collector.py` is that collector, and each reader accepts only its own session's evidence: the exact `CLAUDE_CODE_SESSION_ID` transcript's assistant turns inside the run's window, each API response once; the exact `CODEX_THREAD_ID` rollout's cumulative token counts across the window; and, for a headless critic whose session state is not readable in-session, its own `.critic-<request>.log` under that harness's protocol.
   Grok and Antigravity supply terminal totals.
   The Antigravity parser validates stream completion independently of optional usage.
-  Coordinator acceptance of a headless critic does not need usage: a committed review that passed every other check is lost work when only its measurement fails.
+  Acceptance of a headless critic does not need usage: a review that passed every other check is lost work when only its measurement fails.
   A log that states no usage writes the `agent` row without `usage` and one `tool-failure` observation whose note names a fixed reason (no log reader, unreadable log, no complete result, no token count, or token counts that break a subset rule).
   Grok keeps one check of its own: a log with no `result` event stays refused with `Grok emitted no terminal result`, because process exit does not read the Grok stream.
   Both parsers skip a line that is not JSON and record the count as a fixed observation, never the line, because observations are published to Linear after close and a log line can hold a secret or a path.
   The structured events alone must still form a complete, successful stream with matching identity and no pending request, so a permission, trust, or authentication failure that leaves the stream incomplete, in error, or with an unanswered request stays refused.
   Missing served identity and API duration stay unavailable.
-  Every row names the one run it belongs to by its `ref`: `entry-<seq>` for a history entry, `pass-<seq>` for a resolve pass, `wait-<seq>` for the presentation of approval wait `<seq>` (`wait-<seq>-<n>` for a later presentation of the same wait).
-  `finish` and `resolve-pass` write the completing session's row in the same save; a source that cannot be verified writes no row, except that a resolve pass whose assignment saved its start writes its row without `usage`.
-  `./adlc present` writes the presentation row with or without usage, because its interval is the measure.
-  The shared collector writes a headless critic's log row after completion proof and commits it; `orca record` separately collects the registered coordinator transcripts between assignments (`coordinator-contract.md`).
+  Every row names the one run it belongs to by its `ref`: `entry-<seq>` for a history entry, `pass-<seq>` for a resolve pass.
+  Closed records can also hold `wait-<seq>` refs, for a session that only presented an approval.
+  `finish` and `resolve-pass` write the completing session's row in the same save; a source that cannot be verified writes no row.
+  `./adlc child accept` writes a delegate's or critic's row from its log after completion proof.
   The timeline's `Agent (runtime)` section lists every row per run, with the (class × complexity) cell the run was classified at.
 - **p8-regenerate-timeline.** Regenerate the timeline after every write.
   Every `./adlc` write does this for its own feature in the same process.
@@ -165,7 +164,7 @@ An explicit operator end uses `--end-trial --operator-words '<end instruction an
 Explicit acceptance also requires the operator's acknowledgements through `--acknowledge-untried` and `--acknowledge-defects` when applicable.
 Findings remain open for their existing resolution and security decisions.
 
-A restarted worker reuses the snapshot and resumes its first pending part.
+A restarted Lead reuses the snapshot and resumes its first pending part.
 After remediation, the first part wait may repeat `--retain-part '<id>=<concrete unchanged evidence>'` for unchanged answered parts.
 The promise and the list of named files must match.
 If a named file changed, the Lead explains why the edit leaves the part's inputs, behavior and result unchanged (see [Acceptance](accept.md)).
@@ -193,7 +192,7 @@ If the optional Codex rule needs an update, follow [the prompt repair](setup.md#
 
 For work that has no single command, use `./adlc spend start` and confirm success before execution.
 Both forms record the available dollars as the stop.
-The worker calculates no maximum.
+The Lead calculates no maximum.
 All paid kinds require an eligible open `implement`, `accept`, or `resolve` run, an item name, a basis that explains the run, and explicit unit and call ceilings.
 Stack kinds (`acceptance`, `proposal`, `persona`) require Account and loopback target; `instruction` requires harness and model; `external` requires an `https` non-loopback `--target` URL (with no embedded credentials, query parameters, or fragments) for direct paid calls to an external provider and starts no stack work.
 For a persona run, `--harness` and `--model` can each describe the assistant.
@@ -202,7 +201,7 @@ Relabeling local stack work as `instruction` or `external` grants no authority; 
 A subscription-only instruction turn with no separately metered or application work needs no paid-run record or question.
 Ordinary lifecycle agent usage stays in its existing collector.
 
-Available dollars equal configured dollars plus this feature's granted increases, less all accounted costs and the open stop across stages, resets, and replacements.
+Available dollars equal configured dollars plus this feature's granted increases, less all accounted costs and the open stop across stages and replacement Leads.
 For stack runs, pass `--outside-usd` as the sum of the dollar ceilings of the models that the stack does not record, such as the assistant, persona, and judge ceilings of a persona run (0 when none); a value above the stop is a caller error, and `start` writes the stop less that sum, the stack share, to `spending.stop_file` in `.adlc/config.yml` when set so the local stack refuses each model call after its recorded cost reaches the share.
 An `instruction` or `external` run writes no stack stop file and gives its tool ceilings the whole stop.
 A call in progress finishes, so the cost can pass the share by that call; a refused call fails as a provider refusal does.

@@ -66,58 +66,8 @@ class Fake:
 
 
 def _step(*expect: str, **result: Any) -> dict[str, Any]:
-    """Build a full V3 success record; malformed/concise cases use raw steps."""
-    operation = expect[:2]
-    if operation == ("orchestration", "worker-show"):
-        worker = result.get("worker")
-        if not isinstance(worker, dict):
-            worker = {
-                "dispatchId": result.get("dispatchId", "__called_dispatch__"),
-                "agentTerminalHandle": result.get("agentTerminalHandle", ""),
-                "state": result.get("state", ""),
-                "stage": result.get("stage", ""),
-            }
-            result["worker"] = worker
-        dispatch = result.setdefault("dispatch", {})
-        dispatch.setdefault("id", worker.get("dispatchId", "__called_dispatch__"))
-        dispatch.setdefault(
-            "taskId", (result.get("projection") or {}).get("taskId", "task_fixture")
-        )
-        dispatch.setdefault(
-            "runId", (result.get("projection") or {}).get("runId", "run_fixture")
-        )
-        result.setdefault("projection", {})
-    elif operation == ("orchestration", "worker-start"):
-        result.setdefault("runId", "run_fixture")
-        result.setdefault("taskId", "task_fixture")
-        result.setdefault("effects", [])
-        result.setdefault("state", "ready")
-    elif operation == ("orchestration", "run-list"):
-        result.setdefault("nextCursor", None)
-    elif operation == ("orchestration", "worker-list"):
-        for row in result.get("workers") or []:
-            row.setdefault("taskId", "task_fixture")
-            row.setdefault("runId", "__called_run__")
-            row.setdefault("projection", {})
-        page = result.setdefault("page", {"hasMore": False, "nextCursor": None})
-        page.setdefault("hasMore", bool(page.get("nextCursor")))
-        page.setdefault("nextCursor", None)
-        if page.get("nextCursor") == "":
-            page["nextCursor"] = None
-    if operation in (
-        ("orchestration", "worker-stop"),
-        ("orchestration", "worker-retain"),
-        ("orchestration", "worker-release"),
-    ):
-        result.setdefault("dispatchId", "__called_dispatch__")
-        result.setdefault("processAction", "none")
-        if operation[1] != "worker-stop":
-            result.setdefault("archive", None)
-    return {
-        "expect": list(expect),
-        "result": result,
-        "bind_request_id": operation == ("orchestration", "request-show"),
-    }
+    """A step that Orca answers with `result`."""
+    return {"expect": list(expect), "result": result}
 
 
 def _error(*expect: str, code: str, **data: Any) -> dict[str, Any]:

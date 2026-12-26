@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake `orca` executable: the one test double for the driver's Orca calls.
+"""A fake `orca` executable: the one test double for ADLC's Orca calls.
 
 It plays a scenario file (`ORCA_FAKE_SCENARIO`): a JSON list of steps, each
 `{"expect": [argv prefix], "result": {...}}` with optional `"ok": false`,
@@ -100,18 +100,6 @@ def main() -> int:
         sys.stdout.write(step["raw"])
     else:
         result = step.get("result", {})
-        if (
-            isinstance(result.get("dispatch"), dict)
-            and result["dispatch"].get("id") == "__called_dispatch__"
-        ):
-            result["dispatch"]["id"] = called[called.index("--dispatch") + 1]
-        if result.get("dispatchId") == "__called_dispatch__":
-            result["dispatchId"] = called[called.index("--dispatch") + 1]
-        for row in result.get("workers") or []:
-            if row.get("runId") == "__called_run__":
-                row["runId"] = called[called.index("--run") + 1]
-        if step.get("bind_request_id") and "requestId" not in result:
-            result["requestId"] = called[called.index("--request") + 1]
         body = {"ok": step.get("ok", True), "result": result}
         if step.get("error"):
             body["error"] = step["error"]

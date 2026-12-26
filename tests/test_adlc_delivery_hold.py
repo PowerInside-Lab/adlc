@@ -8,29 +8,26 @@ and proves fail-closed behavior on malformed hold files.
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import subprocess
 from collections.abc import Iterator
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from _coordination_double import FakeOrca
+from _lifecycle_double import StartOrca, start_fixture
 
 from _repo import write_fixture_test_map
 from adlc import (
     affected,
     control,
-    coordination,
     delivery_hold,
+    driver_state,
     heavy_run,
-    install,
     lead,
     merge,
-    orca_cli,
     state,
     stops,
     verify,
@@ -64,82 +61,6 @@ def _init_repo_with_worktree(tmp_path: Path, slug: str = "demo") -> tuple[Path, 
     worktree = tmp_path / slug
     _git(primary, "worktree", "add", "-q", "-b", slug, str(worktree), "origin/main")
     return primary, worktree
-
-
-class _StartOrca(FakeOrca):
-    """Minimal real-Git Orca double for `coordination.start_feature`."""
-
-    def __init__(self, parent: Path, slug: str = "demo") -> None:
-        super().__init__()
-        self.slug = slug
-        self.source = parent / "start-primary"
-        self.path = parent / slug
-        self.source.mkdir()
-        _git(self.source, "init", "-q", "-b", "main")
-        _git(self.source, "config", "user.name", "ADLC Test")
-        _git(self.source, "config", "user.email", "adlc@example.invalid")
-        _git(self.source, "commit", "-q", "--allow-empty", "-m", "start")
-        origin = parent / "start-origin.git"
-        _git(self.source, "init", "-q", "--bare", str(origin))
-        _git(self.source, "remote", "add", "origin", str(origin))
-        _git(self.source, "push", "-q", "origin", "main")
-        _git(
-            self.source,
-            "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-        )
-        self.created = False
-
-    def worktree_list(self) -> tuple[orca_cli.ListedWorktree, ...]:
-        self.calls.append(("worktree_list",))
-        return (
-            (orca_cli.ListedWorktree(str(self.path), self.slug, False),)
-            if self.created
-            else ()
-        )
-
-    def worktree_create(
-        self, name: str, *, linear_issue: str = "", base_branch: str = ""
-    ) -> orca_cli.Worktree:
-        created = super().worktree_create(
-            name, linear_issue=linear_issue, base_branch=base_branch
-        )
-        _git(
-            self.source,
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            name,
-            str(self.path),
-            base_branch or "origin/main",
-        )
-        for relative, payload in (
-            (coordination.CODEX_WORKER_HOOKS, install._default_codex_worker_hooks()),
-            (
-                coordination.CODEX_COORDINATOR_HOOKS,
-                install._default_codex_coordinator_hooks(),
-            ),
-        ):
-            target = self.path / relative
-            target.parent.mkdir(exist_ok=True)
-            target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        self.created = True
-        for handle, terminal in list(self.terminals.items()):
-            if terminal.worktree_path == created.path:
-                self.terminals[handle] = replace(
-                    terminal, worktree_path=str(self.path)
-                )
-        return orca_cli.Worktree(f"repo1::{self.path}", str(self.path))
-
-    def terminal_create(
-        self, text: str, title: str, *, worktree: str = "active"
-    ) -> orca_cli.Terminal:
-        terminal = super().terminal_create(text, title, worktree=worktree)
-        terminal = replace(terminal, worktree_path=str(self.path))
-        self.terminals[terminal.handle] = terminal
-        return terminal
 
 
 def test_delivery_hold_persists_across_worktrees_and_leaves_git_clean(
@@ -274,25 +195,11 @@ def test_orca_start_hold_delivery_persists_survives_resume_and_refuses_orphan_re
     """Keep-list item 7 (AD-643) with refusal proof: `--hold-delivery-reason`
     without `--hold-delivery` or secret-shaped reason writes no hold, whereas
     `--hold-delivery` persists across worktrees and survives resume without it."""
-    fake = _StartOrca(tmp_path, slug="demo")
-
-    def run_start(**kwargs: Any) -> tuple[int, str]:
-        out = io.StringIO()
-        code = coordination.start_feature(
-            fake.source,
-            "demo",
-            orca=fake,
-            execution_mode="coordinator",
-            build="codex",
-            out=out,
-            sleep=lambda _: None,
-            environment_ready=lambda _: True,
-            **kwargs,
-        )
-        return code, out.getvalue()
+    fake = StartOrca(tmp_path, slug="demo")
 
     with pytest.raises(StateError):
-        run_start(
+        start_fixture(
+            fake,
             title="Demo",
             description="Request.",
             hold_delivery=False,
@@ -301,7 +208,8 @@ def test_orca_start_hold_delivery_persists_survives_resume_and_refuses_orphan_re
     assert delivery_hold.read(fake.source, "demo") is None
 
     with pytest.raises(StateError):
-        run_start(
+        start_fixture(
+            fake,
             title="Demo",
             description="Request.",
             hold_delivery=True,
@@ -310,7 +218,8 @@ def test_orca_start_hold_delivery_persists_survives_resume_and_refuses_orphan_re
     assert delivery_hold.read(fake.source, "demo") is None
 
     # Control step: valid `--hold-delivery` creates worktree and persists hold.
-    code, _ = run_start(
+    code, _ = start_fixture(
+        fake,
         title="Demo",
         description="Request.",
         hold_delivery=True,
@@ -321,10 +230,8 @@ def test_orca_start_hold_delivery_persists_survives_resume_and_refuses_orphan_re
     assert initial is not None
     assert initial["reason"] == "waiting for LT-1254"
 
-    # Resuming after terminal loss without `--hold-delivery` preserves the active hold.
-    for handle in list(fake.terminals):
-        fake.terminal_close(handle)
-    code_resume, _ = run_start()
+    # Resuming without `--hold-delivery` preserves the active hold.
+    code_resume, _ = start_fixture(fake)
     assert code_resume == 0
     after_resume = delivery_hold.read(fake.path, "demo")
     assert after_resume == initial
@@ -783,56 +690,26 @@ def test_delivery_hold_attached_during_heavy_run_wait_releases_lock_without_cand
     assert _git(feature_wt, "status", "--porcelain") == ""
 
 
-def test_coordinator_deliver_launch_refuses_while_delivery_held(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep-list items 1 and 7 (AD-643) with refusal proof: coordinator
-    `_save_delivery` (`./adlc orca launch --deliver`) refuses with no operator
-    wait while held and saves no assignment; releasing lets it succeed."""
-    primary, feature_wt = _setup_closed_feature(
-        tmp_path,
-        monkeypatch,
-        stops_entry="no-stops",
-        unattended_merge=True,
-        lead_mode=False,
-    )
-    fake = FakeOrca()
-    ctx = coordination.WorkerCoordinator(
-        root=feature_wt,
-        slug="demo",
-        orca=fake,
-    )
-    delivery_hold.acquire(primary, "demo", reason="waiting for slot")
+def test_a_hold_waits_for_a_locked_command(repo: Path) -> None:
+    """ADLC item 2: two commands that write one record keep both writes."""
+    from _lifecycle_double import SLUG, _adlc
 
-    with pytest.raises(coordination.Stop) as refused:
-        coordination._save_delivery(ctx)
-    assert refused.value.operator_item == ""
-    assert "--release" not in refused.value.next_action
-    assert ctx.driver.assignment is None
-    assert fake.calls == []
-
-    # Coordinator close acceptance and `orca plan` keep close accepted and held
-    # without sending the worker or coordinator back to `./adlc merge` or `--deliver`.
-    close_assignment = coordination.Assignment(
-        stage="close",
-        step="dispatched",
-        terminal="term-close",
-        dispatch_id="disp-1",
-        report={"outcome": "succeeded"},
-    )
-    ws = state.load(feature_wt, "demo")
-    delivery_status = ctx._require_delivery(ws, close_assignment, settled=False)
-    assert delivery_status["status"] == "unfinished"
-    planned = coordination.plan(feature_wt, "demo", delivery=merge.observe)
-    assert planned["action"] == "held"
-    assert not planned.get("operator_item")
-    assert "./adlc merge" not in str(planned.get("next") or "")
-    assert "--deliver" not in str(planned.get("next") or "")
-    assert "--release" not in str(planned.get("next") or "")
-
-    # Control step: releasing the hold lets `_save_delivery` save the assignment.
-    assert delivery_hold.release(primary, "demo") is True
-    monkeypatch.setattr(coordination, "_refuse_a_foreign_caller", lambda _: None)
-    coordination._save_delivery(ctx)
-    assert ctx.driver.assignment is not None
-    assert ctx.driver.assignment.phases == [coordination.DELIVERY]
+    path = repo / "docs/features" / SLUG / driver_state.STATE_FILE
+    with ThreadPoolExecutor(1) as pool:
+        with driver_state.coordination_lock(path):
+            ws = state.load(repo, SLUG)
+            waiting = pool.submit(_adlc, repo, "operator-hold", SLUG)
+            assert not wait([waiting], timeout=0.5).done
+            control.decide(
+                ws,
+                state.now(),
+                question="Execution scope",
+                decision="Keep the scope.",
+                by="user",
+                klass="engineering-structural",
+            )
+            state.save(ws)
+        assert waiting.result(timeout=30) == 0
+    record = state.load(repo, SLUG).state
+    assert control.active_operator_hold(record) is not None
+    assert any(d["decision"] == "Keep the scope." for d in record["decisions"])

@@ -370,12 +370,12 @@ def _fixture_repo_yaml_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_hook_orca_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The coordinator hooks open the `orca` on PATH (`coordination._hook_orca`),
+    """The question hooks open the `orca` on PATH (`operator_record._hook_orca`),
     which would read the workstation's real Orca state. A test that needs Orca
     evidence in a hook supplies its fake; every other hook reads none."""
-    from adlc import coordination
+    from adlc import operator_record
 
-    monkeypatch.setattr(coordination, "_hook_orca", lambda root, timeout=10.0: None)
+    monkeypatch.setattr(operator_record, "_hook_orca", lambda root: None)
 
 
 def _skip_orca_worktree_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -397,6 +397,8 @@ def isolated_build(
     have built itself, whichever test of the module runs first.
     """
 
+    from _lifecycle_double import lead_session
+
     @contextlib.contextmanager
     def _isolated() -> Iterator[None]:
         with pytest.MonkeyPatch.context() as monkeypatch:
@@ -407,6 +409,7 @@ def isolated_build(
             _turn_off_quota(monkeypatch)
             _turn_off_package_install(monkeypatch)
             _skip_orca_worktree_check(monkeypatch)
+            lead_session(monkeypatch)
             _use_disposable_heavy_run_lock(
                 monkeypatch, tmp_path_factory.mktemp("heavy-run")
             )
@@ -420,26 +423,30 @@ def repo(
     tmp_path: Path,
     prepared_feature: Path,
     clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Path:
     """A copy of `prepared_feature` under the test's own `tmp_path`."""
+    from _lifecycle_double import lead_session, move_lead
+
     clone_repository(prepared_feature, tmp_path)
+    lead_session(monkeypatch)
+    move_lead(tmp_path)
     return tmp_path
 
 
 @pytest.fixture(scope="module")
 def prepared_feature(
     tmp_path_factory: pytest.TempPathFactory,
-    repo_root: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
     isolated_build: Callable[[], contextlib.AbstractContextManager[None]],
 ) -> Path:
     """A repository with one commit and a scoped, spec-reviewed feature whose
-    approval is owed — the state the driver most often starts from.
+    approval is owed — the state a stage most often starts from.
 
     Built once per module and copied for each test by `repo`: building it
-    takes about fifty `git` processes, and the coordination tests alone used
-    to start almost four thousand of them for the same repository. The
+    takes about fifty `git` processes, and many tests start from
+    the same repository. The
     repository holds no absolute path, so a copy is the same repository.
 
     The chooser proposes nothing in this suite, so the specification's
@@ -449,22 +456,21 @@ def prepared_feature(
     without a confirmation."""
     built = tmp_path_factory.mktemp("prepared-feature")
     with isolated_build():
-        _build_feature(built, repo_root, git_template, clone_repository)
+        _build_feature(built, git_template, clone_repository)
     return built
 
 
 def _build_feature(
     root: Path,
-    repo_root: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
 ) -> None:
-    from _coordination_double import REVIEW, SLUG, TITLE, _adlc, _git, _write
+    from _lifecycle_double import SLUG, _adlc, _git, _write, import_review, own_feature
 
     from adlc import install
 
     clone_repository(git_template, root)
-    # A Codex worker launch loads this file from the checkout.
+    # The launch of a Codex Lead loads this file from the checkout.
     worker_hooks = ".codex/adlc-worker.hooks.json"
     _write(
         root,
@@ -475,7 +481,7 @@ def _build_feature(
     _write(
         root,
         ".gitignore",
-        ".driver.json\n.driver.lock\n.adlc.lock\n.adlc-locks/\n.critic-*.log\n.critic-*.exit\n.critic-*.process.json\n.critic-*.notification.json\n.critic-*.json.*.tmp\n"
+        ".driver.json\n.driver.lock\n.lead.json\n.adlc.lock\n.adlc-locks/\n.critic-*.log\n.critic-*.exit\n.critic-*.process.json\n.critic-*.notification.json\n.critic-*.json.*.tmp\n"
         ".operator-question.json\n.operator-question.lock\n.operator-question.json.*.tmp\n",
     )
     _git(root, "add", "-A")
@@ -488,6 +494,8 @@ def _build_feature(
         "refs/remotes/origin/HEAD",
         f"refs/remotes/origin/{branch}",
     )
+    _git(root, "switch", "-q", "-c", SLUG)
+    own_feature(root)
     assert (
         _adlc(
             root,
@@ -497,8 +505,6 @@ def _build_feature(
             "--tool",
             "claude-code",
             "--unlinked",
-            "--title",
-            TITLE,
         )
         == 0
     )
@@ -551,25 +557,8 @@ def _build_feature(
     )
     assert _adlc(root, "commit", SLUG, "--message", "scope(demo): scoped") == 0
     # The specification's critic runs before planning; the feature then waits
-    # at the specification's approval, the state the driver starts from.
-    assert _adlc(root, "begin", "spec-review", SLUG, "--tool", "codex") == 0
-    _write(root, f"docs/features/{SLUG}/spec-review.md", REVIEW)
-    assert (
-        _adlc(
-            root,
-            "finish",
-            SLUG,
-            "--verdict",
-            "approve",
-            "--notes",
-            "Approved.",
-            "--tool",
-            "codex",
-            "--review",
-            f"docs/features/{SLUG}/spec-review.md",
-        )
-        == 0
-    )
+    # at the specification's approval.
+    import_review(root, "spec-review")
     assert _adlc(root, "commit", SLUG, "--message", "spec-review(demo): approved") == 0
 
 

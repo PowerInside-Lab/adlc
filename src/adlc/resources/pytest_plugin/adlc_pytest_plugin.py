@@ -106,7 +106,7 @@ import pytest  # noqa: E402  # stdlib-only --runtime-profile probe exits above w
 
 @dataclass(frozen=True, slots=True)
 class WorkerContext:
-    """The facts that make a pytest process a stage worker's."""
+    """The facts that make a pytest process an agent session's."""
 
     variable: str
     branch: str

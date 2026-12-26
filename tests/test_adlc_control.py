@@ -17,14 +17,19 @@ from typing import Any
 
 import pytest
 import yaml
-from _coordination_double import _current_review_fixture
+from _lifecycle_double import (
+    ANTIGRAVITY_LEAD,
+    _current_review_fixture,
+    import_review,
+    lead_session,
+    own_feature,
+)
 from _orca_double import Fake, _error
 
 from adlc import (
     affected,
     chooser,
     control,
-    documents,
     install,
     lifecycle,
     merge,
@@ -50,29 +55,37 @@ _REAL_DERIVATION = verify.derive_change_selection
 
 
 @pytest.fixture(scope="session")
-def measured_git_reads(
+def committed_template(
     tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[str, list[str]]:
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+) -> Path:
+    """`git_template` with one empty commit: a Lead's checkpoint names a commit."""
+    root = tmp_path_factory.mktemp("committed-template")
+    clone_repository(git_template, root)
+    subprocess.run(
+        ["git", "commit", "-q", "--allow-empty", "-m", "start"], cwd=root, check=True
+    )
+    return root
+
+
+@pytest.fixture(scope="session")
+def measured_git_reads(committed_template: Path) -> tuple[str, list[str]]:
     """What the two git-backed reads answer for a fixture repository.
 
-    They are this module's runtime. `state.head` shells out to `git rev-parse
-    HEAD` on every create and every completion, and `workspace._ignored_problems`
-    shells out to `git check-ignore` on every save, validate, and status: 558
-    processes across the module, 73 of its 104 seconds. Every one of them asks
-    git a question the fixture has already settled, because a repository with no
-    commit has no HEAD and one with no `.gitignore` ignores nothing.
+    They are this module's runtime: `state.head` runs `git rev-parse HEAD` on
+    every completion, and `workspace._ignored_problems` runs `git check-ignore`
+    on every save, validate, and status. Each asks git a question the fixture
+    has already settled, because no test commits and no `.gitignore` exists.
 
     So `repo` answers them directly. This fixture is what keeps that honest: it
-    runs both helpers for real, once, against a repository built the same way,
-    and the stub then returns what they actually said rather than what a test
-    author assumed they would say. The git-backed behaviour has its own tests —
-    `test_adlc_verify.py` for the dirty and rename reads, and
-    `test_adlc_workspace_state.py` for `check-ignore`.
+    runs both helpers for real, once, against the repository every test copies.
+    The git-backed behaviour has its own tests: `test_adlc_verify.py` for the
+    dirty and rename reads, and `test_adlc_workspace_state.py` for
+    `check-ignore`.
     """
-    root = tmp_path_factory.mktemp("measured-git-reads")
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    return state.head(root), workspace._ignored_problems(
-        root, ["docs/features/demo/plan.md"]
+    return state.head(committed_template), workspace._ignored_problems(
+        committed_template, ["docs/features/demo/plan.md"]
     )
 
 
@@ -81,12 +94,12 @@ def repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     measured_git_reads: tuple[str, list[str]],
-    git_template: Path,
+    committed_template: Path,
     clone_repository: Callable[[Path, Path], None],
 ) -> Path:
-    """A repository with the skill references the commands read, and nothing else."""
+    """A repository with the skill references the commands read, and nothing
+    else. The caller is the Lead of every feature that `open_scope` starts."""
     head, ignored = measured_git_reads
-    assert head == "unknown", "a commit-less repository has no HEAD"
     assert ignored == [], "a repository with no .gitignore ignores nothing"
     monkeypatch.setattr(state, "head", lambda root: head)
     # Acceptance tree reads have separate real-Git coverage.
@@ -104,14 +117,7 @@ def repo(
         ),
     )
     monkeypatch.setattr(workspace, "_ignored_problems", lambda root, declared: ignored)
-    # Branch preparation is real git against a repository with commits and a
-    # default-branch pointer; this fixture has neither, and `test_adlc_startup.py`
-    # exercises the helper on a repository that does.
-    monkeypatch.setattr(
-        workspace,
-        "prepare_branch",
-        lambda root, slug, workspace_exists, base_recorded, recorded_branch="", base_branch="": [],
-    )
+    lead_session(monkeypatch)
     (tmp_path / "docs" / "features").mkdir(parents=True)
     # A Codex worker launch loads this file from the checkout.
     worker_hooks = Path(".codex/adlc-worker.hooks.json")
@@ -120,16 +126,11 @@ def repo(
         json.dumps(install._default_codex_worker_hooks(), indent=2) + "\n",
         encoding="utf-8",
     )
-    clone_repository(git_template, tmp_path)
+    clone_repository(committed_template, tmp_path)
     return tmp_path
 
 
 def run(root: Path, *argv: str) -> int:
-    if argv and argv[0] == "begin" and "--title" not in argv:
-        existing = workspace.state_path(root, argv[2])
-        record = yaml.safe_load(existing.read_text()) if existing.is_file() else {}
-        if not record.get("title"):
-            argv = (*argv, "--title", "Demo feature")
     return control.main(list(argv), root=root)
 
 
@@ -157,8 +158,8 @@ def open_scope(
     `./adlc workflow`. `stops_entry=""` keeps the calculated entry."""
     if "--unlinked" not in extra:
         extra = ("--unlinked", *extra)
-    if "--title" not in extra:
-        extra = ("--title", "Demo feature", *extra)
+    if not workspace.state_path(root, slug).is_file():
+        own_feature(root, slug)
     approve_owed(root)
     assert run(root, "begin", "specification", slug, *AUDIT_ARGUMENTS, *extra) == 0
     if stops_entry and read(root, slug)["workflow"]["stops"] != stops_entry:
@@ -335,6 +336,7 @@ def orca_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fake:
 
 
 def _begin_linked(root: Path, *extra: str) -> int:
+    own_feature(root)
     return run(root, "begin", "specification", "demo", *AUDIT_ARGUMENTS, *extra)
 
 
@@ -537,22 +539,8 @@ def _reviewed_plan(repo: Path) -> None:
     """Scope, plan, and a plan review with nothing to resolve: the state from
     which `implement` may begin."""
     _through_plan(repo)
-    _write(repo, "docs/features/demo/plan-review.md", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
-    assert run(repo, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "approve",
-            "--notes",
-            "Clean.",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", _REVIEW_WITHOUT_FINDINGS)
 
 
 _PLAN_TWO = _PLAN + _PLAN.replace("# Plan\n\n", "").replace(
@@ -582,22 +570,8 @@ def _implemented(repo: Path, *phases: str, plan: str = _PLAN) -> None:
         )
         == 0
     )
-    _write(repo, "docs/features/demo/plan-review.md", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
-    assert run(repo, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "approve",
-            "--notes",
-            "Clean.",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
     assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 0
     for phase in phases or ("ph1-first-thing",):
@@ -621,26 +595,10 @@ def _implemented(repo: Path, *phases: str, plan: str = _PLAN) -> None:
 
 
 def _code_reviewed(repo: Path, report: str = _REVIEW_WITHOUT_FINDINGS) -> None:
-    """`_implemented` plus a code review of its one phase, through `begin next`."""
+    """`_implemented` plus a code review of its one phase."""
     _implemented(repo)
-    _write(repo, "docs/features/demo/code-review.md", report)
     approve_owed(repo)
-    assert run(repo, "begin", "next", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "do not ship" if documents.read_findings(report) else "ship",
-            "--notes",
-            "Reviewed.",
-            "--phases",
-            "ph1-first-thing",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(repo, "code-review", report)
 
 
 _ACCEPTED = (
@@ -744,22 +702,8 @@ def _reviewed_plan_two(repo: Path) -> None:
         )
         == 0
     )
-    _write(repo, "docs/features/demo/plan-review.md", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
-    assert run(repo, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "approve",
-            "--notes",
-            "Clean.",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", _REVIEW_WITHOUT_FINDINGS)
 
 
 def _finish_implement(repo: Path, *phases: str, verdict: str = "done") -> int:
@@ -836,6 +780,7 @@ def test_ad597_finish_retains_launch_identity_and_selects_independent_critic(
     repo: Path, monkeypatch: pytest.MonkeyPatch, repair: bool
 ) -> None:
     """AD-597, keep-list 7: environment loss must not erase the producer."""
+    own_feature(repo, lead=ANTIGRAVITY_LEAD)
     _reviewed_plan(repo)
     approve_owed(repo)
     monkeypatch.setattr(stage_selection, "which", lambda command: command)
@@ -896,6 +841,7 @@ def test_ad597_resolve_retains_distinct_code_producer(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AD-597, keep-list 7: the resolve adds Google independently of OpenAI."""
+    own_feature(repo, lead=ANTIGRAVITY_LEAD)
     _code_reviewed(repo, _REVIEW_WITHOUT_FINDINGS + _FIXED_FINDING)
     ws = state.load(repo, "demo")
     implementation = next(e for e in ws.state["history"] if e["stage"] == "implement")
@@ -1195,34 +1141,6 @@ def test_a_refused_note_leaves_the_record_unchanged(repo: Path) -> None:
 # --- an interrupted run and the verify options -------------------------------------
 
 
-def test_abandon_interrupted_run_preserves_finished_work_and_every_human_wait(
-    repo: Path,
-) -> None:
-    ws = state.create(repo, "demo", state.now())
-    completed = {"kind": "phase", "phase": "ph1-first", "ended": "2026-10-09T12:00:00Z"}
-    measured = {"kind": "agent", "stage": "implement"}
-    human = {"kind": "human-wait", "reason": "question", "ended": None}
-    run = {"kind": "run", "stage": "implement", "phases": ["ph2-second"], "ended": None}
-    ws.state["execution"] = [
-        run,
-        completed,
-        measured,
-        human,
-        {"kind": "phase", "phase": "ph2-second", "ended": None},
-        {"kind": "system-wait", "ended": None},
-        {"kind": "pause", "ended": None},
-    ]
-    assert control.abandon_interrupted_run(ws)
-    assert run == {
-        "kind": "abandoned",
-        "stage": "implement",
-        "phases": ["ph2-second"],
-        "ended": None,
-    }
-    assert ws.state["execution"] == [run, completed, measured, human]
-    assert control.abandon_interrupted_run(ws) == []
-
-
 def test_a_credential_shaped_env_value_is_refused_before_any_check_starts(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1448,24 +1366,8 @@ def test_ad684_begin_implement_resolves_freshly_frozen_phases_after_respecify(
         )
         == 0
     )
-    _write(repo, "docs/features/demo/plan-review-2.md", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
-    assert run(repo, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "approve",
-            "--notes",
-            "Clean.",
-            "--review",
-            "docs/features/demo/plan-review-2.md",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(repo, "plan-review", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(repo)
 
     # Before begin implement, the discarded cycle's inventory stays settled.
@@ -1590,9 +1492,9 @@ def test_ad_733_unlinked_close_note_and_zero_linear_lifecycle(
         )
         == 0
     )
-    assert run(repo, "begin", "code-review", "demo", *AUDIT_ARGUMENTS) == 0
-    review_path = repo / "docs/features/demo/code-review.md"
-    review_path.write_text(
+    import_review(
+        repo,
+        "code-review",
         "## Review context\n\nObject: code\n\n"
         "## Request check\n\n"
         "Meets the request: yes\n"
@@ -1607,24 +1509,6 @@ def test_ad_733_unlinked_close_note_and_zero_linear_lifecycle(
         "## Confirmed finding decisions\n\n"
         "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
         "| F1 | defer to retrospective Follow-ups | default |\n",
-        encoding="utf-8",
-    )
-    assert (
-        run(
-            repo,
-            "finish",
-            "demo",
-            "--verdict",
-            "ship with fixes",
-            "--notes",
-            "One deferred low finding.",
-            "--phases",
-            "ph1-work",
-            "--review",
-            "docs/features/demo/code-review.md",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
     )
     assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
     assert (
@@ -1677,7 +1561,6 @@ def test_ad_733_unlinked_close_note_and_zero_linear_lifecycle(
 
     # Merge completion on an unlinked feature makes zero Linear calls.
     monkeypatch.setattr(merge, "verified_merge", lambda _ws: "a" * 40)
-    monkeypatch.setattr(merge, "_delete_reset_refs", lambda _ws: None)
     completed = merge.complete(state.load(repo, "demo"), summary="Shipped without Linear.")
     assert any("nothing to post" in line for line in completed)
 

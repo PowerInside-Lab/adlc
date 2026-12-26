@@ -35,16 +35,6 @@ from typing import Any, TypeGuard
 
 SCHEMA = 4
 
-USAGE_LIMIT_QUESTION = (
-    "How should the Claude usage limit on Dispatch {dispatch_id} be repaired?"
-)
-#: The questions of the stage reset's decisions (`coordination.reset_stage`);
-#: the target is the stage and its phases or reviews. The record holds the
-#: attempt chain in them, so a new coordinator session counts the same chain.
-RESET_QUESTION = "stage reset: {target}"
-RESET_EXHAUSTED_QUESTION = "stage reset exhausted: {target}"
-RESET_RESUME_QUESTION = "stage reset resume: {target}"
-
 
 def _first_stage(state: dict[str, Any]) -> str:
     """The stage that opens this record's workflow; "" when its workflow cannot
@@ -203,11 +193,8 @@ RUN_SCOPED_KINDS = frozenset({"phase", "system-wait", "pause"})
 OPENABLE_KINDS = frozenset({"run", "phase", "human-wait", "system-wait", "pause"})
 WAIT_KINDS = ("human-wait", "system-wait")
 REASONS: dict[str, tuple[str, ...]] = {
-    # `model-switch` is separate from `approval` because the two ask for
-    # different things and one of them is temporary: an approval spends the
-    # operator's judgement, while a switch spends only their hands, because no
-    # agent can change the model it runs on. When orchestration removes that
-    # limit it removes this reason and nothing else, and the count says so.
+    # No command writes `model-switch` now; records of closed features contain
+    # it, and the counts keep it apart from `approval`.
     # `confirmation` is the one stop after the specification where the
     # operator confirms the complexity and the workflow; it is separate from
     # `approval` because it approves settings, not an object. `hold` is the
@@ -267,7 +254,7 @@ ROW_KEYS: dict[str, tuple[str, ...]] = {
     "agent": ("seq", "kind", "started", "ended", "ref", "source"),
 }
 OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
-    # `replaces` is the `seq` of the interrupted row a coordinator replacement
+    # `replaces` is the `seq` of the interrupted row that a replacement run
     # continues, so both rows share current-stage completion obligations;
     # a plain restart or a reset writes none.
     # `context_check` is the decision `phase end` made at a boundary inside an
@@ -299,7 +286,7 @@ OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
     "human-wait": ("acceptance",),
     # `session_digest` names the harness session of the row without its
     # identity (`collector.session_digest`), so two rows with one digest are
-    # one session. `session_start` states where the coordinator launched a
+    # one session. `session_start` states where an older release launched a
     # resolve or a presentation, and `new_session_reason` why that was a new
     # worker.
     "agent": (
@@ -318,8 +305,7 @@ OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
 #: terminal, in the author's saved session in a new terminal, or in a new
 #: worker.
 SESSION_STARTS: tuple[str, ...] = ("continued", "resumed", "new")
-#: Why the coordinator started a new worker. Each word is set at the branch
-#: that makes the decision, never read from printed text.
+#: Why an older release started a new worker.
 NEW_SESSION_REASONS: tuple[str, ...] = (
     "insufficient-context",
     "missing-session-identity",
@@ -362,11 +348,11 @@ def session_problems(row: dict[str, Any], where: str) -> list[str]:
     return found
 
 
-#: The context check of a phase boundary (`collector.context_check`), on an
-#: implement run row, its history entry, and its commit trailer: a decision
+#: The context check of a phase boundary, on an implement run row and its
+#: history entry in the records of older releases: a decision
 #: with three token counts, or `continue` with the measurement unavailable.
 #: Fixed words and integers only, because the record and the Linear comments
-#: that read it must never carry the session-log text the check reads.
+#: that read it must never carry session-log text.
 CONTEXT_DECISIONS: tuple[str, ...] = ("continue", "hand-off")
 CONTEXT_COUNTS: tuple[str, ...] = ("context", "growth", "limit")
 CONTEXT_UNAVAILABLE: dict[str, str] = {
@@ -532,50 +518,12 @@ def terminal_problems(state: Any) -> list[str]:
     history = [e for e in state.get("history") or [] if isinstance(e, dict)]
     rows = [r for r in state.get("execution") or [] if isinstance(r, dict)]
     if not history:
-        questions = [
-            str(d.get("question") or "")
-            for d in state.get("decisions") or []
-            if isinstance(d, dict)
-            and d.get("class") == "engineering-local"
-            and d.get("decided_by") == "agent"
-        ]
-        usage_limit = any(
-            re.fullmatch(
-                re.escape(USAGE_LIMIT_QUESTION).replace(
-                    re.escape("{dispatch_id}"), r"[a-zA-Z0-9_-]+"
-                ),
-                question,
-            )
-            for question in questions
-        ) and any(
-            o.get("kind") == "usage-limit"
-            and o.get("stage") == "specification"
-            and o.get("source") == "command"
-            for o in state.get("observations") or []
-            if isinstance(o, dict)
-        )
-        reset = any(
-            question
-            in (
-                RESET_QUESTION.format(target="specification"),
-                RESET_EXHAUSTED_QUESTION.format(target="specification"),
-            )
-            for question in questions
-        )
-        abandoned = {
-            str(r.get("tool") or "")
-            for r in rows
-            if r.get("kind") == "abandoned" and r.get("stage") == "specification"
-        }
-        retained = not any(r.get("kind") == "run" for r in rows)
         seeded = (
             state.get("status") == "active"
             and state.get("stage") == "specification"
-            and (
-                (state.get("title") == "" and not rows and (usage_limit or reset))
-                or (retained and bool(abandoned) and (usage_limit or reset))
-                or (not rows and state.get("execution_mode") == "lead" and bool(state.get("lead")))
-            )
+            and not rows
+            and state.get("execution_mode") == "lead"
+            and bool(state.get("lead"))
         )
         opened = [r for r in rows if r.get("kind") == "run" and r.get("ended") is None]
         if not seeded and (

@@ -148,25 +148,15 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
             all(entry in hooks.get(event, []) for entry in entries)
             for event, entries in install._default_claude_hooks().items()
         )
-        codex = all(
-            install._json_settings(root / ".codex" / filename) == expected
-            for filename, expected in (
-                ("adlc-worker.hooks.json", install._default_codex_worker_hooks()),
-                (
-                    "adlc-coordinator.hooks.json",
-                    install._default_codex_coordinator_hooks(),
-                ),
-            )
-        )
-        coordinator = (
-            install._json_settings(root / ".claude" / "adlc-coordinator.settings.json")
-            == install._default_claude_coordinator_settings()
+        codex = (
+            install._json_settings(root / ".codex" / "adlc-worker.hooks.json")
+            == install._default_codex_worker_hooks()
         )
         check(
             "hooks",
-            claude and codex and coordinator,
+            claude and codex,
             "Managed harness hooks are installed."
-            if claude and codex and coordinator
+            if claude and codex
             else "Install the managed harness hooks.",
         )
         codex_path = root / ".codex" / "config.toml"
@@ -234,7 +224,7 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
                 for complexity in policy.COMPLEXITY_ORDER
                 if (build := table.candidate(author, "build", complexity))
             ]
-            if builds and project and project.workflow.execution_mode == "lead" and all(
+            if builds and all(
                 any(critic in signed and table.harness(critic).headless and table.candidate(critic, "review", complexity)
                     for critic in table.reviewers) for complexity, _ in builds
             ):
@@ -259,16 +249,6 @@ def inspect_setup(root: Path, *, orca: Any = None) -> dict[str, Any]:
             if covered
             else "Lead can launch a separate critic session." if fallback
             else "Sign in to a build harness and an eligible critic on another provider.",
-        )
-        coordinator_tool = (project.coordinator.get("tool") if project else None) or (
-            table.coordinator[0].tool if table.coordinator else ""
-        )
-        check(
-            "coordinator",
-            coordinator_tool in signed,
-            "The configured coordinator has a verified sign-in status."
-            if coordinator_tool in signed
-            else "The configured coordinator sign-in is missing or cannot be checked.",
         )
     except (OSError, ValueError, StateError):
         check(

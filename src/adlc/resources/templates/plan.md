@@ -38,8 +38,8 @@ Estimate: <n> min
 <Optional, when the phase needs a person, unmerged work, or a paid run: `Precondition: branch <name> merged`, `Precondition: issue <KEY> done`, or `Precondition: operator approval`.>
 
 <The first body line states the phase's estimate in exactly this form, as agent working time in whole minutes; the inventory freeze parses it, and the plan brief prints the measured phase times of earlier features of the same complexity.
-The optional next line names one external-work prerequisite or an operator approval, and keeps the remaining implementation assignment at one phase so a worker cannot cross the interrupt.
-The coordinator checks external work before dispatch; the phase worker obtains operator approval through its existing question and wait before dependent work and reuses a substantive answer on resume.
+The optional next line names one external-work prerequisite or an operator approval, and the phase does not start before it holds.
+The Lead checks external work before it begins the phase, and obtains operator approval through its existing question and wait before dependent work and reuses a substantive answer on resume.
 State the reason, decision, and required action in Scope; the freeze refuses an unsupported line.
 Replace `meaningful-name`; use exactly `## ph<number>-<meaningful-name> — <title>`, or `ph<number>r-<meaningful-name>` directly after its parent for remediation, and put example phase headings inside a fence or HTML comment. Every later record cites the id.
 A phase is one commit with one static `./adlc verify` run.>

@@ -13,21 +13,16 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import test_adlc_bootstrap_pin as boot_fixtures
 
 from adlc import (
-    coordination,
-    events,
     install,
     operator_record,
-    policy,
     runtime,
     state,
-    worker_observation,
 )
 
 
@@ -354,55 +349,6 @@ def test_detached_sync_recovers_after_a_busy_command(
         assert not local.get("active_pin") and not local.get("staged_pin")
 
 
-def test_idle_manual_run_adopts_pin_b_without_losing_work(
-    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ADLC items 2 and 5: ended manual turns switch pins without resetting their open run."""
-    wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
-    with boot_fixtures._simple_index_server(wheelhouse) as index_url:
-        repo, _, tree_b = _setup_two_pin_repo(tmp_path, git_template, clone_repository, index_url, wheelhouse)
-        env = boot_fixtures._offline_uv_env(tmp_path / "state", index_url=index_url, uv_cache=tmp_path / "cache")
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        assert install.sync_checkout(repo)["status"] == "synced"
-        ws = state.create(repo, "manual-run", "2026-12-01T00:00:00Z")
-        ws.state["risk"] = "low"
-        ws.state["workflow"] = {"reviews": "direct", "stops": "no-stops"}
-        ws.state["execution"].append({"seq": 1, "kind": "run", "started": "2026-12-01T00:00:00Z",
-                                      "ended": None, "stage": "specification", "tool": "claude-code"})
-        state.save(ws)
-        install.acquire_lease(repo, slug=ws.slug, assigned_tool="claude-code")
-        session = "12345678-1234-1234-1234-123456789abc"
-        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
-        monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term-manual")
-        monkeypatch.setattr(worker_observation, "manual_identity", lambda tool: (400, "original"))
-        monkeypatch.setattr(worker_observation, "_processes", lambda: {400: (1, "original", "claude")})
-        install.remember_manual_run(repo, ws, "claude-code")
-        work = repo / "unfinished.py"
-        work.write_text("uncommitted work")
-        question = operator_record.record_path(repo, ws.slug)
-        question.write_text(json.dumps({"entries": [{"session": session, "terminal": "term-manual",
-                            "harness": "claude-code", "shown": "2026-12-01T00:00:01Z", "answered": ""}],
-                            "checks": {}, "wakes": []}))
-        before = ws.path.read_bytes(), work.read_bytes(), question.read_bytes()
-        boot_fixtures._write_source_lock(repo, tree_b)
-        assert install.sync_checkout(repo)["status"] == "staged"
-        for name in ("UserPromptSubmit", "PreToolUse"):
-            events.record({"hook_event_name": name, "session_id": session,
-                           "prompt": "manual work", "tool_name": "Bash"}, "claude-code", repo,
-                          {"ORCA_TERMINAL_HANDLE": "term-manual"})
-        assert install.sync_checkout(repo)["status"] == "staged"
-        events.record({"hook_event_name": "Stop", "session_id": session}, "claude-code", repo,
-                      {"ORCA_TERMINAL_HANDLE": "term-manual"})
-        assert install.sync_checkout(repo)["status"] == "synced"
-        assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
-        assert (ws.path.read_bytes(), work.read_bytes(), question.read_bytes()) == before
-        local = install.read_local_state(repo)
-        assert local["manual_session"] == session and local["manual_run_seq"] == 1
-        assert local["active_pin"] and not local.get("staged_pin")
-
-
 def test_assignment_lease_switches_after_work_even_without_an_answer_turn_end(
     tmp_path: Path,
     git_template: Path,
@@ -486,45 +432,6 @@ def test_assignment_lease_switches_after_work_even_without_an_answer_turn_end(
         assert pin_b != pin_a
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
-        # Pin A coordinator tolerance across transition: pre-transition Grok
-        # `--agent .grok/agents/adlc-coordinator.md` stays `loaded` / `observed`,
-        # never `unobserved`.
-        table = policy.load(repo)
-        grok_session = {
-            "id": "11111111-1111-1111-1111-111111111111",
-            "tool": "grok",
-            "registered": True,
-            "hook_version": coordination.COORDINATOR_HOOK_VERSION,
-        }
-        fake_processes = {
-            os.getppid(): (100, "2026-12-04T10:00:00Z", "python -m adlc"),
-            100: (
-                1,
-                "2026-12-04T10:00:00Z",
-                "grok --agent .grok/agents/adlc-coordinator.md "
-                "--session-id 11111111-1111-1111-1111-111111111111",
-            ),
-        }
-        assert (
-            worker_observation.coordinator_hooks(
-                fake_processes, grok_session, table, ancestry=True
-            )
-            == "loaded"
-        )
-        driver = coordination.DriverState(
-            slug=slug,
-            worktree=str(repo.resolve()),
-            coordinator={"terminal": "term-coord", "sessions": [grok_session]},
-        )
-        caller_state = coordination._caller_state(
-            driver,
-            repo,
-            {"ORCA_TERMINAL_HANDLE": "term-coord", "ORCA_WORKTREE_ID": f"r::{repo}"},
-            fake_processes,
-            table,
-        )
-        assert caller_state == "observed"
-
         operator_record.answer(
             {
                 "hook_event_name": "PostToolUse",
@@ -532,7 +439,6 @@ def test_assignment_lease_switches_after_work_even_without_an_answer_turn_end(
                 "tool_response": {"answers": {"q": "go"}},
                 "session_id": worker_session,
             },
-            "claude-code",
             repo,
             environ={"ORCA_TERMINAL_HANDLE": "term-worker-1"},
         )
@@ -647,37 +553,19 @@ def test_one_assignment_adlc_bin_override_returns_to_lock_on_release(
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
 
-def test_idle_upgrade_ignores_agent_wait_and_preserves_an_unreadable_record(
+def test_idle_upgrade_preserves_an_unreadable_record(
     tmp_path: Path,
     git_template: Path,
     clone_repository: Callable[[Path, Path], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An accepted assignment can switch releases without losing its question."""
-    from adlc import control, orca_cli
+    """ADLC item 5: an idle feature switches releases, and a record that cannot
+    show whether a stage is open holds the switch."""
+    from adlc import control
 
     wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
     xdg_state = tmp_path / "xdg-state"
     uv_cache = tmp_path / "uv-cache"
-
-    class _FakeOrca:
-        receipt: dict[str, Any] = {"observation": {"agentWait": {"kind": "question"}}}
-        open_terminals: list[str] = ["term-ag-cmd"]
-        calls: int = 0
-
-        def worker_show(self, dispatch_id: str) -> Any:
-            type(self).calls += 1
-            return SimpleNamespace(
-                receipt=type(self).receipt,
-                liveness="live",
-                host_liveness="live",
-                liveness_reason="",
-            )
-
-        def terminal_list(self) -> list[Any]:
-            return [SimpleNamespace(handle=h) for h in type(self).open_terminals]
-
-    monkeypatch.setattr(orca_cli, "Orca", _FakeOrca)
 
     with boot_fixtures._simple_index_server(wheelhouse) as index_url:
         repo, _tree_a, tree_b = _setup_two_pin_repo(
@@ -715,23 +603,6 @@ def test_idle_upgrade_ignores_agent_wait_and_preserves_an_unreadable_record(
             }
         )
         state.save(ws)
-        driver_path = repo / "docs" / "features" / slug / ".driver.json"
-        driver_path.write_text(
-            json.dumps(
-                {
-                    "slug": slug,
-                    "assignment": {
-                        "stage": "specification",
-                        "dispatch_id": "ctx_ag_cmd",
-                        "terminal": "term-ag-cmd",
-                        "tool": "antigravity",
-                        "accepted": True,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        # Accepted Antigravity assignment, no open `adlc.yml` run, no `.operator-question.json`.
         install.acquire_lease(
             repo,
             slug=slug,
@@ -749,7 +620,7 @@ def test_idle_upgrade_ignores_agent_wait_and_preserves_an_unreadable_record(
         assert control.main(["sync"], root=repo) == 0
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
-        # The accepted writer is idle. Its question can remain on screen.
+        # The readable record has no open run.
         ws.path.write_text(valid_yaml, encoding="utf-8")
         assert control.main(["sync"], root=repo) == 0
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
@@ -901,7 +772,7 @@ def test_release_lease_switching_to_pin_b_materializes_pytest_plugin_pth_and_set
         )
         (pkg_src / "workspace.py").write_text(
             "from pathlib import Path\nimport yaml\n"
-            "parse_yaml = yaml.safe_load\nFEATURES_DIR = Path('docs/features')\n",
+            "parse_yaml = yaml.safe_load\ndef features_dir(root):\n    return Path('docs/features')\n",
             encoding="utf-8",
         )
         shutil.copy2(
@@ -968,8 +839,8 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADLC item 5: non-candidate `merge` (including a foreign slug argument)
-    preserves an active non-`close` worker's leased runtime when a newer pin is
-    staged and activates once that worker is idle, while a built merge candidate
+    preserves the leased runtime of an open run when a newer pin is staged and
+    activates once that run ended, while a built merge candidate
     re-enters `--use-lock-pin` before loading config and activates Pin B through
     `merge._prepare_in_candidate`'s `runtime.suspended` handoff."""
     import hashlib
@@ -982,19 +853,6 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
     wheelhouse, _, _ = boot_fixtures._make_offline_wheelhouse(tmp_path)
     xdg_state = tmp_path / "xdg-state"
     uv_cache = tmp_path / "uv-cache"
-    ag_observation: dict[str, Any] = {}
-
-    class _FakeOrca:
-        def worker_show(self, dispatch_id: str) -> Any:
-            return SimpleNamespace(
-                receipt={"observation": ag_observation},
-                liveness="unverifiable",
-                host_liveness="unverifiable",
-                liveness_reason="",
-            )
-
-        def terminal_list(self) -> list[Any]:
-            return [SimpleNamespace(handle="term-ag-worker")]
 
     with boot_fixtures._simple_index_server(wheelhouse) as index_url:
         repo, tree_a, tree_b = _setup_two_pin_repo(
@@ -1009,45 +867,53 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
         synced_a = install.sync_checkout(repo)
         pin_a = synced_a["pin"]
         slug = "close-upgrade"
-        driver_path = repo / "docs" / "features" / slug / ".driver.json"
-        driver_path.parent.mkdir(parents=True, exist_ok=True)
+        ws = state.create(repo, slug, "2026-12-04T12:00:00Z")
+        ws.state["risk"] = "low"
+        ws.state["workflow"] = {"reviews": "direct", "stops": "every-stop"}
+        ws.state["history"].append(
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-04T12:00:00Z",
+                "finished": "2026-12-04T12:02:00Z",
+                "tool": "antigravity",
+                "model": "gemini-4-neon",
+                "provider": "google",
+                "effort": "high",
+                "base_commit": "0" * 40,
+                "verdict": "done",
+                "notes": "Spec written.",
+            }
+        )
 
-        def write_driver(stage: str, *, accepted: bool = False) -> None:
-            driver_path.write_text(
-                json.dumps(
-                    {
-                        "slug": slug,
-                        "assignment": {
-                            "stage": stage,
-                            "dispatch_id": "ctx_worker_1",
-                            "terminal": "term-ag-worker",
-                            "tool": "antigravity",
-                            "accepted": accepted,
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
+        def set_open_run(is_open: bool) -> None:
+            run = {
+                "seq": 2,
+                "kind": "run",
+                "started": "2026-12-04T12:03:00Z",
+                "ended": None,
+                "stage": "implement",
+                "tool": "antigravity",
+            }
+            ws.state["execution"] = [run] if is_open else []
+            state.save(ws)
 
         # 1) Refusal / non-candidate protection (P1 & P2-A): while an `implement`
         #    worker holds Pin A and Pin B is staged, `./adlc merge` (for `slug` or
         #    a foreign slug) must not switch `.adlc/local/` or `active_pin`.
-        write_driver("implement", accepted=False)
-        fake_orca = _FakeOrca()
-        monkeypatch.setattr(install, "_optional_orca_client", lambda: fake_orca)
+        set_open_run(True)
         install.acquire_lease(
             repo,
             slug=slug,
             assigned_terminal="term-ag-worker",
             assigned_tool="antigravity",
-            orca=fake_orca,
         )
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
         boot_fixtures._write_source_lock(repo, tree_b)
         pin_b_digest = hashlib.sha256((repo / ".adlc/lock").read_bytes()).hexdigest()
 
-        staged = install.sync_checkout(repo, orca=fake_orca)
+        staged = install.sync_checkout(repo)
         assert staged["status"] == "staged"
         pin_b = staged["staged_pin"]
         assert pin_b != pin_a
@@ -1064,32 +930,29 @@ def test_merge_activates_merged_lock_pin_only_for_built_candidate_across_parent_
             install.activate_merged_lock_pin(repo, slug=slug)
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
 
-        # Same-input control: once `implement` is accepted and idle (`agentWait: None`),
-        # the identical non-candidate `merge` command activates Pin B.
-        write_driver("implement", accepted=True)
-        ag_observation["agentWait"] = None
+        # Same-input control: once the `implement` run ended, the identical non-candidate `merge` command activates Pin B.
+        set_open_run(False)
         with runtime.command(repo, arguments=["merge", "foreign-slug"]):
             assert control.main(["merge", "foreign-slug"], root=repo) == 1
         assert install.read_local_state(repo)["active_pin"] == pin_b
         assert not install.read_local_state(repo).get("staged_pin")
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-B"
 
-        # Reset checkout back to Pin A under an unaccepted `close` lease for step 2.
-        ag_observation.clear()
+        # Reset the checkout back to Pin A under an open run for the merged candidate.
         boot_fixtures._write_source_lock(repo, tree_a)
         install.write_local_state(repo, {})
-        assert install.sync_checkout(repo, orca=fake_orca)["pin"] == pin_a
-        write_driver("close", accepted=False)
+        assert install.sync_checkout(repo)["pin"] == pin_a
+        set_open_run(True)
         install.acquire_lease(
             repo,
             slug=slug,
             assigned_terminal="term-ag-worker",
             assigned_tool="antigravity",
-            orca=fake_orca,
         )
         boot_fixtures._write_source_lock(repo, tree_b)
-        assert install.sync_checkout(repo, orca=fake_orca)["status"] == "staged"
+        assert install.sync_checkout(repo)["status"] == "staged"
         assert _run_adlc(repo, env, "status")["marker"] == "marker: pin-A"
+        set_open_run(False)
         before_sha = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "HEAD"],
             capture_output=True,

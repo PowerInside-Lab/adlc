@@ -9,7 +9,6 @@ Historical stage authorizations remain evidence and grant no new authority.
 
 from __future__ import annotations
 
-import copy
 import ipaddress
 import json
 import os
@@ -607,34 +606,6 @@ def unended(record: dict[str, Any]) -> list[str]:
         for r in _paid_runs(record)
         if r.get("ended") is None and r.get("run") in chain
     ]
-
-
-def retain_spending(record: dict[str, Any], snapshot: dict[str, Any]) -> None:
-    """Restore the spending closure from the reset's existing Git snapshot."""
-    paid = _paid_runs(snapshot)
-    decisions = [d for d in snapshot.get("decisions") or [] if _binding(d)]
-    if not paid and not decisions:
-        return
-    record["paid_runs"] = copy.deepcopy(paid)
-    # Retain grant and historical authorization IDs and their question anchors;
-    # the next counters remain above every reference kept by spending.
-    existing_decisions = {d["id"] for d in record.get("decisions") or []}
-    record.setdefault("decisions", []).extend(
-        copy.deepcopy(d) for d in decisions if d["id"] not in existing_decisions
-    )
-    seqs = {r["run"] for r in paid} | {d["spending"]["run"] for d in decisions}
-    for seq in list(seqs):
-        seqs.update(lineage(snapshot, seq)[0])
-    existing = {r["seq"]: r for r in record.get("execution") or []}
-    for seq in seqs:
-        row = _run_rows(snapshot).get(seq)
-        if row is not None and seq not in existing:
-            retained = copy.deepcopy(row)
-            if retained["kind"] == "run":
-                retained["kind"] = "abandoned"
-                retained["ended"] = None
-            record.setdefault("execution", []).append(retained)
-    record["execution"].sort(key=lambda row: row["seq"])
 
 
 # Historical stage authorizations are validated without providing new authority.

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-from collections.abc import Callable
 from pathlib import Path
 
 import yaml
@@ -11,7 +10,7 @@ import yaml
 from adlc import archive, workspace
 
 
-def cleanup(root: Path, *, emit: Callable[[str], None] = print) -> int:
+def cleanup(root: Path) -> int:
     """Remove unlocked legacy locks and empty remnants of archived workspaces.
 
     Feature documents, tracked files, symlinks, and busy locks stay untouched.
@@ -21,7 +20,7 @@ def cleanup(root: Path, *, emit: Callable[[str], None] = print) -> int:
     features = root / workspace.features_dir(root)
     archived = root / workspace.archive_dir(root)
     if features.is_symlink() or archived.is_symlink():
-        emit("adlc: cleanup: kept feature paths: symlinked feature directory")
+        print("adlc: cleanup: kept feature paths: symlinked feature directory")
         return 1
     removed_locks = 0
     removed_directories = 0
@@ -85,9 +84,9 @@ def cleanup(root: Path, *, emit: Callable[[str], None] = print) -> int:
             path.unlink()
         source.rmdir()
         removed_directories += 1
-    emit(
+    print(
         f"adlc: cleanup: removed {removed_locks} legacy locks and {removed_directories} old directories"
     )
     for problem in problems:
-        emit(f"adlc: cleanup: {problem}")
+        print(f"adlc: cleanup: {problem}")
     return int(bool(problems))

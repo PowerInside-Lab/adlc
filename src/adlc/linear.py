@@ -50,7 +50,7 @@ from adlc import (
 from adlc.state import StateError, Workspace
 
 if TYPE_CHECKING:
-    from adlc.coordination import DriverState
+    from adlc.driver_state import DriverState
 
 #: An issue key: the team key, a hyphen, and the issue number.
 _KEY = r"[A-Z][A-Z0-9]{0,9}-[0-9]{1,9}"
@@ -95,7 +95,7 @@ COMPLETION_COMMENT_LIMIT = 60_000
 #: Each cause of a `blocked` or `pending` publication result, with its fixed
 #: reason, next action, and next actor. The result takes its text from here
 #: alone, because a refusal message can hold issue fields, comment text, or an
-#: Orca message that the coordinator model would read as instructions.
+#: Orca message that the Lead model would read as instructions.
 PUBLICATION_CAUSES: dict[str, tuple[str, str, str]] = {
     "missing-destination": (
         "missing publication destination",
@@ -105,102 +105,97 @@ PUBLICATION_CAUSES: dict[str, tuple[str, str, str]] = {
     "invalid-notes": (
         "a saved observation has invalid publication fields or credential-shaped text",
         "correct the saved observation, then retry",
-        "coordinator",
+        "lead",
     ),
     "saved-state-unreadable": (
         "the saved observation file cannot be read",
         "repair or remove the saved observation file after settling any live worker, then retry",
-        "coordinator",
+        "lead",
     ),
     "missing-checkout": (
         "the feature checkout is missing",
         "restore the feature checkout and its recorded issue link, then retry",
-        "coordinator",
+        "lead",
     ),
     "worktree-not-linked": (
         "the worktree links no Linear issue",
         "run the command in the feature's own worktree, or link this worktree to the recorded issue, then retry",
-        "coordinator",
+        "lead",
     ),
     "worktree-links-another-issue": (
         "the worktree links another Linear issue than the record names",
         "link the worktree to the recorded issue, or correct the record's issue link, then retry",
-        "coordinator",
+        "lead",
     ),
     "linear-unavailable": (
         "Orca could not complete a Linear read or write",
         "check Orca's Linear connection, then retry",
-        "coordinator",
+        "lead",
     ),
     "malformed-issue-read": (
         "the Linear issue read is malformed",
         "restore a valid issue read, then retry",
-        "coordinator",
+        "lead",
     ),
     "comments-has-more": (
         "the Linear comments read does not show every comment",
         "restore a complete comments read, then retry",
-        "coordinator",
+        "lead",
     ),
     "comments-include-error": (
         "the Linear comments read reported an error",
         "restore a complete comments read, then retry",
-        "coordinator",
+        "lead",
     ),
     "comments-truncated": (
         "the Linear comments read is truncated",
         "restore a complete comments read, then retry",
-        "coordinator",
+        "lead",
     ),
     "comments-cut-late-observations": (
         "a Late observations comment is cut when read, so it can hide markers",
         "restore a complete read of that comment on the issue, then retry",
-        "coordinator",
+        "lead",
     ),
     "comments-malformed": (
         "the Linear comments read is malformed",
         "restore a valid comments read, then retry",
-        "coordinator",
+        "lead",
     ),
     "read-back-other-workspace": (
         "the Linear read-back came from another issue or workspace",
         "check the recorded issue and its workspace in Linear, then retry",
-        "coordinator",
+        "lead",
     ),
     "unconfirmed-write": (
         "a Linear write is unconfirmed",
         "check in Linear whether the comment landed, then retry",
-        "coordinator",
+        "lead",
     ),
     "pending-close": (
         "pending close; the next stage commit copies the notes",
         "finish the close stage; the next stage commit copies the notes",
-        "coordinator",
+        "lead",
     ),
     "pending-delivery-completion": (
         "pending delivery completion",
         "finish the delivery completion comment, then retry",
-        "coordinator",
+        "lead",
     ),
     "snapshots-exceed-one-comment": (
         "more observation snapshots are missing than one comment holds; the next pass posts the rest",
         "retry; each pass posts one comment",
-        "coordinator",
+        "lead",
     ),
     "markers-not-confirmed": (
         "the exact observation markers are not confirmed remotely",
         "retry; check the issue's comments if this repeats",
-        "coordinator",
-    ),
-    "after-wake-stopped": (
-        "publication was not attempted because after-wake stopped",
-        "clear the after-wake stop first, then retry",
-        "coordinator",
+        "lead",
     ),
     "unclassified": (
         "publication could not be confirmed",
         "check the saved notes, the feature checkout, the recorded issue link, and the Linear reads, then retry",
-        "coordinator",
+        "lead",
     ),
 }
 
@@ -227,19 +222,17 @@ def publication_result(
     confirmed: list[str] | None = None,
     retry: str = "",
     destination: str = "",
-    reason_suffix: str = "",
 ) -> dict[str, Any]:
     """The `blocked` or `pending` result of one cause, from the fixed table.
 
     `prefix` is the feature workspace directory, which holds the saved notes
     in the ignored `.driver.json` file; it is workspace data, not issue data.
-    `reason_suffix` is for a token from a closed set, never for issue text.
     """
     reason, next_action, actor = PUBLICATION_CAUSES[cause]
     result: dict[str, Any] = {
         "status": status,
         "cause": cause,
-        "reason": reason + reason_suffix,
+        "reason": reason,
         "next": next_action,
         "actor": actor,
         "saved": f"the notes stay pending in {prefix}/.driver.json, which git ignores; "
@@ -1215,7 +1208,6 @@ def post_completion(
     commit: str,
     summary: str,
     report: str | Callable[[], tuple[str, list[dict[str, Any]]]],
-    pending: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """One completion comment after the verified merge — the summary, then
     the feature's execution report — then the completed state unless the
@@ -1232,7 +1224,7 @@ def post_completion(
     else:
         # A posted comment needs only its independent state move. Capture
         # and validate notes only when a new completion body will be sent.
-        rendered, notes = report() if callable(report) else (report, pending or [])
+        rendered, notes = report() if callable(report) else (report, [])
         _validated_notes(notes)
         head = f"{marker(ws.slug)}\nMerged in {commit}."
         try:
@@ -1312,10 +1304,10 @@ def _validated_notes(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _driver_state(ws: Workspace) -> DriverState:
-    from adlc import coordination
+    from adlc import driver_state
 
-    return coordination.DriverState.load(
-        ws.directory / coordination.STATE_FILE, ws.slug, str(ws.root.resolve())
+    return driver_state.DriverState.load(
+        ws.directory / driver_state.STATE_FILE, ws.slug, str(ws.root.resolve())
     )
 
 
@@ -1441,13 +1433,9 @@ def publish_notes(orca: orca_cli.Orca, ws: Workspace) -> dict[str, Any]:
     Every `blocked` or `pending` result names one cause of
     `PUBLICATION_CAUSES` and takes its text from there alone.
     """
-    from adlc import coordination, lead
+    from adlc import driver_state
 
-    retry = (
-        f"./adlc lead publish-notes {ws.slug}"
-        if lead.enabled(ws.state)
-        else f"./adlc orca after-wake {ws.slug} --json"
-    )
+    retry = f"./adlc lead publish-notes {ws.slug}"
     confirmed_markers: list[str] = []
     destination = ""
 
@@ -1461,7 +1449,7 @@ def publish_notes(orca: orca_cli.Orca, ws: Workspace) -> dict[str, Any]:
             destination=destination,
         )
 
-    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
         try:
             try:
                 saved = _driver_state(ws)

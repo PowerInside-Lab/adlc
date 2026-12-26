@@ -9,11 +9,11 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# The coordinator invokes this file by absolute path in fixture checkouts too.
+# The Lead invokes this file by absolute path in fixture checkouts too.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -53,15 +53,6 @@ def _parse_start(started: str) -> tuple[datetime, bool] | None:
         return datetime.strptime(raw, "%a %b %d %H:%M:%S %Y"), is_utc
     except ValueError:
         return None
-
-
-def ps_instant(started: str) -> datetime | None:
-    """A `ps -o lstart` value as an aware instant, or None when it is not one."""
-    parsed = _parse_start(started)
-    if parsed is None:
-        return None
-    clock, is_utc = parsed
-    return clock.replace(tzinfo=UTC) if is_utc else clock.astimezone()
 
 
 def zone_shift(saved: str, observed: str) -> bool:
@@ -193,12 +184,11 @@ def notify(orca: orca_cli.Orca, value: dict[str, Any], path: Path) -> None:
         outcome["attempts"] = attempt + 1
         try:
             message_id = orca.send_critic_exit(
-                run_id=value["run_id"],
                 request_id=value["request_id"],
                 pid=value["pid"],
                 pid_started=value["pid_started"],
                 retry_request=value["notification_request"],
-                terminal=str(value.get("lead_terminal") or ""),
+                terminal=value["lead_terminal"],
             )
         except orca_cli.OrcaError as error:
             outcome["error"] = error.code or "unconfirmed"
@@ -216,8 +206,8 @@ def main() -> int:
     parser.add_argument("--orca", required=True)
     parser.add_argument("--child", action="store_true")
     parser.add_argument("--ready-fd", type=int)
-    parser.add_argument("--lead-root", type=Path)
-    parser.add_argument("--lead-slug", default="")
+    parser.add_argument("--lead-root", type=Path, required=True)
+    parser.add_argument("--lead-slug", required=True)
     parser.add_argument("--lead-terminal", default="")
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -257,25 +247,24 @@ def main() -> int:
     if args.ready_fd is not None:
         os.close(args.ready_fd)
     code = child.wait()
-    if args.lead_root:
-        while group_runs(child.pid, reaped=True) is True:
-            time.sleep(GROUP_OBSERVATION_SECONDS)
+    while group_runs(child.pid, reaped=True) is True:
+        time.sleep(GROUP_OBSERVATION_SECONDS)
     args.log.with_suffix(".exit").write_text(str(code), encoding="utf-8")
-    if args.lead_root and args.lead_slug:
-        from adlc import lead
+    from adlc import lead
 
-        try:
-            lead.finalize_child(args.lead_root, args.lead_slug, args.request)
-        except Exception:
-            # Exit evidence remains available; the Lead can retry collection.
-            pass
+    try:
+        lead.finalize_child(args.lead_root, args.lead_slug, args.request)
+    except Exception:
+        # Exit evidence remains available; the Lead can retry collection.
+        pass
     value = identity(process_path, args.run, args.request)
     # The notifier cannot write a review. Close its log descriptors before the
     # send so an alive notifier is not confused with a remaining critic writer.
     with open(os.devnull, "w") as sink:
         os.dup2(sink.fileno(), 1)
         os.dup2(sink.fileno(), 2)
-    if value is not None:
+    # A Lead outside an Orca terminal has no address for the notice.
+    if value is not None and value.get("lead_terminal"):
         notify(
             orca_cli.Orca(args.orca), value, args.log.with_suffix(".notification.json")
         )

@@ -11,16 +11,15 @@ Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared
 
 Purpose: catch false premises, coverage gaps, and sequencing faults before implementation.
 
-Execution mode
+Who runs this review
 
-In Lead mode, the bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
+The bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
 The critic writes only the assigned report; the supervisor writes the request-bound result artifact after exit.
 Put verdict, findings, earlier-finding checks, and process observations in that report.
 The Lead collects the artifact and imports the report, its verdict and findings, measured identity, and usage once with `child accept`.
 Process observations remain in the bound report for the Lead to record through the existing observation command when needed.
 The critic runs no lifecycle command and makes no commit, because the Lead owns the validated record transaction; on a collision or missing check, return the evidence in the report for the Lead to resolve.
-The verification commands, record writes, and completion procedure in this guide and the generic brief apply to coordinator or manual mode; a Lead critic assesses the supplied checks and reports missing evidence instead.
-Review criteria and report format apply in every mode.
+The Lead runs the verification commands, record writes, and completion that this guide names; the critic assesses the supplied checks and reports missing evidence.
 
 Inputs
 
@@ -93,8 +92,7 @@ Output
 
 Boundaries
 
-- In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
+- A critic reports and never converses: it writes its assigned report, edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
 - Do NOT implement.
 - Edit the plan document ONLY inside the `resolve` cycle, after the user confirms the finding decisions.
 - If the plan contradicts a decided spec point, that is a Blocking finding; do not re-decide the spec inside the plan.

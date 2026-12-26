@@ -25,15 +25,14 @@ from unittest import mock
 
 import pytest
 import yaml
+from _lifecycle_double import LEAD_CALLER, lead_session, move_lead, own_feature
 
 from _repo import PACKAGE_ROOT, REPO_ROOT, SRC_ROOT, write_fixture_test_map
 from adlc import (
     affected,
     brief,
-    collector,
     config,
     control,
-    coordination,
     documents,
     heavy_run,
     kpi,
@@ -161,6 +160,7 @@ def case_repository(
     venv_python.chmod(0o755)
     (tmp_path / ".gitignore").write_text(
         "__pycache__/\n.pytest_cache/\n.adlc-locks/\n.venv/\n.adlc-cache/\n"
+        ".driver.json\n.driver.lock\n.lead.json\n"
     )
     (tmp_path / "backend/tests").mkdir(parents=True, exist_ok=True)
     write_settings(tmp_path)
@@ -1136,7 +1136,10 @@ def debug_workspace(
     # The outer module's workers must not override this fixture's serial
     # default. Cases that check parallel execution select their workers below.
     monkeypatch.setenv("CASE_WORKERS", "0")
-    ws = state.create(root, SLUG, "2026-08-27T12:00:00Z")
+    lead_session(monkeypatch)
+    own_feature(root)
+    ws = state.load(root, SLUG)
+    ws.state["created"] = "2026-08-27T12:00:00Z"
     ws.state["risk"] = "low"
     ws.state["workflow"] = {"reviews": "reviewed", "stops": "every-stop"}
     ws.state["history"].append(
@@ -1902,65 +1905,6 @@ def test_the_last_phase_of_the_inventory_owes_the_derived_run(
     assert implemented(ws) == []
 
 
-def test_a_one_phase_assignment_owes_the_run_at_each_phase(
-    finish_workspace: Workspace,
-) -> None:
-    ws = finish_workspace
-    freeze_phases(ws, PHASE, "ph2-later")
-    write_test(ws.root, "def test_a():\n    pass\n")
-    end_phase(ws)
-    run = lifecycle.open_run(state.load(ws.root, SLUG).state)
-    assert run is not None
-    saved = state.load(ws.root, SLUG)
-
-    one_phase = verify.phase_test_problems(saved, run, [PHASE], [PHASE])
-
-    assert one_phase.problems
-
-
-def save_assignment(ws: Workspace, phases: list[str]) -> None:
-    """A driver's open implement assignment of `phases`."""
-    path = ws.directory / coordination.STATE_FILE
-    saved = coordination.DriverState.load(path, SLUG, str(ws.root))
-    saved.assignment = coordination.Assignment(
-        stage="implement", phases=phases, tool="claude-code"
-    )
-    saved.save(path)
-
-
-def measured_context(monkeypatch: pytest.MonkeyPatch, context: int) -> None:
-    """`phase end` reads a session log whose latest call holds `context`
-    tokens of a 200,000 limit."""
-    log = collector.ContextLog((("2000-01-01T00:00:00Z", context, 0),), 200000)
-    monkeypatch.setattr(collector, "context_log", lambda *args, **kwargs: log)
-
-
-def test_a_hand_off_phase_owes_the_derived_run_before_its_finish(
-    finish_workspace: Workspace,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The hand-off ends the assignment at this phase, so the next session's
-    run never tests this session's change."""
-    ws = finish_workspace
-    freeze_phases(ws, PHASE, "ph2-later")
-    save_assignment(ws, [PHASE, "ph2-later"])
-    measured_context(monkeypatch, 250000)
-    write_test(ws.root, "def test_a():\n    pass\n")
-    end_phase(ws)
-    check = {"decision": "hand-off", "context": 250000, "growth": 0, "limit": 200000}
-    assert collector.context_text(check) in capsys.readouterr().out
-
-    assert finish_phase(ws) == 1
-    capsys.readouterr()
-    assert debug(ws) == 0
-    assert finish_phase(ws) == 0, capsys.readouterr().err
-
-    [entry] = implemented(ws)
-    assert entry["context_check"] == check
-    assert lifecycle.validate(state.load(ws.root, SLUG).state) == []
-
-
 def test_an_unknown_tree_completes_no_phase(
     finish_workspace: Workspace,
     monkeypatch: pytest.MonkeyPatch,
@@ -2708,11 +2652,9 @@ def test_required_selection_completes_when_every_required_case_has_an_outcome(
     assert verify.required_selection_complete({}) is False
 
 
-def test_three_real_queued_review_commands_keep_their_assignments(
+def test_three_real_queued_review_commands_keep_their_runs(
     debug_workspace: Workspace, tmp_path: Path
 ) -> None:
-    from adlc import coordination
-
     ws = _code_review_run(debug_workspace)
     write_test(ws.root, "def test_reader():\n    pass\n", "test_reader.py")
     commit_all(ws.root)
@@ -2738,7 +2680,7 @@ def test_three_real_queued_review_commands_keep_their_assignments(
         ],
         env=dict(os.environ),
     )
-    workers: list[tuple[Path, coordination.Assignment, subprocess.Popen[str]]] = []
+    workers: list[tuple[Path, int, subprocess.Popen[str]]] = []
     try:
         deadline = time.monotonic() + 60
         while (
@@ -2749,36 +2691,27 @@ def test_three_real_queued_review_commands_keep_their_assignments(
         for number in range(3):
             root = isolated / str(number)
             shutil.copytree(ws.root, root)
+            move_lead(root)
             record = state.load(root, SLUG)
             run = next(row for row in record.state["execution"] if row["kind"] == "run")
-            assignment = coordination.Assignment(
-                stage="code-review",
-                run_seq=run["seq"],
-                terminal=f"term_critic{number}",
-                task_id=f"task_critic{number}",
-                dispatch_id=f"dispatch_critic{number}",
-                request_id=f"request_critic{number}",
-            )
-            saved = coordination.DriverState(SLUG, str(root), assignment=assignment)
-            saved.save(record.directory / coordination.STATE_FILE)
             worker = subprocess.Popen(
                 [
                     sys.executable,
                     "-c",
-                    "import sys; from pathlib import Path; from adlc import control; "
+                    LEAD_CALLER
+                    + "import sys; from pathlib import Path; from adlc import control; "
                     "raise SystemExit(control.main(['verify','demo','--debug','--feature'],root=Path(sys.argv[1])))",
                     str(root),
                 ],
                 env={
                     **os.environ,
-                    "ORCA_TERMINAL_HANDLE": assignment.terminal,
                     "VENV_BIN": str(Path(sys.executable).parent),
                 },
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            workers.append((root, assignment, worker))
+            workers.append((root, run["seq"], worker))
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             rows = [state.load(root, SLUG).state["execution"] for root, _, _ in workers]
@@ -2796,22 +2729,11 @@ def test_three_real_queued_review_commands_keep_their_assignments(
             assert worker.poll() is None
         release.touch()
         assert holder.wait(timeout=60) == 0
-        for root, assignment, worker in workers:
+        for root, run_seq, worker in workers:
             output, error = worker.communicate(timeout=60)
             assert worker.returncode == 0, (output, error)
             current = state.load(root, SLUG)
-            saved = coordination.DriverState.load(
-                current.directory / coordination.STATE_FILE, SLUG, str(root)
-            )
-            assert saved.assignment is not None
-            assert (
-                saved.assignment.task_id,
-                saved.assignment.dispatch_id,
-                saved.assignment.run_seq,
-            ) == (assignment.task_id, assignment.dispatch_id, assignment.run_seq)
-            assert not saved.stage_reset and not any(
-                "reset" in d.get("question", "") for d in current.state["decisions"]
-            )
+            assert lifecycle.open_run(current.state)["seq"] == run_seq
             waits = [
                 row
                 for row in current.state["execution"]

@@ -14,15 +14,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
-import shlex
 import subprocess
 import sys
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -31,7 +29,6 @@ import yaml
 
 from adlc import (
     SESSION_ID,
-    SESSION_VARIABLES,
     acceptance,
     delivery_hold,
     documents,
@@ -61,7 +58,7 @@ from adlc import (
 from adlc.state import StateError, Workspace
 
 if TYPE_CHECKING:
-    from adlc import brief, coordination
+    from adlc import brief
 
 #: Every stage completes through `finish`. A review's finding ids are read out
 #: of its review report rather than typed here, because the ids are permanent links
@@ -88,7 +85,6 @@ LOCKED_COMMANDS: frozenset[str] = frozenset(
         "wait",
         "finish",
         "resolve-pass",
-        "present",
         "approve",
         "confirm",
         "phase",
@@ -113,8 +109,6 @@ LOCKED_COMMANDS: frozenset[str] = frozenset(
 #: latest decision with this question states whether the hold is active, so the
 #: record needs no field that could contradict its decisions.
 OPERATOR_HOLD_QUESTION = "operator hold"
-#: The agents that record the operator's hold or release.
-OPERATOR_HOLD_PARTIES: tuple[str, ...] = ("author", "coordinator")
 _RECORDED_BY = "; recorded by the "
 
 
@@ -134,10 +128,10 @@ def _refuse_unended_spend(ws: Workspace) -> None:
 
 
 def _load_driver(ws: Workspace) -> Any:
-    from adlc import coordination
+    from adlc import driver_state
 
-    return coordination.DriverState.load(
-        ws.directory / coordination.STATE_FILE, ws.slug, str(ws.root.resolve())
+    return driver_state.DriverState.load(
+        ws.directory / driver_state.STATE_FILE, ws.slug, str(ws.root.resolve())
     )
 
 
@@ -196,46 +190,6 @@ def reconcile_test_waits(ws: Workspace, instant: str) -> None:
         wait["ended"] = instant
 
 
-def abandon_interrupted_run(ws: Workspace) -> list[str]:
-    """Abandon unfinished work without ending a human wait or claiming an end.
-
-    The run's phase rows go too when no completion followed them: the next run
-    of the same phase writes the one row that the completion check counts
-    (`coordination._implementation_entries`), and an earlier row of that phase
-    made the check refuse the completion commit.
-    """
-    run = lifecycle.open_run(ws.state)
-    if run is None:
-        return []
-    reconcile_test_waits(ws, state.now())
-    run["kind"] = "abandoned"
-    rows = ws.state.setdefault("execution", [])
-    completions = [
-        (int(entry.get("seq") or 0), phase)
-        for entry in ws.state.get("history") or []
-        if entry.get("stage") == "implement" and entry.get("verdict") == "done"
-        for phase in entry.get("phases") or []
-    ]
-
-    def unfinished(row: dict[str, Any]) -> bool:
-        if row.get("kind") in ("system-wait", "pause"):
-            return row.get("ended") is None
-        if row.get("kind") != "phase":
-            return False
-        if row.get("ended") is None:
-            return True
-        seq = int(row.get("seq") or 0)
-        return seq > int(run.get("seq") or 0) and not any(
-            done > seq and phase == row.get("phase") for done, phase in completions
-        )
-
-    rows[:] = [row for row in rows if not unfinished(row)]
-    return [
-        f"abandoned the interrupted {run.get('stage')} run and dropped its "
-        "open system-wait row and the phase rows that no completion followed"
-    ]
-
-
 def start(
     ws: Workspace,
     stage: str,
@@ -244,7 +198,6 @@ def start(
     phases: tuple[str, ...] = (),
     reviews: tuple[str, ...] = (),
     *,
-    writer: coordination.Assignment | None = None,
     repair: bool = False,
     identity: runtime_identity.RuntimeIdentity | None = None,
 ) -> list[str]:
@@ -256,52 +209,29 @@ def start(
 
     Returns one line per transition applied, in the order they were applied.
     """
-    from adlc import coordination
-
     identity = identity or runtime_identity.resolve(ws.root, tool).identity
-    recovered = coordination.recovery_start(
-        ws,
-        stage,
-        tool,
-        instant,
-        phases,
-        reviews,
-        writer,
-        repair=repair,
-        identity=identity,
-    )
-    if recovered is not None:
-        return recovered
     rows = ws.state.setdefault("execution", [])
     applied: list[str] = []
 
-    closed_wait = False
     for row in rows:
         if row.get("kind") == "human-wait" and row.get("ended") is None:
             row["ended"] = instant
-            closed_wait = True
             applied.append(f"closed the open {row.get('reason')} wait")
 
     run = lifecycle.open_run(ws.state)
     if run is not None:
         from adlc import lead
 
-        if lead.enabled(ws.state):
-            lead.require_writer(ws)
-            if run.get("stage") == stage and tuple(run.get("phases") or ()) == phases:
-                return [f"the {stage} run continues under the current Lead"]
-            raise StateError(
-                "the Lead's existing run must finish before another run starts",
-                f"run `./adlc lead resume {ws.slug}` and continue its saved run",
-            )
-        pause = _open_row(rows, "pause")
-        if run.get("stage") == stage and (closed_wait or pause is not None):
-            if pause is not None:
+        lead.require_lead(ws)
+        if run.get("stage") == stage and tuple(run.get("phases") or ()) == phases:
+            if (pause := _open_row(rows, "pause")) is not None:
                 pause["ended"] = instant
                 applied.append("closed the pause")
-            applied.append(f"the {stage} run continues")
-            return applied
-        applied += abandon_interrupted_run(ws)
+            return [*applied, f"the {stage} run continues under the current Lead"]
+        raise StateError(
+            "the Lead's existing run must finish before another run starts",
+            f"run `./adlc lead resume {ws.slug}` and continue its saved run",
+        )
 
     rows.append(
         {
@@ -353,7 +283,6 @@ def finish(
     end_trial: bool = False,
     acknowledge_untried: bool = False,
     acknowledge_defects: bool = False,
-    writer: coordination.Assignment | None = None,
     imported_review: dict[str, Any] | None = None,
 ) -> list[str]:
     """Apply `p3-finish`: write the entry, delete the run row, open the approval
@@ -363,9 +292,12 @@ def finish(
     when the run began; the row is deleted because the entry now carries both
     instants.
     """
-    from adlc import collector, coordination, lead, verify
+    from adlc import (
+        browser,
+        lead,
+        verify,
+    )
 
-    coordination.require_replacement_run(ws, writer)
     rows = ws.state.setdefault("execution", [])
     run = lifecycle.open_run(ws.state)
     if run is None:
@@ -377,7 +309,8 @@ def finish(
     reconcile_test_waits(ws, instant)
     _refuse_unended_spend(ws)
     stage = str(run.get("stage"))
-    if lead.enabled(ws.state) and stage in workflow_rules.CRITIC_STAGES and not lead._accepting.get():
+    lead.require_lead(ws)
+    if stage in workflow_rules.CRITIC_STAGES and not lead._accepting.get():
         raise StateError("a Lead imports a critic only through its bound child result", f"run `./adlc child accept {ws.slug} <request-id>`")
     if stage not in COMPLETABLE_STAGES:
         raise StateError(
@@ -526,12 +459,12 @@ def finish(
                 else "pass --phases with the ids this run targeted and executed"
             ),
         )
-    if imported_review is not None and lead.enabled(ws.state) and lead._accepting.get():
+    if imported_review is not None:
         extra = imported_review
         extra_applied = [f"Simplicity: {extra['simplicity']}"]
     else:
         extra, extra_applied = _entry_extras(
-            ws, stage, phases, review, verdict=verdict, repair=is_repair
+            ws, stage, phases, review, repair=is_repair
         )
     extra_applied = spec_applied + plan_reports + retro_notes + extra_applied
     if stage == workflow_rules.ACCEPT:
@@ -614,14 +547,8 @@ def finish(
             )
     if stage == "implement" and verdict == "done":
         # Only `done` satisfies an inventory obligation, so another verdict
-        # still records a blocked phase without a test run. A hand-off ends
-        # the assignment at this phase, so it owes the derived run: the next
-        # session's run never tests the departing session's change.
-        assigned = _assigned_phases(ws)
-        if (run.get("context_check") or {}).get("decision") == collector.HAND_OFF:
-            claimed = [assigned.index(phase) for phase in phases if phase in assigned]
-            assigned = assigned[: max(claimed) + 1] if claimed else assigned
-        tested = verify.phase_test_problems(ws, run, list(phases), assigned)
+        # still records a blocked phase without a test run.
+        tested = verify.phase_test_problems(ws, run, list(phases))
         if tested.problems:
             raise StateError(
                 "the phase's change has no accepted test run:\n  "
@@ -629,14 +556,9 @@ def finish(
                 tested.next_command,
             )
         extra_applied += tested.accepted
-    from adlc import coordination
-
     if stage == "close":
-        # Cleanup can close a live page before the later record save checks ownership.
-        if lead.enabled(ws.state):
-            lead.require_writer(ws)
         try:
-            cleanup = coordination.browser_command(ws.root, ws.slug, "release", cleanup=True)
+            cleanup = browser.browser_command(ws.root, ws.slug, "release", cleanup=True)
         except orca_cli.BrowserError:
             cleanup = {"status": "unconfirmed"}
             events.warn("saved-work-kept", "Retained browser cleanup could not be confirmed.",
@@ -646,7 +568,6 @@ def finish(
             extra_applied.append(
                 "released retained browser reference; page " + cleanup["page"]
             )
-    extra_applied += coordination.copy_preconditions(ws, instant)
     expected_reason = owed_decision(ws.state)
     extra_applied += operator_record.copy_to(ws, include_antigravity=False)
     ag_applied, ag_status = operator_record.sync_antigravity_waits(
@@ -677,7 +598,6 @@ def finish(
         "notes": notes,
         **({"question_waits": ag_status} if ag_status else {}),
         **({"boundary": boundary} if boundary else {}),
-        **({"context_check": run["context_check"]} if "context_check" in run else {}),
         **extra,
     }
     ws.state.setdefault("history", []).append(entry)
@@ -697,9 +617,7 @@ def finish(
         )
     elif previous_risk != "high" and ws.state.get("risk") == "high":
         extra_applied += _apply_high_risk_workflow(ws, instant)
-    extra_applied += _collect_usage(
-        ws, tool=tool, started=started, ended=instant, ref=f"entry-{entry['seq']}"
-    )
+    extra_applied += _collect_usage(ws, tool=tool)
     if accepted:
         # The trial asked the operator to approve this code, so their answer
         # is the `code` approval and no second question follows it.
@@ -735,15 +653,7 @@ def finish(
             f"continue: repair recorded; next is {following.text or 'none'}"
         )
     else:
-        applied += _completion_wait(
-            ws,
-            instant,
-            completed=stage,
-            tool=tool,
-            model=model,
-            provider=provider,
-            effort=effort,
-        )
+        applied += _completion_wait(ws, completed=stage)
     return applied
 
 
@@ -880,27 +790,12 @@ def _classify_specification(ws: Workspace, instant: str) -> list[str]:
     ]
 
 
-def _completion_wait(
-    ws: Workspace,
-    instant: str,
-    *,
-    completed: str,
-    tool: str,
-    model: str,
-    provider: str,
-    effort: str,
-) -> list[str]:
-    """What a finished run leaves behind: an owed decision, a switch, or nothing.
+def _completion_wait(ws: Workspace, *, completed: str) -> list[str]:
+    """What a finished run leaves behind: an owed decision, or the next step.
 
-    Three outcomes, in this order. The feature's workflow decides the first: a
-    completion that ends an object the workflow approves, or reaches one of the
-    feature's read points, waits for the operator. When it does not hold, the
-    next stage's own model policy still can, because no agent can change the
-    model it runs on — so a continuation into a stage this runtime cannot serve
-    goes to the driver, which makes that hop itself: inside a driver run, or
-    from an Orca terminal where this worker starts it. Elsewhere it stops as a
-    `model-switch`, naming what to run instead. Otherwise the command prints
-    the next step and opens nothing.
+    A completion that ends an object the workflow approves, or reaches one of
+    the feature's read points, waits for the operator. Otherwise the command
+    prints the next step and opens nothing.
     """
     pending = [
         q
@@ -916,10 +811,6 @@ def _completion_wait(
         else []
     )
     successor = _effective_next_stage(ws).stage
-    verdict = _successor_policy(
-        ws, successor, tool=tool, model=model, provider=provider, effort=effort
-    )
-    advice = _switch_lines(ws, successor, tool, verdict)
     if completed == stops.SPECIFICATION:
         values = [f"  {line}" for line in confirmation_lines(ws)]
         if confirmation_owed(ws.state):
@@ -936,14 +827,6 @@ def _completion_wait(
                 *values,
                 *_confirmation_steps(ws),
             ]
-            if advice and _driven_assignment(ws, completed):
-                return [*lines, f"driver: after the confirmation, next is {successor}"]
-            if advice and orca_cli.in_orca_terminal():
-                return lines + _driver_handover(
-                    ws, completed, successor, tool=tool, model=model, effort=effort
-                )
-            if advice:
-                return [*lines, "after the confirmation, switch the runtime:", *advice]
             return [*lines, f"after the confirmation: next is {successor or 'none'}"]
         settled.extend(["the values apply with no question:", *values])
     holds = stops.completion_hold(ws.state, completed=completed, successor=successor)
@@ -951,21 +834,9 @@ def _completion_wait(
         return [*settled, f"the approval is owed: {holds}", *_approval_lines(ws)]
     if pending:
         return settled
-    if advice and _driven_assignment(ws, completed):
-        # The driver launched this worker and makes the next hop itself; the
-        # one row it removes is this one, which is what the KPI measures.
-        return [*settled, f"driver: next is {successor}; the driver launches it"]
-    if advice and orca_cli.in_orca_terminal():
-        return settled + _driver_handover(
-            ws, completed, successor, tool=tool, model=model, effort=effort
-        )
-    if advice:
-        _append_wait(ws, instant, "model-switch")
-        return [*settled, "opened the model-switch wait", *advice]
     return [
         *settled,
-        f"continue: next is {successor or 'none'}; no workflow hold and no "
-        "proved model mismatch",
+        f"continue: next is {successor or 'none'}; no workflow hold",
     ]
 
 
@@ -991,162 +862,6 @@ def _confirmation_steps(ws: Workspace) -> list[str]:
         f"with `./adlc commit {ws.slug} --message 'confirm({ws.slug}): <the "
         "values>'`; `begin` refuses the next stage until then",
     ]
-
-
-def _assigned_phases(ws: Workspace) -> list[str]:
-    """The phases of the saved driver assignment of an implement stage; none
-    when no assignment is open, so the frozen inventory alone decides which
-    phase owes the derived test run (`verify.phase_run_owed_at`)."""
-    from adlc.coordination import _is_repair
-
-    assignment = _load_driver(ws).assignment
-    if (
-        assignment
-        and not assignment.accepted
-        and assignment.stage == "implement"
-        and not _is_repair(assignment)
-    ):
-        return list(assignment.phases)
-    return []
-
-
-def _driven_assignment(ws: Workspace, stage: str) -> bool:
-    """Agent-first workers have an assignment but no driver environment variable."""
-    if os.environ.get(runtime_identity.DRIVER_RUN):
-        return True
-    assignment = _load_driver(ws).assignment
-    return bool(assignment and not assignment.accepted and assignment.stage == stage)
-
-
-def _driver_handover(
-    ws: Workspace,
-    completed: str,
-    successor: str,
-    *,
-    tool: str,
-    model: str,
-    effort: str,
-) -> list[str]:
-    """Hand the next hop to the driver, and this session to it as the author.
-
-    A hand-run author in an Orca terminal — the specification, which starts
-    the feature — records its terminal and session in the driver's state, so
-    the first critic's result returns to the session that holds the operator's
-    answers instead of a new one.
-    """
-    from adlc import coordination
-
-    lines: list[str] = []
-    lifecycle_flow = stops.flow()
-    if completed in lifecycle_flow.authors.values():
-        name = lifecycle_flow.object_of(completed)
-        path = workspace.workspace_dir(ws.root, ws.slug) / coordination.STATE_FILE
-        saved = coordination.DriverState.load(path, ws.slug, str(ws.root.resolve()))
-        variable = SESSION_VARIABLES.get(tool, "")
-        saved.authors[name] = {
-            "terminal": orca_cli.in_orca_terminal(),
-            "tool": tool,
-            "model": model,
-            "effort": effort,
-            "session": (
-                orca_cli.in_orca_terminal()
-                if tool == "antigravity"
-                else os.environ.get(variable, "") if variable else ""
-            ),
-        }
-        saved.save(path)
-        lines.append(f"recorded this terminal as the {name} author for the coordinator")
-    return [
-        *lines,
-        f"Next → the coordinator runs {successor}: after the commit, start it with "
-        f"`./adlc orca coordinator {ws.slug}`",
-    ]
-
-
-def _append_wait(ws: Workspace, instant: str, reason: str) -> None:
-    ws.state.setdefault("execution", []).append(
-        {
-            "seq": state.next_seq(ws.state),
-            "kind": "human-wait",
-            "started": instant,
-            "ended": None,
-            "reason": reason,
-        }
-    )
-
-
-def _successor_policy(
-    ws: Workspace,
-    successor: str,
-    *,
-    tool: str,
-    model: str,
-    provider: str,
-    effort: str,
-) -> stage_selection.Verdict | None:
-    """The next stage's policy verdict for the runtime that just finished.
-
-    A `resolve` returns to the object's author, whichever runtime finished
-    here, so this runtime's verdict decides nothing about it. A terminal
-    completion has no successor and needs no verdict.
-    """
-    from adlc import brief
-    if not successor or successor == "resolve" or ws.state.get("execution_mode") == "lead":
-        return None
-    return brief.evaluate(
-        ws.root,
-        ws,
-        successor,
-        tool=tool,
-        model=model,
-        effort=effort,
-        provider=provider,
-    )
-
-
-def _switch_lines(
-    ws: Workspace, successor: str, tool: str, verdict: stage_selection.Verdict | None
-) -> list[str]:
-    """What to run next, when the policy proves this runtime cannot serve it.
-
-    The selector names one harness, model, and effort — the same answer the
-    brief and the driver give for this record — and the launch line the
-    operator types by hand, because a list of candidates left the choice, and
-    the mismatch, to be made again in the next terminal.
-    """
-    if verdict is None or not verdict.proved_mismatch:
-        return []
-    lines = [
-        f"  the next stage {successor} wants the {verdict.stage_class} class, "
-        "and this runtime does not serve it",
-    ]
-    if verdict.same_provider_as_producer:
-        lines.append(
-            f"  it would also review its own provider's work "
-            f"({', '.join(verdict.producers)})"
-        )
-    try:
-        from adlc import coordination
-
-        table = policy.load(ws.root)
-        extra_producers = coordination.delivery_repair_producers(
-            ws, table, stage=successor
-        )
-        selection = stage_selection.select_stage(
-            table, ws.state, successor, extra_producers=extra_producers
-        )
-    except StateError as error:
-        lines.append(f"  recommendation unavailable: {error.args[0]}")
-        return lines
-    if selection is None:
-        return lines
-    lines.append("  " + selection.line())
-    argv = table.launch_argv(selection.tool, selection.model, selection.effort)
-    lines += [
-        f"  launch: {shlex.join(argv)}",
-        f"  then run `./adlc begin next {ws.slug} --tool {selection.tool}` there",
-    ]
-    return lines
 
 
 def _claim_problems(
@@ -1221,20 +936,17 @@ def _entry_extras(
     phases: tuple[str, ...],
     review: str,
     *,
-    verdict: str = "",
     repair: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """The keys a review entry adds, with the findings read from its report."""
     from adlc import verify
 
-    if stage in PHASED_STAGES and not repair and not phases and not (
-        ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state)
-    ):
+    if stage in PHASED_STAGES and not repair and not phases and lifecycle.has_inventory(ws.state):
         raise StateError(
             f"a {stage} entry lists the plan phases it covered: pass --phases",
             "run the same command again with --phases <the ids this run covered>",
         )
-    if stage not in workflow_rules.REVIEW_STAGES:
+    if stage != workflow_rules.ACCEPT:
         return {}, []
     path = review or documents.review_path(
         ws.state,
@@ -1243,24 +955,9 @@ def _entry_extras(
         phases,
         workspace_prefix=ws.prefix,
     )
-    # The operator's own review tries the feature; the simplicity criteria
-    # belong to the critics, so its report states no simplicity result.
-    critic = stage in workflow_rules.CRITIC_STAGES
     problems = documents.review_problems(
-        ws.root, path, documents.previous_findings(ws.state), simplicity=critic
+        ws.root, path, documents.previous_findings(ws.state)
     )
-    if critic and (ws.root / path).is_file():
-        problems += documents.review_closure_problems(
-            ws.root, path, ws.state, stage, phases, verdict
-        )
-    if (ws.root / path).is_file():
-        text = (ws.root / path).read_text(encoding="utf-8")
-        problems += [
-            f"{path}: {problem}"
-            for problem in documents.request_check_problems(
-                text, documents.read_findings(text), stage, verdict
-            )
-        ]
     run = lifecycle.open_run(ws.state)
     if run is not None:
         problems += verify.missing_evidence_citation_problems(
@@ -1272,21 +969,10 @@ def _entry_extras(
             f"correct {path} and run the same completion again",
         )
     text = (ws.root / path).read_text(encoding="utf-8")
-    findings = documents.read_findings(text)
-    found = [finding.id for finding in findings]
-    read = f"read {len(found)} finding id(s) from {path}: {found or 'none'}"
-    if not critic:
-        return {"review": path, "findings": found}, [read]
-    result = documents.derived_simplicity(text, findings)
-    named = documents.simplicity_named(text, findings)
+    found = [finding.id for finding in documents.read_findings(text)]
     return (
-        {
-            "review": path,
-            "findings": found,
-            "simplicity": result,
-            "closure_findings": documents.closure_findings(text),
-        },
-        [read, f"Simplicity: {result}" + (f" — {', '.join(named)}" if named else "")],
+        {"review": path, "findings": found},
+        [f"read {len(found)} finding id(s) from {path}: {found or 'none'}"],
     )
 
 
@@ -1351,7 +1037,6 @@ def resolve_pass(
     remaining: tuple[str, ...] = (),
     blocked: tuple[tuple[str, str], ...] = (),
     operator_question: tuple[tuple[str, str], ...] = (),
-    writer: coordination.Assignment | None = None,
 ) -> list[str]:
     """Append one resolve pass under every review the cycle covered.
 
@@ -1359,9 +1044,8 @@ def resolve_pass(
     already refuses copies that differ, so a cycle cannot say two things about
     itself.
     """
-    from adlc import affected, coordination, verify
+    from adlc import affected, lead, verify
 
-    coordination.require_replacement_run(ws, writer)
     rows = ws.state.setdefault("execution", [])
     run = lifecycle.open_run(ws.state)
     if run is None or run.get("stage") != "resolve":
@@ -1369,6 +1053,7 @@ def resolve_pass(
             "no resolve run is open: `begin resolve` opens the cycle this pass closes",
             f"open it with `./adlc begin resolve {ws.slug} --tool <tool>`",
         )
+    lead.require_lead(ws)
     reconcile_test_waits(ws, instant)
     _refuse_unended_spend(ws)
     if not reviews:
@@ -1487,17 +1172,11 @@ def resolve_pass(
         )
         inventory.sort(key=lambda item: execution.phase_key(str(item.get("id"))))
 
-    from adlc import coordination
-
     expected_reason = owed_decision(ws.state)
     ag_applied, ag_status = operator_record.sync_antigravity_waits(
         ws, reason=expected_reason, tool=tool, stage="resolve"
     )
-    copied = (
-        coordination.copy_preconditions(ws, instant)
-        + operator_record.copy_to(ws, include_antigravity=False)
-        + ag_applied
-    )
+    copied = operator_record.copy_to(ws, include_antigravity=False) + ag_applied
     started = run["started"]
     rows.remove(run)
     shared = {
@@ -1532,27 +1211,12 @@ def resolve_pass(
             ws.state["stage"] = str(non_repair[-1].get("stage") or ws.state["stage"])
     ws.state["updated"] = instant
     applied = [*evidence, f"wrote one {outcome} pass under {list(reviews)}", *copied]
-    applied += _collect_usage(
-        ws,
-        tool=tool,
-        started=started,
-        ended=instant,
-        ref=f"pass-{shared['seq']}",
-        start=writer.start_fact("resolve") if writer else None,
-    )
+    applied += _collect_usage(ws, tool=tool)
     if added_to_inventory:
         applied.append(
             f"appended required phases {added_to_inventory} to the frozen inventory"
         )
-    applied += _completion_wait(
-        ws,
-        instant,
-        completed="resolve",
-        tool=tool,
-        model=model,
-        provider=provider,
-        effort=effort,
-    )
+    applied += _completion_wait(ws, completed="resolve")
     return applied
 
 
@@ -1769,91 +1433,15 @@ def _check_operator_questions(
 
 
 def _collect_usage(
-    ws: Workspace,
-    *,
-    tool: str,
-    started: str,
-    ended: str,
-    ref: str,
-    start: dict[str, str] | None = None,
+    ws: Workspace, *, tool: str
 ) -> list[str]:
-    """This session's measured usage for one run, as the collector's row.
+    """Update the measured usage of the Lead's session after its run."""
+    from adlc import lead
 
-    When the harness's own state cannot state the usage, the run's usage
-    reads as unavailable rather than zero: it has no row, or, when its
-    assignment saved how it started (`start`), a row without `usage`, so the
-    saved start is not lost.
-    """
-    from adlc import collector, lead
-
-    if lead.enabled(ws.state):
-        if tool != ws.state["lead"]["owner"]["tool"]:
-            return []  # The child import collects the critic's exact session.
-        lead.collect_owner_usage(ws)
-        return ["updated the measured Lead session total; unavailable values remain unknown"]
-    usage = collector.session_usage(ws.root, tool, started, ended)
-    if usage is not None or start:
-        collector.append_row(
-            ws.state,
-            started=started,
-            ended=ended,
-            ref=ref,
-            source=tool,
-            usage=usage,
-            session=collector.own_session(tool),
-            start=start,
-        )
-    if usage is None:
-        return [f"usage of {ref}: unavailable from the {tool} session state"]
-    return [f"recorded the measured usage of {ref}"]
-
-
-def present(
-    ws: Workspace,
-    instant: str,
-    *,
-    dispatched: str,
-    tool: str,
-    writer: coordination.Assignment | None = None,
-) -> list[str]:
-    """Measure one presentation-only launch as a closed `agent` row.
-
-    Run by the presenting worker immediately before it shows the approval
-    question: the row starts at the dispatch instant the driver observed
-    before it attached the worker and ends now, so the operator's answer time
-    is outside it. The presenting session's usage in that window is attached
-    when its harness state states it. A second presentation of the same
-    approval, after a restart, is a second row.
-    """
-    from adlc import collector
-    rows = ws.state.setdefault("execution", [])
-    owed = owed_approval_seq(ws.state)
-    if not owed:
-        raise StateError(
-            "no approval is owed, so there is no presentation to measure",
-            f"run `./adlc status {ws.slug}` to see what the feature waits for",
-        )
-    # The record validator refuses a malformed instant and one later than now
-    # (an interval that ends before it starts) at the one save boundary.
-    used = {str(r.get("ref")) for r in rows if r.get("kind") == "agent"}
-    ref, count = f"wait-{owed}", 1
-    while ref in used:
-        count += 1
-        ref = f"wait-{owed}-{count}"
-    usage = collector.session_usage(ws.root, tool, dispatched, instant)
-    collector.append_row(
-        ws.state,
-        started=dispatched,
-        ended=instant,
-        ref=ref,
-        source=tool,
-        usage=usage,
-        session=collector.own_session(tool),
-        start=writer.start_fact("present") if writer else None,
-    )
-    ws.state["updated"] = instant
-    measured = "with its measured usage" if usage else "usage unavailable"
-    return [f"measured the presentation {ref} from {dispatched}, {measured}"]
+    if tool != ws.state["lead"]["owner"]["tool"]:
+        return []  # The child import collects the critic's exact session.
+    lead.collect_owner_usage(ws)
+    return ["updated the measured Lead session total; unavailable values remain unknown"]
 
 
 def approval_subject(ws: Workspace) -> str:
@@ -1932,8 +1520,7 @@ def approve(ws: Workspace, instant: str, *, answer: str, reason: str) -> list[st
 def _refuse_critic_operator_wait(ws: Workspace, what: str) -> None:
     """A critic asks the operator nothing: its run ends with its report, so no
     worker presents what it opened, and `begin` refuses every later stage
-    while a mandatory question stays open. The coordinator then pointed the
-    operator at a terminal that showed no question."""
+    while a mandatory question stays open."""
     run = lifecycle.open_run(ws.state)
     stage = str(run.get("stage") or "") if run else ""
     if stage in workflow_rules.CRITIC_STAGES:
@@ -1952,15 +1539,11 @@ def open_wait(
     reason: str,
     instant: str,
     *,
-    writer: coordination.Assignment | None = None,
     part: str = "",
     trial_report: str = "",
     retain_parts: tuple[str, ...] = (),
 ) -> list[str]:
     """Apply `p4-explicit-waits`: record a wait the stage really waited on."""
-    from adlc import coordination
-
-    coordination.require_replacement_run(ws, writer)
     if kind not in execution.WAIT_KINDS:
         raise StateError(
             f"wait kind {kind!r} is not one of {execution.WAIT_KINDS}",
@@ -2077,10 +1660,6 @@ def close_wait(
             f"open one with `./adlc wait open {ws.slug} --kind {kind} "
             "--reason <reason>`, or leave the gap unclassified",
         )
-    if kind == "human-wait":
-        from adlc import coordination
-
-        coordination.guard_recovery_wait(ws, row)
     if kind == "human-wait" and row.get("reason") == "acceptance":
         linear.refuse_secret_shaped(operator_words, "--operator-words")
         linear.refuse_secret_shaped(reason, "--reason")
@@ -2110,7 +1689,7 @@ def close_wait(
             "part answer arguments belong only to acceptance human waits",
             "drop the acceptance answer arguments",
         )
-    if kind == "human-wait" and row.get("reason") != "model-switch":
+    if kind == "human-wait":
         raise StateError(
             "an operator wait ends at the answer, which the question hook records",
             "show the question with your question tool; the hook records it",
@@ -2150,13 +1729,8 @@ def start_phase(
     ws: Workspace,
     phase: str,
     instant: str,
-    *,
-    writer: coordination.Assignment | None = None,
 ) -> list[str]:
     """Apply `p2-phases`: open a phase row inside the open implement run."""
-    from adlc import coordination
-
-    coordination.require_replacement_run(ws, writer)
     rows = ws.state.setdefault("execution", [])
     run = lifecycle.open_run(ws.state)
     if run is None or run.get("stage") != "implement":
@@ -2216,12 +1790,7 @@ def end_phase(
     phase: str,
     instant: str,
     notes: str = "",
-    *,
-    writer: coordination.Assignment | None = None,
 ) -> list[str]:
-    from adlc import collector, coordination
-
-    coordination.require_replacement_run(ws, writer)
     linear.refuse_secret_shaped(notes, "--notes")
     rows = ws.state.setdefault("execution", [])
     row = _open_row(rows, "phase")
@@ -2238,26 +1807,7 @@ def end_phase(
     row["ended"] = instant
     if notes:
         row["notes"] = notes
-    lines = [f"closed phase {phase}"]
-    run = lifecycle.open_run(ws.state)
-    if run is not None and phase in _assigned_phases(ws)[:-1]:
-        # The decision precedes the phase's checks, because a hand-off makes
-        # this phase the last of its assignment, which owes the derived run.
-        check = collector.context_check(
-            collector.context_log(ws.root, str(run.get("tool") or ""), os.environ),
-            [*collector.phase_windows(ws.state), (str(run["started"]), instant)],
-        )
-        run["context_check"] = check
-        counts = collector.context_text(check)
-        lines.append(
-            f"context check: hand-off ({counts}); this phase is the last of this "
-            f"session: run `./adlc verify {ws.slug} --debug` after the static "
-            "check and before finish, and report worker_done after its commit"
-            if check["decision"] == collector.HAND_OFF
-            else f"context check: continue ({counts}); after this phase's commit, "
-            "begin the next assigned phase in this session"
-        )
-    return lines
+    return [f"closed phase {phase}"]
 
 
 def dispose_phase(
@@ -2377,12 +1927,12 @@ def observe(
     shape or looks like a credential: the record is committed and its notes
     are posted on the Linear issue, where pasted text cannot be recalled.
     """
-    from adlc import coordination
+    from adlc import driver_state
 
-    about = coordination.checked_subject(kind, subject)
+    about = driver_state.checked_subject(kind, subject)
     note = observations.one_line(note)
     if kind == observations.DELIVERY_REPAIR:
-        note = coordination.repair_note(ws.root, ws.slug, ws.state, note)
+        note = driver_state.repair_note(ws.root, ws.slug, ws.state, note)
     found = observations.note_problems(note, "--note", kind)
     if found:
         raise StateError(found[0], "state the event in one line of your own words")
@@ -2392,25 +1942,10 @@ def observe(
     env_tool = os.environ.get(runtime_identity.LAUNCH_TOOL, "").strip()
     if env_tool not in execution.TOOLS:
         env_tool = ""
-    delivery_tool = ""
-    if not tool and run is None and not env_tool and execution.close_entry(ws.state) is not None:
-        if (ws.directory / coordination.STATE_FILE).is_file():
-            try:
-                saved_driver = _load_driver(ws)
-            except StateError:
-                saved_driver = None
-            if (
-                saved_driver is not None
-                and saved_driver.assignment is not None
-                and coordination._is_delivery(saved_driver.assignment)
-                and saved_driver.assignment.tool in execution.TOOLS
-            ):
-                delivery_tool = saved_driver.assignment.tool
     recorded_by = (
         tool
         or (str(run.get("tool") or "") if run else "")
         or env_tool
-        or delivery_tool
         or (str(history[-1].get("tool") or "") if history else "")
     )
     if not recorded_by:
@@ -2419,17 +1954,15 @@ def observe(
             f"run the same command with --tool <one of {', '.join(execution.TOOLS)}>",
         )
     stage = current_stage(ws)
-    # Coordinator notes written here use the agent source, which the close
-    # gate accepts for an assessment.
     source = "operator" if operator else "agent"
     if execution.close_entry(ws.state) is not None and run is None:
         # After close a record write would leave an uncommitted file, and the
         # delivery refuses a dirty checkout, so the operator would approve it
         # again; the saved state holds the note for exact Linear publication.
-        path = ws.directory / coordination.STATE_FILE
-        with coordination.coordination_lock(path):
-            saved = coordination.DriverState.load(path, ws.slug, str(ws.root.resolve()))
-            coordination.record_observation(
+        path = ws.directory / driver_state.STATE_FILE
+        with driver_state.coordination_lock(path):
+            saved = driver_state.DriverState.load(path, ws.slug, str(ws.root.resolve()))
+            driver_state.record_observation(
                 saved,
                 kind,
                 instant,
@@ -2442,7 +1975,7 @@ def observe(
             saved.save(path)
             publication = linear.publish_notes(linear.client(), ws)
         return [
-            f"saved a {kind} note at {stage}; coordinator usage after the cutoff is excluded",
+            f"saved a {kind} note at {stage}; usage after the cutoff is excluded",
             "publication: " + json.dumps(publication, ensure_ascii=True),
         ]
     observations.add_to_record(
@@ -2613,7 +2146,6 @@ def add_question(
     *,
     klass: str,
     default: str = "",
-    writer: coordination.Assignment | None = None,
 ) -> list[str]:
     """Open a durable question, stating its class and the agent's own answer.
 
@@ -2622,9 +2154,6 @@ def add_question(
     anything: without it, an answer and the agent's own view are the same text
     and nobody can tell them apart.
     """
-    from adlc import coordination
-
-    coordination.require_replacement_run(ws, writer)
     _refuse_critic_operator_wait(ws, "the question")
     if klass not in lifecycle.DECISION_CLASSES:
         raise StateError(
@@ -3382,11 +2911,6 @@ def approves_completion(decision: Any, completed: str, finished: str) -> bool:
     )
 
 
-def owed_approval_seq(record: dict[str, Any]) -> int:
-    """The `seq` of the completion whose approval is owed; 0 when none is."""
-    return _latest_completion_info(record)[0] if approval_owed(record) else 0
-
-
 def owed_decision(record: dict[str, Any]) -> str:
     """The decision the lifecycle record expects from the operator now:
     `confirmation`, `approval`, else `question`."""
@@ -3791,12 +3315,12 @@ def operator_hold_source(decision: dict[str, Any]) -> tuple[str, str]:
     )
 
 
-def operator_hold(ws: Workspace, instant: str, *, release: bool, by: str) -> list[str]:
+def operator_hold(ws: Workspace, instant: str, *, release: bool) -> list[str]:
     """Record the operator's hold of the feature, or its release, as a
-    decision of the operator that `by` recorded.
+    decision of the operator that the author recorded.
 
     A running stage does not refuse the command, because the hold stops no
-    stage: it only keeps the coordinator from starting the next one.
+    stage: it only keeps the Lead from starting the next one.
     """
     latest = _latest_operator_hold(ws.state)
     active = active_operator_hold(ws.state)
@@ -3817,7 +3341,7 @@ def operator_hold(ws: Workspace, instant: str, *, release: bool, by: str) -> lis
         ws,
         instant,
         question=OPERATOR_HOLD_QUESTION,
-        decision=("release" if release else "hold") + _RECORDED_BY + by,
+        decision=("release" if release else "hold") + _RECORDED_BY + "author",
         by="user",
         klass="engineering-structural",
         review=_current_review(ws),
@@ -3830,8 +3354,15 @@ def operator_hold(ws: Workspace, instant: str, *, release: bool, by: str) -> lis
     if lifecycle.open_run(ws.state) is None:
         started = max(str(active.get("at")), _latest_completion(ws.state)[1])
         if started < instant:
-            _append_wait(ws, started, "hold")
-            ws.state["execution"][-1]["ended"] = instant
+            ws.state.setdefault("execution", []).append(
+                {
+                    "seq": state.next_seq(ws.state),
+                    "kind": "human-wait",
+                    "started": started,
+                    "ended": instant,
+                    "reason": "hold",
+                }
+            )
     return ["released the operator hold", *applied]
 
 
@@ -3861,8 +3392,8 @@ def commit_operator_hold(ws: Workspace, *, release: bool) -> list[str]:
     """Commit the record after a hold or a release, when no stage owns the
     uncommitted record.
 
-    The coordinator refuses to accept a completion while the workspace has
-    uncommitted files, so the command commits its own change. It selects only
+    No later stage commit is certain to follow, so the command commits its own
+    change. It selects only
     the record and the timeline, because the author who works with the
     operator can have a half-edited document in the workspace. A running or
     uncommitted stage's own commit carries the decision with the stage.
@@ -3891,33 +3422,6 @@ def commit_operator_hold(ws: Workspace, *, release: bool) -> list[str]:
     return [f"committed the {kind} as {result.commit[:9]}"]
 
 
-def retain_operator_hold(ws: Workspace, snapshot: dict[str, Any]) -> None:
-    """Record again each hold or release of a reset's saved snapshot that the
-    restored record lacks, because only the operator ends a hold.
-
-    The copy keeps the original instant, stage, and review under a new id: the
-    stage of the restored record can differ, and `decide` would refuse a
-    decision that a resolve cycle took outside any review.
-    """
-
-    def key(decision: dict[str, Any]) -> tuple[str, str]:
-        return str(decision.get("at")), str(decision.get("decision"))
-
-    held = {
-        key(d)
-        for d in ws.state.get("decisions") or []
-        if d.get("question") == OPERATOR_HOLD_QUESTION
-    }
-    for decision in snapshot.get("decisions") or []:
-        if (
-            decision.get("question") == OPERATOR_HOLD_QUESTION
-            and key(decision) not in held
-        ):
-            ws.state.setdefault("decisions", []).append(
-                {**decision, "id": state.next_id(ws.state, "D")}
-            )
-
-
 def set_runners(
     ws: Workspace,
     instant: str,
@@ -3940,9 +3444,6 @@ def set_runners(
     model: str | None = None,
     effort: str | None = None,
     clear_stage: bool = False,
-    coordinator: str | None = None,
-    coordinator_model: str | None = None,
-    coordinator_effort: str | None = None,
     source: str = "operator runners command",
     by: str = "user",
 ) -> list[str]:
@@ -3974,9 +3475,6 @@ def set_runners(
                     light_model,
                     light_effort,
                     specification,
-                    coordinator,
-                    coordinator_model,
-                    coordinator_effort,
                 )
             )
             or clear_review_model
@@ -4157,18 +3655,9 @@ def set_runners(
     if specification is not None:
         override["specification"] = policy.selection_record(specification)
         changed.append(f"specification={override['specification']!r}")
-    if any(
-        value is not None
-        for value in (coordinator, coordinator_model, coordinator_effort)
-    ):
-        chosen = policy.coordinator_choice(
-            table, coordinator or "", coordinator_model or "", coordinator_effort or ""
-        )
-        override["coordinator"] = asdict(chosen)
-        changed.append(f"coordinator={override['coordinator']!r}")
     if not changed:
         raise StateError(
-            "an override states what it changes: pass --build, --review, --spec-model, --plan-model, --light-model, or --coordinator",
+            "an override states what it changes: pass --build, --review, --spec-model, --plan-model, or --light-model",
             "run the same command again with one of them",
         )
     problems = policy.runners_problems(override)
@@ -4447,11 +3936,11 @@ def _recommendation_line(ws: Workspace) -> str:
     """The harness the policy names for the derived next stage."""
     from adlc import brief
     try:
-        from adlc import coordination
+        from adlc import driver_state
 
         table = policy.load(ws.root)
         following = _effective_next_stage(ws)
-        extra_producers = coordination.delivery_repair_producers(
+        extra_producers = driver_state.delivery_repair_producers(
             ws, table, stage=following.stage
         )
         selection = stage_selection.select_stage(
@@ -4478,8 +3967,6 @@ def _recommendation_line(ws: Workspace) -> str:
                 table,
                 ws.state,
                 following.stage,
-                phases=following.phases,
-                extra_producers=extra_producers,
             )
             if following.stage
             else "Recommended: nothing; no next stage"
@@ -4507,7 +3994,6 @@ def completion_command(
     *,
     tool: str,
     target: brief.Target,
-    repair: bool = False,
 ) -> str:
     """The exact next command, or the refusal that names the phase that owns it.
 
@@ -4516,6 +4002,9 @@ def completion_command(
     owning phase is the honest answer.
     """
     from adlc import brief
+
+    if stage in workflow_rules.CRITIC_STAGES:
+        return f"./adlc critic launch {ws.slug}"
     audit = f"--tool {tool}"
     if stage == "resolve":
         run = lifecycle.open_run(ws.state)
@@ -4554,24 +4043,14 @@ def completion_command(
         parts.append(f"--document plan={prefix}/plan.md")
     if stage == "implement":
         parts.append(f"--document operator_note={prefix}/operator-note.md")
-    if stage == "plan-security-review":
-        parts.append(f"--document threat_model={prefix}/threat-model.md")
     run = lifecycle.open_run(ws.state)
-    is_repair = stage == "implement" and (
-        repair or bool((run or {}).get("repair") is True)
-    )
-    if stage in PHASED_STAGES and not is_repair and not (
-        ws.state.get("execution_mode") == "lead" and not lifecycle.has_inventory(ws.state)
-        and not (run or {}).get("phases") and not target.phases
+    is_repair = stage == "implement" and (run or {}).get("repair") is True
+    if stage == "implement" and not is_repair and (
+        lifecycle.has_inventory(ws.state) or (run or {}).get("phases") or target.phases
     ):
-        persisted = tuple(str(p) for p in (run or {}).get("phases") or ())
-        phases = (
-            brief.implementation_phase_ids(ws, target)
-            if stage == "implement"
-            else persisted or target.phases
-        )
+        phases = brief.implementation_phase_ids(ws, target)
         parts.append(f"--phases {','.join(phases) or '<phase ids>'}")
-    if stage in workflow_rules.REVIEW_STAGES:
+    if stage == workflow_rules.ACCEPT:
         path = documents.review_path(
             ws.state,
             ws.slug,
@@ -4742,26 +4221,23 @@ def hook_operator_question(payload: dict[str, Any], root: Path) -> tuple[int, st
 
     problem = operator_questions.validate(payload)
     if not problem:
-        from adlc import coordination, lead
+        from adlc import driver_state, lead
 
         slug = operator_record._slug(root)
         if slug and workspace.state_path(root, slug).is_file():
             ws = state.load(root, slug)
             if lead.enabled(ws.state):
                 try:
-                    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+                    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
                         lead.checkpoint(state.load(root, slug))
                 except StateError as error:
                     return 2, state.refusal(error)
-        problem = operator_record.display(payload, root)
+        operator_record.display(payload, root)
     return (2, "adlc question: " + problem) if problem else (0, "")
 
 
 def hook_stop(payload: dict[str, Any], root: Path) -> tuple[int, str]:
-    """Check records last written by the ending session under their locks,
-    then take the record's turn-end step with that decision."""
-    from adlc import operator_record
-
+    """Check records last written by the ending session under their locks."""
     marker = payload.get("stop_hook_active", False)
     if marker is True:
         code, message = 0, ""
@@ -4797,8 +4273,8 @@ def hook_stop(payload: dict[str, Any], root: Path) -> tuple[int, str]:
                     continue
                 owner = f"{run['stage']} / {run['tool']}" if run else "no run is open"
                 action = (
-                    "change nothing in this workspace; the feature's coordinator "
-                    "repairs the record or resets the stage"
+                    "change nothing in this workspace; the feature's Lead "
+                    "repairs the record"
                     if run and run.get("tool") != "claude-code"
                     else "repair this session's invalid record with ./adlc; for a report edit, "
                     "inspect and move aside or restore the file, then repeat the command"
@@ -4816,7 +4292,6 @@ def hook_stop(payload: dict[str, Any], root: Path) -> tuple[int, str]:
             if messages
             else (0, "")
         )
-    operator_record.turn_end(payload, "claude-code", root, stop_allowed=code == 0)
     return code, message
 
 
@@ -4827,14 +4302,8 @@ HOOK_PAYLOAD_NEXT = "send the hook event's JSON object on stdin and run the hook
 RECORD_HOOKS = frozenset({"operator-answer", "operator-turn-end"})
 
 
-def _run_hook(
-    name: str, root: Path, tool: str = "claude-code", hook_version: int = 0
-) -> int:
-    """Read the hook payload from stdin and apply the named hook.
-
-    `hook_version` is the coordinator hook version that the configuration
-    passed with `--hook-version`; a coordinator hook reads it from the
-    payload's `hook_version`."""
+def _run_hook(name: str, root: Path, tool: str = "claude-code") -> int:
+    """Read the hook payload from stdin and apply the named hook."""
     # Each refusal is content-free on purpose: the payload holds the agent's
     # own file contents and arguments, and a hook message is not a place for
     # them.
@@ -4855,29 +4324,17 @@ def _run_hook(
     from adlc import operator_record
 
     if name == "operator-answer":
-        operator_record.answer(payload, tool, root)
+        operator_record.answer(payload, root)
         return 0
     if name == "operator-turn-end":
-        operator_record.turn_end(payload, tool, root, stop_allowed=True)
+        operator_record.turn_end(payload, root)
         return 0
 
-    if name.startswith("coordinator-"):
-        from adlc import coordination
-
-        handler = {
-            "coordinator-stop": coordination.coordinator_stop,
-            "coordinator-tool-failure": coordination.coordinator_tool_failure,
-            "coordinator-session-start": coordination.coordinator_session_start,
-            "coordinator-pre-shell": coordination.coordinator_pre_shell,
-        }[name]
-        payload = coordination.native_coordinator_payload(payload, tool)
-        payload["hook_version"] = hook_version
-    else:
-        handler = {
-            "pre-tool-use": hook_pre_tool_use,
-            "operator-question": hook_operator_question,
-            "stop": hook_stop,
-        }[name]
+    handler = {
+        "pre-tool-use": hook_pre_tool_use,
+        "operator-question": hook_operator_question,
+        "stop": hook_stop,
+    }[name]
     code, message = handler(payload, root)
     if (
         code == 0
@@ -4892,14 +4349,6 @@ def _run_hook(
             "A note beside an option may not reach the agent."
         )
         print(json.dumps({"systemMessage": reminder}))
-    if (
-        tool == "codex"
-        and name == "coordinator-stop"
-        and code == 2
-        and message.startswith("adlc coordinator: continue ")
-    ):
-        print(json.dumps({"decision": "block", "reason": message}))
-        return 0
     if message:
         print(message, file=sys.stderr)
     return code
@@ -4931,8 +4380,7 @@ class RefusingParser(argparse.ArgumentParser):
         raise StateError(
             f"{command}: {message}" if command else message,
             f"correct the arguments (`./{self.prog} --help` lists them) and run "
-            "the command again (CLI syntax error — fix the flags and retry; "
-            "do not report worker_done failed)",
+            "the command again",
         )
 
 
@@ -4971,11 +4419,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="implement only: open a post-acceptance build-cell repair run without a phase target",
     )
     begin.add_argument("--title", default="")
-    begin.add_argument(
-        "--base-branch",
-        default="",
-        help="first specification: remote base and delivery branch; saved choices take precedence",
-    )
     begin.add_argument(
         "--unlinked",
         action="store_true",
@@ -5077,9 +4520,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     operator_hold_command.add_argument("slug")
     operator_hold_command.add_argument("--release", action="store_true")
-    operator_hold_command.add_argument(
-        "--by", required=True, choices=OPERATOR_HOLD_PARTIES
-    )
 
     delivery_hold_command = commands.add_parser(
         "delivery-hold",
@@ -5114,13 +4554,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     risk_command.add_argument("slug")
     risk_command.add_argument("risk", choices=lifecycle.RISKS)
-
-    present_command = commands.add_parser(
-        "present", help="measure a presentation-only launch before its question"
-    )
-    present_command.add_argument("slug")
-    present_command.add_argument("--dispatched", required=True)
-    present_command.add_argument("--tool", required=True, choices=execution.TOOLS)
 
     approve_command = commands.add_parser(
         "approve", help="record the operator's answer to the open approval"
@@ -5437,8 +4870,6 @@ def build_parser() -> argparse.ArgumentParser:
     runners_command.add_argument("--model")
     runners_command.add_argument("--effort")
     runners_command.add_argument("--clear-stage", action="store_true")
-    for option in ("coordinator", "coordinator-model", "coordinator-effort"):
-        runners_command.add_argument(f"--{option}", default=None)
 
     complexity_command = commands.add_parser(
         "complexity", help="set or confirm this feature's complexity"
@@ -5592,102 +5023,6 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--google-authorization", choices=("start", "clear"), default=""
             )
-    for name in (
-        "plan",
-        "assignment",
-        "verify-completion",
-        "after-wake",
-        "intake",
-        "launch",
-        "switch-after-usage-limit",
-    ):
-        command = orca_actions.add_parser(name)
-        if name == "assignment":
-            command.add_argument("operation", choices=("show", "drop"))
-        command.add_argument("slug")
-        command.add_argument("--json", action="store_true")
-        if name == "intake":
-            command.add_argument("--message", default="")
-            command.add_argument("--inspected", action="store_true")
-        if name == "launch":
-            command.add_argument(
-                "--deliver",
-                action="store_true",
-                help="start a delivery worker for a closed feature whose delivery "
-                "is unfinished",
-            )
-            command.add_argument(
-                "--repair",
-                action="store_true",
-                help="start a build-cell repair worker after an accepted non-close stage",
-            )
-            command.add_argument(
-                "--reason",
-                default="",
-                help="why the post-acceptance repair is needed: one line, your words",
-            )
-    for name in ("coordinator", "record"):
-        command = orca_actions.add_parser(name)
-        command.add_argument("slug")
-        command.add_argument("--json", action="store_true")
-    orca_reset = orca_actions.add_parser(
-        "reset",
-        help="stop a stuck stage attempt, save its changes under a private ref, "
-        "and start the stage again in a new terminal",
-    )
-    orca_reset.add_argument("slug")
-    orca_reset.add_argument(
-        "--reason", default="", help="why the stage is reset: one line, your words"
-    )
-    orca_reset.add_argument(
-        "--resume",
-        action="store_true",
-        help="record the operator's resume answer to an exhausted attempt chain",
-    )
-    orca_reset.add_argument("--json", action="store_true")
-    orca_observe = orca_actions.add_parser(
-        "observe",
-        help="save one coordinator note for a commit or publication after close",
-    )
-    orca_observe.add_argument("slug")
-    orca_observe.add_argument("--kind", choices=observations.NOTE_KINDS)
-    orca_observe.add_argument("--note", default="", help="one line, your words")
-    orca_observe.add_argument("--subject", help=observations.SUBJECT_HELP)
-    orca_observe.add_argument(
-        "--from",
-        dest="from_party",
-        default="",
-        choices=("", "operator"),
-        help="the operator's complaint, correction, or comment, in your words",
-    )
-    orca_need = orca_actions.add_parser(
-        "specification-model",
-        help="save the specification selection of the need the coordinator judged",
-    )
-    orca_need.add_argument("slug")
-    orca_need.add_argument(
-        "--need",
-        required=True,
-        help="bounded, ordinary, substantial, exceptional, or insufficient-evidence",
-    )
-    orca_need.add_argument("--reason", required=True, help="one line, your words")
-    orca_need.add_argument("--json", action="store_true")
-    question = orca_actions.add_parser(
-        "question",
-        help="record the coordinator's shown question and the operator's answer",
-    )
-    question.add_argument("operation", choices=("answer",))
-    question.add_argument("slug")
-    question.add_argument("--text", required=True, help="one line: the question")
-    question.add_argument("--default", default="")
-    question.add_argument(
-        "--class", dest="klass", default="", choices=("", *lifecycle.DECISION_CLASSES)
-    )
-    question.add_argument("--decision", default="")
-    question.add_argument(
-        "--default-accepted", choices=("true", "false"), default="false"
-    )
-    question.add_argument("--phase-action", default="", choices=documents.PHASE_ACTIONS)
     orca_start = orca_actions.add_parser(
         "start", help="a new worktree whose specification runs at the policy's model"
     )
@@ -5702,7 +5037,6 @@ def build_parser() -> argparse.ArgumentParser:
     orca_start.add_argument("--linear-issue", default="")
     orca_start.add_argument("--build", default=None)
     orca_start.add_argument("--lead", default=None, metavar="[HARNESS:]MODEL")
-    orca_start.add_argument("--execution-mode", choices=("lead", "coordinator"), default=None)
     orca_start.add_argument("--critic", "--review", dest="review", default=None, action=_EquivalentAlias)
     orca_start.add_argument(
         "--route",
@@ -5716,8 +5050,6 @@ def build_parser() -> argparse.ArgumentParser:
     orca_start.add_argument("--spec-model", default=None)
     orca_start.add_argument("--spec-harness", default=None)
     orca_start.add_argument("--spec-effort", default=None)
-    for option in ("coordinator", "coordinator-model", "coordinator-effort"):
-        orca_start.add_argument(f"--{option}", default=None)
     orca_start.add_argument(
         "--despite-blockers",
         default="",
@@ -5971,13 +5303,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     hook = commands.add_parser("hook", help="a native hook entry point")
     hook.add_argument(
-        "--tool", choices=("claude-code", "codex", "grok"), default="claude-code"
-    )
-    hook.add_argument(
-        "--hook-version",
-        type=int,
-        default=0,
-        help="the coordinator hook version that the configuration passes",
+        "--tool", choices=("claude-code", "codex"), default="claude-code"
     )
     hook.add_argument(
         "event",
@@ -5987,10 +5313,6 @@ def build_parser() -> argparse.ArgumentParser:
             "operator-answer",
             "operator-turn-end",
             "stop",
-            "coordinator-stop",
-            "coordinator-tool-failure",
-            "coordinator-session-start",
-            "coordinator-pre-shell",
         ),
     )
 
@@ -6008,7 +5330,7 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", help="Read setup checks and remaining person actions."
     )
     commands.add_parser(
-        "sync", help="Materialize local ADLC binaries, guides, and coordinator files."
+        "sync", help="Materialize local ADLC binaries and guides."
     )
 
     upgrade_parser = commands.add_parser(
@@ -6192,13 +5514,13 @@ def _spend_run(argv: list[str], root: Path | None) -> int:
 def _dispatch(args: argparse.Namespace, root: Path) -> int:
     try:
         if args.command in LOCKED_COMMANDS:
-            from adlc import coordination
+            from adlc import driver_state
 
-            path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
+            path = workspace.workspace_dir(root, args.slug) / driver_state.STATE_FILE
             # No assignment exists before its directory. First startup must
             # validate the worktree before the lock creates a directory.
             if path.parent.is_dir():
-                with coordination.coordination_lock(path):
+                with driver_state.coordination_lock(path):
                     return _run(args, root)
         if args.command == "merge":
             from adlc import install, runtime, verify
@@ -6237,7 +5559,7 @@ def _dispatch(args: argparse.Namespace, root: Path) -> int:
             "operation": error.operation,
             "code": error.code,
             "actor": (
-                "coordinator"
+                "lead"
                 if error.code
                 in (
                     "tool-unavailable",
@@ -6292,9 +5614,9 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     # No hook reads the resolved identity, and resolving it reads the session
     # transcript, so a hook start would pay for a value it never uses.
     if args.command == "hook":
-        return _run_hook(args.event, root, args.tool, args.hook_version)
+        return _run_hook(args.event, root, args.tool)
 
-    from adlc import coordination, lead
+    from adlc import browser, driver_state, lead, startup
 
     if args.command in ("delegate", "critic", "child"):
         choice = None
@@ -6329,8 +5651,8 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             print(events.json_result(result))
             return 1 if result.get("status") == "blocked" else 0
         else:
-            path = workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE
-            with coordination.coordination_lock(path):
+            path = workspace.workspace_dir(root, args.slug) / driver_state.STATE_FILE
+            with driver_state.coordination_lock(path):
                 result = {
                     **lead.checkpoint(state.load(root, args.slug)),
                     "delivery_hold": delivery_hold.read(root, args.slug),
@@ -6345,14 +5667,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command in ("verify", "merge", "approve", "commit", "begin"):
         if workspace.state_path(root, args.slug).is_file():
             lead.register_command(state.load(root, args.slug))
-    if args.command == "orca" and args.action not in ("start", "assignment", "browser"):
-        if hasattr(args, "slug") and workspace.state_path(root, args.slug).is_file():
-            if lead.enabled(state.load(root, args.slug).state):
-                raise StateError(
-                    "a Lead feature uses its saved author rather than coordinator assignments",
-                    f"run `./adlc lead resume {args.slug}`",
-                )
-
     if args.command not in ("finish", "resolve-pass"):
         _resolve_audit_arguments(args, root)
     instant = state.now()
@@ -6388,7 +5702,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command == "sync":
         from adlc import install
 
-        result = install.sync_checkout(root, orca=orca_cli.Orca(), requested=True)
+        result = install.sync_checkout(root, requested=True)
         print(
             f"adlc: {result['status']} ({result.get('pin') or result.get('staged_pin')})",
             file=sys.stderr,
@@ -6412,7 +5726,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             version=args.version,
             requirements_url=args.requirements_url,
             requirements_sha256=args.requirements_sha256,
-            orca=orca_cli.Orca(),
         )
         print(json.dumps(result, indent=2))
         return 0
@@ -6459,14 +5772,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             *validate_all(root, slug="" if args.all_features else args.slug, feature=args.slug),
             *adlc_config.retired_keys(root),
         ]
-        key = adlc_config.load_config(root).coordinator
-        if key:
-            try:
-                policy.coordinator_choice(policy.load(root), **key)
-            except StateError as error:
-                found.append(
-                    f"{adlc_config.CONFIG_PATH.as_posix()}: coordinator: {error}"
-                )
         for problem in found:
             print(problem, file=sys.stderr)
         if found:
@@ -6545,11 +5850,11 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         return 0
 
     if args.command == "orca":
-        from adlc import coordination, merge
+        from adlc import browser, startup
 
         if args.action == "browser":
             state.load(root, args.slug)
-            result = coordination.browser_command(
+            result = browser.browser_command(
                 root,
                 args.slug,
                 args.browser_operation,
@@ -6569,190 +5874,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 else 1
             )
 
-        def print_result(
-            result: dict[str, Any], width: float | None = None, summary: bool = False
-        ) -> None:
-            if args.action in ("reset", "verify-completion", "launch") and (
-                result.get("action") in ("held", "blocked")
-                or args.action == "verify-completion"
-                and (not result.get("accepted") or result.get("execution_failure"))
-            ):
-                command = f"./adlc orca {args.action} {shlex.quote(args.slug)}"
-                if args.action == "launch" and args.deliver:
-                    command += " --deliver"
-                elif args.action == "launch" and args.repair:
-                    command += " --repair"
-                coordination.record_recovery_refusal(root, args.slug, command)
-            # Every answer names the actor of its next step (`with_actor`); an
-            # answer the coordinator reads whole starts with its `summary`.
-            result = (
-                coordination.with_summary if summary else coordination.with_actor
-            )(result, root, args.slug)
-            if args.json:
-                print(json.dumps(result, indent=2))
-                return
-            # The text form of a held answer states its reason on line 1;
-            # an answer with a summary states it there. Unicode prints as it
-            # is, so the summary's `held — <reason>` stays readable.
-            reason = "" if summary else coordination.held_reason(result)
-            if reason:
-                print(f"action: held — {reason}")
-                result = {
-                    k: v for k, v in result.items() if k not in ("action", "reason")
-                }
-            print(
-                yaml.safe_dump(
-                    result, sort_keys=False, width=width, allow_unicode=True
-                ).rstrip()
-            )
-
-        if args.action == "coordinator":
-            result = coordination.coordinator(root, args.slug, orca=orca_cli.Orca())
-            print_result(result)
-            return 1 if result["action"] == "held" else 0
-
-        if args.action == "record":
-            print_result(
-                coordination.record_coordinator(root, args.slug, orca=orca_cli.Orca())
-            )
-            return 0
-
-        if args.action == "observe":
-            if not args.kind or not args.note:
-                raise StateError(
-                    "a process note needs --kind and --note",
-                    "supply both --kind and --note",
-                )
-            print(
-                json.dumps(
-                    coordination.with_actor(
-                        coordination.coordinator_observe(
-                            root,
-                            args.slug,
-                            kind=args.kind,
-                            note=args.note,
-                            operator=args.from_party == "operator",
-                            subject=args.subject,
-                        )
-                    ),
-                    indent=2,
-                )
-            )
-            return 0
-
-        if args.action == "specification-model":
-            result = coordination.save_specification_selection(
-                root, args.slug, need=args.need, reason=args.reason
-            )
-            print_result(result)
-            return 0 if result["action"] == "saved" else 1
-
-        if args.action == "question":
-            result = coordination.coordinator_question(
-                root,
-                args.slug,
-                text=args.text,
-                default=args.default,
-                klass=args.klass,
-                decision=args.decision,
-                default_accepted=args.default_accepted == "true",
-                phase_action=args.phase_action,
-            )
-            print(json.dumps(coordination.with_actor(result), indent=2))
-            return 0
-
-        if args.action == "launch":
-            result = coordination.launch(
-                root,
-                args.slug,
-                orca=orca_cli.Orca(),
-                deliver=args.deliver,
-                repair=args.repair,
-                reason=args.reason,
-            )
-            print_result(result)
-            return 1 if result["action"] in ("held", "blocked") else 0
-
-        if args.action == "switch-after-usage-limit":
-            result = coordination.switch_after_usage_limit(
-                root, args.slug, orca=orca_cli.Orca()
-            )
-            print_result(result)
-            return 1 if result["action"] == "held" else 0
-
-        if args.action == "reset":
-            result = coordination.reset_stage(
-                root,
-                args.slug,
-                orca=orca_cli.Orca(),
-                reason=args.reason,
-                resume=args.resume,
-            )
-            print_result(result)
-            return 1 if result["action"] in ("held", "blocked") else 0
-
-        if args.action == "assignment" and args.operation == "drop":
-            result = coordination.drop_assignment(root, args.slug, orca=orca_cli.Orca())
-            print_result(result)
-            return (
-                0
-                if (result["dropped"] or result.get("accepted"))
-                and not result.get("execution_failure")
-                else 1
-            )
-
-        if args.action == "verify-completion":
-            verdict = coordination.verify_completion(
-                root, args.slug, orca=orca_cli.Orca()
-            )
-            # No YAML line is folded, so the stated bound counts every line.
-            print_result(verdict.printed(), width=math.inf)
-            return 0 if verdict.accepted and not verdict.execution_failure else 1
-
-        if args.action == "intake":
-            print(
-                json.dumps(
-                    coordination.inspect_intake(
-                        root,
-                        args.slug,
-                        message_id=args.message,
-                        inspected=args.inspected,
-                    ),
-                    indent=2,
-                )
-            )
-            return 0
-
-        if args.action == "after-wake":
-            result = coordination.after_wake(root, args.slug, orca=orca_cli.Orca())
-            # No YAML line is folded, so the stated bound counts every line.
-            print_result(result, width=math.inf, summary=True)
-            return 1 if "stopped_at" in result else 0
-
-        if args.action in ("plan", "assignment"):
-            if args.action == "plan":
-                result = coordination.plan(
-                    root,
-                    args.slug,
-                    delivery=merge.observe,
-                    preconditions=orca_cli.Orca,
-                )
-            else:
-                result = asdict(
-                    coordination.DriverState.load(
-                        workspace.workspace_dir(root, args.slug)
-                        / coordination.STATE_FILE,
-                        args.slug,
-                        str(root.resolve()),
-                    )
-                )
-            if args.action == "plan":
-                # No YAML line is folded, so `head -2` keeps the whole summary.
-                print_result(result, width=math.inf, summary=True)
-            else:
-                print_result(result)
-            return 0
-
         if args.action == "start":
             # The title, the request, and the issue key reach a terminal, the
             # worktree's issue link, and the Linear issue.
@@ -6760,7 +5881,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             linear.refuse_secret_shaped(args.description, "--description")
             linear.refuse_secret_shaped(args.linear_issue, "--linear-issue")
             linear.refuse_secret_shaped(args.despite_blockers, "--despite-blockers")
-            return coordination.start_feature(
+            return startup.start_feature(
                 root,
                 args.slug,
                 orca=orca_cli.Orca(),
@@ -6772,15 +5893,11 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 stops_entry=args.stops,
                 route=args.route,
                 build=args.build,
-                execution_mode=args.execution_mode,
                 lead_model=args.lead,
                 review=_optional_list(args.review),
                 spec_model=args.spec_model,
                 spec_harness=args.spec_harness,
                 spec_effort=args.spec_effort,
-                coordinator=args.coordinator,
-                coordinator_model=args.coordinator_model,
-                coordinator_effort=args.coordinator_effort,
                 hold_delivery=args.hold_delivery,
                 hold_delivery_reason=args.hold_delivery_reason,
             )
@@ -7079,18 +6196,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             if args.command == "resolve-pass"
             else str((run or {}).get("stage") or ""),
         )
-    writer = None
-    if args.command in {
-        "wait",
-        "finish",
-        "resolve-pass",
-        "present",
-        "phase",
-    } or (args.command == "question" and args.action == "add"):
-        from adlc import coordination
-
-        bound = coordination.assignment_writer(ws)
-        writer = bound[1] if bound else None
     if args.command == "finish":
         applied = finish(
             ws,
@@ -7110,7 +6215,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             end_trial=args.end_trial,
             acknowledge_untried=args.acknowledge_untried,
             acknowledge_defects=args.acknowledge_defects,
-            writer=writer,
         )
     elif args.command == "resolve-pass":
         linear.refuse_secret_shaped(args.summary, "--summary")
@@ -7130,7 +6234,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             operator_question=_owner_pairs(
                 "--operator-question", args.operator_question, "Q", "question"
             ),
-            writer=writer,
         )
     elif args.command == "wait":
         applied = (
@@ -7139,7 +6242,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
                 args.kind,
                 args.reason,
                 instant,
-                writer=writer,
                 part=args.part,
                 trial_report=args.trial_report,
                 retain_parts=tuple(args.retain_part),
@@ -7172,10 +6274,10 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         applied = add_read_point(ws, instant)
     elif args.command == "operator-hold":
         if args.release == (active_operator_hold(ws.state) is None):
-            for line in operator_hold(ws, instant, release=args.release, by=args.by):
+            for line in operator_hold(ws, instant, release=args.release):
                 print(f"adlc: {line}")
             return 0
-        applied = operator_hold(ws, instant, release=args.release, by=args.by)
+        applied = operator_hold(ws, instant, release=args.release)
     elif args.command == "confirm":
         applied = confirm(ws, instant)
     elif args.command == "risk":
@@ -7191,17 +6293,13 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             if args.answer == "explain"
             else approve(ws, instant, answer=args.answer, reason=args.reason)
         )
-    elif args.command == "present":
-        applied = present(
-            ws, instant, dispatched=args.dispatched, tool=args.tool, writer=writer
-        )
     elif args.command == "pause":
         applied = pause(ws, instant)
     elif args.command == "phase":
         if args.action == "start":
-            applied = start_phase(ws, args.phase, instant, writer=writer)
+            applied = start_phase(ws, args.phase, instant)
         elif args.action == "end":
-            applied = end_phase(ws, args.phase, instant, args.notes, writer=writer)
+            applied = end_phase(ws, args.phase, instant, args.notes)
         else:
             applied = dispose_phase(
                 ws,
@@ -7219,9 +6317,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
 
     elif args.command == "question":
         applied = (
-            add_question(
-                ws, args.question, klass=args.klass, default=args.default, writer=writer
-            )
+            add_question(ws, args.question, klass=args.klass, default=args.default)
             if args.action == "add"
             else answer_question(
                 ws,
@@ -7292,9 +6388,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             model=args.model,
             effort=args.effort,
             clear_stage=args.clear_stage,
-            coordinator=args.coordinator,
-            coordinator_model=args.coordinator_model,
-            coordinator_effort=args.coordinator_effort,
         )
     elif args.command == "complexity":
         applied = set_complexity(ws, instant, args.value)
@@ -7326,16 +6419,6 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     operator_record.mark_copied(ws)
     if args.command == "operator-hold":
         applied += commit_operator_hold(ws, release=args.release)
-        if args.release and args.by == "author":
-            # After the commit: the woken coordinator checks the committed
-            # workspace of the completion it accepted.
-            operator_record.release_wake(ws.root, ws.slug, instant)
-    if args.command == "question" and args.action == "add":
-        from adlc import coordination
-
-        coordination.bind_assignment_work(
-            ws, writer, question=ws.state["open_questions"][-1]["id"]
-        )
     for line in applied:
         print(f"adlc: {line}")
     if args.command == "link":
@@ -7348,7 +6431,7 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command == "finish" and (root / ".adlc").is_dir():
         from adlc import install
 
-        install.release_lease_if_idle(root, slug=ws.slug, orca=orca_cli.Orca())
+        install.release_lease_if_idle(root, slug=ws.slug)
     if args.command in {"finish", "resolve-pass"} and ws.state.get("task"):
         if args.command == "finish":
             completed = ws.state["history"][-1]
@@ -7390,8 +6473,7 @@ def _post_linear(write: Any, *, ws: Workspace | None = None) -> int:
         else:
             events.record_reason("linear-sync", outcome="saved_external_error")
             recovery = error.next_action or "The next completion retries missing progress comments."
-            if ws.state.get("execution_mode") == "lead":
-                recovery += f" For pending observations run ./adlc lead publish-notes {ws.slug}."
+            recovery += f" For pending observations run ./adlc lead publish-notes {ws.slug}."
             actor = f"operator, {error.operator_item}" if error.operator_item else "caller"
             print(f"adlc: saved the local record. Linear sync failed. {error}\n"
                   f"adlc: next ({actor}): {recovery}", file=sys.stderr)
@@ -7758,26 +6840,22 @@ def _document_arguments(values: list[str]) -> dict[str, str]:
 
 
 def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
-    from adlc import brief, coordination, lead
+    from adlc import brief, driver_state, lead
 
-    startup = coordination.DriverState.load(
-        workspace.workspace_dir(root, args.slug) / coordination.STATE_FILE, args.slug, str(root)
-    ).start
-    if startup.get("execution_mode") == "lead" and not workspace.state_path(root, args.slug).is_file():
+    if workspace.state_path(root, args.slug).is_file():
+        ws = state.load(root, args.slug)
+        lead.require_lead(ws)
+    else:
+        saved_start = driver_state.DriverState.load(
+            workspace.workspace_dir(root, args.slug) / driver_state.STATE_FILE, args.slug, str(root)
+        ).start
+        if not lead.enabled(saved_start):
+            raise lead.no_lead()
         raise StateError("claim the saved Lead before opening its first run", f"run `./adlc lead resume {args.slug}`")
     if (root / ".adlc").is_dir():
         from adlc import install
 
-        install.release_lease_if_idle(root, slug=args.slug, orca=orca_cli.Orca())
-    created = adopted = False
-    try:
-        ws = state.load(root, args.slug)
-    except StateError:
-        ws = state.create(root, args.slug, instant)
-        adopted = ws.directory.is_dir()
-        if args.stage != stops.for_record(ws.state).first_stage():
-            raise
-        created = True
+        install.release_lease_if_idle(root, slug=args.slug)
 
     repair = bool(getattr(args, "repair", False))
     if args.stage == "next":
@@ -7791,7 +6869,7 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
     else:
         stage = args.stage
 
-    if lead.enabled(ws.state) and stage in workflow_rules.CRITIC_STAGES:
+    if stage in workflow_rules.CRITIC_STAGES:
         raise StateError("the Lead launches its independent critic through the child boundary", f"run `./adlc critic launch {ws.slug}`")
 
     if repair:
@@ -7809,18 +6887,13 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
             raise StateError(
                 f"{ws.slug} is closed; post-acceptance non-close repair applies "
                 "only to an active feature",
-                f"use `./adlc merge {ws.slug}` or `./adlc orca launch {ws.slug} --deliver` on a closed feature",
+                f"use `./adlc merge {ws.slug}` on a closed feature",
             )
         if args.target:
             raise StateError(
                 "--repair takes no --target phase or plan path",
                 f"run `./adlc begin implement {ws.slug} --repair --tool {args.tool}`",
             )
-
-    from adlc import coordination
-
-    bound = coordination.assignment_writer(ws, bind_native=True)
-    writer = bound[1] if bound else None
 
     if args.title:
         linear.refuse_secret_shaped(args.title, "--title")
@@ -7865,20 +6938,14 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
     refusals += lifecycle.repeat_problems(ws.state, stage, target.phases)
     if (
         not repair
-        and stage in execution.PHASED_RUN_STAGES
+        and stage == "implement"
         and lifecycle.has_inventory(ws.state)
         and not target.phases
     ):
-        refusals.append(
-            f"no phase is due for {stage}: every implemented phase already has a "
-            f"later {stage}"
-            if stage != "implement"
-            else "no required phase is pending: every obligation is implemented"
-        )
-        refusals.append(
-            "pass an explicit --target naming the phase ids to "
-            + ("re-review" if stage != "implement" else "re-implement")
-        )
+        refusals += [
+            "no required phase is pending: every obligation is implemented",
+            "pass an explicit --target naming the phase ids to re-implement",
+        ]
     if confirmation_unanswered(ws.state):
         refusals.append(
             "the confirmation is owed: the operator confirms the complexity and "
@@ -7910,34 +6977,20 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
         instant,
         target.phases,
         _identifiers(target.text) if stage == "resolve" else (),
-        writer=writer,
         repair=repair,
         identity=runtime_identity.RuntimeIdentity(
             args.model, args.provider, args.effort
         ),
     )
-    # Startup runs with the run row in place, so the one intermediate save it
-    # makes (the create marker) is a valid record.
-    applied = _startup(ws, args, stage, created, instant) + applied
+    applied = _startup(ws, args, stage, instant) + applied
     if stage == stops.SPECIFICATION:
         applied += _capture_request_snapshot(ws, args, instant)
     if stage == stops.SPECIFICATION and not ws.state.get("history"):
         applied += _start_workflow(ws, instant, args)
     if frozen:
         applied.insert(0, f"froze {frozen} plan phase(s) as completion obligations")
-    if adopted:
-        applied.insert(
-            0,
-            f"adopted {ws.directory.relative_to(root)} and kept its files; created "
-            f"{ws.path.relative_to(root)} from the template",
-        )
-    elif created:
-        applied.insert(0, f"created {ws.path.relative_to(root)} from the template")
     ws.state["updated"] = instant
     state.save(ws)
-    from adlc import coordination
-
-    coordination.bind_assignment_work(ws, writer)
     if (root / ".adlc").is_dir():
         from adlc import install
 
@@ -7949,7 +7002,6 @@ def _begin(args: argparse.Namespace, root: Path, instant: str) -> int:
             open_stage=stage,
             open_tool=str(args.tool or ""),
         )
-        install.remember_manual_run(root, ws, str(args.tool or ""))
     print(_brief(root, ws, stage, args, applied=applied, target=target))
     return 0
 
@@ -7994,7 +7046,7 @@ def _import_start_selection(ws: Workspace, stage: str, instant: str) -> list[str
     if request.get("specification") and current.specification is None:
         selected = policy.ModelSelection(**request["specification"])
         if selected.need:
-            # The coordinator judged the need, so the decision is the agent's
+            # An agent judged the need, so the decision is the agent's
             # and carries the reason; no issue text is part of it.
             applied += set_runners(
                 ws,
@@ -8012,16 +7064,6 @@ def _import_start_selection(ws: Workspace, stage: str, instant: str) -> list[str
                 spec_effort=selected.effort,
                 source="explicit start --spec-model",
             )
-    if request.get("coordinator") and current.coordinator is None:
-        chosen = request["coordinator"]
-        applied += set_runners(
-            ws,
-            instant,
-            coordinator=chosen["tool"],
-            coordinator_model=chosen["model"],
-            coordinator_effort=chosen["effort"],
-            source="explicit start --coordinator",
-        )
     for part in ("route", "stops"):
         value = stops.route_value(request) if part == "route" else request.get(part)
         current = ws.state.get("workflow") or {}
@@ -8039,27 +7081,16 @@ def _import_start_selection(ws: Workspace, stage: str, instant: str) -> list[str
 
 
 def _startup(
-    ws: Workspace, args: argparse.Namespace, stage: str, created: bool, instant: str
+    ws: Workspace, args: argparse.Namespace, stage: str, instant: str
 ) -> list[str]:
-    """The one startup order of a feature's first stage: identity, workspace,
-    branch, task. Every step is idempotent, so a rerun after a partial setup
-    resumes without a duplicate.
+    """Link the task and save the branch in a feature's first stage.
 
     The first stage is the specification, which every workflow runs first. A
     rerun is any begin of that stage on a workspace with no history entry yet;
-    a feature with history skips all of this, because its branch, base, and
-    task were settled then.
+    a feature with history skips all of this, because its branch and task were
+    settled then. The start request supplied the base branch and commit.
     """
     if stage != stops.for_record(ws.state).first_stage() or ws.state.get("history"):
-        if getattr(args, "base_branch", ""):
-            try:
-                workspace.selected_branch_name(
-                    ws.root, ws.state, explicit=args.base_branch
-                )
-            except ValueError as error:
-                raise StateError(
-                    str(error), "retain the feature's saved base branch"
-                ) from None
         if args.unlinked or args.description or args.team or getattr(args, "area", ""):
             raise StateError(
                 "--unlinked, --description, --team, and --area belong to a feature's "
@@ -8070,34 +7101,15 @@ def _startup(
     require_own_orca_worktree(ws.root, ws.slug)
     applied: list[str] = []
     request = _load_driver(ws).start
-    try:
-        selected = workspace.selected_branch_name(
-            ws.root,
-            (request or ws.state) if created else ws.state,
-            explicit=getattr(args, "base_branch", ""),
-            new=created and not request,
-        )
-        if not created and request:
-            if workspace.selected_branch_name(ws.root, request) != selected or (request.get("base_commit") and ws.state.get("base_commit") and request["base_commit"] != ws.state["base_commit"]):
-                raise ValueError("the saved start request conflicts with the feature record")
-        if request.get("base_branch") and (created or not ws.state.get("base_commit")):
-            if (
-                not request.get("base_commit")
-                or workspace._git(ws.root, "rev-parse", "HEAD")
-                != request["base_commit"]
-            ):
-                raise ValueError(
-                    "the new worktree does not match the saved initial base commit"
-                )
-            ws.state["base_commit"] = request["base_commit"]
-        if created or request.get("base_branch"):
-            ws.state["base_branch"] = selected
-        if created and not request.get("base_branch") and (getattr(args, "base_branch", "") or adlc_config.load_config(ws.root).base_branch):
-            coordination._fetch_selected_branch(ws.root, selected, say=applied.append)
-    except ValueError as error:
+    # `.driver.json` is local: without it, the record alone holds the start.
+    if any(
+        request.get(key) and request[key] != ws.state.get(key)
+        for key in ("base_branch", "base_commit")
+    ):
         raise StateError(
-            str(error), "retain the saved destination and resolve the startup conflict"
-        ) from None
+            "the saved start request conflicts with the feature record",
+            "retain the saved destination and resolve the startup conflict",
+        )
     if args.unlinked:
         if ws.state.get("task"):
             raise StateError(
@@ -8115,34 +7127,11 @@ def _startup(
             )
     elif not ws.state.get("task") and not linear.declined(ws.state):
         applied += _link_or_create_issue(ws, args)
-    try:
-        applied += workspace.prepare_branch(
-            ws.root,
-            ws.slug,
-            workspace_exists=not created or bool(request.get("base_commit")),
-            base_recorded=bool(ws.state.get("base_commit")),
-            recorded_branch=str(ws.state.get("branch") or ""),
-            base_branch=selected,
-        )
-    except ValueError as error:
-        # An issue created or linked is already in the record: a rerun after the
-        # operator resolves the checkout resumes from here, not from a second
-        # create. A record this begin created saves no base: the resolution,
-        # such as a fast-forward, moves the head the rerun opens on.
-        if ws.state.get("task"):
-            if created:
-                ws.state["base_commit"] = ""
-            state.save(ws)
-        raise StateError(
-            str(error), "resolve the checkout and run the same command again"
-        ) from None
     active_branch = workspace._git(
         ws.root, "symbolic-ref", "--quiet", "--short", "HEAD"
     )
     if active_branch:
         ws.state["branch"] = active_branch
-    if (created and not request.get("base_commit")) or not ws.state.get("base_commit"):
-        ws.state["base_commit"] = state.head(ws.root)
     return applied
 
 
@@ -8208,7 +7197,7 @@ def _link_or_create_issue(ws: Workspace, args: argparse.Namespace) -> list[str]:
             "omit the issue",
         )
     linear.refuse_secret_shaped(args.description, "--description")
-    from adlc import coordination
+    from adlc import driver_state
 
     issue, lines = linear.create(
         orca,
@@ -8216,7 +7205,7 @@ def _link_or_create_issue(ws: Workspace, args: argparse.Namespace) -> list[str]:
         title=args.title,
         description=args.description,
         team=args.team,
-        worktree=coordination.worktree_selector(ws.root, ws.slug),
+        worktree=driver_state.worktree_selector(ws.root, ws.slug),
         area=getattr(args, "area", ""),
         root=ws.root,
     )

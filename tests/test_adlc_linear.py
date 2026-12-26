@@ -17,7 +17,7 @@ import pytest
 from _orca_double import Fake, _error
 from _orca_double import _step as _raw_step
 
-from adlc import coordination, linear
+from adlc import driver_state, linear
 from adlc.orca_cli import Orca
 from adlc.state import StateError, Workspace
 
@@ -108,9 +108,9 @@ def _late_note(**extra: Any) -> dict[str, Any]:
 
 def _late_workspace(tmp_path: Path, **entry: Any) -> Workspace:
     ws = _workspace(tmp_path, status="closed", history=[{"stage": "close"}])
-    saved = coordination.DriverState(slug=ws.slug, worktree=str(tmp_path))
+    saved = driver_state.DriverState(slug=ws.slug, worktree=str(tmp_path))
     saved.observations = [_late_note(**entry)]
-    saved.save(ws.directory / coordination.STATE_FILE)
+    saved.save(ws.directory / driver_state.STATE_FILE)
     return ws
 
 
@@ -156,8 +156,7 @@ def test_publication_revalidates_every_mutable_field_without_exposing_it(
             ws,
             commit="abc",
             summary="done",
-            report="report",
-            pending=[_late_note(**{field: value})],
+            report=lambda: ("report", [_late_note(**{field: value})]),
         )
     assert fake.bodies() == []
 

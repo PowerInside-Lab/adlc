@@ -88,15 +88,6 @@ def finding_decision_id(question: str) -> str:
     return match.group(1) if match else ""
 
 
-def is_reserved_finding_decision(decision: dict[str, Any]) -> bool:
-    """Whether this decision has the shape of a finding decision the operator
-    confirmed: the finding-decision question form, and the review it served."""
-    return bool(
-        finding_decision_id(str(decision.get("question") or ""))
-        and decision.get("review")
-    )
-
-
 #: The classified risk values. `unclassified` is the template's starting value
 #: and is legal only before `scope` writes its first entry; `_risk_problems`
 #: owns that rule.

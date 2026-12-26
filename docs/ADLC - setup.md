@@ -1,6 +1,6 @@
 # ADLC setup
 
-*Last updated: 2026-12-25*
+*Last updated: 2026-12-26*
 
 You set up ADLC once for each repository, and an agent does almost all of it.
 It studies your repository, proposes the configuration, and shows it to you before it commits anything.
@@ -43,6 +43,17 @@ If you do not use Linear, skip this step and tell the agent so.
 When you start a feature, add *"without a Linear issue"*.
 ADLC then sends nothing to Linear.
 If a feature leaves some work for later, the agent keeps the list in the feature's retrospective and shows it to you at the end.
+
+### Know what leaves your computer
+
+ADLC has no server of its own, but the services you use with it receive your data:
+
+| Service | What it receives | How to limit it |
+| --- | --- | --- |
+| **AI providers** (Anthropic, OpenAI, Google, and xAI if you choose Grok) | Everything the agents read: code, documents, test output, and Linear issues | Keep private records out of the repository, the tests, and Linear issues. |
+| **GitHub**, or wherever you host the repository | The code, the specification, the reviews, your decisions, the text of the Linear issue, test results, and the name of your computer, at the latest when the feature merges | Keep the repository private. |
+| **Linear** (optional) | New issues, a comment after each stage, and the final report | Do not connect it, tell the agent that you do not use it, and start features *"without a Linear issue"*. |
+| **TypeSafe** (optional) | Requests and specifications when Claude Code and Codex cannot answer, and code changes if you choose it to select tests | Do not add its key. Without a key, it receives nothing. |
 
 ---
 

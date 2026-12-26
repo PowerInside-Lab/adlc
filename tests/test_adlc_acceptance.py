@@ -22,6 +22,7 @@ from test_adlc_control import (
     rows,
     run,
 )
+from test_adlc_control import committed_template as committed_template
 from test_adlc_control import measured_git_reads as measured_git_reads
 from test_adlc_control import repo as repo
 

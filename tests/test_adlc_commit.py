@@ -18,8 +18,14 @@ from typing import Any
 
 import pytest
 import yaml
+from _lifecycle_double import import_review, lead_session, move_lead, own_feature
 
-from adlc import control, coordination, orca_cli, state, workflow_rules, workspace
+from adlc import (
+    control,
+    state,
+    workflow_rules,
+    workspace,
+)
 
 SLUG = "demo"
 
@@ -41,9 +47,12 @@ def repo(
     tmp_path: Path,
     prepared_repo: Path,
     clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Path:
     """A copy of `prepared_repo` under the test's own `tmp_path`."""
     clone_repository(prepared_repo, tmp_path)
+    lead_session(monkeypatch)
+    move_lead(tmp_path)
     return tmp_path
 
 
@@ -73,7 +82,7 @@ def _build_repo(
     _write(root, "src/app.py", "print('one')\n")
     _write(root, "src/other.py", "x = 1\n")
     _write(root, "README.md", "readme\n")
-    _write(root, ".gitignore", ".driver.json\n.driver.lock\n.adlc.lock\n.adlc-locks/\n")
+    _write(root, ".gitignore", ".driver.json\n.driver.lock\n.lead.json\n.adlc.lock\n.adlc-locks/\n")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "fixture")
     branch = _git(root, "symbolic-ref", "--short", "HEAD")
@@ -84,6 +93,8 @@ def _build_repo(
         "refs/remotes/origin/HEAD",
         f"refs/remotes/origin/{branch}",
     )
+    _git(root, "switch", "-q", "-c", SLUG)
+    own_feature(root)
     assert (
         control.main(
             [
@@ -176,7 +187,11 @@ def test_the_commit_takes_the_workspace_and_named_paths_and_nothing_else(
     assert _git(repo, "log", "-1", "--format=%s") == "scope(demo): done"
     # The trailers name the feature, its stage, and the selection, so the
     # driver's completion check accounts for the commit's paths (LT-159).
-    assert _git(repo, "log", "-1", "--format=%(trailers:only,unfold)").splitlines() == [
+    *selected, owner = _git(
+        repo, "log", "-1", "--format=%(trailers:only,unfold)"
+    ).splitlines()
+    assert owner.startswith("ADLC-Lead: ")
+    assert selected == [
         f"ADLC-Feature: {SLUG}",
         "ADLC-Stage: specification",
         "ADLC-Paths: "
@@ -249,14 +264,14 @@ def test_a_process_note_reaches_the_committed_record(repo: Path) -> None:
     assert parsed["observations"][-1]["stage"] == "specification"
 
 
-# --- the copy of the coordinator's pending observations ---------------------------
+# --- the copy of the pending observations ---------------------------
 
 
 def _pending(root: Path, *entries: dict[str, Any]) -> Path:
-    """A coordinator state with `entries` waiting for the copy."""
-    _write(root, ".gitignore", ".adlc.lock\n.adlc-locks/\n.driver.json\n.driver.lock\n")
+    """A local state with `entries` waiting for the copy."""
+    _write(root, ".gitignore", ".adlc.lock\n.adlc-locks/\n.driver.json\n.driver.lock\n.lead.json\n")
     _git(root, "add", ".gitignore")
-    _git(root, "commit", "-qm", "ignore the coordinator state")
+    _git(root, "commit", "-qm", "ignore the local state")
     path = root / "docs" / "features" / SLUG / ".driver.json"
     body = {
         "slug": SLUG,
@@ -324,41 +339,6 @@ def _trailers_map(root: Path, ref: str = "HEAD") -> dict[str, str]:
     return found
 
 
-def _patch_worker_orca(
-    monkeypatch: pytest.MonkeyPatch,
-    dispatch_id: str,
-    task_id: str,
-    terminal: str,
-) -> Any:
-    cards: list[tuple[str, str]] = []
-
-    class _FakeOrca:
-        def __init__(self) -> None:
-            self.cards = cards
-
-        def worker_show(self, dispatch: str) -> orca_cli.Dispatch:
-            assert dispatch == dispatch_id
-            return orca_cli.Dispatch(
-                dispatch_id,
-                task_id=task_id,
-                terminal=terminal,
-                state="running",
-            )
-
-        def terminal_info(self, handle: str) -> dict[str, Any]:
-            return {"handle": handle}
-
-        def worktree_set(self, *args: Any, **kwargs: Any) -> None:
-            cards.append((args, kwargs))
-
-        def worker_release(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-            return {"ok": True}
-
-    fake = _FakeOrca()
-    monkeypatch.setattr(orca_cli, "Orca", lambda: fake)
-    return fake
-
-
 def _clear_confirmation(repo: Path, reviews: str) -> None:
     ws = state.load(repo, SLUG)
     ws.state["workflow"] = {"reviews": reviews, "stops": "no-stops"}
@@ -368,10 +348,10 @@ def _clear_confirmation(repo: Path, reviews: str) -> None:
 
 
 def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path,
 ) -> None:
     """ADLC keep-list items 2, 5, and 7 (AD-405): a failed phase in a
-    multi-phase assignment commits selected evidence with completion trailers,
+    multi-phase feature commits selected evidence with its trailers,
     leaves unrelated edits intact, opens no stop-or-resume hold, and lets a
     subsequent implement run complete the pending phase."""
     assert _commit(repo) == 0
@@ -401,39 +381,7 @@ def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
         == 0
     )
     assert _commit(repo, message="plan(demo): plan") == 0
-    assert (
-        control.main(["begin", "plan-review", SLUG, "--tool", "codex"], root=repo) == 0
-    )
-    _write(
-        repo,
-        f"docs/features/{SLUG}/plan-review.md",
-        "# plan-review — demo\n\n## Review context\n\nObject: plan\n\n"
-        "| Scope | Round | Examination |\n| --- | --- | --- |\n"
-        "| plan | 1 | first |\n\nNew requirements: none\nPrior reports: none\n"
-        "Resolve references: none\nAffected older closures: none\n\n"
-        "## Earlier finding checks\n\nNone.\n\n## Request check\n\n"
-        "Meets the request: yes\n\nDefects: none.\nCan be removed: nothing.\n\n"
-        "## Findings\n\nNone.\n\n## Verdict\n\napprove\n\n"
-        "## Simplicity result\n\nResult: pass\n",
-    )
-    assert (
-        control.main(
-            [
-                "finish",
-                SLUG,
-                "--verdict",
-                "approve",
-                "--notes",
-                "approved",
-                "--tool",
-                "codex",
-                "--review",
-                f"docs/features/{SLUG}/plan-review.md",
-            ],
-            root=repo,
-        )
-        == 0
-    )
+    import_review(repo, "plan-review")
     assert _commit(repo, message="plan-review(demo): approve") == 0
 
     # Stage an unrelated file and make an unstaged unrelated edit before
@@ -443,29 +391,6 @@ def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
     _write(repo, "README.md", "unstaged\n")
 
     head_before = _git(repo, "rev-parse", "HEAD")
-    pos = coordination._record_position(state.load(repo, SLUG).state)
-    assign = coordination.Assignment(
-        stage="implement",
-        phases=["ph1-a", "ph2-b"],
-        record_position=pos,
-        tool="claude-code",
-        head=head_before,
-        task_id="task_fail_1",
-        dispatch_id="ctx_fail_1",
-        terminal="term_fail_1",
-        step="dispatched",
-        dirt=coordination.WorkerCoordinator(repo, SLUG, orca=None).dirt(),
-    )
-    driver = coordination.DriverState(
-        slug=SLUG, worktree=str(repo), run_id="run_fail_1", assignment=assign
-    )
-    driver.save(repo / "docs" / "features" / SLUG / coordination.STATE_FILE)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_fail_1")
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess_fail_1")
-    fake_orca = _patch_worker_orca(
-        monkeypatch, "ctx_fail_1", "task_fail_1", "term_fail_1"
-    )
-
     assert (
         control.main(
             [
@@ -531,17 +456,7 @@ def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
         f"docs/features/{SLUG}",
         "src/evidence.log",
     ]
-    proof = json.loads(trailers["ADLC-Completion"])
-    loaded = state.load(repo, SLUG)
-    failed_entry = loaded.state["history"][-1]
-    assert failed_entry["verdict"] == "failed"
-    assert proof["entry"] == failed_entry["seq"]
-    assert (proof["task"], proof["dispatch"], proof["terminal"], proof["session"]) == (
-        "task_fail_1",
-        "ctx_fail_1",
-        "term_fail_1",
-        "sess_fail_1",
-    )
+    assert state.load(repo, SLUG).state["history"][-1]["verdict"] == "failed"
 
     status = _status(repo)
     assert status["src/other.py"] == "M "
@@ -549,35 +464,8 @@ def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
     assert _git(repo, "show", ":src/other.py") == "x = 99"
     assert (repo / "README.md").read_text() == "unstaged\n"
 
-    # Multi-phase next step stops the assignment instead of starting ph2-b.
-    next_step = coordination.next_phase_step(loaded)
-    assert len(next_step) == 1
-    assert "ph2-b" not in next_step[0]
-
-    # Even with report_outcome="failed", coordination routes a recorded failed
-    # completion to verify, accepts it, and derives implement with no hold.
-    saved_driver = coordination.DriverState.load(
-        repo / "docs" / "features" / SLUG / coordination.STATE_FILE, SLUG, str(repo)
-    )
-    assert saved_driver.assignment is not None
-    saved_driver.assignment.report = f"commit: {head_failed}"
-    saved_driver.assignment.report_outcome = "failed"
-    saved_driver.save(repo / "docs" / "features" / SLUG / coordination.STATE_FILE)
-
-    verify_plan = coordination.next_assignment(repo, SLUG)
-    assert verify_plan["action"] == "verify"
-
-    ctx = coordination.WorkerCoordinator(repo, SLUG, orca=fake_orca)
-    assert ctx.driver.assignment is not None
-    ctx._accept_completion_evidence(loaded, ctx.driver.assignment)
-    assert ctx.driver.assignment.accepted
-    after_plan = coordination.next_assignment(
-        repo, SLUG, preconditions=lambda: fake_orca
-    )
-    assert after_plan["action"] == "start"
-    assert after_plan.get("operator_item", "") == ""
-    assert after_plan["stage"] == "implement"
-    assert after_plan["phases"] == ["ph1-a", "ph2-b"]
+    pending = workflow_rules.derive_next_stage(state.load(repo, SLUG).state)
+    assert (pending.stage, pending.phases) == ("implement", ("ph1-a", "ph2-b"))
 
     # Complete the pending phase on top of the committed evidence.
     assert (
@@ -625,7 +513,7 @@ def test_failed_multi_phase_implement_commits_evidence_and_keeps_phase_pending(
 
 
 def test_failed_unplanned_direct_implement_commits_evidence_and_resumes_by_target(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path,
 ) -> None:
     """ADLC keep-list items 2, 5, and 7 (AD-405): on an unplanned direct-route
     feature, a failed implement run commits selected evidence with trailers,
@@ -636,28 +524,6 @@ def test_failed_unplanned_direct_implement_commits_evidence_and_resumes_by_targe
 
     _write(repo, "src/other.py", "x = 77\n")
     _git(repo, "add", "src/other.py")
-
-    head_before = _git(repo, "rev-parse", "HEAD")
-    pos = coordination._record_position(state.load(repo, SLUG).state)
-    assign = coordination.Assignment(
-        stage="implement",
-        phases=[],
-        record_position=pos,
-        tool="claude-code",
-        head=head_before,
-        task_id="task_dir_1",
-        dispatch_id="ctx_dir_1",
-        terminal="term_dir_1",
-        step="dispatched",
-        dirt=coordination.WorkerCoordinator(repo, SLUG, orca=None).dirt(),
-    )
-    driver = coordination.DriverState(
-        slug=SLUG, worktree=str(repo), run_id="run_dir_1", assignment=assign
-    )
-    driver.save(repo / "docs" / "features" / SLUG / coordination.STATE_FILE)
-    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_dir_1")
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess_dir_1")
-    _patch_worker_orca(monkeypatch, "ctx_dir_1", "task_dir_1", "term_dir_1")
 
     assert (
         control.main(["begin", "implement", SLUG, "--tool", "claude-code"], root=repo)
@@ -704,7 +570,6 @@ def test_failed_unplanned_direct_implement_commits_evidence_and_resumes_by_targe
         f"docs/features/{SLUG}",
         "src/diag.txt",
     ]
-    assert json.loads(trailers["ADLC-Completion"])["dispatch"] == "ctx_dir_1"
     assert _status(repo)["src/other.py"] == "M "
 
     loaded = state.load(repo, SLUG)

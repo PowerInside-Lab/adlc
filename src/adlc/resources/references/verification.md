@@ -12,7 +12,7 @@ The open run's stage selects the checks.
 A document stage (`specification`, `spec-review`, `plan`, `plan-review`, `plan-security-review`, `accept`) changes no code, and so does a `resolve` pass that changed no path an application check reads; each runs only the `records` check and records every application check as skipped with the reason `document-only stage`.
 An uncommitted path that an application check reads, or no open run, selects applicable static checks, so a change to code cannot escape lint and type checks; the `records` decision states which case applied.
 Every other stage selects applicable static checks.
-Intermediate stages retain this evidence and normal commit hooks; apart from the implement assignment's one bounded derived run, they repeat no test that will run on the completed merge candidate.
+Intermediate stages retain this evidence and normal commit hooks; apart from the implementation's one bounded derived run, they repeat no test that will run on the completed merge candidate.
 Configured static checks with declared `paths` and no `requires` conditions carry passing results under the shared declared-input reuse rule below unless `--rerun` is passed; built-in `records` validation always executes because feature records under `<features_dir>/<slug>/` can change while the product tree hash stays unchanged.
 The printed block names the run that the invocation recorded (`run: <n>`) or reused (`reused: run <n>`), so a stage cites the number from the output and reads no local verification file for it.
 The block's last line, `summary: run <n> — result: <result>`, states the same run and result and, for a feature-selected run, `required selection: complete|incomplete`, so `| tail -1` shows them.
@@ -30,7 +30,7 @@ The command installs pinned requirements into the checkout's `.venv` when needed
 
 ## Debugging runs
 
-`./adlc verify <slug> --debug [<selection> ...] [-k EXPR] [-m EXPR]` is a stage worker's debugging command inside an open stage run.
+`./adlc verify <slug> --debug [<selection> ...] [-k EXPR] [-m EXPR]` is the debugging command inside an open stage run.
 It runs through the same recorder and records `scope: debug` with the stage, the attributed phase, and `stage_run`, the `seq` of the open run's row; a run narrowed by `-k` or `-m` also records `keyword` or `marker`.
 The attributed phase is the open phase; inside an implement run with no open phase, it is the phase that this run closed last, because an implement phase runs its derived run after `phase end`.
 A phase that an earlier run closed is attributed to nothing, because instants resolve to whole seconds and cannot separate two runs, and `stage_run` ties the entry to its run.
@@ -131,12 +131,10 @@ A forced run without `--env` is ordinary evidence for later debug and final runs
 A forced run is debug evidence: it satisfies no implement finish check and no delivery check.
 
 Each implement phase retains its completion commit and cites its static verification run;
-the assignment's last phase also cites its derived run.
-The last phase of an implement assignment runs `./adlc verify <slug> --debug` after its static verification and before `finish`, and `finish --verdict done` of an implement run checks it.
-That phase is the last phase of the frozen inventory that has no `done` implement entry, or the last phase of the saved driver assignment (`DriverState.assignment.phases`); a record with neither owes the run at every phase.
+the last pending phase also cites its derived run.
+The last pending phase of the plan runs `./adlc verify <slug> --debug` after its static verification and before `finish`, and `finish --verdict done` of an implement run checks it.
+That phase is the last phase of the frozen inventory that has no `done` implement entry; a record without an inventory owes the run at every phase.
 Another phase accepts without a run and prints the phase at which the run is owed, because the derived run covers the change since the merge base and so tests every earlier phase that ran none.
-A one-phase assignment runs at each phase.
-A phase whose `phase end` recorded a hand-off is the last phase of its assignment, so it owes the run before its `finish`: the next session's run never tests the departing session's change.
 The check derives the selection of the change since the merge base with the feature's selected origin branch with the derived run's own derivation, without a test run.
 It reads the latest debug entry of this run (`stage_run`) and of the phase that this run closed last, with the change-derived selector and no `keyword` or `marker`.
 That entry must have tested the current tree from the current `HEAD` and baseline, cover the modules that the derivation selects now, and end `passed` or `failed`.
@@ -146,8 +144,8 @@ A named or narrowed run, an `incomplete` run, and a run of another phase, implem
 When the selection is empty, unresolved, partial or requires a whole tier, `finish` explains which checks remain with delivery.
 An unknown tree is refused with the checkout repair, because no recorded run ever matches it, so no later stage owns that selection.
 The refusal names the next commands in order: the repair of each failure that is the phase's own, one `--base` run of the unproved cases, the derived run, and the completion again.
-Another verdict records its entry without the check, so a worker can still report a blocked phase.
-One derived run per assignment checks the combined change before the next stage.
+Another verdict records its entry without the check, so the Lead can still report a blocked phase.
+One derived run checks the combined change before the next stage.
 
 ```bash
 ./adlc verify my-feature --debug --base .agents/skills/adlc/tests/test_adlc_verify.py::test_one_case
@@ -198,7 +196,7 @@ Cite a valid matching proof by its run number; run the base again only when no v
 ## The feature run of a code review
 
 `./adlc verify <slug> --debug --feature [<test module> ...]` runs in `code-review` and `code-security-review`, or in `resolve` for a covered missing-test-evidence finding.
-Code critics run this selection once, including the reader modules their search found;
+`./adlc critic launch` runs this selection once before it starts a code critic;
 other reviews assess and report final evidence pending.
 The resolve run must name that review in its persisted `reviews` target.
 The ordinary finding's heading includes `Missing test evidence` and its body states `Verification run: <number>`, with or without a trailing period, for a feature-debug run of that review within its interval.
@@ -218,8 +216,7 @@ If there is at least one failure and every failure matches, record each failure 
 The run stays failed, but it alone neither blocks review approval nor requires a resolve rerun.
 Otherwise open one `Missing test evidence` finding for the unexplained failure.
 Delivery still stops on failure.
-A Lead critic uses only the supplied evidence.
-Other reviewers read the proof labels and required selection from the full output or saved record without repeating the feature run for display.
+A critic uses only the supplied evidence and repeats no run.
 A repeat in `code-review` or `code-security-review` on the same tree, merge base, reader modules, active qualified content readers, and `--keyword` and `--marker` filters as the latest earlier feature run of that request starts no test case when that run `passed` with its required selection complete and the ordinary case retention still holds for its cases: the output ends `summary: reused: run <n> — …`, and the record gains an entry with `reused_from: <n>` and no new case outcome.
 The retention check reads a later failed or unfinished outcome of those cases and compares the original execution settings with a configuration probe that starts no case.
 A changed path, a different list of reader modules or active qualified content readers or filters, a later failure of one of the cases, changed execution settings, a failed or `incomplete` earlier run, `--rerun`, and any run in `resolve` start a new run.
@@ -244,9 +241,9 @@ The delivery decision still requires a current final report.
 Delivery can retain equivalent debug cases, but it compares all relevant original-to-candidate changes, including selected-target changes; feature-only invalidation cannot justify final retention.
 It records `scope: debug` and takes the heavy-run lock as the derived run does, except when every part it starts states `lock: none` (above), or when the configured safe-path exemption applies and preparation finds no required pytest work or applicable final command check.
 
-## pytest starts in a worker session
+## pytest starts in an agent session
 
-In a stage worker's session, every other pytest start of an ordinary tier runs as the equivalent `./adlc verify <slug> --debug ...` call, before collection, because that call records the run.
+In an agent session of an open stage, every other pytest start of an ordinary tier runs as the equivalent `./adlc verify <slug> --debug ...` call, before collection, because that call records the run.
 One argument contract applies:
 
 | pytest argument | What the start does |
@@ -259,14 +256,14 @@ One argument contract applies:
 
 The call runs as an argument list without a shell, in the repository root, and the pytest process exits with its exit status; `verify` refuses a whole tier and a selection outside the ordinary tiers, as a direct call does, and its entry is the entry of the direct call with the same selection.
 pytest loads a `-p` plugin at startup, before the check, but the recorded process never receives that option.
-One standalone plugin, `adlc_pytest_plugin.py` (bundled in the installed ADLC package and materialized into `.adlc/local/share/adlc/pytest_plugin/`), holds the case recorder, reachability recorder, and worker delegation check; `.venv`'s `_adlc_pytest_plugin.pth` and `.claude/settings.local.json` attach it without coupling product `conftest.py` files to ADLC.
+One standalone plugin, `adlc_pytest_plugin.py` (bundled in the installed ADLC package and materialized into `.adlc/local/share/adlc/pytest_plugin/`), holds the case recorder, reachability recorder, and direct-start check; `.venv`'s `_adlc_pytest_plugin.pth` and `.claude/settings.local.json` attach it without coupling product `conftest.py` files to ADLC.
 The recorder marks its pytest processes with `ADLC_RECORDED_RUN`, which the processes that their tests start inherit, so none of them delegates again.
 Opt-in suites configured in `.adlc/config.yml` `pytest_direct_opt_ins` (markers or environment variables) start pytest unchanged, because no selected run of a feature holds those tiers.
-A hand-started direct pytest wrapper recipe (such as a `make test` target) is refused inside a worker session when its options are outside the supported debug flags.
-A stage worker's start has a Claude Code, Codex, or Antigravity session binding, a branch that names a live workspace, an open run, and this repository's pytest configuration.
+A hand-started direct pytest wrapper recipe (such as a `make test` target) is refused inside such a session when its options are outside the supported debug flags.
+Such a start has a Claude Code, Codex, or Antigravity session binding, a branch that names a live workspace, an open run, and this repository's pytest configuration.
 Outside it: an operator's shell, CI, a harness with no verified variable, no open run, and a start without the variable or the configuration.
 
-Paid evaluation suites configured in `pytest_direct_opt_ins` start in the worker's own session only after the operator's actual answer approves the run scope and ceilings.
+Paid evaluation suites configured in `pytest_direct_opt_ins` start in the Lead's own session only after the operator's actual answer approves the run scope and ceilings.
 The run starts in one of two places:
 
 - The feature checkout, for the run of the feature's own code.
@@ -274,7 +271,7 @@ The run starts in one of two places:
   The guard does not apply to the detached copy, because a detached head names no branch.
   Remove the copy with `git worktree remove` after the run.
 
-The worker records the command, the exit status, and the report path in the feature's operator note, and shows the pass counts, the cost, and the report path to the operator.
+The Lead records the command, the exit status, and the report path in the feature's operator note, and shows the pass counts, the cost, and the report path to the operator.
 
 ## The delivery check
 
@@ -366,14 +363,13 @@ An interrupted case stays in `started` and `unfinished` with the command stop ca
 Preserve every completed result and observed phase failure.
 An unfinished required case, required collection, unresolved case failure, invalid evidence, or cleanup failure prevents success.
 The incomplete report separates pending collected cases from uncollected required modules whose case counts are unknown.
-Code critics repeat `./adlc verify <slug> --debug --feature` with the readers supplied for their review run.
+For an incomplete feature run of a code review, the Lead repeats `./adlc verify <slug> --debug --feature` with the readers of that run.
 Evidence from an earlier resolve run does not meet the current-run requirement.
 For a covered missing-evidence resolve, supply exactly the deduplicated union of `feature_reader_modules` from every covered finding's cited review run, including an empty union when all lists are empty.
 After an interruption, a repeat of the same command retains valid completed cases and runs the unfinished required work; no repeat starts automatically.
 `delivery_next_action` prints that repeat only when an interruption alone left required work unfinished on one known unchanged tree; a failure, invalid recorder evidence, an execution error, or an unresolved selection prints its cause instead.
-The worker invokes a printed repeat within the same open review, resolve, or close assignment, including `no-stops`.
-For delivery the repeat is a new outer `./adlc merge <slug>` invocation, with its own existing three-candidate limit, and needs no `delivery-repair` observation, resolve stage, or dispatch.
-Another dispatch adds no evidence when the same worker can continue valid unfinished work.
+The Lead invokes a printed repeat within the same open review, resolve, or close run, including `no-stops`.
+For delivery the repeat is a new outer `./adlc merge <slug>` invocation, with its own existing three-candidate limit, and needs no `delivery-repair` observation or resolve stage.
 When the printed action names a cause that requires a finding under [the feature run rule](#the-feature-run-of-a-code-review), a code review returns `do not ship` with one `Missing test evidence` finding that cites the latest attempt, a covered resolve closes the evidence finding only when the shared closure assessment confirms sufficient current evidence, otherwise retains it, cites the latest attempt, and records one `partial` pass with the stop reason; delivery follows its existing repair procedure and preserves incomplete evidence.
 The bounded human-readable failure tail does not cap complete case evidence.
 
@@ -487,8 +483,8 @@ A static-only command opens no `system-wait` with `reason: tests`; an explicit f
 Contention opens a `system-wait` with `reason: queue` immediately, while the waiter is still queued.
 Acquisition, expiry, or cancellation closes that row; only acquisition opens the `tests` row.
 This separates queue time from the run's own test duration.
-The optional `queue` mapping binds the row to its run, waiter PID/start identity, and verified driven assignment.
-Manual invocations with an open run also record queue time, without an assignment exemption.
+The optional `queue` mapping binds the row to its run and its waiter PID/start identity.
+Every invocation with an open run records queue time.
 Delivery after close writes no execution wait row.
 
 Every heavy caller retries nonblocking acquisition at most one second apart and ends acquisition after 4,500 seconds from its original start.
@@ -519,8 +515,8 @@ The brief parses this table: a stage without a row does not read this file.
 | Operation | Sections |
 | --- | --- |
 | plan review | Static and record checks |
-| implement | Static and record checks; Debugging runs; Base proof of a failure; pytest starts in a worker session |
+| implement | Static and record checks; Debugging runs; Base proof of a failure; pytest starts in an agent session |
 | code review | Debugging runs; Base proof of a failure; The feature run of a code review |
 | code security review | Debugging runs; Base proof of a failure; The feature run of a code review |
-| resolve | Static and record checks; Debugging runs; Base proof of a failure; The feature run of a code review; pytest starts in a worker session |
+| resolve | Static and record checks; Debugging runs; Base proof of a failure; The feature run of a code review; pytest starts in an agent session |
 | close | The delivery check |

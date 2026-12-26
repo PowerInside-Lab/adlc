@@ -2,11 +2,10 @@
 
 An observation states one process event when it occurs: a note in the
 recording party's own words, or an event a command saw. The record's
-`observations` list holds them, and the coordinator's gitignored state holds
+`observations` list holds them, and the gitignored local state holds
 the entries that wait for the next commit to copy them. One module owns the
 kinds, the shape, and the append rule, so the two lists cannot accept
-different entries, and the record validator can import it without the
-coordination module.
+different entries.
 
 A note is the recording party's own line. It holds no raw prompt, terminal
 output, issue text, personal identifier, or secret, because the record is

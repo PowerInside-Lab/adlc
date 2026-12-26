@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from _lifecycle_double import lead_session, own_feature
 
 from _repo import REPO_ROOT
 from adlc import execution, lifecycle, resources, state, workflow_rules, workspace
@@ -474,14 +475,17 @@ def test_last_verification_seq_refuses_non_positive_or_non_int_values(
 
 
 def test_prefixed_branch_persists_in_adlc_yml_and_resolves_workspace(
-    tmp_path: Path, git_template: Path, clone_repository: Callable[[Path, Path], None]
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ADLC keep-list item 2: a feature started on a prefixed branch (`dima/demo`)
     persists `branch` in `adlc.yml` and resolves the workspace and feature branch
     without misaddressing records."""
     import subprocess
 
-    from adlc import control, coordination
+    from adlc import control, driver_state
 
     clone_repository(git_template, tmp_path)
 
@@ -499,18 +503,11 @@ def test_prefixed_branch_persists_in_adlc_yml_and_resolves_workspace(
     _git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     _git("switch", "-c", "dima/demo")
 
+    lead_session(monkeypatch)
+    own_feature(tmp_path)
     assert (
         control.main(
-            [
-                "begin",
-                "specification",
-                "demo",
-                "--title",
-                "Demo feature",
-                "--tool",
-                "codex",
-                "--unlinked",
-            ],
+            ["begin", "specification", "demo", "--tool", "claude-code", "--unlinked"],
             root=tmp_path,
         )
         == 0
@@ -522,7 +519,7 @@ def test_prefixed_branch_persists_in_adlc_yml_and_resolves_workspace(
     assert workspace.feature_branch(tmp_path, "demo", ws.state) == "dima/demo"
     assert workspace.feature_branch(tmp_path, "demo") == "dima/demo"
     assert workspace.slug_for_branch(tmp_path, "dima/demo") == "demo"
-    assert coordination._branch_slug(tmp_path) == "demo"
+    assert driver_state._branch_slug(tmp_path) == "demo"
 
 
 def test_repair_implement_schema_preserves_stage_and_refuses_invalid_values() -> None:

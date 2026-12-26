@@ -13,8 +13,8 @@ model is at the cutoff when an active applicable window reaches its cutoff
 (98% used, or the operator's cutoff of its pool) and, for the default, its
 provider has no usable extra usage; a candidate without a reading never is,
 unless the operator blocked its pool with a cutoff of 0. One command reads the
-report once (`WorkerCoordinator.reading` in the driver), so a selection and
-its re-validation judge the same numbers.
+report once and passes it on, so a selection and its re-validation
+judge the same numbers.
 
 The operator's cutoffs are a fact of the operator's accounts, not of a
 repository, so they live in the operator's configuration directory
@@ -242,25 +242,6 @@ class Reading:
         return f"{name} {used:g}% used" + (
             f" (operator cutoff {cutoff}%)" if chosen else ""
         )
-
-    def text(self, pairs: Iterable[tuple[str, str]]) -> str:
-        """One line naming the remaining quota of each harness and model."""
-        parts: list[str] = []
-        missing = False
-        for tool, model in dict.fromkeys(pairs):
-            left = self.remaining(tool, model)
-            if left is None:
-                missing = True
-                parts.append(f"{tool} unavailable")
-                continue
-            over = self.at_cutoff(tool, model)
-            parts.append(
-                f"{tool} {left:g}% left" + (f" (at the cutoff: {over})" if over else "")
-            )
-        if all(part.endswith(" unavailable") for part in parts):
-            return "quota: unavailable; the policy order and the rotation apply"
-        suffix = "; the policy order and the rotation apply" if missing else ""
-        return "quota: " + ", ".join(parts) + suffix
 
     def report(self) -> list[str]:
         """One line per pool for `./adlc quota`: each active window's used

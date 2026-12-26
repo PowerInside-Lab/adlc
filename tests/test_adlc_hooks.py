@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 import yaml
+from _lifecycle_double import LEAD_PROCESS
 
 import adlc
 from _repo import SRC_ROOT
@@ -298,7 +299,7 @@ def _extract_anchored_args(command: str, launcher_token: str) -> list[str]:
 def test_the_matcher_covers_exactly_the_tools_the_hook_denies() -> None:
     """A tool in one and not the other is a boundary with no guard, or a guard
     with nothing behind it. Verifies checkout-anchored `if [ -x ... ]; then
-    exec ...; fi` hooks and `"onFailure": "continue"` on `record-event` only."""
+    exec ...; fi` hooks."""
     hooks = install._default_claude_hooks()
     assert set(
         next(
@@ -311,30 +312,15 @@ def test_the_matcher_covers_exactly_the_tools_the_hook_denies() -> None:
     launcher_token = '"$CLAUDE_PROJECT_DIR/.adlc/local/bin/adlc"'
     parser = control.build_parser()
     events = set()
-    for event_name, groups in hooks.items():
+    for groups in hooks.values():
         for group in groups:
             for handler in group["hooks"]:
                 cmd = handler["command"]
                 arguments = _extract_anchored_args(cmd, launcher_token)
-                is_telemetry = arguments[:2] == ["hook", "record-event"]
-                if is_telemetry:
-                    assert handler.get("onFailure") == "continue", (event_name, handler)
-                    assert "; then exec " not in cmd, cmd
-                    assert ">/dev/null 2>&1 || true; fi" in cmd, cmd
-                else:
-                    assert "onFailure" not in handler, (event_name, handler)
-                    assert f"; then exec {launcher_token} " in cmd, cmd
-                    events.add(parser.parse_args(arguments).event)
+                assert f"; then exec {launcher_token} " in cmd, cmd
+                events.add(parser.parse_args(arguments).event)
     assert {"pre-tool-use", "stop", "operator-question", "operator-answer"} <= events
 
-    coord_hooks = install._default_claude_coordinator_settings()["hooks"]
-    for groups in coord_hooks.values():
-        for group in groups:
-            for handler in group["hooks"]:
-                cmd = handler["command"]
-                assert f"; then exec {launcher_token} " in cmd, cmd
-                arguments = _extract_anchored_args(cmd, launcher_token)
-                assert parser.parse_args(arguments).event.startswith("coordinator-")
 
 
 def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
@@ -384,6 +370,55 @@ def test_an_upgrade_replaces_the_adlc_hooks_and_keeps_the_project_hooks(
             {"hooks": [{"type": "command", "command": project}]},
             *install._default_claude_hooks()["Stop"],
         ],
+    }
+
+
+def test_an_upgrade_removes_the_retired_hooks_and_files(tmp_path: Path) -> None:
+    """Keep-list 5 and 7 (AD-738): releases up to 0.2.55 registered a hook that
+    this release does not have, so each session event would run a failing
+    command. The upgrade keeps the project's own hook in the same event, and
+    removes no file through a symbolic link."""
+    launcher = '"$CLAUDE_PROJECT_DIR/.adlc/local/bin/adlc"'
+    retired = {
+        "type": "command",
+        "command": f"if [ -x {launcher} ]; then exec {launcher} hook record-event; fi",
+    }
+    own = {"type": "command", "command": "make notify"}
+    settings = tmp_path / ".claude/settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "SessionEnd": [{"hooks": [retired]}],
+                    "Notification": [{"hooks": [retired, own]}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside.md"
+    outside.write_text("the project's file\n", encoding="utf-8")
+    files = [tmp_path / name for name in install.RETIRED_FILES]
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}\n", encoding="utf-8")
+    files[0].unlink()
+    files[0].symlink_to(outside)
+    before = settings.read_bytes()
+    with pytest.raises(state.StateError):
+        install._materialize_self_share(tmp_path)
+    assert files[0].is_symlink() and all(path.is_file() for path in files)
+    assert outside.read_text(encoding="utf-8") == "the project's file\n"
+    assert settings.read_bytes() == before
+
+    files[0].unlink()
+    files[0].write_text("{}\n", encoding="utf-8")
+    install._materialize_self_share(tmp_path)
+    assert not any(path.exists() for path in files)
+    assert json.loads(settings.read_text(encoding="utf-8"))["hooks"] == {
+        "Notification": [{"hooks": [own]}],
+        **install._default_claude_hooks(),
     }
 
 
@@ -467,7 +502,7 @@ def test_codex_hook_argv_anchors_subdirectories_and_quotes_special_paths(
     writes with exit `0`."""
     import tomllib
 
-    from adlc import coordination
+    from adlc import lead
 
     # Checkout path intentionally includes spaces and shell metacharacters.
     checkout = tmp_path / "repo with spaces & $pecial"
@@ -500,14 +535,6 @@ def test_codex_hook_argv_anchors_subdirectories_and_quotes_special_paths(
                                 }
                             ],
                         },
-                        {
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": "./adlc hook record-event --tool codex >/dev/null 2>&1 || true",
-                                }
-                            ]
-                        },
                     ]
                 }
             }
@@ -515,21 +542,14 @@ def test_codex_hook_argv_anchors_subdirectories_and_quotes_special_paths(
         encoding="utf-8",
     )
 
-    argv = coordination.codex_hook_argv(
-        checkout, ("codex",), hooks_file=".codex/adlc-worker.hooks.json"
-    )
+    argv = lead.codex_hook_argv(checkout, ("codex",))
     hooks_arg = next(arg for arg in argv if arg.startswith("hooks="))
     parsed = tomllib.loads(hooks_arg)
     pre_groups = parsed["hooks"]["PreToolUse"]
     guard_cmd = pre_groups[0]["hooks"][0]["command"]
-    telemetry_cmd = pre_groups[1]["hooks"][0]["command"]
 
     quoted = shlex.quote(str(local_bin.resolve()))
     assert guard_cmd == f"if [ -x {quoted} ]; then exec {quoted} hook pre-tool-use; fi"
-    assert (
-        telemetry_cmd
-        == f"if [ -x {quoted} ]; then {quoted} hook record-event --tool codex >/dev/null 2>&1 || true; fi"
-    )
 
     for subdir in (checkout / "backend", checkout / "frontend"):
         for protected in (
@@ -559,89 +579,6 @@ def test_codex_hook_argv_anchors_subdirectories_and_quotes_special_paths(
             env={"PATH": "/usr/bin:/bin"},
         )
         assert allowed.returncode == 0, (subdir, allowed.stderr)
-
-
-def test_grok_coordinator_hooks_anchor_subdirectories_and_exit_zero_uninitialized(
-    tmp_path: Path,
-) -> None:
-    """ADLC keep-list item 2 (S3): rendered Grok coordinator frontmatter quotes
-    spaces and shell metacharacters in the checkout path, blocks direct
-    `orca orchestration check` with exit `2` from `backend/` and `frontend/`,
-    allows an ordinary shell command with exit `0`, and exits `0` when
-    `.adlc/local/bin/adlc` is absent (uninitialized clone)."""
-    from adlc import resources
-
-    checkout = tmp_path / "repo with spaces & $pecial"
-    (checkout / ".adlc" / "local" / "bin").mkdir(parents=True)
-    (checkout / "backend").mkdir()
-    (checkout / "frontend").mkdir()
-    local_bin = checkout / ".adlc" / "local" / "bin" / "adlc"
-    local_bin.write_text(
-        "#!/bin/sh\n"
-        f"export ADLC_CHECKOUT_ROOT={shlex.quote(str(checkout))}\n"
-        f"export PYTHONPATH={shlex.quote(str(SCRIPTS))}\n"
-        f'exec {shlex.quote(sys.executable)} -m adlc "$@"\n',
-        encoding="utf-8",
-    )
-    local_bin.chmod(0o755)
-
-    rendered = resources.render_coordinator("grok", checkout_root=checkout)
-    assert rendered.startswith("---\n")
-    frontmatter_text = rendered.split("---\n", 2)[1]
-    frontmatter = yaml.safe_load(frontmatter_text)
-    pre_shell_cmd = frontmatter["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    quoted = shlex.quote(str(local_bin.resolve()))
-    assert pre_shell_cmd == (
-        f"if [ -x {quoted} ]; then exec {quoted} hook coordinator-pre-shell --tool grok; fi"
-    )
-
-    blocked_payload = json.dumps(
-        {
-            "toolName": "run_terminal_command",
-            "toolInput": {"command": "orca orchestration check --terminal term_1"},
-        }
-    )
-    allowed_payload = json.dumps(
-        {
-            "toolName": "run_terminal_command",
-            "toolInput": {"command": "echo ok"},
-        }
-    )
-    for subdir in (checkout / "backend", checkout / "frontend"):
-        denied = subprocess.run(
-            ["/bin/sh", "-c", pre_shell_cmd],
-            cwd=subdir,
-            input=blocked_payload,
-            capture_output=True,
-            text=True,
-            check=False,
-            env={"PATH": "/usr/bin:/bin"},
-        )
-        assert denied.returncode == 2, (subdir, denied.stderr)
-
-        allowed = subprocess.run(
-            ["/bin/sh", "-c", pre_shell_cmd],
-            cwd=subdir,
-            input=allowed_payload,
-            capture_output=True,
-            text=True,
-            check=False,
-            env={"PATH": "/usr/bin:/bin"},
-        )
-        assert allowed.returncode == 0, (subdir, allowed.stderr)
-
-    # Control: uninitialized checkout without `.adlc/local/bin/adlc` exits 0.
-    local_bin.unlink()
-    uninitialized = subprocess.run(
-        ["/bin/sh", "-c", pre_shell_cmd],
-        cwd=checkout / "backend",
-        input=blocked_payload,
-        capture_output=True,
-        text=True,
-        check=False,
-        env={"PATH": "/usr/bin:/bin"},
-    )
-    assert uninitialized.returncode == 0, uninitialized.stderr
 
 
 def test_ad596_help_and_empty_operator_question_keep_affected_unloaded(
@@ -690,22 +627,13 @@ def test_ad596_help_and_empty_operator_question_keep_affected_unloaded(
 def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ADLC keep-list item 7 (AD-594): `.codex/adlc-worker.hooks.json` matches
-    `_default_codex_worker_hooks()` (`operator-turn-end --tool codex`, timeout
-    120), and a Codex worker turn ending with a checked question opens the
+    """ADLC keep-list item 7 (AD-594): a Codex turn ending with a checked question opens the
     shown-question record."""
-    from adlc import coordination, operator_record
-
-    checked_in = json.loads(
-        (SCRIPTS.parent / ".codex" / "adlc-worker.hooks.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert checked_in == install._default_codex_worker_hooks()
+    from adlc import lead, operator_record
 
     (repo / ".codex").mkdir(exist_ok=True)
     (repo / ".codex" / "adlc-worker.hooks.json").write_text(
-        json.dumps(checked_in), encoding="utf-8"
+        json.dumps(install._default_codex_worker_hooks()), encoding="utf-8"
     )
     local_bin = repo / ".adlc" / "local" / "bin" / "adlc"
     local_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -713,16 +641,14 @@ def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
         "#!/bin/sh\n"
         f"export ADLC_CHECKOUT_ROOT={shlex.quote(str(repo))}\n"
         f"export PYTHONPATH={shlex.quote(str(SCRIPTS))}\n"
-        f'exec {shlex.quote(sys.executable)} -m adlc "$@"\n',
+        f'exec {shlex.quote(sys.executable)} -c {shlex.quote(LEAD_PROCESS)} "$@"\n',
         encoding="utf-8",
     )
     local_bin.chmod(0o755)
 
     import tomllib
 
-    argv = coordination.codex_hook_argv(
-        repo, ("codex",), hooks_file=".codex/adlc-worker.hooks.json"
-    )
+    argv = lead.codex_hook_argv(repo, ("codex",))
     parsed = tomllib.loads(next(arg for arg in argv if arg.startswith("hooks=")))
     stop_cmd = parsed["hooks"]["Stop"][0]["hooks"][0]["command"]
 
@@ -807,3 +733,66 @@ def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
         SESSION_ID,
     )
     assert entry["shown"] and not entry["answered"]
+
+
+def test_ad595_same_second_answered_question_copies_once(repo: Path) -> None:
+    """ADLC keep-list items 2 & 7 (AD-595): a same-second answered question
+    (`shown == answered`), including one starting at the exact second an
+    earlier wait ended, writes one zero-duration `human-wait` row, marks the
+    entry copied, and appends no duplicate on later saves."""
+    from _lifecycle_double import SLUG
+
+    from adlc import operator_record
+
+    ws = state.load(repo, SLUG)
+    ws.state.setdefault("execution", []).append(
+        {
+            "seq": state.next_seq(ws.state),
+            "kind": "human-wait",
+            "started": "2026-11-13T15:00:00Z",
+            "ended": "2026-11-13T15:00:05Z",
+            "reason": "approval",
+        }
+    )
+    state.save(ws)
+
+    record = operator_record.record_path(repo, SLUG)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "terminal": "term_1",
+                        "session": "12345678-1234-1234-1234-123456789abc",
+                        "harness": "codex",
+                        "reason": "question",
+                        "shown": "2026-11-13T15:00:05Z",
+                        "answered": "2026-11-13T15:00:05Z",
+                        "copied": False,
+                    }
+                ],
+                "checks": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ws = state.load(repo, SLUG)
+    assert operator_record.copy_to(ws)
+    state.save(ws)
+    operator_record.mark_copied(ws)
+
+    saved_entries = json.loads(record.read_text(encoding="utf-8"))["entries"]
+    assert saved_entries[0]["copied"] is True
+
+    ws = state.load(repo, SLUG)
+    assert operator_record.copy_to(ws) == []
+    waits = [
+        row
+        for row in ws.state["execution"]
+        if row.get("kind") == "human-wait"
+        and row.get("started") == "2026-11-13T15:00:05Z"
+    ]
+    assert len(waits) == 1
+    assert waits[0]["ended"] == "2026-11-13T15:00:05Z"

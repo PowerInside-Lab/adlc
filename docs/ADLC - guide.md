@@ -315,9 +315,6 @@ To override any harness or model on a feature, ask an agent: for example, *"revi
 ADLC avoids a subscription that is almost used up.
 To keep a part of one for your own work, tell an agent: *"stop using Codex for ADLC at 90%"*.
 
-You can also ask for a separate **coordinator** when you start a feature.
-It gives each stage to a new agent instead of keeping one Lead.
-
 ### Visual UI design loop
 
 When your request names a design reference, or your project requires mockups, ADLC runs a dedicated visual loop, even under `no-stops`:

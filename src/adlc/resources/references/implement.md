@@ -20,12 +20,11 @@ Notes do not create requirements or approvals; the existing route keeps optional
 
 Execution rules
 
-- In Lead mode, the same author runs each selected author stage and follows the derived next action after its completion commit.
-  The per-assignment dispatch, worker-report, and new-session instructions below apply to coordinator mode.
-  A direct-route Lead implementation with no phase inventory keeps that shape; it creates no phase rows merely to support recovery.
+- The same Lead runs each selected author stage and follows the derived next action after its completion commit.
+  A direct-route implementation with no phase inventory keeps that shape; it creates no phase rows merely to support recovery.
   For planned phases, retain each phase's start, end, verification, completion, and separate commit.
-  When the context check requires replacement, save a checkpoint and reconcile ownership through `./adlc lead resume {{feature_slug}}`; a new session does not repeat a completed phase.
-  Before dispatch or an operator wait, persist HEAD, the pending action, decision references, and child references through the Lead commands or question hook.
+  When the session must be replaced, save a checkpoint and reconcile ownership through `./adlc lead resume {{feature_slug}}`; a new session does not repeat a completed phase.
+  Before a child launch or an operator wait, persist HEAD, the pending action, decision references, and child references through the Lead commands or question hook.
   After interruption or compaction, run `lead resume` before editing; follow its wait or collection command for an existing child.
   A sequential coding delegate supplies only the requested edits and summary, because the Lead owns stage and record transitions and the Git index.
   While that child can write, the Lead leaves the worktree and index to it; uncertain exit keeps that ownership pending.
@@ -36,32 +35,26 @@ Execution rules
 - Apply the plan review's remaining `Fix:` items in `## Author fixes` to the plan and code they name; decide `Note:` items addressed to implement.
 - Before writing code, read and apply `.adlc/local/share/adlc/references/simplicity.md` so design choices meet the shared simplicity criteria while they are made (the `simplicity-criteria` rule).
 - Follow the plan's phase order; each implement run covers one phase and ends in its own completion commit.
-  One worker takes the pending phases up to the next branch or issue precondition, for every complexity and risk.
-  An open question, or a workflow stop between implement runs, keeps the assignment at one phase.
-  That worker completes each phase's run, static verification, finish, and commit before opening the next implement run in the same session.
-  At `phase end` of a phase that is not the last of its assignment, `./adlc phase end` reads this session's log and prints its context check, saved on the run: `continue` when the latest context in use plus the largest phase growth of this session fits the limit, else `hand-off`.
-  A hand-off makes this phase the last of the assignment, so it owes the derived run below before `finish`, and the next session never tests this session's change.
-  After each phase commit, follow the next step that `./adlc commit` prints: begin the next phase in this session, or report `worker_done` now after a hand-off or the last assigned phase.
-  The worker reports once and starts no critic or successor stage.
+  Complete each phase's run, static verification, finish, and commit before opening the next implement run in the same session.
   Each phase ends in its completion commit after `./adlc verify {{feature_slug}}` runs static and record checks.
-  The last phase of the frozen inventory without a `done` implement entry, and the last phase of the saved assignment, also run `./adlc verify {{feature_slug}} --debug`, the derived cases of the change since the merge base with the feature's selected origin branch, which covers every earlier phase.
-  An earlier phase of a multi-phase assignment runs none; `finish` prints the phase at which the run is owed, and a one-phase assignment runs at its phase.
+  The last phase of the frozen inventory without a `done` implement entry also runs `./adlc verify {{feature_slug}} --debug`, the derived cases of the change since the merge base with the feature's selected origin branch, which covers every earlier phase.
+  An earlier phase runs none; `finish` prints the phase at which the run is owed.
   The derived run executes changed tests and applicable smoke cases and source audits to completion; configured safe paths with established absence of Python readers add no unrelated Python work (`verification.md`).
   It runs no other reader of the change and has no time limit.
   `finish` refuses the owing phase without a derived run of the current tree whose required selection completed, or with a failed case that no valid base proof matches.
   When the derived selection is empty, unresolved, or whole-tier, `finish` requires no derived run and prints that the delivery check owns those suites; named cases stay available for the phase's changed tests.
   Merge preparation runs the final selected tests after close.
   The bounded derived run retains valid outcomes to avoid repeating unchanged cases.
-  Other debugging runs named cases or modules through `./adlc verify {{feature_slug}} --debug <selection> ...`, and a stage worker's other ordinary-tier pytest start runs as that call; `references/verification.md` owns the derived run, the finish check, the selection forms, and the pytest argument contract.
+  Other debugging runs named cases or modules through `./adlc verify {{feature_slug}} --debug <selection> ...`, and any other ordinary-tier pytest start of the stage runs as that call; `references/verification.md` owns the derived run, the finish check, the selection forms, and the pytest argument contract.
   No stage invokes a whole suite or `./adlc verify --full` automatically.
   The delivery check of merge preparation runs the changed tests, the bounded selection, and applicable smoke cases, and defers a suite with a path that no rule can read to the batch run of `./adlc regression` after delivery, while that suite still runs the readers of its other paths; only an unresolved baseline or target needs its missing input repaired.
   Configured safe paths with established absence of Python readers add no unrelated Python smoke or global source-audit cases and skip lock admission when preparation finds no required pytest work or applicable final command check.
 - On a record with a frozen phase inventory, only an `implement` entry whose verdict is `done` satisfies an obligation.
 - When a phase cannot pass its checks and has diagnostic reports or evidence to commit on the branch, finish with `--verdict failed` (after `./adlc phase end` when a phase interval opened, or before `phase start` when failing before edits) and commit the selected files with `./adlc commit`, leaving unrelated edits untouched.
   Use `--verdict failed` so the next attempt can read the committed evidence.
-  A reset moves uncommitted work to a private ref, and `--verdict blocked` waits for an operator `stop-or-resume` decision.
+  `--verdict blocked` waits for an operator `stop-or-resume` decision.
   `--verdict failed` keeps the phase pending on planned and unplanned records alike, authorizes no `code-review` or `close`, requires no derived test run, and opens no operator hold.
-  In a multi-phase assignment, `./adlc commit` after a `failed` phase prints the immediate `worker_done` step instead of beginning the next phase, and a later `implement` run targets the pending phase on top of the committed evidence.
+  A later `implement` run targets the pending phase on top of the committed evidence.
 - A model-output evaluation that does not pass every clause of its pass rule asks no operator question: record the result in the operator note and finish the phase as `done`.
   `code-review` criterion 5(d) turns the recorded result into a finding, which the stops entry decides like any other finding.
 - When a phase fails any other check that its plan declares, ask the operator before `finish` and keep the run open: `./adlc question add {{feature_slug}} '<the failed check and its evidence>' --class engineering-structural --default '<accept the phase as done with the failed check>'`, then one native question under the `risk-acceptance` key that states the failed check and its evidence, written as [question-writing.md](question-writing.md) states ([Operator questions](operator-questions.md)).
@@ -99,18 +92,22 @@ Execution rules
   A separately metered run starts with the available dollars as its stop; a subscription-only instruction turn with no application work needs no paid-run record.
 - A phase that needs a person, unmerged work, or spending beyond the feature budget declares `Precondition:` directly after its estimate.
   Use `Precondition: branch <name> merged`, `Precondition: issue <KEY> done`, or `Precondition: operator approval`; state the reason, decision, and required action in Scope.
-  A branch or issue precondition ends the assignment before its phase, because the coordinator checks that external work before it dispatches the phase; an operator precondition stays inside the assignment, because operator approval belongs to the worker through the existing question, its display, and the user decision before that phase's `phase start`.
+  Before you begin that phase, check its branch or issue precondition, because a phase built beside unmerged work cannot be verified.
+  A branch holds when `git fetch --no-tags origin +refs/heads/<name>:refs/remotes/origin/<name>` succeeds and that ref is an ancestor of the feature's selected remote target.
+  An issue holds when Linear states it completed and its same-repository ADLC completion commit is an ancestor of that target.
+  While it is false or cannot be read, begin no run for that phase, record one `blocked` observation that names the work, report it to the operator without a question, and check again when the work can have merged.
+  For `Precondition: operator approval`, open or resume the question `Operator approval for <phase-id>` with `./adlc question add` before that phase's `phase start`, and record the operator's words.
   Paid work within the feature budget needs no plan-declared spending stop; only a needed increase opens the paid-run question ([Feature spending budget](record-protocol.md#feature-spending-budget)).
   On resume, reuse the latest substantive phase answer even if the operator changed the scope.
   Record `phase_action: proceed` with true default acceptance for the proposed scope, or `complete-changed` with false for directed completion of changed scope.
   An existing answer with no action is normalized only after reading its words, through `decide --phase-answer <D-id> --phase-action <action>`; cite the ID, words, and action in the operator note.
-  Restore scope documentation lost by reset and document omitted evidence; a documentation-only completion still opens and closes its authorized phase interval.
+  Document omitted evidence; a documentation-only completion still opens and closes its authorized phase interval.
   A substantive stop records `block` with false default acceptance and finishes blocked with the target and reason without a phase interval.
-  Run static and record checks, report unperformed tests as pending, commit, and report the successfully recorded block as a completed reporting task.
-  The blocked target ends the assignment and satisfies no phase obligation; the coordinator holds it for one stop-or-resume question, and only a later substantive phase answer can release it.
+  Run static and record checks, report unperformed tests as pending, and commit.
+  The blocked target satisfies no phase obligation: ask one `stop-or-resume` question before further work on it, and only a later substantive phase answer can release it.
   Keep unanswered or clarified questions open; a refusal alone grants no changed-completion permission.
   Checks outside the operator's scope change remain required.
-  When new work creates an interrupt, open the existing question, stop dependent work, and let the coordinator reassess the remaining scope.
+  When new work creates an interrupt, open the existing question, stop dependent work, and reassess the remaining scope after the answer.
 - Respect every approval stop the plan declares, and the holds the effective workflow states: stop and report at each one (the `approval-stops` rule).
   A plan-declared approval stop inside the open run is a recorded `product` question, because no completion marks that the run reached its stop: run `./adlc question add {{feature_slug}} 'approval: continue the implement run past its approval stop: <stop>' --class product --default stop`, show it with the question tool, and record the operator's answer with `./adlc question answer {{feature_slug}} <Q> --by user --decision '<the answer>' --default-accepted true|false`.
   After `go` the **same** run continues with no `begin` and no completion; after `stop`, finish the run as blocked with the reason.

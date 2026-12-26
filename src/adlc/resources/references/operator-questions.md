@@ -2,8 +2,8 @@
 
 This reference owns how an agent prepares, checks, shows, and explains a question to the operator.
 
-In Lead mode, the question hook first checkpoints the current revision, pending action, and existing decision references through the bound Lead.
-The operator answers in that Lead terminal.
+The question hook first checkpoints the current revision, pending action, and existing decision references through the bound Lead.
+The operator answers in the Lead terminal.
 Resume retains an unanswered decision; neither a background notice nor repeated resume supplies its answer.
 
 Only a decision of the closed operator list reaches the operator; the rule `operator-decides` in `SKILL.md` owns the list, and its keys mean:
@@ -15,19 +15,19 @@ Only a decision of the closed operator list reaches the operator; the rule `oper
 - `risk-acceptance`: a risk acceptance, a review skip included.
 - `acceptance`: the operator's verdict on the trial.
 - `merge`: the answer to the merge question.
-- `stop-or-resume`: a stop answer, a resume after it or after an exhausted attempt chain, and a start beside open blockers.
+- `stop-or-resume`: a stop answer, a resume after it, and a start beside open blockers.
 - `paid-run`: an increase needed when no dollars are available at a start or a run reached its stop with work remaining ([Feature spending budget](record-protocol.md#feature-spending-budget)); real-money payments and remote stack runs retain a separate question each time.
 - `outside-service`: the limits, credentials, and availability of an outside service, Orca included.
 
-Manual execution makes the operator the coordinator, so the operator also follows `Next →` and switches the model.
-A worker that cannot continue without a decision of this list opens it with `./adlc question add`, shows it in its own terminal with its question tool, records the answer with `./adlc question answer --by user`, and continues the stage in the same session; the coordinator shows no stage worker's question.
-A worker that cannot repair a failure of its own work, which no decision of the operator removes, reports it with its reason through `worker_done --outcome failed`, and the coordinator repairs it or resets the stage.
+When the Lead cannot continue without a decision of this list, it opens the decision with `./adlc question add`, shows it in its own terminal with its question tool, records the answer with `./adlc question answer --by user`, and continues the stage in the same session.
+A critic asks nothing: its questions return in its report.
+A failure that no decision of the operator removes is the Lead's to repair; when it cannot, it finishes the run as `failed` with the reason.
 
 ## Read the evidence first
 
 Before asking, read the relevant finding and enough supporting evidence to explain the choice.
 Read only what the decision needs, including an earlier decision that changes the available actions.
-A compact finding title is an index to that evidence, not a substitute: asking from the title made the operator reconstruct facts the worker had not read.
+A compact finding title is an index to that evidence, not a substitute: asking from the title made the operator reconstruct facts the agent had not read.
 State only what the evidence establishes, and name missing evidence explicitly.
 A completed review establishes its findings and scope; the location of remaining risks and when they might be discovered remain unknown.
 Describe future checks as planned evidence, without predicting what they will reveal or cover, because their results are not observed yet.
@@ -78,7 +78,7 @@ A passed Claude Code check records the display: in a feature worktree under Orca
 A passed Codex check records nothing yet, because it runs before the question is on the screen: it saves only a digest of the question, and the record opens when the turn ends with that question as one line of its last message.
 Structural validity does not prove clarity, factual accuracy, one meaningful decision, or complete consequences; instruction evaluation and review assess those properties.
 Trial freezing, evidence fingerprints, part bindings, and answer-recording prerequisites remain in lifecycle commands.
-[Harness hooks](orca.md#harness-hooks-and-manual-codex-sessions) covers ordinary sessions and the coordinator's hook loading.
+[Harness hooks](orca.md#harness-hooks-and-manual-codex-sessions) covers how a session loads these hooks.
 
 ## Show the question and wait for the answer
 
@@ -86,24 +86,21 @@ A failed check reaches the operator only through a decision of the closed list, 
 Every repair remains the agents' responsibility under `question-policy` and `operator-decides`.
 
 A question to the operator exists only when the question tool shows it, or when a Codex turn ends with its checked question as one line of its last message.
-The hook of that display writes the record of the shown question, the one statement that the operator has a pending decision, and the operator waits from that display until the answer (`coordinator-contract.md`).
+The hook of that display writes the record of the shown question, the one statement that the operator has a pending decision, and the operator waits from that display until the answer.
+That record, `<features_dir>/<slug>/.operator-question.json`, which Git ignores, holds the terminal, the session, the harness, the decision, and the instants of the display and the answer, and no text of the question or the answer.
+A repeated display of the same question keeps the open entry and its first display instant.
+The next author command writes each answered entry into the lifecycle record as one closed `human-wait`; a question after the close entry, such as the merge question, is shown and not written there, because it lies outside the execution window (`close.md`).
 The record closes at the operator's answer: the dialog's answer, or the operator's next message in that terminal; a dialog that closes with no answer, and a message that Orca or ADLC sends to the terminal, close nothing.
 No command opens or closes an operator wait around a question, and any other question typed as plain text has no record, so no control waits for it.
 A Grok agent has no question hook, so its question has no record and reports show `unavailable` for human wait.
 An Antigravity author uses its native question tool (`ask_question`) and has no question hook or `.operator-question.json` entry; when Antigravity author commands (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, or Lead session handover, with initial availability probed at `begin`) save the record, ADLC reads answered `ask_question` timestamps from the verified session transcript (`transcript.jsonl`) and writes closed `human-wait` rows without storing question or answer text, or marks human wait `unavailable` when the transcript cannot be read.
-Coordinator `orca record` copies only `.operator-question.json` hook entries and does not read Antigravity transcripts.
-Before a reset, stop, usage-limit switch, or next writer, ADLC reads `observation.agentWait` from Orca's `worker-show` for that assignment.
-A non-null value holds the worker; null permits the ordinary checks.
-An absent field or an unmatched Dispatch holds automatic reset and stop with an inspection command, because Orca could not check the wait.
-A proved exit or a closed terminal releases this hold, and unavailable wait evidence does not block an accepted completion.
-
-The worker owns the explanation and its factual accuracy, and asks in its own terminal in manual and driven execution alike (`coordinator-contract.md`).
+The Lead owns the explanation and its factual accuracy, and asks in its own terminal.
 Use the harness's native question tool to ask the operator; a Codex presenter asks in plain text instead.
 Outside Plan mode, Codex 0.164.0 closes its `request_user_input` form after 120 seconds with an empty answer, and no setting changes that, so an operator who was away never saw the question.
 ADLC therefore launches Codex with that form turned off (`features.default_mode_request_user_input=false`).
 The Codex presenter writes plain-language context paragraphs when needed, a header, one natural question, and two or three choices, each a label and its consequence.
 It checks that question first: it pipes the `request_user_input` payload that the form would have received into `./adlc hook operator-question`, where exit 0 passes and exit 2 names the violated rule.
-It places any multi-paragraph context above the checked one-line question in the final message of its turn, writes the checked question as one line so turn-end line matching opens the record, puts the header and the choices on their own lines, and ends the turn without `worker_done`.
+It places any multi-paragraph context above the checked one-line question in the final message of its turn, writes the checked question as one line so turn-end line matching opens the record, puts the header and the choices on their own lines, and ends the turn.
 The operator answers in that terminal's input line, and the reply is the answer; the wait has no time limit.
 Stop dependent work while a required answer is pending.
 An async response, an empty result, cancellation, a timeout, or a preselected choice cannot answer a required decision or grant approval or acceptance: none proves the operator took the required decision.
@@ -111,7 +108,6 @@ An async response, an empty result, cancellation, a timeout, or a preselected ch
 A Claude Code presenter calls its `AskUserQuestion` tool directly, with no command before or after it: the tool's hook checks the question and records its display ("The structure check").
 Put the plain-language context, practical consequence, and one question inside the dialog's `question` text (as short paragraphs separated by blank lines) rather than only in preceding chat text, because a notification or dialog view can hide earlier chat text.
 After an empty, timed-out, or cancelled return, the decision stays pending and no answer exists; the operator's next message in that terminal, or an explicit request to show the question again, decides what follows.
-No coordinator terminal input is available on the installed transport, because it cannot prove that a restoration request would neither append to nor submit operator text.
 
 Use the native dialog, or the Codex final message, for required questions, approvals, and acceptance.
 For acceptance, request the operator's verdict through an explicit submitted option, the dialog's free-text input, or the Codex input line.

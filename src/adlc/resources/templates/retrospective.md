@@ -18,8 +18,7 @@ An ordinary approval wait is not a problem, and "not measured" is not a cost.
 An observation without a recorded cost is not a problem item: `adlc.yml` keeps it, and you write no other record of it.
 One numbered item per problem, in this form:
 1. **<the problem, in one line>** — cost: <the measured cost>; source: <the record location of that cost: an `adlc.yml` observation or wait by its instant, a verification run by its number, a held start, or a review finding>[; owner: <KEY> when an eligible open issue owns it].
-A number supports a problem; a number alone is not a problem.
-A recorded coordinator `assessment` note is read and used; a problem that rests on it cites that note.>
+A number supports a problem; a number alone is not a problem.>
 
 ## Follow-ups
 

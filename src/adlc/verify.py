@@ -7320,135 +7320,6 @@ def _resolve_feature_permission(
         )
 
 
-def test_evidence_progress(ws: Workspace, reviews: list[str]) -> dict[str, Any] | None:
-    """Read one partial pass's evidence without changing verification or authority."""
-    progress: dict[str, Any] = dict(
-        status="unavailable",
-        resolve_pass=None,
-        review_runs=None,
-        verification_run=None,
-        result=None,
-        pending_cases=None,
-        total_known=None,
-        reason="no relevant verification attempt is available",
-    )
-    try:
-        covered = [
-            entry
-            for entry in workflow_rules.open_reviews(ws.state)
-            if entry.get("review") in reviews
-        ]
-        passes = {
-            row["seq"]: row
-            for entry in covered
-            for row in entry.get("resolution", [])
-            if row.get("outcome") == "partial"
-        }
-        if not passes:
-            return None
-        latest = passes[max(passes)]
-        progress["resolve_pass"] = latest["seq"]
-        runs, warning = _load_records(_records_path(ws.root, ws.slug))
-        if warning:
-            progress["reason"] = "verification evidence is unreadable or malformed"
-            return progress
-        originals = {
-            path: missing_evidence_requirements(ws, [path], runs) for path in reviews
-        }
-        cited = [run for group in originals.values() for run in group]
-        if not cited:
-            return None
-        if any(
-            not all(isinstance(module, str) for module in run["feature_reader_modules"])
-            for run in cited
-        ):
-            raise ValueError("invalid readers")
-        readers = {module for run in cited for module in run["feature_reader_modules"]}
-        progress["review_runs"] = {
-            path: sorted({run["seq"] for run in group})
-            for path, group in originals.items()
-            if group
-        }
-        attempts = [
-            run
-            for run in runs
-            if run.get("scope") == "debug"
-            and run.get("stage") == "resolve"
-            and isinstance(run.get("feature_reader_modules"), list)
-            and set(run["feature_reader_modules"]) == readers
-            and latest["started"]
-            <= run.get("started", "")
-            <= run.get("finished", "")
-            <= latest["finished"]
-        ]
-        if not attempts:
-            return progress
-        attempt = max(attempts, key=lambda run: run["seq"])
-        suites = attempt["suites"]
-        if (
-            type(attempt["seq"]) is not int
-            or attempt["result"] not in ("passed", "failed", "incomplete")
-            or not isinstance(suites, dict)
-            or set(suites) != set(SUITES)
-        ):
-            raise ValueError("invalid attempt")
-        pending = 0
-        total_known = True
-        for value in suites.values():
-            if not isinstance(value, dict):
-                raise ValueError("invalid suite")
-            for key in ("pending", "missing_required"):
-                if not isinstance(value[key], list) or not all(
-                    isinstance(node, str) for node in value[key]
-                ):
-                    raise ValueError("invalid case list")
-            if not all(is_valid_node_id(node) for node in value["pending"]):
-                raise ValueError("invalid case identity")
-            uncollected = value["uncollected"]
-            if (
-                not isinstance(uncollected, (list, dict))
-                or not all(isinstance(module, str) for module in uncollected)
-                or value["collection"] not in ("complete", "incomplete", "pending")
-            ):
-                raise ValueError("invalid collection evidence")
-            pending += len(set(value["pending"]))
-            total_known &= not (
-                value["missing_required"]
-                or _uncollected_modules(value)
-                or value["collection"] != "complete"
-            )
-        tree = affected.tree_hash(ws.root, ws.slug)
-        before, after = attempt.get("tree_before"), attempt.get("tree_after")
-        current = (
-            isinstance(before, str)
-            and bool(before)
-            and before != "unknown"
-            and before == after == tree
-        )
-        progress.update(
-            status="current" if current else "historical",
-            verification_run=attempt["seq"],
-            result=attempt["result"],
-            pending_cases=pending,
-            total_known=bool(total_known),
-            reason=(
-                "the tested tree matches the checkout"
-                if current
-                else "the tested tree is changed, unknown, or no longer matches the checkout"
-            ),
-        )
-    except (OSError, StateError, ValueError, KeyError, TypeError, AttributeError):
-        progress.update(
-            status="unavailable",
-            verification_run=None,
-            result=None,
-            pending_cases=None,
-            total_known=None,
-            reason="relevant verification evidence is unreadable or malformed",
-        )
-    return progress
-
-
 def require_resolved_test_evidence(
     ws: Workspace, reviews: tuple[str, ...]
 ) -> list[str]:
@@ -7985,17 +7856,14 @@ class PhaseTestCheck:
     accepted: list[str] = field(default_factory=list)
 
 
-def phase_run_owed_at(
-    ws: Workspace, phases: list[str], assigned: list[str]
-) -> str | None:
+def phase_run_owed_at(ws: Workspace, phases: list[str]) -> str | None:
     """The later phase at which the derived run is owed, or `None` when the
     run completing `phases` owes it.
 
     One derived run covers the change since the merge base, so it tests every
     earlier phase that ran none. The run is owed at the last phase of the
-    frozen inventory that has no `done` implement entry, and at the last phase
-    of the saved driver assignment `assigned`; a record with neither owes it at
-    every phase. A one-phase assignment therefore runs at each phase.
+    frozen inventory that has no `done` implement entry; a record with none
+    owes it at every phase.
     """
     done = {
         phase
@@ -8010,30 +7878,20 @@ def phase_run_owed_at(
         for item in ws.state.get("phases") or []
         if isinstance(item, dict) and item.get("id") and item["id"] not in done
     ]
-    owed = [
-        last
-        for last in (
-            max(remaining, key=phase_key) if remaining else None,
-            assigned[-1] if assigned else None,
-        )
-        if last
-    ]
-    if not owed or set(owed) & set(phases):
-        return None
-    return owed[-1]
+    owed = max(remaining, key=phase_key) if remaining else None
+    return None if owed in phases else owed
 
 
 def phase_test_problems(
     ws: Workspace,
     run: dict[str, Any],
     phases: list[str] | None = None,
-    assigned: list[str] | None = None,
 ) -> PhaseTestCheck:
     """Whether the open implement `run` tested the feature's change with one
     derived debug run of the current tree with complete required evidence, when it completes the phase
     that owes the run (`phase_run_owed_at`).
 
-    An implement assignment that ran no test left its broken test for a later
+    An implement run that ran no test left its broken test for a later
     stage, so the completion reads the latest change-derived debug entry of
     this run and of the phase it closed last (`_attributed_phase`), without a
     `-k` or `-m` narrow. That entry tested the current tree from the current
@@ -8052,7 +7910,7 @@ def phase_test_problems(
     owed_at = (
         None
         if run.get("repair") is True
-        else phase_run_owed_at(ws, phases or [], assigned or [])
+        else phase_run_owed_at(ws, phases or [])
     )
     if owed_at is not None:
         return PhaseTestCheck(
@@ -8395,9 +8253,9 @@ def _record_writer(ws: Workspace) -> Iterator[None]:
     around the checks, so a long check does not hold it. Without it, a
     command that saves between the reload and the save is erased, such as a
     spending reservation of `./adlc spend start`."""
-    from adlc import coordination
+    from adlc import driver_state
 
-    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
         yield
 
 
@@ -8441,9 +8299,7 @@ def _open_wait(
             for row in rows
         ):
             return
-        from adlc import coordination
-
-        identity = coordination.queue_wait_identity(current, run) if reason in ("queue", "tests") else None
+        identity = queue_wait_identity(run) if reason in ("queue", "tests") else None
         seq = state.next_seq(current.state)
         rows.append(
             {
@@ -11975,3 +11831,14 @@ def _build_pytest_invocation(
     child_env = _disable_git_fsmonitor(child_env)
     targets = modules if request["collect"] else cases or modules
     return tuple([*command, *targets]), child_env
+
+
+def queue_wait_identity(run: dict[str, Any]) -> dict[str, Any] | None:
+    """Bind the waiting command by its own process."""
+    from adlc import worker_observation
+
+    processes = worker_observation._processes()
+    process = processes.get(os.getpid()) if processes is not None else None
+    if process is None:
+        return None
+    return {"run_seq": run["seq"], "pid": os.getpid(), "process_start": process[1]}

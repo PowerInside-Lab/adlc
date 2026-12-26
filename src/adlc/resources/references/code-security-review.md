@@ -11,16 +11,15 @@ Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared
 
 Purpose: verify in code every mitigation the plan security review approved. Runs after the code review and is the last review of the feature: nothing changes the code after its verdict except the code's `resolve` cycle, which covers both code reviews and re-applies these criteria. Skip only with an explicit risk-acceptance note from the user, recorded as a decision.
 
-Execution mode
+Who runs this review
 
-In Lead mode, the bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
+The bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
 The critic writes only the assigned report; the supervisor writes the request-bound result artifact after exit.
 Put verdict, findings, earlier-finding checks, and process observations in that report.
 The Lead collects the artifact and imports the report, its verdict and findings, measured identity, and usage once with `child accept`.
 Process observations remain in the bound report for the Lead to record through the existing observation command when needed.
 The critic runs no lifecycle command and makes no commit, because the Lead owns the validated record transaction; on a collision or missing check, return the evidence in the report for the Lead to resolve.
-The verification commands, record writes, and completion procedure in this guide and the generic brief apply to coordinator or manual mode; a Lead critic assesses the supplied checks and reports missing evidence instead.
-Review criteria and report format apply in every mode.
+The Lead runs the verification commands, record writes, and completion that this guide names; the critic assesses the supplied checks and reports missing evidence.
 
 Inputs
 
@@ -44,12 +43,12 @@ Verification
 - Apply [the feature run rule](verification.md#the-feature-run-of-a-code-review) to the review selection.
   Cite each failure and base run without a finding only for a complete selection with all suites finished, all pytest failures proven and all selected project checks passed.
   Keep the separate mitigation checks below.
-- Run the focused negative test for every applicable mitigation at a trust boundary in the threat model, as named cases with `./adlc verify {{feature_slug}} --debug <node-id> ...`.
-  Record each command and its exact counts in this review report.
+- For every applicable mitigation at a trust boundary in the threat model, find its focused negative test and that test's result in the supplied runs.
+  Record the test and its run number in this review report; when no supplied run holds the test, name it for the Lead to run with `./adlc verify {{feature_slug}} --debug <node-id> ...`.
   A missing or ineffective test for such a mitigation is a finding;
   a general automated-check result does not replace this focused security evidence.
-- Run `./adlc verify {{feature_slug}}` for static and record checks and cite its run number.
-  Start no whole tier, because the final selected check belongs to merge preparation.
+- Cite the number of the supplied static and record run.
+  No review needs a whole tier, because the final selected check belongs to merge preparation.
 
 Output
 
@@ -63,8 +62,7 @@ Output
 
 Boundaries
 
-- In coordinator or manual mode, a critic reports and never converses: it writes the review report and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
+- A critic reports and never converses: it writes its assigned report, edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
 - Do NOT fix anything. Report only; the `resolve` cycle remediates.
 - If you cannot determine whether a mitigation is sufficient, flag it "needs human review"; do not guess.
 

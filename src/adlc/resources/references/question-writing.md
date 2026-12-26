@@ -36,7 +36,7 @@ Leave out these things in particular:
   If a qualified changed-content reader is unfinished, the merge check is incomplete and merges nothing: use the printed repair or repeat procedure.
 - What is true of every feature, such as the full test run that follows every merge.
 - How you got here: earlier attempts, repairs that worked, the order of events.
-- What the process records: which wait stays open, what you write down, which worker reports to which.
+- What the process records: which wait stays open and what you write down.
 
 Leaving a fact out is different from squeezing it in.
 Do not cut sentences into fragments, chain clauses with semicolons, or pack more facts into brackets.

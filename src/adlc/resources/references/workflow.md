@@ -81,13 +81,13 @@ Reads neither invoke a chooser nor change the selected route.
 
 ## Later answers
 
-A plan or implement worker whose work shows a sign of a design decision that the specification answered "no" records it with `./adlc design-decision <slug> '<the design decision>'` (`references/implement.md`).
-The command records the answer "yes" as a decision at the worker's stage, and recalculates automatic routes with the table above from the saved answers with that change and the current risk; an explicit route choice of the operator stays effective, and the command names the calculated route beside it.
+A Lead whose plan or implementation shows a sign of a design decision that the specification answered "no" records it with `./adlc design-decision <slug> '<the design decision>'` (`references/implement.md`).
+The command records the answer "yes" as a decision at the current stage, and recalculates automatic routes with the table above from the saved answers with that change and the current risk; an explicit route choice of the operator stays effective, and the command names the calculated route beside it.
 It records only "yes": a later "no" removes no stage, because the route already holds the reviews that the specification's answers gave.
 Status and the stage brief show the changed answer with its named thing, its stage, and its decision.
 When the route then runs `plan`, the record has no `plan` entry, and a phase is pending or added by a resolve, `next` names `plan`, also after a code review; `implement` waits for the reviews that the effective route requires.
 A feature whose implementation is complete keeps its next stage.
-A record whose latest specification saved no answers has no answer to change: the operator answers one `engineering-structural` question for the route entry, which the worker records with `./adlc workflow`.
+A record whose latest specification saved no answers has no answer to change: the operator answers one `engineering-structural` question for the route entry, which the Lead records with `./adlc workflow`.
 A re-specification states its own answers, so an earlier statement does not apply to it.
 A changed rule of the product is a `product` question to the operator, not a command.
 

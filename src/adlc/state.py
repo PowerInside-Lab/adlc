@@ -199,7 +199,7 @@ def load(root: Path, slug: str) -> Workspace:
     if not path.is_file():
         raise StateError(
             f"no workspace at {path.relative_to(root)}",
-            f"open the feature with `./adlc begin specification {slug} --tool <tool>`",
+            f"start the feature with `./adlc orca start {slug}`",
         )
     try:
         raw = path.read_bytes()

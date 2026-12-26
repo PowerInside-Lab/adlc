@@ -68,7 +68,7 @@ _VALUES = ("trivial", "standard", "complex")
 #: A judgment's two answers.
 _YES_NO = ("yes", "no")
 #: The longest reason kept from a chooser answer: one sentence that names the
-#: rule applied. A reason the coordinator types keeps its length.
+#: rule applied.
 REASON_LIMIT = 160
 
 #: Markdown emphasis, removed from a line before the answer pattern reads it.
@@ -90,7 +90,6 @@ _SESSION_VARIABLES = (
     runtime_identity.LAUNCH_TOOL,
     runtime_identity.LAUNCH_MODEL,
     runtime_identity.LAUNCH_EFFORT,
-    runtime_identity.DRIVER_RUN,
 )
 
 
@@ -125,14 +124,12 @@ JUDGMENTS: dict[str, Question] = {
         ("exact-request", "Exact request"),
     )
 }
-#: The coordinator and the continuing Lead share levels but assess different work.
-SPECIFICATION_NEED = Question(
+LEAD_NEED = Question(
     "need",
     CRITERIA_PATH,
-    "## Specification need",
+    "## Lead need",
     (*policy.SPECIFICATION_NEEDS, policy.INSUFFICIENT_EVIDENCE),
 )
-LEAD_NEED = replace(SPECIFICATION_NEED, heading="## Lead need")
 
 
 @dataclass(frozen=True)

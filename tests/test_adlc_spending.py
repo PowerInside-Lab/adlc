@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _lifecycle_double import LEAD_PROCESS, import_review
 from test_adlc_control import (
     _PLAN,
     _REVIEW_WITHOUT_FINDINGS,
@@ -24,10 +25,19 @@ from test_adlc_control import (
     read,
     run,
 )
+from test_adlc_control import committed_template as committed_template
 from test_adlc_control import measured_git_reads as measured_git_reads
 from test_adlc_control import repo as repo
 
-from adlc import commit, control, coordination, install, spending, state, workspace
+from adlc import (
+    commit,
+    control,
+    driver_state,
+    install,
+    spending,
+    state,
+    workspace,
+)
 from adlc.state import StateError
 
 LOCAL = "http://127.0.0.1:8100"
@@ -65,21 +75,7 @@ def _plan_reviewed(root: Path) -> None:
         )
         == 0
     )
-    _write(root, "docs/features/demo/plan-review.md", _REVIEW_WITHOUT_FINDINGS)
-    assert run(root, "begin", "plan-review", "demo", *AUDIT_ARGUMENTS) == 0
-    assert (
-        run(
-            root,
-            "finish",
-            "demo",
-            "--verdict",
-            "approve",
-            "--notes",
-            "Clean.",
-            *AUDIT_ARGUMENTS,
-        )
-        == 0
-    )
+    import_review(root, "plan-review", _REVIEW_WITHOUT_FINDINGS)
     approve_owed(root)
 
 
@@ -182,18 +178,12 @@ def _grant(
     )
 
 
-def _restart(root: Path, *, replaces: bool = False) -> None:
+def _next_run(root: Path) -> None:
+    """Give the open run another number, as the run of a later stage has."""
     ws = state.load(root, "demo")
-    old = copy.deepcopy(spending._open_run(ws.state))
-    assert old
-    control.abandon_interrupted_run(ws)
-    ws.state["execution"].append(
-        {
-            **old,
-            "seq": state.next_seq(ws.state),
-            **({"replaces": old["seq"]} if replaces else {}),
-        }
-    )
+    run_row = spending._open_run(ws.state)
+    assert run_row
+    run_row["seq"] = state.next_seq(ws.state)
     state.save(ws)
 
 
@@ -203,7 +193,7 @@ def test_budget_survives_stages_and_requires_only_the_exact_increase(
     _begin_implement(repo)
     assert _start(repo) == 0
     assert run(repo, "spend", "end", "demo", "P1", "--usd", "30") == 0
-    _restart(repo)
+    _next_run(repo)
     ws = state.load(repo, "demo")
     spending._open_run(ws.state)["stage"] = "resolve"
     # The deterministic spending owner needs an eligible stage, not a live review.
@@ -393,7 +383,7 @@ def test_unknown_lower_bound_and_overrun_are_retained_without_clipping(
 def test_later_stage_can_settle_an_earlier_open_reservation(repo: Path) -> None:
     _begin_implement(repo)
     assert _start(repo) == 0
-    _restart(repo)
+    _next_run(repo)
     assert spending.unended(read(repo)) == []
     assert spending.totals(read(repo))["available"] == 0
     assert run(repo, "spend", "end", "demo", "P1", "--usd", "12.000001") == 0
@@ -411,25 +401,6 @@ def test_refused_requests_count_provider_charge(repo: Path) -> None:
     assert _start(repo, units="5", calls="5") == 0
     assert run(repo, "spend", "end", "demo", "P1", "--calls", "5", "--usd", "0") == 0
     assert spending.totals(read(repo))["accounted"] == 0
-
-
-def test_spending_closure_is_idempotent_and_keeps_referenced_ids_occupied(
-    repo: Path,
-) -> None:
-    _begin_implement(repo)
-    baseline = read(repo)
-    assert _grant(repo, _question(repo)) == 0
-    assert _start(repo) == 0
-    snapshot = read(repo)
-    restored = copy.deepcopy(baseline)
-    spending.retain_spending(restored, snapshot)
-    spending.retain_spending(restored, snapshot)
-    assert restored["paid_runs"] == snapshot["paid_runs"]
-    assert restored["decisions"] == snapshot["decisions"]
-    assert spending.record_problems(restored) == []
-    assert state.next_id(restored, "Q") == "Q2"
-    assert state.next_id(restored, "D") != snapshot["decisions"][-1]["id"]
-    assert spending.totals(restored)["available"] == 0
 
 
 def test_secret_shaped_basis_is_refused(
@@ -488,7 +459,7 @@ def test_decision_write_cannot_erase_a_spending_reservation(
     writer.start()
     try:
         assert loaded.wait(10)
-        monkeypatch.setattr(coordination, "LOCK_WAIT_SECONDS", 0.2)
+        monkeypatch.setattr(driver_state, "LOCK_WAIT_SECONDS", 0.2)
         _refused(capsys, repo, lambda: _start(repo), "caller")
     finally:
         release.set()
@@ -525,7 +496,7 @@ def test_a_stale_commit_snapshot_cannot_erase_a_spending_reservation(
         "note": note,
         "copied": False,
     }
-    driver = workspace.workspace_dir(repo, "demo") / coordination.STATE_FILE
+    driver = workspace.workspace_dir(repo, "demo") / driver_state.STATE_FILE
     body = {"slug": "demo", "worktree": str(repo), "observations": [pending]}
     driver.write_text(json.dumps(body), encoding="utf-8")
 
@@ -744,7 +715,7 @@ sys.exit(17)
 
 def _persona_command(root: Path, *options: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "adlc", *_persona_argv(*options)],
+        [sys.executable, "-c", LEAD_PROCESS, *_persona_argv(*options)],
         cwd=root, capture_output=True, text=True,
         env={**os.environ, "PYTHONPATH": str(Path(control.__file__).parents[1])},
     )

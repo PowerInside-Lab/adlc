@@ -27,7 +27,7 @@ At specification completion and a later risk correction, the transition into hig
 An explicit stops choice made while risk is already high remains effective.
 Outside that transition, startup and recalculation at high risk promote only non-user-explicit choices.
 Both fixed parts skip all workflow judgments; complexity and route-answer validation remain independent.
-`./adlc workflow <slug> --route <entry> --stops <entry>` changes either part; `./adlc status <slug>`, the brief, and the coordinator print the effective block: the workflow, its stages, its approvals, every override, and the next stage.
+`./adlc workflow <slug> --route <entry> --stops <entry>` changes either part; `./adlc status <slug>` and the brief print the effective block: the workflow, its stages, its approvals, every override, and the next stage.
 Selecting a calculated value also records an explicit choice, so a later recommendation cannot replace it.
 Repeating an already explicit, unchanged choice remains a no-op refusal.
 
@@ -42,9 +42,9 @@ In `end-only` and `no-stops` the values apply without a question, and the end re
 
 | Approval | Subject | Opens | Presenter | Answers and effect |
 | --- | --- | --- | --- | --- |
-| `specification` | The feature specification | After the specification's last critic reports clean or its resolve closes the findings; after the specification itself when the route entry runs no critic | The worker that finished, in its terminal | `go` records the approval; `stop` records the reason and holds the feature; `explain` repairs missing context and keeps the approval owed |
+| `specification` | The feature specification | After the specification's last critic reports clean or its resolve closes the findings; after the specification itself when the route entry runs no critic | The Lead, in its terminal | `go` records the approval; `stop` records the reason and holds the feature; `explain` repairs missing context and keeps the approval owed |
 | `plan` | The plan | After the plan's last critic, before `implement` | The same | The same |
-| `merge` | Delivery of the feature into the named repository and target branch, with its authorized pushes and Linear completion | After `close` and its commit, before the merge check | The Lead or close worker (`close.md`) | `./adlc approve <slug> --object merge --prepared <proposal-id> --answer go --summary "<delivery summary>"` saves authority in the local Git delivery ref (even while temporarily ineligible), and `./adlc merge <slug>` checks and delivers while preserving `go` across technical repairs, conflicts, failed checks, regression changes, and upgrades; `stop --reason` suspends even unattended delivery until explicitly replaced; `explain` keeps the decision pending |
+| `merge` | Delivery of the feature into the named repository and target branch, with its authorized pushes and Linear completion | After `close` and its commit, before the merge check | The Lead (`close.md`) | `./adlc approve <slug> --object merge --prepared <proposal-id> --answer go --summary "<delivery summary>"` saves authority in the local Git delivery ref (even while temporarily ineligible), and `./adlc merge <slug>` checks and delivers while preserving `go` across technical repairs, conflicts, failed checks, regression changes, and upgrades; `stop --reason` suspends even unattended delivery until explicitly replaced; `explain` keeps the decision pending |
 
 The code has no approval of its own: where the stops entry runs the trial and the stages include `implement`, the operator's accepted trial is the code approval and no second question follows it (`accept.md`); a run without the trial opens no code approval, and `close` requires an accepted trial only when the trial runs.
 A stops entry that names `code` as an approval is refused at load.
@@ -56,7 +56,7 @@ For decisions assigned to the author, `default` records the author's judgment un
 A question reaches the operator when its class is in `questions.ask_classes`; `security` is in every entry and every override, and a file or override without it is refused.
 A legacy `secured` route entry adds `Medium` to a stops entry that reserves finding decisions by severity.
 A plan-declared approval stop inside an open run is a recorded `product` question, because no completion marks that the run reached its stop: `./adlc question add <slug> 'approval: continue the <stage> run past its approval stop: <stop>' --class product --default stop`, shown with the question tool and answered with `./adlc question answer <slug> <Q> --by user --decision '<the answer>' --default-accepted true|false`.
-After `go` the same run continues; after `stop` the worker finishes the run as blocked.
+After `go` the same run continues; after `stop` the Lead finishes the run as blocked.
 `./adlc approve` records only the approval that a completion owes, and refuses inside an open run.
 
 **The stops no entry removes.** Every stops entry, `no-stops` included, still waits at four stops, and the retrospective's end report lists each that occurred:
@@ -66,10 +66,10 @@ After `go` the same run continues; after `stop` the worker finishes the run as b
 - an approval stop the plan declares, such as a paid acceptance run;
 - the feedback decision at `close`, when a comment ADLC did not post needs the operator's decision (`close.md`).
 
-A run that cannot continue stops and never merges: a worker with no concrete next step after two failed repairs, whose block only a decision of the closed operator list removes, opens that question with `./adlc question add`, which binds it to the worker's assignment, and shows it in its own terminal; `plan` then answers `await`, and no reset or new attempt starts for it. A worker whose block no decision of the operator removes reports `worker_done --outcome failed` with the blocked check. In `no-stops` a failed merge verification or a review that stays open stops the delivery.
-The coordinator resets the stage after a failed report that names no bound question, and after the last attempt of its chain it holds the feature and reports to the operator in its own terminal, so a stopped run is never silent.
-
-**The model-switch wait** is the runtime limit of manual execution: a completion whose next stage the finishing runtime cannot serve opens it and prints the command to run; it is not an approval, and neither a driven worker nor a completion in an Orca terminal opens it: the driver makes that hop (`coordinator-contract.md`).
+A run that cannot continue stops and never merges.
+After two failed repairs with no concrete next step, a block that only a decision of the closed operator list removes becomes a question: open it with `./adlc question add` and show it in the Lead terminal.
+A block that no decision of the operator removes ends the run as `failed`, with the blocked check in its notes, and the Lead reports it to the operator, so a stopped run is never silent.
+In `no-stops` a failed merge verification or a review that stays open stops the delivery.
 
 **Read points.** `hold_after` (a completed stage) and `hold_before` (a derived next stage) in the feature's `stops` override stop the lifecycle with nothing to approve; the brief and `status` label them "read point: nothing to approve".
 `./adlc hold <slug>` adds one before the derived next stage.
@@ -98,18 +98,18 @@ The severity threshold takes one severity and cannot be empty.
 A feature override is recorded as a decision and affects only that feature; the command and the resolve cycle read the same values, so a setting cannot change for one reader alone.
 `hold_after` names the completed stage, while `hold_before` names its derived successor: holding before planning would also stop after specification review, which a read point after the specification does not require.
 Each structural trigger is a checkable property of the change, not a judgment of importance; a question matching none is engineering-local and the agent answers and reports it.
-The override does not remove a plan-declared approval stop, the merge approval, or a manual model-switch wait; the question policy and security classification still apply.
+The override does not remove a plan-declared approval stop or the merge approval; the question policy and security classification still apply.
 
 ## Deriving `next`
 
 `references/stops.yml` owns stage order, object authors and critics, and high-risk security critics.
-Every reader (`next`, `begin next`, brief, `status`, timeline, completions, driver) uses `timeline.derive_next_stage`, which reads the state file in this order:
+Every reader (`next`, `begin next`, brief, `status`, timeline, completions, Lead) uses `timeline.derive_next_stage`, which reads the state file in this order:
 
 0. A dropped specification (`status: closed`, last history entry `specification` with verdict `dropped`) has no successor.
    `next` reports `none (dropped)`; `begin next` refuses before opening a run, preserving the user's decision not to build.
 1. An open review — a review entry whose `findings` list is non-empty and whose last non-`record` resolution pass is missing or `partial`.
    For the object of the latest open review, the next critic of that object that has not run since its last critic, when one applies at the feature's risk — a phased critic only for the phases still due for it; otherwise `resolve` once for every open review of that object.
-   When every remaining finding of the covered reviews has a standing stop (`--blocked`, or `--operator-question` while the operator has not answered), that resolve is a disposition: it presents the stops' decisions or pending questions and records the operator's own answers, and it works no finding; the `plan` answer names the waiting question (`resolve (disposition: operator's question Q3 about F1 in code-review)`).
+   When every remaining finding of the covered reviews has a standing stop (`--blocked`, or `--operator-question` while the operator has not answered), that resolve is a disposition: it presents the stops' decisions or pending questions and records the operator's own answers, and it works no finding; the derived action names the waiting question (`resolve (disposition: operator's question Q3 about F1 in code-review)`).
    The pass that records an answer to a finding's question is `all-closed` for "accept the result", `respecify` for "change the requirement", and `partial --remaining` for "continue with a repair", which makes the next stage an ordinary resolve.
    Open findings alone never repeat a critic; `begin` refuses an explicit repeat over that critic's own open findings.
    A `revised` resolve pass returns to the object's first critic.
@@ -139,7 +139,7 @@ High-risk security prerequisites cover only objects in the route entry; `direct`
 
 The user records a review skip with `./adlc decide <slug> --risk-acceptance <review-stage> --decision <reason> --by user`.
 The command stores the fixed question `risk acceptance: skip <review-stage>`, the class `security`, and a non-empty reason.
-The validator requires that class so an ordinary coordination answer cannot authorize a skipped review or verification.
+The validator requires that class so an ordinary answer cannot authorize a skipped review or verification.
 One accepted-skip parser serves the writer, the validator, and stage derivation; a second free-text form could mean the same thing but allow a different stage transition.
 
 At low risk, the user can accept skipping `plan-review`.

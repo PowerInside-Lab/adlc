@@ -1,9 +1,7 @@
 """`./adlc commit`: the one operation that commits a completed stage's work.
 
-Every completed stage commits its feature work before a successor runs, in a
-manual session and under the driver alike, so the record and the code it
-describes reach the branch together and the driver can check a committed
-result instead of a report of one.
+Every completed stage commits its feature work before a successor runs, so the
+record and the code it describes reach the branch together.
 
 The commit is path-limited on purpose. `git add` followed by an unrestricted
 `git commit` commits the whole index, including files somebody else staged
@@ -22,11 +20,7 @@ permission to lose content. Line containment decides, not `git apply -R
 --check`: a staged hunk with no trailing context must match at the end of the
 file, so that check refuses a working tree that only appended to it.
 
-The commit names the feature, its stage, and the selection in Git trailers,
-so the driver's completion check accounts for every path the commit changed,
-deletions and renames included, and the worker's report names only the paths
-of its other commits. After a phase commit of a multi-phase implement
-assignment it prints the worker's next step from the phase's context check.
+The commit names the feature, its stage, and the selection in Git trailers.
 """
 
 from __future__ import annotations
@@ -36,7 +30,7 @@ import shlex
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from adlc import lifecycle, state, timeline, workspace
@@ -47,22 +41,16 @@ from adlc.state import StateError, Workspace
 FEATURE_TRAILER = "ADLC-Feature"
 STAGE_TRAILER = "ADLC-Stage"
 PATHS_TRAILER = "ADLC-Paths"
-#: The completing worker's entry, ownership, and harness session, on each
-#: completion commit (`coordination.completion_trailers`).
-COMPLETION_TRAILER = "ADLC-Completion"
 
 
 @dataclass(frozen=True)
 class Result:
-    """What the command did, for the human line and the driver's check."""
+    """What the command did, for the human and the JSON output."""
 
     commit: str
     parent: str
     paths: tuple[str, ...]
     unchanged: bool = False
-    #: The worker's next step after a phase commit of a multi-phase
-    #: implement assignment (`coordination.next_phase_step`).
-    next_step: tuple[str, ...] = ()
 
     def lines(self) -> list[str]:
         if self.unchanged:
@@ -70,7 +58,6 @@ class Result:
         return [
             f"committed {self.commit} (parent {self.parent})",
             *(f"  {path}" for path in self.paths),
-            *self.next_step,
         ]
 
     def as_json(self) -> str:
@@ -114,10 +101,10 @@ def run(
             "a completion commit states its message",
             "run the same command with --message '<stage>(<slug>): <what shipped>'",
         )
-    # Imported here: `coordination` imports this module.
-    from adlc import coordination
+    # Imported here: `driver_state` imports this module's callers.
+    from adlc import driver_state
 
-    with coordination.coordination_lock(ws.directory / coordination.STATE_FILE):
+    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
         ws = state.load(ws.root, ws.slug)
         from adlc import lead
 
@@ -172,7 +159,7 @@ def run(
             ):
                 fully_staged_reports.append(report)
         if copy_pending_observations:
-            coordination.copy_observations(ws)
+            driver_state.copy_observations(ws)
         for path in selected_records:
             state.write_timeline(state.load(ws.root, path.parent.name))
         for report in fully_staged_reports:
@@ -191,19 +178,15 @@ def run(
                 _git(ws.root, "--literal-pathspecs", "add", "--", report)
         trailers = (
             *feature_trailers(ws, selection),
-            *(lead.completion_trailers(ws) if lead.enabled(ws.state)
-              else coordination.completion_trailers(ws)),
+            *(lead.completion_trailers(ws) if lead.enabled(ws.state) else ()),
         )
-        next_step = coordination.next_phase_step(ws)
-    result = commit_paths(ws.root, selection, message, trailers=trailers)
-    return replace(result, next_step=next_step)
+    return commit_paths(ws.root, selection, message, trailers=trailers)
 
 
 def feature_trailers(ws: Workspace, selection: list[str]) -> tuple[str, str, str]:
     """The trailers that prove `./adlc` committed `selection` for the feature.
 
-    The coordinator accepts a commit after a completion only with them, so
-    each commit that ADLC makes on a feature branch carries them.
+    Each commit that ADLC makes on a feature branch carries them.
     """
     return (
         f"{FEATURE_TRAILER}: {ws.slug}",

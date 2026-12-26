@@ -67,7 +67,7 @@ def resolve_repo_root(start: Path | None = None, *, require_adlc: bool = True) -
 
 
 #: The one shape of a harness session or thread id, a UUID. A session id
-#: names a file in the hook-event directory, so nothing else may reach a path.
+#: names files, such as a session's log, so nothing else may reach a path.
 SESSION_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,

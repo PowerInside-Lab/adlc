@@ -11,16 +11,15 @@ Apply `SKILL.md`, "Repeat reviews", the brief's `Review context`, and the shared
 
 Purpose: prove the plan's security posture before implementation begins. Runs after the plan review; `implement` must not start until this stage passes. Skip only with an explicit risk-acceptance note from the user, recorded as a decision.
 
-Execution mode
+Who runs this review
 
-In Lead mode, the bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
+The bound Lead opens this review with `critic launch`, runs record-writing verification, and supplies its evidence in the request.
 The critic writes only the assigned report and its assigned threat model; the supervisor writes the request-bound result artifact after exit.
 Put verdict, findings, earlier-finding checks, and process observations in that report.
 The Lead collects the artifact and imports the report, its verdict and findings, measured identity, and usage once with `child accept`.
 Process observations remain in the bound report for the Lead to record through the existing observation command when needed.
 The critic runs no lifecycle command and makes no commit, because the Lead owns the validated record transaction; on a collision or missing check, return the evidence in the report for the Lead to resolve.
-The verification commands, record writes, and completion procedure in this guide and the generic brief apply to coordinator or manual mode; a Lead critic assesses the supplied checks and reports missing evidence instead.
-Review criteria and report format apply in every mode.
+The Lead runs the verification commands, record writes, and completion that this guide names; the critic assesses the supplied checks and reports missing evidence.
 
 Inputs
 
@@ -55,8 +54,7 @@ Output
 
 Boundaries
 
-- In coordinator or manual mode, a critic reports and never converses: it writes the review report, the threat model, and the record, including a process note with `./adlc observe` (the `process-notes` rule), edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
-  It runs as a supervised worker, except a harness with a verified log usage reader, currently Grok and Antigravity, which runs headless so its usage remains measurable (`references/coordinator-contract.md`).
+- A critic reports and never converses: it writes its assigned report and threat model, edits no other file, asks the operator nothing, and presents no approval; the object's author handles the result.
 - Do NOT implement. Do NOT edit the plan outside the `resolve` cycle.
 - Do not run general application checks solely to complete this review.
   The planned implementation does not exist, so tests of the current code cannot prove a planned mitigation.
@@ -65,5 +63,5 @@ Boundaries
   “Worst plausible” means reachable with the actors, inputs, data, and deployments in the current plan;
   do not assume a future integration, role, data set, scale, or environment.
 
-Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`"). No review may be open, and the verdict must be security-approved, before `implement` starts. Write the threat model and authZ matrix to the workspace's `threat-model.md` and, in coordinator or manual mode, record it in `documents.threat_model`.
-In Lead mode, return that path for the Lead to import with the report.
+Next → `./adlc next` derives the successor from the flow in `references/stops.yml` (`references/stops-and-next.md`, "Deriving `next`"). No review may be open, and the verdict must be security-approved, before `implement` starts. Write the threat model and authZ matrix to the workspace's `threat-model.md`.
+The Lead imports it with the report and records it in `documents.threat_model`.

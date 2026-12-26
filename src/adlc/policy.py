@@ -56,7 +56,7 @@ SPECIFICATION_NEEDS: tuple[str, ...] = (
 #: then takes the policy's fallback need with the source `fallback`.
 INSUFFICIENT_EVIDENCE = "insufficient-evidence"
 #: Who chose a saved specification selection: the operator's explicit model or
-#: effort, the coordinator's judged need, or the fallback need.
+#: effort, the judged need of the request, or the fallback need.
 SPECIFICATION_SOURCES: tuple[str, ...] = ("operator", "assessment", "fallback")
 
 #: The provider a model belongs to when no family covers it.
@@ -105,16 +105,7 @@ class Harness:
     spec_review: dict[str, Candidate] = field(default_factory=dict)
     plan_review: dict[str, Candidate] = field(default_factory=dict)
     headless: tuple[str, ...] = ()
-    resume: tuple[str, ...] = ()
-    orca_agent: str = ""
-    coordinator_launch: tuple[str, ...] = ()
-    #: The model and effort of an operator's coordinator choice that names
-    #: this harness without them; None when the policy states none.
-    coordinator_default: Candidate | None = None
     specification_default_effort: str = ""
-    #: The context in tokens a session of this harness holds before it
-    #: compacts, where its log states no window; 0 when the log states one.
-    context_limit: int = 0
     #: The model family an automatic candidate takes, by the family of its
     #: model, when that model's quota windows are at the cutoff and the
     #: route's have room (`stage_selection.routed`).
@@ -198,16 +189,6 @@ class Harness:
             *_substituted(self.headless, model, effort, {"{prompt}": prompt}),
         )
 
-    def resume_argv(self, model: str, effort: str, session: str) -> tuple[str, ...]:
-        """An author session reopened by id in a terminal; () without one."""
-        if not self.resume:
-            return ()
-        return (
-            self.command,
-            *_substituted(self.resume, model, effort, {"{session}": session}),
-        )
-
-
 def _substituted(
     items: tuple[str, ...], model: str, effort: str, whole: dict[str, str]
 ) -> tuple[str, ...]:
@@ -241,15 +222,6 @@ class ChooserCandidate:
 
 
 @dataclass(frozen=True)
-class Coordinator:
-    """The coordinator's identity, separate from workers."""
-
-    tool: str
-    model: str
-    effort: str
-
-
-@dataclass(frozen=True)
 class Policy:
     build_harness: tuple[str, ...]
     reviewers: tuple[str, ...]
@@ -258,9 +230,6 @@ class Policy:
     chooser: tuple[ChooserCandidate, ...] = ()
     lead_assessors: tuple[ChooserCandidate, ...] = ()
 
-    #: The coordinator candidates, in order: a new session without the
-    #: operator's choice opens on the first one below the quota cutoff.
-    coordinator: tuple[Coordinator, ...] = ()
     #: The need a specification without a saved selection takes.
     specification_fallback: str = ""
     lead_tiebreak: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -367,7 +336,7 @@ def problems_of(body: Any) -> list[str]:
 
     Model and effort ids keep the record's token rule, because they are written
     into `adlc.yml` by every completion; launch items are only strings without
-    NUL bytes, because the driver quotes the complete argv at the shell and a
+    NUL bytes, because the launch quotes the complete argv at the shell and a
     stricter alphabet here would reject a valid path.
     """
     if not isinstance(body, dict):
@@ -423,36 +392,9 @@ def problems_of(body: Any) -> list[str]:
                 problems += _tool_list_problems(
                     f"lead_tiebreak.{role}", tools, pool, nonempty=True
                 )
-    configured = body.get("coordinator")
-    if configured is not None and (not isinstance(configured, list) or not configured):
-        problems.append("coordinator must be a non-empty list")
-        configured = None
-    for index, entry in enumerate(configured or ()):
-        at = f"coordinator[{index}]"
-        if not isinstance(entry, dict):
-            problems.append(f"{at} is not a map")
-            continue
-        for key in set(entry) - {"tool", "model", "effort"}:
-            problems.append(
-                f"{at} key {key!r} is not an identity field; native launches belong to harnesses"
-            )
-        tool = entry.get("tool")
-        spec = harnesses.get(tool) if isinstance(tool, str) else None
-        if not isinstance(spec, dict):
-            problems.append(f"{at}.tool must name a policy harness")
-            continue
-        families = [
-            normalize_model(str(m.get("family")))
-            for m in spec.get("models") or []
-            if isinstance(m, dict)
-        ]
-        problems += _candidate_problems(at, entry, families, spec.get("efforts") or [])
-        if not spec.get("coordinator_launch"):
-            problems.append(f"{at}.tool has no native coordinator launch")
     automatic = [
         *(build if isinstance(build, list) else []),
         *(reviewers if isinstance(reviewers, list) else []),
-        *(entry.get("tool") for entry in configured or () if isinstance(entry, dict)),
     ]
     for name in ("chooser", "lead_assessors"):
         candidates = body.get(name, [])
@@ -516,27 +458,11 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
         return [f"{where} is not a map"]
     problems: list[str] = []
     command = spec.get("command")
-    if "orca_agent" in spec and spec["orca_agent"] not in (
-        "claude",
-        "codex",
-        "antigravity",
-    ):
-        problems.append(f"{where}.orca_agent must be claude, codex, or antigravity")
     if not _is_argument(command):
         problems.append(f"{where}.command must be a string without NUL bytes")
-    if "context_limit" in spec and not (
-        type(spec["context_limit"]) is int and spec["context_limit"] > 0
-    ):
-        problems.append(f"{where}.context_limit must be a positive integer")
     problems += _argv_problems(f"{where}.launch", spec.get("launch"), "")
-    for key, whole in (
-        ("headless", "{prompt}"),
-        ("resume", "{session}"),
-        # Codex assigns its thread id after launch; the other CLIs accept ours.
-        ("coordinator_launch", "" if tool == "codex" else "{session}"),
-    ):
-        if key in spec:
-            problems += _argv_problems(f"{where}.{key}", spec.get(key), whole)
+    if "headless" in spec:
+        problems += _argv_problems(f"{where}.headless", spec["headless"], "{prompt}")
     families: list[str] = []
     models = spec.get("models")
     if not isinstance(models, list) or not models:
@@ -596,17 +522,6 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
             not isinstance(supported, list) or item["default_effort"] not in supported
         ):
             problems.append(f"{where}.models default_effort must be supported")
-    if "coordinator_default" in spec:
-        if not spec.get("coordinator_launch"):
-            problems.append(
-                f"{where}.coordinator_default needs a native coordinator launch"
-            )
-        problems += _candidate_problems(
-            f"{where}.coordinator_default",
-            spec["coordinator_default"],
-            families,
-            efforts,
-        )
     routes = spec.get("quota_routes", {})
     if not isinstance(routes, dict) or any(
         not isinstance(source, str)
@@ -660,7 +575,6 @@ def _harness_problems(tool: str, spec: Any) -> list[str]:
             for name in ("specification", "plan", "spec_review", "plan_review")
         ),
         *candidates.values(),
-        {"coordinator_default": spec.get("coordinator_default")},
     ]:
         if not isinstance(cells, dict):
             continue
@@ -765,7 +679,6 @@ def _parsed(body: dict[str, Any]) -> Policy:
             specification_default_effort=str(
                 spec.get("specification_default_effort") or ""
             ),
-            context_limit=int(spec.get("context_limit") or 0),
             candidates={
                 str(stage_class): {
                     str(complexity): _candidate(cell)
@@ -790,16 +703,6 @@ def _parsed(body: dict[str, Any]) -> Policy:
                 for complexity, cell in (spec.get("plan_review") or {}).items()
             },
             headless=tuple(str(item) for item in spec.get("headless") or ()),
-            resume=tuple(str(item) for item in spec.get("resume") or ()),
-            orca_agent=str(spec.get("orca_agent") or ""),
-            coordinator_launch=tuple(
-                str(item) for item in spec.get("coordinator_launch") or ()
-            ),
-            coordinator_default=(
-                _candidate(spec["coordinator_default"])
-                if spec.get("coordinator_default")
-                else None
-            ),
             quota_routes={
                 normalize_model(str(source)): normalize_model(str(target))
                 for source, target in (spec.get("quota_routes") or {}).items()
@@ -809,10 +712,6 @@ def _parsed(body: dict[str, Any]) -> Policy:
         build_harness=tuple(body["build_harness"]),
         reviewers=tuple(str(r) for r in body["reviewers"]),
         harnesses=harnesses,
-        coordinator=tuple(
-            Coordinator(str(entry["tool"]), str(entry["model"]), str(entry["effort"]))
-            for entry in body.get("coordinator") or ()
-        ),
         chooser=_choosers(body.get("chooser", [])),
         lead_assessors=_choosers(body.get("lead_assessors", [])),
         specification_fallback=str(body["specification_fallback"]),
@@ -820,50 +719,6 @@ def _parsed(body: dict[str, Any]) -> Policy:
             role: tuple(tools) for role, tools in body.get("lead_tiebreak", {}).items()
         },
     )
-
-
-def coordinator_choice(
-    table: Policy, tool: str, model: str = "", effort: str = ""
-) -> Coordinator:
-    """The operator's coordinator choice, completed and checked against `table`.
-
-    The one check of the feature choice and the project key, at the command,
-    in `./adlc validate`, and at the coordinator start. An omitted model or
-    effort takes the first `coordinator` candidate of `tool`, else the
-    harness's `coordinator_default`; a harness with neither needs both.
-    """
-    harness = table.harness(tool)
-    if harness is None or not harness.coordinator_launch:
-        raise StateError(
-            f"coordinator harness {tool!r} has no native coordinator launch in "
-            "the policy",
-            "choose one of "
-            + str([t for t, h in table.harnesses.items() if h.coordinator_launch]),
-        )
-    default = next(
-        (
-            Candidate(candidate.model, candidate.effort)
-            for candidate in table.coordinator
-            if candidate.tool == tool
-        ),
-        harness.coordinator_default,
-    )
-    if default is None and not (model and effort):
-        raise StateError(
-            f"the policy states no coordinator default for {tool}",
-            "pass both the coordinator model and the coordinator effort",
-        )
-    chosen_model = normalize_model(model or (default.model if default else ""))
-    chosen_effort = (effort or (default.effort if default else "")).strip().lower()
-    if not execution.MODEL_TOKEN.fullmatch(chosen_model) or not harness.supports(
-        chosen_model, chosen_effort
-    ):
-        raise StateError(
-            f"coordinator model {chosen_model!r} at effort {chosen_effort!r} is "
-            f"not a choice of {tool}",
-            "choose a model of that harness and an effort on its scale",
-        )
-    return Coordinator(tool, chosen_model, chosen_effort)
 
 
 # --- the per-feature override ----------------------------------------------------
@@ -915,8 +770,6 @@ class Runners:
     review_model: ModelSelection | None = None
     stages: dict[str, ModelSelection] = field(default_factory=dict)
     excluded: tuple[str, ...] = ()
-    #: The operator's coordinator choice; it wins over the project key.
-    coordinator: ModelSelection | None = None
 
     def stage_selection(self, stage: str) -> ModelSelection | None:
         """The exact-stage choice, or the existing broad critic choice."""
@@ -952,7 +805,6 @@ def runners_of(state: dict[str, Any]) -> Runners:
             for stage, selection in (override.get("stages") or {}).items()
         },
         excluded=tuple(override.get("excluded") or ()),
-        coordinator=_model_selection(override.get("coordinator")),
     )
 
 
@@ -1101,7 +953,6 @@ def runners_problems(override: Any) -> list[str]:
             "review_model",
             "stages",
             "excluded",
-            "coordinator",
         }
     ):
         problems.append(f"runners.{key} is not a runners key")
@@ -1136,7 +987,6 @@ def runners_problems(override: Any) -> list[str]:
             ("plan", set()),
             ("light", set()),
             ("review_model", set()),
-            ("coordinator", set()),
         )
         if name in override
     ]

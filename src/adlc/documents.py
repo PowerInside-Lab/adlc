@@ -1002,9 +1002,7 @@ def review_closure_problems(
     return [f"{path}: {p}" for p in problems]
 
 
-def review_problems(
-    root: Path, path: str, previous: dict[str, int], *, simplicity: bool = True
-) -> list[str]:
+def review_problems(root: Path, path: str, previous: dict[str, int]) -> list[str]:
     """Everything that stops this review report from being recorded.
 
     `previous` is the feature's highest `F`, `S`, and `K` number *before* this
@@ -1018,12 +1016,12 @@ def review_problems(
     text = (root / path).read_text(encoding="utf-8")
     findings = read_findings(text)
     problems += [
-        f"{path}: {problem}" for problem in finding_problems(findings, previous)
+        f"{path}: {problem}"
+        for problem in (
+            *finding_problems(findings, previous),
+            *scope_revision_problems(findings),
+        )
     ]
-    if simplicity:
-        problems += [
-            f"{path}: {problem}" for problem in simplicity_problems(text, findings)
-        ]
     return problems
 
 
@@ -1060,24 +1058,9 @@ def simplicity_problems(text: str, findings: list[Finding]) -> list[str]:
     return []
 
 
-#: The section in which a critic answers the three request questions.
-REQUEST_CHECK = "Request check"
-#: The answers `Meets the request:` may state.
-REQUEST_ANSWERS: tuple[str, ...] = ("yes", "partly", "no")
-
-
-def request_check_problems(
-    text: str, findings: list[Finding], stage: str, verdict: str
-) -> list[str]:
-    """The critic's three request answers, and every finding's scope revision.
-
-    Nothing after `spec-review` compared the result with the request, so the
-    operator found each missed goal only at acceptance; and a finding that
-    stated no relation to the request kept every added limit with the agent.
-    Only a new completion runs this check: `validate` re-reads stored reports,
-    and every report written before the section existed would fail it.
-    """
-    problems = [
+def scope_revision_problems(findings: list[Finding]) -> list[str]:
+    """Every finding of the operator's review states its relation to the request."""
+    return [
         f"{finding.id} states "
         + (
             f"scope revision {finding.scope_revision!r}"
@@ -1090,50 +1073,6 @@ def request_check_problems(
         for finding in findings
         if finding.scope_revision not in SCOPE_REVISIONS
     ]
-    if stage not in workflow_rules.CRITIC_STAGES:
-        return problems
-    heading = f"## {REQUEST_CHECK}"
-    count = sum(line.strip() == heading for line in _outside_fences(text))
-    if count != 1:
-        return [
-            *problems,
-            f"needs one `{heading}` section outside a code fence, found {count}: "
-            "it answers whether the result meets the request, which defects "
-            "exist, and what can be removed",
-        ]
-    body = review_sections(text).get(REQUEST_CHECK, [])
-
-    def answer(label: str, hint: str) -> str:
-        values = [
-            line.removeprefix(label).strip() for line in body if line.startswith(label)
-        ]
-        if len(values) != 1 or not values[0]:
-            problems.append(
-                f"the {REQUEST_CHECK} section needs one `{label} {hint}` line"
-            )
-            return ""
-        return values[0]
-
-    stated = answer("Meets the request:", "|".join(REQUEST_ANSWERS))
-    answer("Defects:", "<finding IDs and what is wrong, or none>")
-    answer("Can be removed:", "<what the object can lose, or nothing>")
-    meets = listed_value(stated, REQUEST_ANSWERS)
-    if stated and not meets:
-        problems.append(
-            f"`Meets the request: {stated.rstrip('.').strip().lower()}` is not one "
-            f"of {list(REQUEST_ANSWERS)}"
-        )
-    elif meets in ("partly", "no"):
-        if not findings and not closure_findings(text):
-            problems.append(
-                f"`Meets the request: {meets}` needs a finding, or a blocking "
-                "earlier finding check, that names the gap"
-            )
-        if verdict in ("approve", "ship"):
-            problems.append(
-                f"`Meets the request: {meets}` prevents the verdict {verdict!r}"
-            )
-    return problems
 
 
 def resolution_problems(
@@ -1475,9 +1414,8 @@ ISSUE_KEY = r"[A-Z][A-Z0-9]*-[0-9]+"
 
 #: The line after a phase's estimate names a prerequisite: a merged branch,
 #: a completed issue, or operator approval obtained by the worker. Fixed forms
-#: keep human decisions separate from external-work lookups. The coordinator
-#: checks external work before dispatch and passes the name to `git fetch` and the key
-#: to `orca linear` (`coordination.next_assignment`): the name grammar keeps a
+#: keep human decisions separate from external-work lookups. The Lead passes the
+#: name to `git fetch` and the key to `orca linear`: the name grammar keeps a
 #: refspec, an option, and shell syntax out of those arguments.
 PRECONDITION = re.compile(
     r"^Precondition: (?:branch (?P<branch>(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]*) "
@@ -1511,15 +1449,6 @@ class Precondition:
 
     kind: str
     name: str
-
-    @property
-    def work(self) -> str:
-        """The blocking work in the plan line's own words."""
-        if self.kind == "operator":
-            return "operator approval"
-        return (
-            f"{self.kind} {self.name} {'merged' if self.kind == 'branch' else 'done'}"
-        )
 
 
 @dataclass(frozen=True)
@@ -1639,11 +1568,6 @@ def phase_preconditions(text: str) -> dict[str, Precondition | None]:
             )
             preconditions[phase] = Precondition(kind, match.group(kind))
     return preconditions
-
-
-def operator_approval_question(phase: str) -> str:
-    """The existing decision's exact subject for a phase's approval."""
-    return f"Operator approval for {phase}"
 
 
 PHASE_ACTIONS = ("proceed", "complete-changed", "block")

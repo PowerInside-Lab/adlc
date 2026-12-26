@@ -6,27 +6,27 @@
 
 <One row per part, and a part is of one of two kinds; the row's text states its kind.
 A result part shows the real result from the real code, as its person will see it; for a change with nothing to observe, it is one real case before and after the change.
-A gap part names one check that the worker could not make and what that means for the operator.
-The `## Done when` items are the worker's checks and have no row of their own: a pass asks no question, a failure is a finding, and an item that the worker could not try is a gap part.
-The worker-evidence cell states what the worker did and saw and what remains unproved.
+A gap part names one check that the Lead could not make and what that means for the operator.
+The `## Done when` items are the Lead's checks and have no row of their own: a pass asks no question, a failure is a finding, and an item that the Lead could not try is a gap part.
+The Lead-evidence cell states what the Lead did and saw and what remains unproved.
 When the specification has `### Changes after agreement`, show the agreed outcome and the new one as before and after under `## Supporting evidence`, because every table in `## Trial` is read as part rows.
 For covered screen parts, cite the code critic's live comparison, the matching implementation dependencies and page states, its measured result, and its limits; repeat no covered screen trial.
 Changed or absent comparison evidence stays unproved and returns through the existing finding, review, and repair path.
-The worker tries uncovered items before it asks: what it ran — the CLI, API, command, sandbox, or demo — and what it saw.
+The Lead tries uncovered items before it asks: what it ran — the CLI, API, command, sandbox, or demo — and what it saw.
 Before presentation, trace each part's promise and judged result to its relevant source files, shared inputs, and retained run inputs and output.
 List those repository-relative files in its Dependencies cell and explain the coverage under Supporting evidence.
 Keep historical results within their stated implementation scope; unchanged output alone proves no current execution.
 Use a bare * only for a part whose coverage cannot be established, explain what is missing, and establish the other parts independently.>
 
-| Part | What the feature promises | What the worker did and saw | What the operator inspects | Dependencies |
+| Part | What the feature promises | What the Lead did and saw | What the operator inspects | Dependencies |
 | --- | --- | --- | --- | --- |
-| main-result | <the result that the part shows, or the check that was not made> | <what the worker did and saw, and what remains unproved> | <evidence and expected result> | <established repository-relative files, comma-separated; * if unproved> |
+| main-result | <the result that the part shows, or the check that was not made> | <what the Lead did and saw, and what remains unproved> | <evidence and expected result> | <established repository-relative files, comma-separated; * if unproved> |
 
 ## Supporting evidence
 
-<What the worker did and saw for each `## Done when` item, and its other specification and plan checks, with observed results and evidence limits.
+<What the Lead did and saw for each `## Done when` item, and its other specification and plan checks, with observed results and evidence limits.
 The text of each text result that a question shows (an email, a conversation, the calls and results of a tool), kept outside the `## Trial` table.
-An item that the worker could not try is a gap part and states why; a failed item becomes a finding.
+An item that the Lead could not try is a gap part and states why; a failed item becomes a finding.
 For each part, explain which implementation, shared inputs, and retained result files support its dependency declaration, or what prevents establishing coverage.
 After repair, compare those inputs, the promise, and the judged result before requesting retention; reopen changed or unproved parts and preserve the original decisions for proved unchanged parts.>
 
@@ -41,7 +41,7 @@ The operator can send Design Mode notes; a note without a verdict leaves the acc
 
 <Keep answers outside the frozen Trial table.
 Record one row per part only after the operator gives a substantive answer.
-A comment, clarification, or missing worker evidence leaves the wait open.>
+A comment, clarification, or missing Lead evidence leaves the wait open.>
 
 | Part | Disposition | Exact operator words | Closed wait |
 | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ A comment, clarification, or missing worker evidence leaves the wait open.>
 
 ## Trial log
 
-<One line per step the worker took to set up and remove the trial environment, with its time; the operator only decides.>
+<One line per step the Lead took to set up and remove the trial environment, with its time; the operator only decides.>
 
 ## Findings
 

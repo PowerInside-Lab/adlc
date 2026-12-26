@@ -102,7 +102,6 @@ _CLAUDE_CODE_UNSET = (
     runtime_identity.LAUNCH_TOOL,
     runtime_identity.LAUNCH_MODEL,
     runtime_identity.LAUNCH_EFFORT,
-    runtime_identity.DRIVER_RUN,
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
 )
