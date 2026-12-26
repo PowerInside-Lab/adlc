@@ -287,7 +287,7 @@ A question identifies its terminal and decision in plain words.
 ADLC waits for you only for a question that an agent showed and that has no answer: the question hook of a Claude Code dialog, or the end of a Codex turn whose last message holds the checked question, records the display, and that terminal's tab title then ends with ` · waiting for you`.
 Answer in that worker's native question dialog or input line; your answer closes the record, removes the mark, and wakes the coordinator, and `explain` asks for clearer context and approves nothing.
 A dialog that closes with no answer keeps the record open, and a message that Orca or ADLC sends to the terminal closes nothing.
-A decision that no agent has shown is not a wait for you, and a Grok question has no record.
+A decision that no agent has shown is not a wait for you, and a Grok question has no record, so reports show `unavailable` for human wait.
 A running session keeps the hooks it loaded, so a session started before this rule took effect records no question: start a new session to try it.
 Each dialog follows [Operator questions](operator-questions.md), with one decision explained under the shared conversation rule.
 Managed Codex workers start in an explicit terminal and load the worker hooks (`.codex/adlc-worker.hooks.json`: `record-event`, `operator-answer`, and `operator-turn-end`), with the hook trust bypassed for that launch or resume, so they start without a hook review.
@@ -316,7 +316,7 @@ A direct recorded instruction from you to keep that terminal permits an “inten
 Orca's retention label alone does not establish that you requested retention.
 Accepted completion removes its obsolete completion notice; unresolved terminal ownership remains separate.
 A worker waiting for your answer remains healthy: the coordinator reads Claude Code and Codex waits from the record of shown questions.
-For an Antigravity author, the coordinator reads Orca's `observation.agentWait` and writes no shown-question record.
+For an Antigravity author, the coordinator reads Orca's `observation.agentWait` for live waits without writing `.operator-question.json`, and ADLC records answered `ask_question` waits from the verified session transcript when Antigravity author commands (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, or Lead session handover; not coordinator `orca record`) save the lifecycle record, or reports `unavailable` when the transcript cannot be read.
 An unknown Antigravity wait status holds automatic reset and stop for inspection.
 A proved exit or a closed terminal releases the hold; unavailable wait evidence does not block an accepted completion.
 A repeated display of the same question keeps its first display instant.

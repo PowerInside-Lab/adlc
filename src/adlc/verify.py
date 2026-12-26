@@ -1275,6 +1275,21 @@ def _format_selection_ids(items: Sequence[str], slug: str) -> str:
     return shown
 
 
+def _pytest_id_sample(nodes: Sequence[str], root: Path) -> str:
+    """Quote and redact only the display copy. Keep the exact IDs for selection."""
+    shown = []
+    for node in nodes[:MAX_PRINTED_FAILURES]:
+        path, _, case = node.partition("::")
+        shown.append(repr(_redact_project_identifier(path, case or None, root)))
+    sample = ", ".join(shown)
+    if len(nodes) > len(shown):
+        sample += f" (+{len(nodes) - len(shown)} more)"
+    if _byte_length(sample) > MAX_TAIL_BYTES:
+        prefix = sample.encode()[: MAX_TAIL_BYTES - _byte_length("...")]
+        return prefix.decode(errors="ignore") + "..."
+    return sample
+
+
 def _base_selection_record(
     context: _CheckSelectionContext,
     *,
@@ -2820,6 +2835,8 @@ def render(report: Report) -> str:
             f"  {suite}: {evidence['status']} — new {counts}; retained {retained_counts}; "
             f"{len(evidence.get('pending', []))} pending; {len(results)} total"
         )
+        if diagnostic := evidence.get("execution_diagnostic"):
+            lines.append(f"    {diagnostic}")
         if report.rerun:
             lines += [f"    {line}" for line in _execution_order_lines(evidence)]
         attempts = [
@@ -2876,11 +2893,23 @@ def render(report: Report) -> str:
         retry_stops = (
             _retry_stop_lines(report.suites) if report.scope == "final" else []
         )
+        no_linear_flaky = (
+            _no_linear_flaky_lines(report.suites) if report.scope == "final" else []
+        )
         if retry_stops:
             lines += [f"  {line}" for line in retry_stops]
+        if no_linear_flaky:
+            lines += [f"  {line}" for line in no_linear_flaky]
         if incomplete:
-            lines += [f"  {line}" for line in unfinished_delivery_work(report.suites)]
-        if incomplete or retry_stops or (covered_resolve and report.result == "failed"):
+            lines += [
+                f"  {line}" for line in unfinished_delivery_work(report.suites, report.root)
+            ]
+        if (
+            incomplete
+            or retry_stops
+            or no_linear_flaky
+            or (covered_resolve and report.result == "failed")
+        ):
             lines.append(
                 "  next action: "
                 + delivery_next_action(
@@ -3029,6 +3058,56 @@ def failed_cases(suites: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]
         }.items()
         if result.get("outcome") in ("failed", "error")
     ]
+
+
+def _unconfirmed_owner_errors(
+    suites: Mapping[str, Any], *, root: Path | None = None
+) -> list[tuple[str, str]]:
+    """Each `(suite, detail)` for retry-passing cases with unconfirmed Linear owners."""
+    found: list[tuple[str, str]] = []
+    for suite, value in suites.items():
+        if not isinstance(value, Mapping):
+            continue
+        seen: list[str] = []
+        for node, case in value.get("cases", {}).items():
+            if not (
+                isinstance(case, Mapping)
+                and retry_passed(node, case, root=root)
+                and case_outcome(node, case, root=root) == "incomplete"
+            ):
+                continue
+            detail = (
+                str(case.get("owner_error") or "").strip()
+                or "flaky-test owner publication is unconfirmed"
+            )
+            if detail not in seen:
+                seen.append(detail)
+        for detail in seen:
+            found.append((str(suite), detail))
+    return found
+
+
+def _no_linear_flaky_lines(suites: Mapping[str, Any]) -> list[str]:
+    """One summary line per suite where a retried test cannot claim a Linear owner."""
+    lines: list[str] = []
+    for suite, value in suites.items():
+        if not isinstance(value, Mapping):
+            continue
+        nodes = [
+            node
+            for node, case in value.get("cases", {}).items()
+            if isinstance(case, Mapping)
+            and isinstance(case.get("owner"), Mapping)
+            and case["owner"].get("status") == "no-linear"
+        ]
+        if nodes:
+            lines.append(
+                f"{suite}: intermittent test(s) passed on retry without a "
+                f"configured Linear team to confirm a flaky owner "
+                f"({', '.join(nodes)}); the check stays failed and the test "
+                "needs a repair"
+            )
+    return lines
 
 
 def _retry_stop_lines(
@@ -5055,12 +5134,27 @@ def _publish_flaky_owners(ws: Workspace, report: Report) -> None:
         (suite, node, case)
         for suite, value in report.suites.items()
         for node, case in value.get("cases", {}).items()
-        if retry_passed(node, case, root=ws.root) and case_outcome(node, case, root=ws.root) != "flaky"
+        if retry_passed(node, case, root=ws.root)
+        and case_outcome(node, case, root=ws.root) != "flaky"
     ]
     if not pending or not report.one_tree:
         return
+    has_linear = linear.has_scope(ws)
     runs, _ = _load_records(_records_path(ws.root, ws.slug))
     for suite, node, case in pending:
+        if not has_linear:
+            case["owner"] = {"status": "no-linear"}
+            case["owner_error"] = (
+                "no Linear team is configured to confirm a flaky-test owner; "
+                "repair the intermittent test before merging"
+            )
+            _replace_verification(ws, report)
+            continue
+        if (
+            isinstance(case.get("owner"), dict)
+            and case["owner"].get("status") == "no-linear"
+        ):
+            case.pop("owner", None)
         origin = next((run for run in runs if run["seq"] == case.get("origin_run")), {})
         try:
             linear.confirm_flaky_owner(
@@ -5075,8 +5169,15 @@ def _publish_flaky_owners(ws: Workspace, report: Report) -> None:
                 save=lambda: _replace_verification(ws, report),
             )
             case.pop("owner_error", None)
-        except StateError:
-            case["owner_error"] = "flaky-test owner publication is not confirmed"
+        except StateError as error:
+            cause = linear.redact_secret_shaped(str(error).strip())
+            step = linear.redact_secret_shaped(error.next_action.strip())
+            if cause and step:
+                case["owner_error"] = f"{cause}; {step}"
+            else:
+                case["owner_error"] = (
+                    cause or step or "flaky-test owner publication is not confirmed"
+                )
         _replace_verification(ws, report)
     unresolved_failure = any(
         case_outcome(node, value.get("cases", {}).get(node, case), root=ws.root)
@@ -5640,6 +5741,16 @@ def run_debug_cases(
             policy=current_policy,
             root=root,
         )
+        if feature and report.stage in FEATURE_TEST_STAGES and result == "incomplete":
+            # The critic reads the saved evidence without the Lead's repeat command.
+            for scope in suites.values():
+                if "execution_diagnostic" in scope:
+                    reason = _unsuccessful_reason(report)
+                    scope["execution_diagnostic"] += (
+                        f" ADLC did not recommend a repeat because {reason}."
+                        if reason
+                        else " The Lead can repeat this interrupted run."
+                    )
         _record(ws, report)
         report.proof_lines = proof_lines(
             root, slug, runs, report.suites, report.tree_after,
@@ -8452,6 +8563,8 @@ def case_outcome(
     owner = case.get("owner") or {}
     if not isinstance(owner, dict):
         return "incomplete"
+    if owner.get("status") == "no-linear":
+        return "failed"
     linear_cfg = (
         config.load_config(root).linear
         if root is not None
@@ -8781,7 +8894,17 @@ def _module_suite(module: str, root: Path | None = None) -> str:
     return "integration" if tm.is_integration_module(module) else "unit"
 
 
-def unfinished_delivery_work(suites: dict[str, Any]) -> list[str]:
+def pytest_execution_diagnostics(suites: dict[str, Any]) -> list[str]:
+    return [
+        f"{suite}: {detail}"
+        for suite, scope in suites.items()
+        if (detail := scope.get("execution_diagnostic"))
+    ]
+
+
+def unfinished_delivery_work(
+    suites: dict[str, Any], root: Path | None = None
+) -> list[str]:
     """Name required subjects even when collection could not count their cases."""
     lines = []
     for suite, value in suites.items():
@@ -8790,9 +8913,8 @@ def unfinished_delivery_work(suites: dict[str, Any]) -> list[str]:
         missing += list(value.get("missing_required", []))
         missing += list(value.get("unfinished", []))
         if missing:
-            lines.append(
-                f"{suite}: unfinished required or started cases: {', '.join(dict.fromkeys(missing))}"
-            )
+            sample = _pytest_id_sample(list(dict.fromkeys(missing)), root or Path.cwd())
+            lines.append(f"{suite}: unfinished required or started cases: {sample}")
         unknown = _uncollected_modules(value)
         if unknown:
             lines.append(
@@ -8810,12 +8932,22 @@ def delivery_next_action(
 ) -> str:
     """Name the confirmation, the repair, or the repeat that the run needs."""
     report_root = report.root if report is not None else None
-    if any(
-        retry_passed(node, case, root=report_root) and case_outcome(node, case, root=report_root) != "flaky"
-        for value in suites.values()
-        for node, case in value.get("cases", {}).items()
-    ):
-        return f"flaky-test owner publication is unconfirmed; retry `./adlc merge {slug}` to confirm the saved occurrence without repeating its completed retry"
+    unconfirmed = _unconfirmed_owner_errors(suites, root=report_root)
+    if unconfirmed:
+        details = "; ".join(dict.fromkeys(detail for _, detail in unconfirmed))
+        retry_cmd = f"./adlc merge {slug}"
+        if retry_cmd in details:
+            return details
+        return (
+            f"{details}; then run `{retry_cmd}` to confirm the saved "
+            "occurrence without repeating its completed retry"
+        )
+    if _no_linear_flaky_lines(suites) and (report is None or report.scope == "final"):
+        return (
+            "no Linear team is configured to confirm a flaky-test owner; "
+            "repair the intermittent test on the feature branch (or on the "
+            f"target branch if proved at base), then run `./adlc merge {slug}` again"
+        )
     retry_stops = [
         value["retry_stop"]
         for value in suites.values()
@@ -9117,7 +9249,13 @@ class PytestCaseEvents:
                     or len(set(value)) != len(value)
                 ):
                     raise ValueError("invalid identifiers")
-            if self.expected is not None and set(ids) != self.expected:
+            if self.expected is not None and (actual := set(ids)) != self.expected:
+                # A rejected worker collection is diagnostic data only. It must
+                # never certify execution or count as valid recorder progress.
+                self.data.setdefault(
+                    "collection_mismatch",
+                    (sorted(self.expected - actual), len(actual - self.expected)),
+                )
                 raise ValueError("unexpected collection identifiers")
             if self.data["collected"]:
                 if self.data["ids"] != ids or self.data["unnarrowed"] != unnarrowed:
@@ -9910,6 +10048,10 @@ def retain_completed_case(
                         and retry_passed(
                             node, failure, root=getattr(facts, "root", None)
                         )
+                        and case_outcome(
+                            node, failure, root=getattr(facts, "root", None)
+                        )
+                        == "incomplete"
                     )
                 )
                 or node in latest.get("unfinished", [])
@@ -9932,6 +10074,8 @@ def retain_completed_case(
             scope == "final"
             and run.get("scope") == "final"
             and retry_passed(node, value, root=getattr(facts, "root", None))
+            and case_outcome(node, value, root=getattr(facts, "root", None))
+            in ("flaky", "incomplete")
         )
         if value.get("outcome") not in COMPLETED_OUTCOMES and not flaky:
             return None
@@ -10823,6 +10967,24 @@ def run_selected_cases(
                 # Cleanup may reveal failures, but cannot complete a case that
                 # was still active at the first handled signal.
                 evidence["cases"] = prefix["cases"]
+            if ids is not None:
+                action = operation or "execution"
+                if mismatch := evidence.get("collection_mismatch"):
+                    missing, extra = mismatch
+                    sample = (
+                        f" Missing IDs: {_pytest_id_sample(missing, root)}." if missing else ""
+                    )
+                    scopes[suite]["execution_diagnostic"] = (
+                        f"pytest {action} collection mismatch ({len(ids)} requested, "
+                        f"{len(ids) - len(missing) + extra} collected, "
+                        f"{len(missing)} missing, {extra} unexpected).{sample} "
+                        "Compare collection in the execution modules with the original selection."
+                    )
+                elif evidence["collected"] and (check.stopped or not evidence["session"]):
+                    scopes[suite]["execution_diagnostic"] = (
+                        f"pytest {action} stopped after collection matched the request "
+                        f"({len(ids)} collected)."
+                    )
             scopes[suite].setdefault("requests", {})[f"p{invocation_number}"] = {
                 "suite": suite,
                 "modules": modules if modules is not None else scopes[suite]["modules"],

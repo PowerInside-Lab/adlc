@@ -203,7 +203,7 @@ class Kpi:
     rejected_by_stage: dict[str, Rate] = field(default_factory=dict)
     rejected_by_provider: dict[str, Rate] = field(default_factory=dict)
     rejected: Rate = field(default_factory=Rate)
-    human_wait: int = 0
+    human_wait: int | None = 0
     elapsed: int = 0
     active: int = 0
     system_wait: int = 0

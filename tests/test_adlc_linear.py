@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _orca_double import Fake
+from _orca_double import Fake, _error
 from _orca_double import _step as _raw_step
 
 from adlc import coordination, linear
@@ -47,11 +47,14 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fake:
 def _write_linear_config(
     root: Path,
     *,
+    team: str = "ENG",
     project_id: str | None = PROJECT_ID,
 ) -> None:
     adlc_dir = root / ".adlc"
     adlc_dir.mkdir(parents=True, exist_ok=True)
-    lines = ["version: 1", "linear:", "  team: ENG"]
+    lines = ["version: 1", "linear:"]
+    if team:
+        lines.append(f"  team: {team}")
     if project_id is not None:
         lines.append(f"  project_id: {project_id}")
     lines.extend(
@@ -666,3 +669,231 @@ def test_request_snapshot_framing_normalization_drift_and_security(
 
     # Existing snapshot is never silently overwritten on a specification retry.
     assert control._capture_request_snapshot(ws, type("A", (), {})(), "2026-12-10T22:00:00Z") == []
+
+
+# --- unlinked features: configured team vs no Linear (AD-733) ----------------------
+
+
+def test_ad_733_unlinked_configured_team_owners_and_follow_up_with_two_teams(
+    fake: Fake, tmp_path: Path
+) -> None:
+    """Keep-list item 7 (AD-733): unlinked features target configured linear.team
+    even with multiple connected teams, and make zero Linear calls when linear.team
+    is unset."""
+    two_teams = [
+        {"key": "ENG", "workspace": {"id": "ws1"}},
+        {"key": "OPS", "workspace": {"id": "ws2"}},
+    ]
+    _write_linear_config(tmp_path, team="ENG", project_id=PROJECT_ID)
+    ws = _workspace(tmp_path, task="")
+
+    # Control: configured linear.team succeeds for owners and follow-up with 2 teams.
+    orca_owners = fake.play(
+        _step("linear", "team", "list", teams=two_teams),
+        _step(
+            "linear",
+            "list-issues",
+            issues=[
+                {
+                    **_issue("ENG-9", title="Retry owner"),
+                    "workspace": {"id": "ws1"},
+                }
+            ],
+            truncated=False,
+            meta={"hasMore": False},
+        ),
+    )
+    lines = linear.owner_candidates(orca_owners, ws, ["audit retry"])
+    assert any("ENG-9" in line and "eligible" in line for line in lines)
+    list_call = fake.calls()[1]
+    assert "--team" in list_call and list_call[list_call.index("--team") + 1] == "ENG"
+    assert (
+        "--workspace" in list_call
+        and list_call[list_call.index("--workspace") + 1] == "ws1"
+    )
+
+    orca_follow_up = fake.play(
+        _step("linear", "team", "list", teams=two_teams),
+        _step("linear", "save-issue", issue=_issue("ENG-99")),
+    )
+    filed = linear.follow_up(
+        orca_follow_up,
+        ws,
+        title="Deferred work",
+        body="Details.",
+        priority="medium",
+        area="Backend",
+        kind="Bug",
+    )
+    assert any("ENG-99" in line and "without a parent" in line for line in filed)
+    save_call = fake.calls()[1]
+    assert "--parent-id" not in save_call
+    assert "--team" in save_call and save_call[save_call.index("--team") + 1] == "ENG"
+    assert (
+        "--project" in save_call
+        and save_call[save_call.index("--project") + 1] == PROJECT_ID
+    )
+    assert (
+        "--workspace" in save_call
+        and save_call[save_call.index("--workspace") + 1] == "ws1"
+    )
+
+    # Refusal: missing team key, ambiguous team key across workspaces, and
+    # Orca linear_not_connected refuse without impossible first-begin advice.
+    for step in (
+        _step("linear", "team", "list", teams=[{"key": "OPS", "workspace": {"id": "ws2"}}]),
+        _step(
+            "linear",
+            "team",
+            "list",
+            teams=[
+                {"key": "ENG", "workspace": {"id": "ws1"}},
+                {"key": "ENG", "workspace": {"id": "ws2"}},
+            ],
+        ),
+        _error("linear", "team", "list", code="linear_not_connected"),
+    ):
+        orca_err = fake.play(step)
+        with pytest.raises(StateError) as err_info:
+            linear.owner_candidates(orca_err, ws, ["audit retry"])
+        assert "first begin" not in err_info.value.next_action
+        assert "link the feature" not in err_info.value.next_action
+        assert err_info.value.next_action.strip()
+
+    # Refusal: no configured linear.team makes zero Orca calls (even if one team
+    # would otherwise be connected).
+    _write_linear_config(tmp_path, team="", project_id=None)
+    orca_none = fake.play()
+    with pytest.raises(StateError) as owner_err:
+        linear.owner_candidates(orca_none, ws, ["audit retry"])
+    assert fake.calls() == []
+    assert "first begin" not in owner_err.value.next_action
+
+    with pytest.raises(StateError) as follow_err:
+        linear.follow_up(
+            orca_none,
+            ws,
+            title="Deferred work",
+            body="Details.",
+            priority="medium",
+            area="Backend",
+            kind="Bug",
+        )
+    assert fake.calls() == []
+    assert "first begin" not in follow_err.value.next_action
+
+
+def test_ad_733_unlinked_flaky_owner_with_configured_team_and_without_linear(
+    fake: Fake, tmp_path: Path, flaky_evidence
+) -> None:
+    """Keep-list items 6 and 7 (AD-733): unlinked flaky-owner confirmation uses
+    configured linear.team without a parent under full destination checks, refuses
+    with zero Linear calls when linear.team is unset, and closed unlinked refusals
+    never advise `./adlc link`."""
+    from adlc import verify
+
+    two_teams = [
+        {"key": "ENG", "workspace": {"id": "ws1"}},
+        {"key": "OPS", "workspace": {"id": "ws2"}},
+    ]
+    _write_linear_config(tmp_path, team="ENG", project_id=PROJECT_ID)
+    ws = _workspace(tmp_path, task="", status="closed")
+    node, base_case = flaky_evidence
+    _, _, body = linear.flaky_diagnostic(
+        "adlc", node, base_case, 7, "a" * 40, "b" * 40, root=tmp_path
+    )
+
+    # Control: configured team confirms a parentless owner and passes case_outcome.
+    accepted_case = dict(base_case)
+    orca_ok = fake.play(
+        _step("linear", "team", "list", teams=two_teams),
+        _step(
+            "linear",
+            "list-issues",
+            issues=[],
+            truncated=False,
+            meta={"hasMore": False},
+        ),
+        _step("linear", "save-issue", issue=_issue("ENG-77")),
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-77", description=body, project={"id": PROJECT_ID}),
+        ),
+    )
+    publication = linear.confirm_flaky_owner(
+        orca_ok,
+        ws,
+        suite="adlc",
+        node=node,
+        case=accepted_case,
+        run=7,
+        source="a" * 40,
+        target="b" * 40,
+        save=lambda: None,
+    )
+    assert publication["status"] == "confirmed" and publication["identifier"] == "ENG-77"
+    assert verify.case_outcome(node, accepted_case, root=tmp_path) == "flaky"
+    save_call = fake.calls()[2]
+    assert "--parent-id" not in save_call
+    assert "--team" in save_call and save_call[save_call.index("--team") + 1] == "ENG"
+    assert (
+        "--project" in save_call
+        and save_call[save_call.index("--project") + 1] == PROJECT_ID
+    )
+
+    # Destination check still refuses wrong project on read-back without a parent.
+    bad_case = dict(base_case)
+    orca_bad = fake.play(
+        _step("linear", "team", "list", teams=two_teams),
+        _step(
+            "linear",
+            "list-issues",
+            issues=[_issue("ENG-77", description=body)],
+            truncated=False,
+            meta={"hasMore": False},
+        ),
+        _step(
+            "linear",
+            "issue",
+            issue=_issue("ENG-77", description=body, project={"id": "other"}),
+        ),
+    )
+    with pytest.raises(StateError):
+        linear.confirm_flaky_owner(
+            orca_bad,
+            ws,
+            suite="adlc",
+            node=node,
+            case=bad_case,
+            run=7,
+            source="a" * 40,
+            target="b" * 40,
+            save=lambda: None,
+        )
+    assert verify.case_outcome(node, bad_case, root=tmp_path) == "incomplete"
+
+    # Refusal: closed unlinked _current gives an actionable step and never advises `./adlc link`.
+    with pytest.raises(StateError) as closed_err:
+        linear.read_request(fake.play(), ws)
+    assert fake.calls() == []
+    assert "./adlc link" not in closed_err.value.next_action
+    assert "spec.md" in closed_err.value.next_action
+
+    # Refusal: unset linear.team makes zero Linear calls and never advises `./adlc link`.
+    _write_linear_config(tmp_path, team="", project_id=None)
+    no_linear_case = dict(base_case)
+    with pytest.raises(StateError) as no_team_err:
+        linear.confirm_flaky_owner(
+            fake.play(),
+            ws,
+            suite="adlc",
+            node=node,
+            case=no_linear_case,
+            run=7,
+            source="a" * 40,
+            target="b" * 40,
+            save=lambda: None,
+        )
+    assert fake.calls() == []
+    assert "./adlc link" not in no_team_err.value.next_action

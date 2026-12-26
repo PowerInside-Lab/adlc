@@ -1522,3 +1522,195 @@ def test_ad684_begin_implement_resolves_freshly_frozen_phases_after_respecify(
     assert not lifecycle.settled_inventory(reloaded)
     assert lifecycle.validate(reloaded) == []
 
+
+def test_ad_733_unlinked_close_note_and_zero_linear_lifecycle(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Keep-list item 7 (AD-733): unlinked features without linear.team complete
+    resolve, close, and merge completion with zero Linear calls and no unfiled
+    follow-up note; configuring linear.team retains the note and close brief."""
+
+    def no_linear() -> Any:
+        raise AssertionError("unlinked feature without linear.team reached Linear")
+
+    monkeypatch.setattr(control.linear, "client", no_linear)
+
+    # Clear linear.team in fixture config to model a repository without Linear.
+    cfg_path = repo / ".adlc" / "config.yml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = (
+        yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if cfg_path.exists()
+        else {"version": 1}
+    )
+    cfg.setdefault("linear", {})["team"] = ""
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    # Complete specification -> code-review (with one deferred finding) -> resolve -> close.
+    open_scope(repo, stops_entry="no-stops")
+    write_spec(repo)
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "done",
+            "--notes",
+            "Spec done.",
+            "--risk",
+            "low",
+            "--document",
+            "feature_spec=docs/features/demo/spec.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    assert run(repo, "workflow", "demo", "--route", "direct") == 0
+    assert run(repo, "begin", "implement", "demo", *AUDIT_ARGUMENTS) == 0
+    assert run(repo, "phase", "start", "demo", "ph1-work") == 0
+    assert run(repo, "phase", "end", "demo", "ph1-work") == 0
+    (repo / "docs/features/demo/operator-note.md").write_text(
+        "# Operator note\n\nShipped.\n", encoding="utf-8"
+    )
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "done",
+            "--notes",
+            "Implemented.",
+            "--phases",
+            "ph1-work",
+            "--document",
+            "operator_note=docs/features/demo/operator-note.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    assert run(repo, "begin", "code-review", "demo", *AUDIT_ARGUMENTS) == 0
+    review_path = repo / "docs/features/demo/code-review.md"
+    review_path.write_text(
+        "## Review context\n\nObject: code\n\n"
+        "## Request check\n\n"
+        "Meets the request: yes\n"
+        "Defects: F1 minor follow-up\n"
+        "Can be removed: nothing\n\n"
+        "## Findings\n\n"
+        "### F1 — Low — Minor follow-up\n\n"
+        "- Scope revision: none.\n"
+        "- Proposed decision: defer.\n\n"
+        "## Verdict\n\nship with fixes\n\n"
+        "## Simplicity result\n\nResult: pass\n\n"
+        "## Confirmed finding decisions\n\n"
+        "| Finding | Decision | Decided by |\n| --- | --- | --- |\n"
+        "| F1 | defer to retrospective Follow-ups | default |\n",
+        encoding="utf-8",
+    )
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "ship with fixes",
+            "--notes",
+            "One deferred low finding.",
+            "--phases",
+            "ph1-work",
+            "--review",
+            "docs/features/demo/code-review.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    assert (
+        run(
+            repo,
+            "resolve-pass",
+            "demo",
+            "--reviews",
+            "docs/features/demo/code-review.md",
+            "--outcome",
+            "all-closed",
+            "--summary",
+            "Deferred F1 in retrospective Follow-ups.",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+
+    # Close brief omits linear.md when no linear.team is configured.
+    capsys.readouterr()
+    assert run(repo, "begin", "close", "demo", *AUDIT_ARGUMENTS) == 0
+    assert "linear.md" not in capsys.readouterr().out
+    retro_path = repo / "docs/features/demo/retrospective.md"
+    retro_path.write_text(
+        "# Retrospective — Demo feature\n\n"
+        "## Summary\n\n"
+        "Clean run with one deferred item.\n\n"
+        "## Follow-ups\n\n"
+        "1. **Tidy helper later** — problem: 1; priority: low; area: Tooling; kind: Chore.\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "closed",
+            "--notes",
+            "Closed without Linear.",
+            "--document",
+            "retrospective=docs/features/demo/retrospective.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    closed_out = capsys.readouterr().out
+    assert "unfiled follow-up items" not in closed_out
+
+    # Merge completion on an unlinked feature makes zero Linear calls.
+    monkeypatch.setattr(merge, "verified_merge", lambda _ws: "a" * 40)
+    monkeypatch.setattr(merge, "_delete_reset_refs", lambda _ws: None)
+    completed = merge.complete(state.load(repo, "demo"), summary="Shipped without Linear.")
+    assert any("nothing to post" in line for line in completed)
+
+    # Control: configuring linear.team includes linear.md in close brief and emits
+    # the unfiled follow-up note for the same unlinked retrospective.
+    cfg["linear"]["team"] = "AD"
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    ws_with_team = state.load(repo, "demo")
+    assert control.linear.has_scope(ws_with_team)
+    # Reopen a fresh close run to verify close brief and unfiled note fire.
+    ws_with_team.state["status"] = "active"
+    ws_with_team.state["stage"] = "code-review"
+    ws_with_team.state["history"] = [
+        entry for entry in ws_with_team.state["history"] if entry.get("stage") != "close"
+    ]
+    state.save(ws_with_team)
+    capsys.readouterr()
+    assert run(repo, "begin", "close", "demo", *AUDIT_ARGUMENTS) == 0
+    assert "linear.md" in capsys.readouterr().out
+    assert (
+        run(
+            repo,
+            "finish",
+            "demo",
+            "--verdict",
+            "closed",
+            "--notes",
+            "Closed with team configured.",
+            "--document",
+            "retrospective=docs/features/demo/retrospective.md",
+            *AUDIT_ARGUMENTS,
+        )
+        == 0
+    )
+    assert "unfiled follow-up items (1)" in capsys.readouterr().out
+

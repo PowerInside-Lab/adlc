@@ -369,7 +369,7 @@ def _bound(
     return answer
 
 
-def test_remediation_retains_only_proved_unchanged_answers(tree_repo: Path) -> None:
+def test_remediation_keeps_the_original_dependency_list(tree_repo: Path) -> None:
     record = _record()
     first_run = {"seq": 1}
     old = acceptance.prepare(tree_repo, record, first_run, REPORT)
@@ -378,13 +378,14 @@ def test_remediation_retains_only_proved_unchanged_answers(tree_repo: Path) -> N
     record["history"].append({"trial": old, "stage": "accept"})
     (tree_repo / "two.py").write_text("two = 20\n")
     replacement = {"seq": 4}
-    new = acceptance.prepare(
-        tree_repo,
-        record,
-        replacement,
-        REPORT,
-        ("first-result=one.py and the first command output are unchanged",),
-    )
+    reason = ("first-result=one.py and the first command output are unchanged",)
+    report = (tree_repo / REPORT).read_text()
+    _write(tree_repo, RERUN, report.replace("one.py", "two.py"))
+    with pytest.raises(StateError):
+        acceptance.prepare(tree_repo, record, replacement, RERUN, reason)
+    assert "trial" not in replacement
+    _write(tree_repo, RERUN, report)
+    new = acceptance.prepare(tree_repo, record, replacement, RERUN, reason)
     assert new["revision"] != old["revision"]
     assert new["parts"][0]["retained"]["decision"] == original["id"]
     assert acceptance.next_part(record, new) == "second-result"
@@ -392,41 +393,16 @@ def test_remediation_retains_only_proved_unchanged_answers(tree_repo: Path) -> N
         acceptance.completion(record, new, "accepted", [])
     _bound(record, new, "second-result", 5)
     acceptance.completion(record, new, "accepted", [])
-    with pytest.raises(StateError):
-        acceptance.prepare(
-            tree_repo,
-            record,
-            {"seq": 6},
-            REPORT,
-            ("second-result=This changed file is unchanged",),
-        )
 
 
-@pytest.mark.parametrize(
-    ("change", "reopened"),
-    [
-        ("input", {"first-result", "unknown-result"}),
-        ("shared", {"first-result", "second-result", "unknown-result"}),
-        ("output", {"first-result", "unknown-result"}),
-        ("promise", {"first-result"}),
-    ],
-)
-def test_bounded_inputs_reopen_affected_parts_and_restart_keeps_other_answers(
-    feature_repo: Path, change: str, reopened: set[str]
+@pytest.mark.parametrize("change", ["shared", "promise"])
+def test_retention_checks_promise_and_uncertain_coverage_and_survives_restart(
+    feature_repo: Path, change: str
 ) -> None:
-    _commit(
-        feature_repo,
-        **{
-            "shared.py": "writer = 1\n",
-            "first.txt": "First input\n",
-            "second.txt": "Second input\n",
-            "first_result.txt": "First output\n",
-            "second_result.txt": "Second output\n",
-        },
-    )
+    _commit(feature_repo, **{"shared.py": "first = 1\nsecond = 2\n"})
     declarations = {
-        "first-result": "shared.py, first.txt, first_result.txt",
-        "second-result": "shared.py, second.txt, second_result.txt",
+        "first-result": "shared.py",
+        "second-result": "shared.py",
         "unknown-result": "*",
     }
     report = _rows(tuple(declarations))
@@ -445,44 +421,32 @@ def test_bounded_inputs_reopen_affected_parts_and_restart_keeps_other_answers(
     original["second-result"]["acceptance"]["disposition"] = "defects"
     preserved = copy.deepcopy(original)
     record["history"].append({"trial": old, "stage": "accept"})
+    blocked = "first-result" if change == "promise" else "unknown-result"
+    request = (f"{blocked}=The promise and the feature files are unchanged",)
+    _write(feature_repo, FEATURE_RERUN, report)
+    control = acceptance.prepare(
+        feature_repo, record, {"seq": 5}, FEATURE_RERUN, request
+    )
+    assert any(p["id"] == blocked and p.get("retained") for p in control["parts"])
     if change == "promise":
         report = report.replace(
             "promise of first-result", "changed promise of first-result"
         )
     else:
-        name = {
-            "input": "first.txt",
-            "shared": "shared.py",
-            "output": "first_result.txt",
-        }[change]
-        (feature_repo / name).write_text("Repaired content\n")
+        (feature_repo / "shared.py").write_text("first = 3\nsecond = 2\n")
     _write(feature_repo, FEATURE_RERUN, report)
-    for part in reopened:
-        with pytest.raises(StateError):
-            acceptance.prepare(
-                feature_repo,
-                record,
-                {"seq": 5},
-                FEATURE_RERUN,
-                (f"{part}=The earlier result is still visible",),
-            )
     new_run = {"seq": 5}
-    new = acceptance.prepare(
-        feature_repo,
-        record,
-        new_run,
-        FEATURE_RERUN,
-        tuple(
-            f"{part}=The declared inputs, promise and output are unchanged"
-            for part in declarations
-            if part not in reopened
-        ),
-    )
-    for part in new["parts"]:
-        if part["id"] not in reopened:
-            assert part["retained"]["decision"] == original[part["id"]]["id"]
+    with pytest.raises(StateError):
+        acceptance.prepare(feature_repo, record, new_run, FEATURE_RERUN, request)
+    assert "trial" not in new_run
+    retain = ("second-result=The second value is still 2 and its defect remains.",)
+    reopened = {"first-result", blocked}
+    if change == "promise":
+        retain += ("unknown-result=The feature files and this promise match.",)
+    new = acceptance.prepare(feature_repo, record, new_run, FEATURE_RERUN, retain)
     record["execution"].append({**new_run, "kind": "abandoned", "stage": "accept"})
     restarted = acceptance.prepare(feature_repo, record, {"seq": 6}, FEATURE_RERUN)
+    assert restarted["parts"][1]["retained"] == new["parts"][1]["retained"]
     assert acceptance.next_part(record, restarted) == "first-result"
     with pytest.raises(StateError):
         acceptance.completion(record, restarted, "accepted", [])
@@ -683,6 +647,80 @@ def _freeze(root: Path, report: str, *extra: str) -> int:
 
 def _record_bytes(root: Path) -> bytes:
     return (root / "docs/features/demo/adlc.yml").read_bytes()
+
+
+def test_shared_file_edit_keeps_only_explicitly_retained_answers(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repair to the email left both screens unchanged in the same file."""
+    _real_tree(repo, monkeypatch)
+    source = (
+        "def email(): return 'Subject', 'Body'\n"
+        "def report(rows): return [n for n in rows if n > 0]\n"
+        "def offer(): return 'Buy', 'Request'\n"
+    )
+    _write(repo, "shared.py", source)
+    report = _rows(("email", "report", "offer")).replace("| * |", "| shared.py |")
+    _start(repo, report.replace("accepted.", "defects.") + _FIXED_FINDING)
+    assert _open(repo, "email") == 0
+    assert _answer(repo, "defects", "Please rewrite the subject and body.") == 0
+    for part in ("report", "offer"):
+        assert _open(repo, part) == 0
+        assert _answer(repo) == 0
+    assert _finish(repo, "defects", "--review", REPORT) == 0
+    original = read(repo)
+    first = original["history"][-1]["trial"]
+    answers = acceptance.answers(original, first)
+
+    approve_owed(repo)
+    assert run(repo, "begin", "resolve", "demo", *AUDIT_ARGUMENTS) == 0
+    revised = source.replace("'Subject', 'Body'", "'Notice', 'View the report'")
+    _write(repo, "shared.py", revised)
+    assert _resolve_pass(repo, REPORT) == 0
+    _write(repo, RERUN, report)
+    approve_owed(repo)
+    assert run(repo, "begin", "accept", "demo", *AUDIT_ARGUMENTS) == 0
+    reasons = (
+        "Only email text changed. The same positive rows pass the report filter.",
+        "The offer does not read email text. Both actions still match.",
+    )
+    retain = (
+        "--retain-part",
+        f"report={reasons[0]}",
+        "--retain-part",
+        f"offer={reasons[1]}",
+    )
+    assert _open(repo, "email", "--trial-report", RERUN, *retain) == 0
+    assert _answer(repo) == 0
+    assert _finish(repo, "accepted", "--review", RERUN) == 0
+    saved = read(repo)
+    second = saved["history"][-1]["trial"]
+    assert not acceptance.record_problems(saved)
+    assert saved["history"][-2]["trial"] == first
+    checked = acceptance.answers(saved, second)
+    assert checked[0]["acceptance"]["revision"] == second["revision"]
+    assert checked[1:] == answers[1:]
+    for old, new, reason in zip(
+        first["parts"][1:], second["parts"][1:], reasons, strict=True
+    ):
+        assert new["dependencies"]["shared.py"] != old["dependencies"]["shared.py"]
+        assert new["retained"]["reason"] == reason
+
+    # The same sample rows can still appear after a filter change. The Lead
+    # requests retention for the other two parts and presents the report.
+    _write(repo, "shared.py", revised.replace("n > 0", "n >= 0"))
+    trial = acceptance.prepare(
+        repo,
+        saved,
+        {"seq": saved["history"][-1]["seq"] + 1},
+        RERUN,
+        (
+            "email=The filter does not affect the notice text.",
+            "offer=Neither offer action depends on the filter.",
+        ),
+    )
+    assert acceptance.next_part(saved, trial) == "report"
+    assert trial["parts"][2]["retained"]["decision"] == answers[2]["id"]
 
 
 def _ended_trial_then_rerun(root: Path, rerun_report: str) -> None:

@@ -359,6 +359,9 @@ Its argument arrays and temporary JSON request preserve spaces and punctuation w
 The pytest controller flushes case-start events before setup, phase reports, collection, and session events; workers do not write a shared result file.
 Completed outcomes remain distinct: passed, failed, error, skipped, expected failure, and unexpected pass under pytest's policy.
 Unexpected identifiers, malformed events, collection failures, and unrelated interruptions remain unsuccessful.
+When pytest collects a different set for execution, the suite's `execution_diagnostic` gives the requested, missing and unexpected counts and a bounded, redacted sample of the missing identifiers.
+The comparison uses the request after reuse, so it excludes cases with retained results.
+The verification report, Lead's critic launch result and critic brief distinguish this mismatch from a stop after matching collection.
 An interrupted case stays in `started` and `unfinished` with the command stop cause and exit.
 Preserve every completed result and observed phase failure.
 An unfinished required case, required collection, unresolved case failure, invalid evidence, or cleanup failure prevents success.

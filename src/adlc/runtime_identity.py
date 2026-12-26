@@ -34,6 +34,7 @@ import sqlite3
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
@@ -333,6 +334,48 @@ def _last_assistant_model(path: Path, session_id: str) -> str:
 
 
 _ANTIGRAVITY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_ANTIGRAVITY_ANSWER_LINE = re.compile(r"^A\d+:(.*)$")
+_ANTIGRAVITY_SKIPPED_ANSWERS = frozenset(
+    {"user skipped", "user canceled", "user cancelled"}
+)
+
+
+def _verified_antigravity_transcript(
+    repo_root: Path,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Return the verified Antigravity transcript and resolved repository, or (None, None)."""
+    environment = os.environ if environ is None else environ
+    conversation_id = environment.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    if not isinstance(conversation_id, str) or not SESSION_ID.fullmatch(
+        conversation_id
+    ):
+        return None, None
+
+    try:
+        repository = repo_root.resolve()
+        app_root = _antigravity_root(environment, home)
+    except (OSError, RuntimeError):
+        return None, None
+
+    live_process_allowed = (
+        environ is None
+        or environment.get("ANTIGRAVITY_CONVERSATION_ID")
+        == os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    )
+    if not _antigravity_owns_workspace(
+        app_root / "conversation_summaries.db",
+        conversation_id,
+        repository,
+        live_process_allowed=live_process_allowed,
+    ):
+        return None, None
+
+    transcript = _antigravity_transcript(app_root, conversation_id)
+    if transcript is None:
+        return None, None
+    return transcript, repository
 
 
 def resolve_antigravity_identity(
@@ -348,36 +391,119 @@ def resolve_antigravity_identity(
     Missing or workspace-mismatched conversations supply no evidence; malformed
     transcript lines in a matching conversation fail closed with ``supplied=True``.
     """
-    environment = os.environ if environ is None else environ
-    conversation_id = environment.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    if not isinstance(conversation_id, str) or not SESSION_ID.fullmatch(
-        conversation_id
-    ):
-        return _UNKNOWN_IDENTITY, False
-
-    try:
-        repository = repo_root.resolve()
-        app_root = _antigravity_root(environment, home)
-    except (OSError, RuntimeError):
-        return _UNKNOWN_IDENTITY, False
-
-    live_process_allowed = (
-        environ is None
-        or environment.get("ANTIGRAVITY_CONVERSATION_ID")
-        == os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    )
-    if not _antigravity_owns_workspace(
-        app_root / "conversation_summaries.db",
-        conversation_id,
-        repository,
-        live_process_allowed=live_process_allowed,
-    ):
-        return _UNKNOWN_IDENTITY, False
-
-    transcript = _antigravity_transcript(app_root, conversation_id)
-    if transcript is None:
+    transcript, repository = _verified_antigravity_transcript(repo_root, environ, home)
+    if transcript is None or repository is None:
         return _UNKNOWN_IDENTITY, False
     return _parse_antigravity_transcript(transcript, repository)
+
+
+def antigravity_question_waits(
+    repo_root: Path,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Return answered ``ask_question`` UTC ``(started, ended)`` intervals and readability.
+
+    Returns ``([], False)`` whenever the current Antigravity session cannot be
+    verified or its ``transcript.jsonl`` cannot be parsed cleanly, so callers
+    report unavailable waits rather than zero. Never returns question or answer
+    text.
+    """
+    transcript, _ = _verified_antigravity_transcript(repo_root, environ, home)
+    if transcript is None:
+        return [], False
+    return _parse_antigravity_question_waits(transcript)
+
+
+def _parse_antigravity_instant(raw: str) -> str | None:
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC).strftime(execution.INSTANT_FORMAT)
+
+
+def _parse_antigravity_question_result(
+    content: Any,
+) -> tuple[tuple[str, str] | None, bool]:
+    if not isinstance(content, str):
+        return None, False
+    created_raw: str | None = None
+    completed_raw: str | None = None
+    answers: list[str] = []
+    for line in content.splitlines():
+        if created_raw is None and line.startswith("Created At:"):
+            created_raw = line.partition(":")[2].strip()
+        elif completed_raw is None and line.startswith("Completed At:"):
+            completed_raw = line.partition(":")[2].strip()
+        else:
+            match = _ANTIGRAVITY_ANSWER_LINE.match(line)
+            if match is not None:
+                answers.append(match.group(1).strip())
+    if created_raw is None or completed_raw is None or not answers:
+        return None, False
+    started = _parse_antigravity_instant(created_raw)
+    ended = _parse_antigravity_instant(completed_raw)
+    if started is None or ended is None or ended < started:
+        return None, False
+    if all(not ans or ans.lower() in _ANTIGRAVITY_SKIPPED_ANSWERS for ans in answers):
+        return None, True
+    return (started, ended), True
+
+
+def _parse_antigravity_question_waits(
+    path: Path,
+) -> tuple[list[tuple[str, str]], bool]:
+    seen_response = False
+    waits: list[tuple[str, str]] = []
+    pending_results: set[int] = set()
+    step_index = 0
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    return [], False
+                if step_index in pending_results:
+                    pending_results.discard(step_index)
+                    if (
+                        record.get("type") == "GENERIC"
+                        and record.get("status") == "DONE"
+                        and not record.get("error")
+                    ):
+                        interval, ok = _parse_antigravity_question_result(
+                            record.get("content")
+                        )
+                        if not ok:
+                            return [], False
+                        if interval is not None:
+                            waits.append(interval)
+                if (
+                    record.get("type") == "PLANNER_RESPONSE"
+                    and record.get("source") == "MODEL"
+                    and record.get("status") != "CANCELED"
+                ):
+                    seen_response = True
+                    tool_calls = record.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for pos, call in enumerate(tool_calls):
+                            if (
+                                isinstance(call, dict)
+                                and call.get("name") == "ask_question"
+                            ):
+                                pending_results.add(step_index + 1 + pos)
+                step_index += 1
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return [], False
+    if not seen_response:
+        return [], False
+    return waits, True
 
 
 def _antigravity_root(environment: Mapping[str, str], home: Path | None) -> Path:

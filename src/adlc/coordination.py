@@ -1592,6 +1592,26 @@ def _approval_stopped(ws: Workspace) -> bool:
     return bool(answer and str(answer.get("decision") or "").startswith("stop"))
 
 
+def run_identity_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a run row without mutable Antigravity author wait availability."""
+    if (
+        row.get("kind") == "run"
+        and row.get("tool") == "antigravity"
+        and row.get("stage") not in workflow_rules.CRITIC_STAGES
+    ):
+        return {k: v for k, v in row.items() if k != "question_waits"}
+    return dict(row)
+
+
+def _same_run_intent(
+    run: Mapping[str, Any] | None, intent: Mapping[str, Any] | None
+) -> bool:
+    """Compare an open run with its saved replacement intent, ignoring mutable wait availability."""
+    if not isinstance(run, Mapping) or not isinstance(intent, Mapping):
+        return False
+    return run_identity_fields(run) == run_identity_fields(intent)
+
+
 def recovery_start(
     ws: Workspace,
     stage: str,
@@ -1647,7 +1667,7 @@ def recovery_start(
     rows = ws.state.setdefault("execution", [])
     intent = assignment.run_intent
     run = lifecycle.open_run(ws.state)
-    if intent and run == intent:
+    if intent and _same_run_intent(run, intent):
         assignment.run_seq = int(intent["seq"])
         saved.assignment = assignment
         saved.save(path)
@@ -1678,6 +1698,15 @@ def recovery_start(
             "model": identity.model,
             "provider": identity.provider,
             "effort": identity.effort,
+            **(
+                {
+                    "question_waits": operator_record.antigravity_wait_availability(
+                        ws.root
+                    )
+                }
+                if tool == "antigravity" and stage not in workflow_rules.CRITIC_STAGES
+                else {}
+            ),
             **({"repair": True} if repair else {}),
             **({"phases": list(phases)} if phases and not repair else {}),
             # The replacement continues the interrupted row's stage run, and
@@ -1747,7 +1776,7 @@ def require_replacement_run(ws: Workspace, writer: Assignment | None = None) -> 
         assignment is None
         or not assignment.run_intent
         or assignment.run_seq != assignment.run_intent.get("seq")
-        or lifecycle.open_run(ws.state) != assignment.run_intent
+        or not _same_run_intent(lifecycle.open_run(ws.state), assignment.run_intent)
     ):
         raise StateError(
             "dependent work requires the exact replacement run",
@@ -4933,12 +4962,26 @@ def question_channel(tool: str) -> str:
         instructions.append(f"Use your `{name}` tool to ask the operator.")
     else:
         instructions.append("Use your native question tool to ask the operator.")
-    instructions.append(
-        (
-            "Orca reports your native operator wait; ADLC writes no shown-question record. "
-            if tool == "antigravity"
-            else "The question hook records the display and the answer, so run no wait command. "
+    if tool == "antigravity":
+        wait_note = (
+            "Orca reports your live operator wait; ADLC records answered waits "
+            "from your verified session transcript when your author commands "
+            "save the record (and reports `unavailable` if the transcript "
+            "cannot be read), so run no wait command. "
         )
+    elif tool in ("claude-code", "codex"):
+        wait_note = (
+            "The question hook records the display and the answer, so run no "
+            "wait command. "
+        )
+    else:
+        wait_note = (
+            "This harness has no question hook, so ADLC cannot record your "
+            "question waits and reports `unavailable` for human wait; run no "
+            "wait command. "
+        )
+    instructions.append(
+        wait_note
         + "Stop dependent work until the operator's actual answer "
         "arrives. An async response, an empty result, cancellation, a timeout, "
         "or a preselected choice cannot answer that decision or produce "
@@ -14466,7 +14509,7 @@ def record_coordinator(
         # decision whose successful write lost its response.
         if pending_questions:
             saved.save(path)
-        copied = operator_record.copy_to(ws)
+        copied = operator_record.copy_to(ws, include_antigravity=False)
         if rows or questions or copied:
             ws.state["updated"] = state.now()
             state.save(ws)

@@ -772,7 +772,411 @@ def _covered(rows: list[dict[str, Any]], entry: Mapping[str, Any]) -> bool:
     )
 
 
-def copy_to(ws: Any) -> list[str]:
+def _feature_start(record: Mapping[str, Any]) -> str:
+    """Earliest recorded run start of this feature, else its creation instant."""
+    from adlc import execution
+
+    history = [e for e in record.get("history") or [] if isinstance(e, dict)]
+    rows = [r for r in record.get("execution") or [] if isinstance(r, dict)]
+    starts = [
+        str(r["started"])
+        for _, _, r in execution.lifecycle_records(history)
+        if execution._is_instant(r.get("started"))
+    ]
+    starts += [
+        str(r["started"])
+        for r in rows
+        if r.get("kind") in execution.RUN_KINDS and execution._is_instant(r.get("started"))
+    ]
+    if starts:
+        return min(starts)
+    created = record.get("created")
+    return str(created) if execution._is_instant(created) else ""
+
+
+def _has_prior_unmeasured_handover(record: Mapping[str, Any], run_seq: Any) -> bool:
+    """Whether an earlier departed Antigravity Lead session left unmeasured coverage for `run_seq`."""
+    if type(run_seq) is not int:
+        return False
+    lead_state = record.get("lead")
+    if not isinstance(lead_state, Mapping):
+        return False
+    sessions = lead_state.get("sessions")
+    if not isinstance(sessions, list) or len(sessions) < 2:
+        return False
+    return any(
+        isinstance(session, Mapping)
+        and run_seq in (session.get("unmeasured_wait_seqs") or ())
+        for session in sessions[:-1]
+    )
+
+
+def _antigravity_session_digest(
+    ws: Any, environ: Mapping[str, str] | None = None
+) -> str:
+    """Return the caller's 16-hex Antigravity session digest when identifiable."""
+    from adlc import SESSION_ID, collector, lead
+
+    environment = os.environ if environ is None else environ
+    conv_id = (environment.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if conv_id and SESSION_ID.fullmatch(conv_id):
+        return collector.session_digest("antigravity", conv_id)
+    if environ is None and lead.enabled(ws.state):
+        owner = (ws.state.get("lead") or {}).get("owner") or {}
+        if owner.get("tool") == "antigravity":
+            return str(owner.get("session_digest") or "")
+    return ""
+
+
+def _current_antigravity_lead_session(ws: Any) -> dict[str, Any] | None:
+    """Return the active Lead session row when it belongs to Antigravity."""
+    from adlc import lead
+
+    if not lead.enabled(ws.state):
+        return None
+    sessions = (ws.state.get("lead") or {}).get("sessions") or []
+    if (
+        sessions
+        and isinstance(sessions[-1], dict)
+        and sessions[-1].get("tool") == "antigravity"
+    ):
+        return sessions[-1]
+    return None
+
+
+def _between_stage_decision_windows(
+    record: Mapping[str, Any],
+) -> list[tuple[str, str, str]]:
+    """Return `(window_start, window_end, reason)` for saved confirmation/approval decisions."""
+    from adlc import control, execution
+
+    history = [e for e in record.get("history") or [] if isinstance(e, dict)]
+    completed = [
+        (label, str(item["finished"]))
+        for _, label, item in execution.lifecycle_records(history)
+        if execution._is_instant(item.get("finished"))
+    ]
+    feature_start = _feature_start(record)
+    windows: list[tuple[str, str, str]] = []
+    for decision in record.get("decisions") or []:
+        if not isinstance(decision, Mapping) or decision.get("decided_by") != "user":
+            continue
+        at = decision.get("at")
+        if not execution._is_instant(at):
+            continue
+        at_str = str(at)
+        question = str(decision.get("question") or "")
+        meta = decision.get("question_waits")
+        meta_reason = (
+            str(meta.get("reason") or "") if isinstance(meta, Mapping) else ""
+        )
+        if question.startswith(control.CONFIRMATION_QUESTION) or meta_reason == "confirmation":
+            reason = "confirmation"
+            prev_finishes = [
+                fin for label, fin in completed if label == "specification" and fin <= at_str
+            ]
+        elif (
+            question.startswith("approval: ")
+            and " after " in question
+            and "; next: " in question
+        ) or meta_reason == "approval":
+            reason = "approval"
+            prev_finishes = [fin for _, fin in completed if fin <= at_str]
+        else:
+            continue
+        start_bound = max(prev_finishes) if prev_finishes else feature_start
+        windows.append((start_bound, at_str, reason))
+    return windows
+
+
+def _reason_for_interval(
+    record: Mapping[str, Any],
+    started: str,
+    ended: str,
+    default_reason: str,
+    windows: list[tuple[str, str, str]],
+) -> str:
+    """Return `question` inside stage runs, else match saved confirmation/approval decisions."""
+    from adlc import execution, lifecycle
+
+    history = [e for e in record.get("history") or [] if isinstance(e, dict)]
+    for _, _, item in execution.lifecycle_records(history):
+        r_start, r_end = item.get("started"), item.get("finished")
+        if (
+            execution._is_instant(r_start)
+            and execution._is_instant(r_end)
+            and str(r_start) <= started < str(r_end)
+        ):
+            return "question"
+    open_run = lifecycle.open_run(dict(record))
+    if (
+        open_run is not None
+        and execution._is_instant(open_run.get("started"))
+        and str(open_run["started"]) <= started
+    ):
+        return "question"
+    for win_start, win_end, win_reason in windows:
+        if (not win_start or win_start <= started) and ended <= win_end:
+            return win_reason
+    return default_reason
+
+
+def _is_antigravity_author(
+    ws: Any,
+    *,
+    tool: str = "",
+    stage: str = "",
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether the current non-critic operation is authored by Antigravity."""
+    from adlc import (
+        execution,
+        lead,
+        lifecycle,
+        runtime_identity,
+        workflow_rules,
+    )
+
+    if stage in workflow_rules.CRITIC_STAGES:
+        return False
+    if tool:
+        return tool == "antigravity"
+    open_run = lifecycle.open_run(ws.state)
+    if open_run is not None and open_run.get("stage") in workflow_rules.CRITIC_STAGES:
+        return False
+    if lead.enabled(ws.state):
+        owner_tool = str(
+            ((ws.state.get("lead") or {}).get("owner") or {}).get("tool") or ""
+        )
+        if owner_tool:
+            return owner_tool == "antigravity"
+    environment = os.environ if environ is None else environ
+    terminal = environment.get(orca_cli.TERMINAL_HANDLE) or ""
+    if terminal:
+        assigned = _driver_value(ws.root, ws.slug, lambda d: d.get("assignment"))
+        if (
+            isinstance(assigned, Mapping)
+            and not assigned.get("accepted")
+            and assigned.get("terminal") == terminal
+            and assigned.get("tool")
+        ):
+            return (
+                assigned.get("stage") not in workflow_rules.CRITIC_STAGES
+                and assigned.get("tool") == "antigravity"
+            )
+    if open_run is not None:
+        return open_run.get("tool") == "antigravity"
+    launch_tool = environment.get(runtime_identity.LAUNCH_TOOL, "")
+    if launch_tool:
+        return launch_tool == "antigravity"
+    if (
+        environment.get("CLAUDE_CODE_SESSION_ID")
+        or environment.get("CODEX_THREAD_ID")
+        or environment.get(runtime_identity.GROK_SESSION)
+    ):
+        return False
+    if environment.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return True
+    history = [e for e in ws.state.get("history") or [] if isinstance(e, dict)]
+    non_critic = [
+        record
+        for _, label, record in execution.lifecycle_records(history)
+        if label not in workflow_rules.CRITIC_STAGES
+    ]
+    return bool(non_critic) and non_critic[-1].get("tool") == "antigravity"
+
+
+def antigravity_wait_availability(
+    root: Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> str:
+    """Return `measured` when the current Antigravity transcript is readable, else `unavailable`."""
+    from adlc import runtime_identity
+
+    _, readable = runtime_identity.antigravity_question_waits(
+        root, environ=environ, home=home
+    )
+    return "measured" if readable else "unavailable"
+
+
+def sync_antigravity_waits(
+    ws: Any,
+    *,
+    reason: str = "",
+    tool: str = "",
+    stage: str = "",
+    decision: dict[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> tuple[list[str], str]:
+    """Copy answered Antigravity transcript waits and return `(applied, status)`.
+
+    `status` is `""` when the operation is not an Antigravity author run or a
+    closed feature has no open post-close run, `"measured"` when the verified
+    transcript parsed cleanly with no unrecovered prior-session gap on an open
+    run, or `"unavailable"` when the transcript could not be read or an earlier
+    Lead session left an unrecovered gap.
+    """
+    from adlc import control, execution, lifecycle, runtime_identity, workflow_rules
+
+    if not _is_antigravity_author(ws, tool=tool, stage=stage, environ=environ):
+        return [], ""
+    is_closed = ws.state.get("status") == "closed"
+    open_run = lifecycle.open_run(ws.state)
+    if is_closed and open_run is None:
+        return [], ""
+    closed_entry = execution.close_entry(ws.state) if is_closed else None
+
+    current_digest = _antigravity_session_digest(ws, environ)
+    waits, readable = runtime_identity.antigravity_question_waits(
+        ws.root, environ=environ, home=home
+    )
+    open_antigravity = (
+        open_run is not None
+        and open_run.get("tool") == "antigravity"
+        and open_run.get("stage") not in workflow_rules.CRITIC_STAGES
+    )
+    expected = reason or control.owed_decision(ws.state)
+    current_session = _current_antigravity_lead_session(ws)
+    if not readable:
+        if open_run is not None:
+            if open_antigravity:
+                open_run["question_waits"] = "unavailable"
+            elif current_session is not None and type(open_run.get("seq")) is int:
+                unmeasured = current_session.setdefault("unmeasured_wait_seqs", [])
+                if open_run["seq"] not in unmeasured:
+                    unmeasured.append(open_run["seq"])
+        if decision is not None and (open_run is None or current_session is None):
+            decision["question_waits"] = {
+                "status": "unavailable",
+                "reason": expected,
+                **({"session_digest": current_digest} if current_digest else {}),
+            }
+        return [], "unavailable"
+
+    rows = ws.state.setdefault("execution", [])
+    if is_closed and open_run is not None:
+        start_floor = max(
+            str(open_run.get("started") or ""),
+            str((closed_entry or {}).get("finished") or ""),
+        )
+    else:
+        start_floor = _feature_start(ws.state)
+    decision_windows = (
+        [] if is_closed else _between_stage_decision_windows(ws.state)
+    )
+    written = 0
+    for started, ended in waits:
+        if start_floor and started < start_floor:
+            continue
+        if _covered(rows, {"shown": started, "answered": ended}):
+            continue
+        rows.append(
+            {
+                "seq": state.next_seq(ws.state),
+                "kind": "human-wait",
+                "started": started,
+                "ended": ended,
+                "reason": _reason_for_interval(
+                    ws.state, started, ended, expected, decision_windows
+                ),
+            }
+        )
+        written += 1
+
+    resolve_reviews = (
+        set(open_run.get("reviews") or ())
+        if open_run is not None and open_run.get("reviews")
+        else {
+            str(entry["review"])
+            for entry in workflow_rules.open_reviews(ws.state)
+            if isinstance(entry, Mapping) and entry.get("review")
+        }
+    )
+
+    def _in_open_post_close_run(item: Mapping[str, Any]) -> bool:
+        at = item.get("at")
+        return bool(
+            open_run is not None
+            and execution._is_instant(at)
+            and str(at) >= start_floor
+            and item.get("stage") == open_run.get("stage")
+            and (
+                open_run.get("stage") != "resolve"
+                or item.get("review") in resolve_reviews
+            )
+        )
+
+    if current_digest:
+        for item in ws.state.get("decisions") or []:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("question_waits")
+            if not (
+                isinstance(meta, dict)
+                and meta.get("status") == "unavailable"
+                and meta.get("session_digest") == current_digest
+            ):
+                continue
+            if is_closed and not _in_open_post_close_run(item):
+                continue
+            item.pop("question_waits", None)
+
+    if (
+        open_run is not None
+        and current_session is not None
+        and (
+            not current_digest
+            or current_session.get("session_digest") == current_digest
+        )
+    ):
+        unmeasured = current_session.get("unmeasured_wait_seqs")
+        if isinstance(unmeasured, list) and open_run.get("seq") in unmeasured:
+            unmeasured.remove(open_run["seq"])
+            if not unmeasured:
+                current_session.pop("unmeasured_wait_seqs", None)
+
+    unresolved_open_decision = (
+        open_run is not None
+        and execution._is_instant(open_run.get("started"))
+        and any(
+            isinstance(item, dict)
+            and isinstance(item.get("question_waits"), dict)
+            and item["question_waits"].get("status") == "unavailable"
+            and execution._is_instant(item.get("at"))
+            and str(item["at"]) >= str(open_run["started"])
+            and (not is_closed or _in_open_post_close_run(item))
+            for item in ws.state.get("decisions") or []
+        )
+    )
+    prior_gap = open_run is not None and (
+        _has_prior_unmeasured_handover(ws.state, open_run.get("seq"))
+        or unresolved_open_decision
+    )
+    status = "unavailable" if prior_gap else "measured"
+    if open_antigravity and open_run is not None:
+        open_run["question_waits"] = status
+    applied = (
+        [f"recorded {written} operator wait(s) from Antigravity transcript"]
+        if written
+        else []
+    )
+    return applied, status
+
+
+def copy_to(
+    ws: Any,
+    *,
+    reason: str = "",
+    tool: str = "",
+    stage: str = "",
+    decision: dict[str, Any] | None = None,
+    include_antigravity: bool = True,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> list[str]:
     """Write each answered entry that the lifecycle record has not copied as
     one closed `human-wait` row: the operator waited from the display to the
     answer, for the decision the entry names. An entry whose interval a
@@ -796,9 +1200,21 @@ def copy_to(ws: Any) -> list[str]:
             }
         )
         written += 1
-    return (
+    applied = (
         [f"recorded {written} operator wait(s) of shown questions"] if written else []
     )
+    if include_antigravity:
+        ag_applied, _ = sync_antigravity_waits(
+            ws,
+            reason=reason,
+            tool=tool,
+            stage=stage,
+            decision=decision,
+            environ=environ,
+            home=home,
+        )
+        applied += ag_applied
+    return applied
 
 
 def mark_copied(ws: Any) -> None:

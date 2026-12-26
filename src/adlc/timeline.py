@@ -215,7 +215,7 @@ def execution_line(summary: Summary | None) -> str:
         f"Execution (measured): {format_duration(split.elapsed)}, "
         f"{execution.window_label(summary)} · "
         f"active {format_duration(split.active)} · "
-        f"human wait {format_duration(split.human_wait)} · "
+        f"human wait {_duration_or_unavailable(split.human_wait)} · "
         f"system wait {format_duration(split.system_wait)} · "
         f"paused {format_duration(split.paused)} · "
         f"unclassified {format_duration(split.unclassified)}."
@@ -256,7 +256,7 @@ def _kpi_tables(measured: kpi.Kpi) -> list[str]:
         f"| Decisions by decider | {_counts(measured.decisions_by_decider)} |",
         f"| Decisions by class | {_counts(measured.decisions_by_class)} |",
         f"| Override rate | {_rates(measured.override)} |",
-        f"| Human wait | {format_duration(measured.human_wait)} |",
+        f"| Human wait | {_duration_or_unavailable(measured.human_wait)} |",
         "",
         f"### Time{so_far}",
         "",
@@ -264,7 +264,7 @@ def _kpi_tables(measured: kpi.Kpi) -> list[str]:
         "| --- | --- |",
         f"| Total, {measured.window} | {format_duration(measured.elapsed)} |",
         f"| {ACTIVE_LABEL} | {format_duration(measured.active)} |",
-        f"| Human wait | {format_duration(measured.human_wait)} |",
+        f"| Human wait | {_duration_or_unavailable(measured.human_wait)} |",
         f"| System wait | {format_duration(measured.system_wait)} |",
         f"| Verification runs | {_test_time(measured)} |",
         "| Final test command time (sum of command durations) | "
@@ -388,7 +388,7 @@ def _runs_section(summary: Summary, state: dict[str, Any]) -> list[str]:
             f"| {_cell(run.label)} | {_display_instant(run.started)} | "
             f"{_display_instant(run.finished)} | "
             f"{format_duration(split.elapsed)} | {format_duration(split.active)} | "
-            f"{format_duration(split.human_wait)} | "
+            f"{_duration_or_unavailable(split.human_wait)} | "
             f"{format_duration(split.system_wait)} | "
             f"{NONE_RECORDED if split.tests is None else format_duration(split.tests)}"
             " | "

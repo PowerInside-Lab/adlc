@@ -3008,7 +3008,10 @@ def _failed_delivery_problems(
         unproved = True
         if verdict.kind == "stale" and proof is not None:
             stale.append(f"{node} (base run {proof.seq} at {proof.commit[:12]})")
-    problems = verify._retry_stop_lines(report.suites, include_shared_detail=True)
+    problems = [
+        *verify._retry_stop_lines(report.suites, include_shared_detail=True),
+        *verify._no_linear_flaky_lines(report.suites),
+    ]
     if proved:
         problems.append(
             "the reach verification of the merge candidate failed on case(s) that "
@@ -3042,15 +3045,17 @@ def _incomplete_causes(report: verify.Report) -> list[str]:
         if check.name == "tests" and check.skipped
     ]
     owners = [
-        f"{suite}: flaky-test owner publication is unconfirmed"
-        for suite, value in report.suites.items()
-        if any(
-            verify.retry_passed(node, case, root=report.root)
-            and verify.case_outcome(node, case, root=report.root) != "flaky"
-            for node, case in value.get("cases", {}).items()
+        f"{suite}: {detail}"
+        for suite, detail in verify._unconfirmed_owner_errors(
+            report.suites, root=report.root
         )
     ]
-    return [*verify.unfinished_delivery_work(report.suites), *skipped, *owners] or [
+    return [
+        *verify.pytest_execution_diagnostics(report.suites),
+        *verify.unfinished_delivery_work(report.suites, report.root),
+        *skipped,
+        *owners,
+    ] or [
         f"{suite}: collection {value.get('collection')}, execution "
         f"{value.get('execution')}"
         for suite, value in report.suites.items()

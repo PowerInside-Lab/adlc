@@ -94,7 +94,10 @@ The generated timeline turns them into the execution report, which is the only p
   The two conditions are `hold_after`, the completed stage, and `hold_before`, the derived successor: the Stop catalog states why one list cannot express both. A specification entry may carry `boundary`, included in its stage comment.
   A phase row may carry `notes`, the local narrative supplied at phase completion; phase rows do not post comments.
 - **p4-explicit-waits.** Record only a wait the stage really waited on.
-  `human-wait` is the operator's: `./adlc` writes it from the record of a shown question, closed, from the display to the answer, at `finish`, `resolve-pass`, `approve`, `confirm`, `question answer`, and `orca record`, with the decision that the lifecycle record expected as `reason`: `approval` (a completion the workflow holds), `confirmation` (the operator's one confirmation of the complexity and the workflow after the specification), or `question` (every other shown question: a `question-policy` question, a finding decision, a plan-declared approval stop inside a run, and a close feedback decision).
+  `human-wait` is the operator's: `./adlc` writes it closed, from the display to the answer, with the decision that the lifecycle record expected as `reason`: `approval` (a completion the workflow holds), `confirmation` (the operator's one confirmation of the complexity and the workflow after the specification), or `question` (every other shown question: a `question-policy` question, a finding decision, a plan-declared approval stop inside a run, and a close feedback decision).
+  Claude Code and Codex supply those intervals from their shown-question record (`.operator-question.json`) at `finish`, `resolve-pass`, `approve`, `confirm`, `question answer`, `decide`, and `orca record`.
+  An Antigravity Lead or stage author supplies answered `ask_question` UTC timestamps from its verified `transcript.jsonl` at author saves (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, and Lead session handover, with initial availability probed at `begin`; coordinator `orca record` copies only hook entries), skipping cancelled or unanswered dialogs and intervals already covered by a `human-wait` row and storing no question or answer text.
+  Non-critic Antigravity runs, entries, and resolve passes record `question_waits` (`measured` or `unavailable`), and reports render `unavailable` instead of `0:00:00` whenever any non-critic run in the reported window has unmeasured question waits (including Grok authors, unreadable Antigravity transcripts, and older unmeasured Antigravity records).
   Three `human-wait` rows come from commands instead: `acceptance` (the operator trying a part of the feature at `accept`), `model-switch` (a continuation into a stage the finishing runtime cannot serve), and `hold` (the operator's hold of the feature, with nothing to approve; its release writes the closed row from the later of the hold and the latest completion, and writes none while a run is open, because a stage that runs keeps its active time).
   A `system-wait` can name `tests`, `provider`, `quota`, `timer`, `tool`, `queue`, or `other`.
   Use `quota` for a known quota reset and `timer` for a timed delay so the worktree card can distinguish them from other provider waits.
@@ -107,8 +110,9 @@ The generated timeline turns them into the execution report, which is the only p
   The record is committed, pushed, read by every tool, and rendered as `timeline.md` for a founder, so raw external content or a secret written into it is published with the repository and cannot be recalled.
   Execution metadata uses closed vocabularies and bounded identifier tokens of at most 64 characters; it holds no raw prompts, responses, reasoning, commands, arguments, results, file content, paths, or personal identifiers.
   Declared document pointers and acceptance reports remain repository paths.
-  A trial snapshot also names implementation dependency files with content fingerprints, because unchanged-part retention must compare actual files.
-  Retention reasons explain that unchanged evidence; operator words stay in ordinary decisions.
+  A trial snapshot names the implementation files and records their content fingerprints to detect changes during the trial or on restart.
+  Retention reasons explain why an earlier answer still applies.
+  Operator words stay in ordinary decisions.
   Other decisions, notes, and amendments retain their defined sanitized text.
   `task` is the one external record pointer: its URL identifies a Linear issue, and no issue text, raw comment, member id, or other raw external content follows it into the record.
   An `observations` note is the recording party's own text on one line, at any length; each Linear rendering shows at most 4,000 UTF-16 code units of it and says that the record holds the whole note, because Orca cuts a comment read at 19,999 characters. It holds no raw prompt, terminal output, issue text, personal identifier, or secret, because the record is committed and its notes are posted on the Linear issue.
@@ -163,7 +167,10 @@ Findings remain open for their existing resolution and security decisions.
 
 A restarted worker reuses the snapshot and resumes its first pending part.
 After remediation, the first part wait may repeat `--retain-part '<id>=<concrete unchanged evidence>'` for unchanged answered parts.
-The promise and the named implementation files must match; `*` compares the files that the feature changed outside its record folder, so a reworded worker text, a record change, or a merge of the selected branch keeps the answer.
+The promise and the list of named files must match.
+If a named file changed, the Lead explains why the edit leaves the part's inputs, behavior and result unchanged (see [Acceptance](accept.md)).
+Each trial keeps its own file fingerprints.
+For `*`, ADLC compares the files that the feature changed outside its record folder.
 Retained parts refer to their original answers; changed or uncertain parts need new waits and answers.
 The acceptance stage owns cleanup: complete verdicts or an explicit end with cleanup authorization precede removal of trial-created resources.
 

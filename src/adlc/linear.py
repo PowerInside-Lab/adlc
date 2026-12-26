@@ -354,6 +354,12 @@ def _linear_config(root: Path | None) -> config.LinearConfig:
     return config.load_config(root).linear
 
 
+def has_scope(ws: Workspace) -> bool:
+    """Whether this feature has a Linear destination: a linked issue or a
+    configured `linear.team`."""
+    return bool(ws.state.get("task")) or bool(_linear_config(ws.root).team)
+
+
 def classification(
     issue: Issue,
     *,
@@ -902,9 +908,15 @@ def _current(
 ) -> tuple[Issue, dict[str, Any]]:
     """Read the linked issue, refusing one that is not the record's `task`."""
     if not ws.state.get("task"):
+        next_step = (
+            f"read `{ws.prefix}/spec.md` for the feature's record, or start a "
+            "new feature for further work"
+            if ws.state.get("status") != "active"
+            else f"link it with `./adlc link {ws.slug} <issue URL>` first"
+        )
         raise StateError(
             f"the feature is not linked, so there is nothing to {action}",
-            f"link it with `./adlc link {ws.slug} <issue URL>` first",
+            next_step,
         )
     try:
         result = orca.linear("issue", "--current", "--full", *extra)
@@ -1536,14 +1548,14 @@ def follow_up(
     kind: str,
 ) -> list[str]:
     """Write 5: file work deferred beyond the feature as a child of its issue,
-    or without a parent when the feature is unlinked.
+    or without a parent when the feature is unlinked and `linear.team` is set.
 
     The child is the next feature's request, so its title and body are sent
-    as written, with no feature naming, in the parent's team (the one
-    connected team for an unlinked feature) and the configured project, with
-    the proposed priority and its `Area` and `Kind` labels. The worktree
-    stays linked to this feature, so nothing is linked, read back, or moved.
-    A follow-up whose response is lost carries no write id and is never
+    as written, with no feature naming, in the parent's team (or the
+    configured `linear.team` for an unlinked feature) and the configured
+    project, with the proposed priority and its `Area` and `Kind` labels. The
+    worktree stays linked to this feature, so nothing is linked, read back, or
+    moved. A follow-up whose response is lost carries no write id and is never
     repeated: a second one would file a duplicate.
     """
     cfg = _linear_config(ws.root)
@@ -1551,7 +1563,7 @@ def follow_up(
     parent = _feature_scope(orca, ws, "file a follow-up")
     under = f"under {parent.identifier}" if parent.identifier else "without a parent"
     project_id = cfg.project_id
-    argv = (
+    base_argv = (
         "save-issue",
         "--team",
         parent.team,
@@ -1566,6 +1578,11 @@ def follow_up(
         *(("--label", area) if area else ()),
         *(("--label", kind) if kind else ()),
     )
+    argv = (
+        (*base_argv, "--workspace", parent.workspace)
+        if parent.workspace
+        else base_argv
+    )
     try:
         result = orca.linear(*argv, stdin=body)
     except orca_cli.OrcaError as error:
@@ -1578,7 +1595,7 @@ def follow_up(
                 f"find the new issue {under} in Linear and record its key in "
                 "the retrospective, or mark a duplicate there",
             ) from None
-        command = _recovery(error, ("create",), original=argv)
+        command = _recovery(error, ("create",), original=base_argv)
         try:
             result = orca.linear(*command, stdin=body)
         except orca_cli.OrcaError as again:
@@ -1694,7 +1711,19 @@ def confirm_flaky_owner(
         refuse_secret_shaped(text, label)
     cfg = _linear_config(ws.root)
     target_project = cfg.project_id
-    parent, parent_read = _current(orca, ws, "confirm a flaky-test owner", ())
+    parent_read: dict[str, Any] | None = None
+    if ws.state.get("task"):
+        parent, parent_read = _current(orca, ws, "confirm a flaky-test owner", ())
+    else:
+        parent = _feature_scope(
+            orca,
+            ws,
+            "confirm a flaky-test owner",
+            no_team_next=(
+                "repair the failing test on the feature branch, or configure "
+                "`linear.team` in `.adlc/config.yml` if this project uses Linear"
+            ),
+        )
     workspace_id = _workspace_id(parent)
 
     def destination(
@@ -1713,7 +1742,8 @@ def confirm_flaky_owner(
                 f"retry `./adlc merge {ws.slug}` after the Linear destination is repaired",
             )
 
-    destination(parent_read, parent, feature=True)
+    if parent_read is not None:
+        destination(parent_read, parent, feature=True)
     publication = case.setdefault("owner", {})
     if publication and (
         publication.get("defect") != defect
@@ -1780,8 +1810,7 @@ def confirm_flaky_owner(
             "--body-file",
             "-",
             *(("--project", target_project) if target_project else ()),
-            "--parent-id",
-            parent.identifier,
+            *(("--parent-id", parent.identifier) if parent.identifier else ()),
             "--priority",
             "medium",
             *(word for label in cfg.flaky_labels for word in ("--label", label)),
@@ -2542,31 +2571,81 @@ def _uncertain(
     )
 
 
-def _only_team(orca: orca_cli.Orca) -> tuple[str, str]:
-    """The one connected team's key and workspace id, `""` when Orca names none."""
+def _list_teams(orca: orca_cli.Orca) -> list[dict[str, Any]]:
     try:
         teams = orca.linear("team", "list", "--workspace", "all").get("teams") or []
     except orca_cli.OrcaError as error:
         raise _unavailable("list the Linear teams", error) from None
-    found = [t for t in teams if isinstance(t, dict) and t.get("key")]
+    return [t for t in teams if isinstance(t, dict) and t.get("key")]
+
+
+def _team_workspace(team: dict[str, Any]) -> str:
+    space = team.get("workspace")
+    return str(space.get("id") or "") if isinstance(space, dict) else ""
+
+
+def _only_team(orca: orca_cli.Orca) -> tuple[str, str]:
+    """The one connected team's key and workspace id for initial issue creation."""
+    found = _list_teams(orca)
     if len(found) != 1:
+        next_step = (
+            "connect Linear in Orca, or pass `--unlinked` when you chose to "
+            "omit a Linear issue"
+            if not found
+            else "name one with `--team <key>` on the first begin, or configure "
+            "`linear.team` in `.adlc/config.yml`"
+        )
         raise StateError(
             f"the connected Linear workspaces have {len(found)} teams: "
             f"{[str(t['key']) for t in found]}",
-            "name one with `--team <key>` on the first begin",
+            next_step,
         )
-    space = found[0].get("workspace")
-    workspace = space.get("id") if isinstance(space, dict) else ""
-    return str(found[0]["key"]), str(workspace or "")
+    return str(found[0]["key"]), _team_workspace(found[0])
 
 
-def _feature_scope(orca: orca_cli.Orca, ws: Workspace, action: str) -> Issue:
+def _configured_team(orca: orca_cli.Orca, team_key: str) -> tuple[str, str]:
+    """Resolve the configured `linear.team` key and its workspace id."""
+    found = _list_teams(orca)
+    matches = [t for t in found if str(t["key"]) == team_key]
+    if len(matches) == 1:
+        return str(matches[0]["key"]), _team_workspace(matches[0])
+    if not matches:
+        raise StateError(
+            f"configured `linear.team` {team_key!r} is not in the connected "
+            f"Linear workspaces: {[str(t['key']) for t in found]}",
+            "check `linear.team` in `.adlc/config.yml` and Orca's Linear "
+            "connection with `orca linear team list --workspace all`",
+        )
+    raise StateError(
+        f"configured `linear.team` {team_key!r} matched {len(matches)} "
+        "connected Linear workspaces",
+        "connect only one Linear workspace with that team key, then run the "
+        "same command again",
+    )
+
+
+def _feature_scope(
+    orca: orca_cli.Orca, ws: Workspace, action: str, *, no_team_next: str = ""
+) -> Issue:
     """The feature's own issue, or for an unlinked feature an `Issue` with no
-    identifier that names the one connected team and its workspace, the team
-    that the first `begin` would create the issue in."""
+    identifier that names the configured `linear.team` and its workspace.
+
+    When neither a linked issue nor `linear.team` is set, refuse before any
+    Orca Linear call so a no-Linear feature never touches Linear.
+    """
     if ws.state.get("task"):
         return _current(orca, ws, action, ())[0]
-    team, workspace = _only_team(orca)
+    cfg = _linear_config(ws.root)
+    if not cfg.team:
+        raise StateError(
+            f"cannot {action}: this feature has no Linear issue and "
+            "`.adlc/config.yml` configures no `linear.team`",
+            no_team_next
+            or "keep deferred work in `## Follow-ups` of `retrospective.md` "
+            "and list it for the operator at the end, or configure "
+            "`linear.team` in `.adlc/config.yml` if this project uses Linear",
+        )
+    team, workspace = _configured_team(orca, cfg.team)
     return Issue(identifier="", url="", team=team, workspace=workspace)
 
 
@@ -2592,9 +2671,14 @@ def _state_of_type(orca: orca_cli.Orca, issue: Issue, wanted: str) -> str:
 
 def _workspace_id(issue: Issue) -> str:
     if not issue.workspace:
+        if issue.identifier:
+            raise StateError(
+                "Orca returned no workspace identity for the Linear issue",
+                "read the issue with `orca linear issue --current --json` and check its metadata",
+            )
         raise StateError(
-            "Orca returned no workspace identity for the Linear issue",
-            "read the issue with `orca linear issue --current --json` and check its metadata",
+            f"Orca returned no workspace identity for Linear team {issue.team or '(unknown)'}",
+            "check Orca's Linear connection with `orca linear team list --workspace all --json`",
         )
     return issue.workspace
 

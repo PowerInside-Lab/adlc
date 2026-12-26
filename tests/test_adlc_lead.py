@@ -972,6 +972,212 @@ def test_second_delegate_waits_for_child_acceptance(
     assert result.get("request_id") and started
 
 
+def test_ad734_antigravity_lead_replacement_collects_pending_delegate_across_wait_flip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep-list 2, 5, 7 (AD-734): a replacement Antigravity Lead can claim and
+    collect a finished pending delegate even when the departing session's
+    transcript became unreadable and flipped question_waits on the open run,
+    while a changed run identity under a pending child is still refused."""
+    import sqlite3
+
+    choice = dict(tool="antigravity", model="gemini-4-neon", effort="xhigh")
+    _prepare_lead(tmp_path, choice)
+    monkeypatch.setattr(lead, "update_card", lambda *a, **kw: None)
+    monkeypatch.setattr(lead, "collect_owner_usage", lambda *a, **kw: None)
+    monkeypatch.delenv("ADLC_LAUNCH_TOOL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_MODEL", raising=False)
+    monkeypatch.delenv("ADLC_LAUNCH_EFFORT", raising=False)
+
+    app_dir = tmp_path.parent / f"{tmp_path.name}-agy"
+    app_dir.mkdir(exist_ok=True)
+    db_path = app_dir / "conversation_summaries.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL)"
+        )
+
+    def activate(conv_id: str, pid: int, content: str) -> Path:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?)",
+                (conv_id, json.dumps([tmp_path.resolve().as_uri()])),
+            )
+        tpath = (
+            app_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(content, encoding="utf-8")
+        monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(app_dir))
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", conv_id)
+        monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, f"term_{pid}")
+        monkeypatch.setattr(
+            worker_observation, "manual_identity", lambda _tool: (pid, SAVED_START)
+        )
+        monkeypatch.setattr(
+            worker_observation,
+            "_processes",
+            lambda: {pid: (1, SAVED_START, "antigravity")},
+        )
+        return tpath
+
+    valid_turn = (
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-xhigh",
+            }
+        )
+        + "\n"
+    )
+    t_a = activate("40000000-0000-4000-8000-000000000001", 401, valid_turn)
+    lead.resume(tmp_path, "demo")
+    ws = state.load(tmp_path, "demo")
+    instant = state.now()
+    ws.state.update(
+        risk="low",
+        stage="specification",
+        workflow={"route": "direct", "stops": "no-stops"},
+    )
+    ws.state["history"] = [
+        {
+            "seq": 1,
+            "stage": "specification",
+            "started": instant,
+            "finished": instant,
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "provider": "google",
+            "effort": "xhigh",
+            "base_commit": state.head(tmp_path),
+            "verdict": "ready",
+            "notes": "Spec.",
+            "question_waits": "measured",
+        }
+    ]
+    control.start(
+        ws,
+        "implement",
+        "antigravity",
+        instant,
+        identity=runtime_identity.RuntimeIdentity("gemini-4-neon", "google", "xhigh"),
+    )
+    state.save(ws)
+    assert lifecycle.open_run(state.load(tmp_path, "demo").state)["question_waits"] == "measured"
+
+    # Attach a finished pending coding delegate to the open implement run.
+    (tmp_path / ".gitignore").write_text(
+        ".driver.json\n.lead.json\n.adlc-locks/\n.critic-*\n"
+    )
+    product = tmp_path / "product.py"
+    product.write_text("before\n")
+    ws = state.load(tmp_path, "demo")
+    request_id = "child-ag-1"
+    result_rel = f"{ws.prefix}/child-{request_id}.json"
+    log_rel = f"{ws.prefix}/.critic-{request_id}.log"
+    child = {
+        "request_id": request_id,
+        "role": "delegate",
+        "stage": "implement",
+        "phases": [],
+        "run_seq": ws.state["execution"][-1]["seq"],
+        "input_sha": state.head(tmp_path),
+        "input_fingerprint": lead.fingerprint(ws),
+        "files": ["product.py"],
+        "selection": {"tool": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+        "result": result_rel,
+        "report": "",
+        "status": "pending",
+        "started": instant,
+        "accepted": None,
+        "verification_runs": [],
+    }
+    runtime = lead.local(ws)
+    runtime["children"] = {
+        request_id: {
+            "log": log_rel,
+            "owner_id": runtime["owner_id"],
+            "before": lead.input_files(ws, result=result_rel),
+            "reviewed_tree": "",
+            "index": "",
+            "writer_children": [],
+        }
+    }
+    lead.save_local(ws, runtime)
+    ws.state["lead"]["children"].append(child)
+    lead.checkpoint(ws)
+
+    product.write_text("after\n")
+    (tmp_path / log_rel).write_text("")
+    critic_process.save(
+        (tmp_path / log_rel).with_suffix(".process.json"),
+        {
+            "run_id": runtime["owner_id"],
+            "request_id": request_id,
+            "pid": 456,
+            "pid_started": SAVED_START,
+            "runner_pid": 455,
+            "runner_started": SAVED_START,
+            "notification_request": "notice",
+        },
+    )
+    (tmp_path / log_rel).with_suffix(".exit").write_text("0")
+    usage = collector._usage(
+        policy.load(tmp_path),
+        "antigravity",
+        {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 20, "reasoning_tokens": 0},
+        "gemini-4-neon",
+        "gemini-4-neon",
+    )
+    measured = {
+        "identity": {
+            "tool": "antigravity",
+            "model": "gemini-4-neon",
+            "provider": "google",
+            "effort": "high",
+        },
+        "session": "40000000-0000-4000-8000-000000000099",
+        "usage": usage,
+    }
+    monkeypatch.setattr(lead, "measured_child", lambda *a: copy.deepcopy(measured))
+    monkeypatch.setattr(critic_process, "group_runs", lambda pid: False)
+    lead.finalize_child(tmp_path, "demo", request_id)
+
+    # Departing Lead A exits and its transcript becomes unreadable; Lead B resumes.
+    t_a.write_text("{corrupt\n", encoding="utf-8")
+    activate("40000000-0000-4000-8000-000000000002", 402, valid_turn)
+    resumed = lead.resume(tmp_path, "demo")
+    assert resumed["owner"]["session_digest"] == collector.session_digest(
+        "antigravity", "40000000-0000-4000-8000-000000000002"
+    )
+    after_resume = state.load(tmp_path, "demo")
+    open_row = lifecycle.open_run(after_resume.state)
+    assert open_row is not None and open_row["question_waits"] == "unavailable"
+    assert after_resume.state["lead"]["sessions"][0]["unmeasured_wait_seqs"] == [open_row["seq"]]
+
+    # Refusal proof: while the delegate is still pending, changing the open run's
+    # identity (stage) still fails closed without writing adlc.yml or timeline.md.
+    before_bytes = pair(after_resume)
+    bad = state.load(tmp_path, "demo")
+    lifecycle.open_run(bad.state)["stage"] = "plan"
+    with pytest.raises(state.StateError):
+        state.save(bad)
+    assert pair(state.load(tmp_path, "demo")) == before_bytes
+    # Control: restoring only stage='implement' lets the same run save cleanly.
+    lifecycle.open_run(bad.state)["stage"] = "implement"
+    state.save(bad)
+
+    # Replacement Lead B collects and accepts the finished pending delegate cleanly.
+    collected = lead.child_command(tmp_path, "demo", request_id, "collect")
+    assert collected["completion"] == "completed"
+    accepted = lead.child_command(tmp_path, "demo", request_id, "accept")
+    assert accepted["accepted"] is not None
+
+
 @pytest.mark.parametrize("stage", ["code-review", "code-security-review"])
 @pytest.mark.parametrize("setting", ["prerequisite", "readiness_command"])
 def test_ad721_critic_launch_waits_for_the_test_prerequisite(

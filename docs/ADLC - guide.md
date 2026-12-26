@@ -222,6 +222,7 @@ Each scenario below shows **what ADLC chooses on its own** and **how to override
      If a defect is fixed, you re-check only what changed.
   4. **Close and merge (stop 3).**
      `close` reconciles docs, handles any new Linear comments, files follow-ups, and asks `Merge`.
+     Without Linear, the agent lists any follow-ups for you instead.
      It then runs the final merge check and delivers automatically if it passes.
 - **Optional manual overrides:**
   - *"use `every-stop`"* — for an unfamiliar or delicate area where you also want to approve the written spec and plan before code is written;

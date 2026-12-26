@@ -4,6 +4,29 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.55 — 2026-12-26
+
+### Action needed
+
+- If you want features without a linked issue to file follow-ups in Linear, set `linear.team` in `.adlc/config.yml` when you upgrade.
+  Connecting a single team no longer selects it automatically.
+
+### Changed
+
+- During `accept`, the Lead can use `--retain-part` to keep your decision when an unrelated edit in a shared file leaves the result you judged unchanged.
+  The Lead records the reason and asks again about parts that changed or lack evidence.
+- For features without a linked issue, ADLC uses the configured Linear team and project for owner searches, follow-ups and intermittent test failures.
+  Without a configured team, ADLC makes no Linear calls for these features, keeps follow-ups in `retrospective.md` and reports intermittent delivery failures for repair.
+- When a research task ends with a decision to make no change, the agent records what would reopen the question.
+- The [setup guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md) and [Linear guide](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20Linear%20guide.md) explain how to ask an agent to set up a project and manage its issues.
+
+### Fixed
+
+- `./adlc verify` and the review brief identify requested cases that pytest omitted during collection, even when pytest returned success.
+  The saved result distinguishes missing cases from an interruption after collection.
+- ADLC counts time spent waiting for answers to Antigravity questions separately from active work.
+  Reports show `unavailable` when ADLC cannot measure an author's waits.
+
 ## 0.2.54 — 2026-12-23
 
 ### New

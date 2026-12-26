@@ -30,7 +30,7 @@ One Product Owner can direct dozens â€” and across multiple machines, hundreds â
 
 Open your project in Orca and give an agent this request:
 
-> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.54/adlc-0.2.54-py3-none-any.whl and follow the bundled setup procedure.
+> Install ADLC using https://github.com/PowerInside-Lab/adlc/releases/download/v0.2.55/adlc-0.2.55-py3-none-any.whl and follow the bundled setup procedure.
 > Show the configuration diff and wait for my approval before committing it or starting the first feature.
 
 The agent studies your repository, installs what is missing, proposes the configuration, and asks you only about the choices it cannot make itself.

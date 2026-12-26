@@ -131,14 +131,18 @@ Method (in order)
    Record `accepted` or `defects` under `## Verdict`, with each part's words and findings in the report.
    Finish as the brief prints it, then commit with `./adlc commit`.
 
-After remediation, reopen parts whose implementation or evidence changed.
-Compare each part with its pre-presentation dependency evidence and the result originally judged; request retention only when the relevant inputs, promise, and result are proved unchanged.
-Include a changed shared input in every affected part's comparison, even when a visible output stayed the same.
-If coverage or unchanged evidence is unproved, reopen that part instead.
-Keep frozen declarations as they were: a repair cannot supply missing earlier proof for a trial that used `*`.
+After a repair, compare the actual edits in each named file with the promise and result the operator judged.
+Trace shared inputs for each part that uses the file.
+An edit elsewhere in the file can leave a part unchanged.
+In the retention reason, explain what changed and how you verified that the relevant inputs, behavior and result stayed the same.
+Matching screenshots alone cannot show that the same rules produced the result.
+Present the part again if anything relevant changed or you cannot establish that it stayed the same.
+Keep the frozen declaration because a new list cannot establish what the earlier trial covered.
 The first new `wait open` can retain an earlier answered part with `--retain-part '<part-id>=<concrete unchanged evidence>'`, repeated for each retained part.
+Use `--part` for the first pending part only, as in step 3.
 When every part is retained, that `wait open` omits `--part`: no part is left to present, so it saves the trial, opens no wait, and names `finish` as next.
-The command compares the promise and the named files; uncertain dependencies (`*`) compare the files the feature changed.
+The command checks the promise and the list of named files.
+For uncertain dependencies (`*`), it compares the files the feature changed.
 The snapshot refers to the original answer and records the unchanged-evidence reason; it creates no new operator answer.
 Changed parts get new waits and new answers bound to the new revision.
 

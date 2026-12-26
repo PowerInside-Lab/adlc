@@ -22,6 +22,7 @@ import yaml
 
 from adlc import (
     affected,
+    config,
     documents,
     execution,
     lifecycle,
@@ -546,6 +547,7 @@ def critic_evidence(ws: Workspace, sequences: list[int]) -> list[str]:
                 gaps.append(f"{name}: invalid selection ({detail})")
         gaps.extend(f"{name}: {s.get('reason') or s.get('status')}" for name, s in suites.items()
                     if s.get("status") in ("unresolved", "incomplete", "unbounded", "deferred"))
+        gaps.extend(verify.pytest_execution_diagnostics(suites))
         if row.get("required_selection_complete") is False:
             gaps.append("required selection incomplete")
         status = row.get("result") or ("passed" if row.get("passed") else "failed")
@@ -1271,7 +1273,15 @@ def _reading_lines(
                     f"  {entry.get('review')} — apply Fix: items; decide applied, deferred or declined for each Note: addressed to {stage}"
                 )
     operation = LINEAR_OPERATIONS.get(stage)
-    if operation and not lead_critic and (parsed.get("task") or not linear.declined(parsed)):
+    if (
+        operation
+        and not lead_critic
+        and (
+            parsed.get("task")
+            or not linear.declined(parsed)
+            or (operation == "close" and bool(config.load_config(root).linear.team))
+        )
+    ):
         clause = _sections_clause(root, "linear.md", operation)
         lines.append(
             f"  {STAGE_FILE_DIR}/linear.md — owns the Linear issue's read and "

@@ -113,7 +113,7 @@ Of its five steps, only three need you:
    The Lead verifies the objective checklist itself and presents only the observed result, plus any checks it could not run, for your verdict.
    If a defect is fixed, you re-check only what changed.
 5. **Clean close and merge (human checkpoint 3).**
-   ADLC reconciles documentation, writes a short retrospective with measured costs and follow-up tickets, and asks one plain-language question: *May I merge this?*
+   ADLC reconciles documentation, writes a short retrospective with measured costs and follow-ups, and asks one plain-language question: *May I merge this?*
    It then runs the final merge check against the latest integration branch and delivers automatically if it passes; if any check fails, nothing merges until the Lead fixes it.
 
 ## What ADLC delivers for a team and a business

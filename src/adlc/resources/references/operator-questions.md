@@ -89,8 +89,9 @@ A question to the operator exists only when the question tool shows it, or when 
 The hook of that display writes the record of the shown question, the one statement that the operator has a pending decision, and the operator waits from that display until the answer (`coordinator-contract.md`).
 The record closes at the operator's answer: the dialog's answer, or the operator's next message in that terminal; a dialog that closes with no answer, and a message that Orca or ADLC sends to the terminal, close nothing.
 No command opens or closes an operator wait around a question, and any other question typed as plain text has no record, so no control waits for it.
-A Grok agent has no question hook, so its question has no record.
-An Antigravity author uses its native question tool and has no question hook or shown-question record.
+A Grok agent has no question hook, so its question has no record and reports show `unavailable` for human wait.
+An Antigravity author uses its native question tool (`ask_question`) and has no question hook or `.operator-question.json` entry; when Antigravity author commands (`decide`, `question answer`, `approve`, `confirm`, `finish`, `resolve-pass`, or Lead session handover, with initial availability probed at `begin`) save the record, ADLC reads answered `ask_question` timestamps from the verified session transcript (`transcript.jsonl`) and writes closed `human-wait` rows without storing question or answer text, or marks human wait `unavailable` when the transcript cannot be read.
+Coordinator `orca record` copies only `.operator-question.json` hook entries and does not read Antigravity transcripts.
 Before a reset, stop, usage-limit switch, or next writer, ADLC reads `observation.agentWait` from Orca's `worker-show` for that assignment.
 A non-null value holds the worker; null permits the ordinary checks.
 An absent field or an unmatched Dispatch holds automatic reset and stop with an inspection command, because Orca could not check the wait.

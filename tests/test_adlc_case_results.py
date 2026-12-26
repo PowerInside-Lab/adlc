@@ -29,6 +29,7 @@ import yaml
 from _repo import PACKAGE_ROOT, REPO_ROOT, SRC_ROOT, write_fixture_test_map
 from adlc import (
     affected,
+    brief,
     collector,
     config,
     control,
@@ -1435,6 +1436,43 @@ def test_ad670_workspace_only_review_without_a_reach_map_runs_only_if_asked(
     write_test(ws.root, "def test_reader():\n    assert False\n")
     result = verify.run_debug_cases(ws, [], feature=True)
     assert result is not None and result.result == "failed"
+
+
+def test_review_identifies_a_case_missing_from_execution_collection(
+    debug_workspace: Workspace,
+) -> None:
+    """Verification run 17 lost one parameter even though pytest exited zero."""
+    ws = _code_review_run(debug_workspace)
+    source = """import sys
+import pytest
+
+values = ["kept", "missing"]
+{omit}
+
+@pytest.mark.parametrize("value", values)
+def test_parameter(value):
+    pass
+"""
+    omit = 'if "--collect-only" not in sys.argv:\n    values.remove("missing")'
+    module = write_test(ws.root, source.format(omit=omit))
+    missing = module + "::test_parameter[missing]"
+    report = verify.run_debug_cases(ws, [], feature=True)
+    assert report is not None and report.result == "incomplete"
+    [run] = entries(ws)
+    assert [c["returncode"] for c in run["checks"] if c["name"] == "tests"] == [0]
+    assert run["required_selection_complete"] is False
+    unit = run["suites"]["unit"]
+    assert unit["pending"] == [missing]
+    assert set(unit["cases"]) == {module + "::test_parameter[kept]"}
+    assert missing in unit["execution_diagnostic"]
+    assert missing in verify.render(report)
+    assert missing in "\n".join(brief.critic_evidence(ws, [run["seq"]]))
+
+    write_test(ws.root, source.format(omit=""))
+    complete = verify.run_debug_cases(ws, [], feature=True)
+    assert complete is not None and complete.result == "passed"
+    assert complete.required_selection_complete
+    assert "execution_diagnostic" not in complete.suites["unit"]
 
 
 def test_a_failed_feature_unit_case_does_not_leave_a_required_integration_reader_uncollected(
@@ -5685,4 +5723,284 @@ def test_incremental_historical_source_index_matches_full_scan_and_invalidates_r
     assert retained is None
     assert sum(1 for r, _ in si_calls if r == root) == 1
     assert any(r != root and has_prev for r, has_prev in si_calls)
+
+
+def test_ad_733_delivery_flaky_case_without_linear_stays_failed_and_with_team_confirms_owner(
+    case_repository: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep-list items 6 and 7 (AD-733): a delivery flaky test on an unlinked
+    feature without linear.team makes zero Linear calls, stays failed, is not
+    retained, and advises repair rather than linking; with linear.team configured
+    it confirms a parentless owner and passes."""
+    from _orca_double import Fake
+    from _orca_double import _step as raw_step
+
+    from adlc import merge
+
+    root = case_repository
+    counter = root.parent / (root.name + "-ad733-flaky")
+    monkeypatch.setenv("RETRY_COUNTER", str(counter))
+    module = write_test(
+        root,
+        "import os\nfrom pathlib import Path\ndef test_flaky():\n"
+        "    path = Path(os.environ['RETRY_COUNTER'])\n"
+        "    if not path.exists():\n"
+        "        path.touch()\n"
+        "        assert False, 'intermittent failure'\n",
+    )
+    node = f"{module}::test_flaky"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                *args,
+            ],
+            cwd=root,
+            text=True,
+        ).strip()
+
+    git("add", "-A")
+    git("commit", "-qm", "add intermittent test")
+    base = git("rev-parse", "HEAD~1")
+
+    # Save an unlinked closed workspace with no linear.team configured.
+    adlc_bin = root / "adlc"
+    adlc_bin.write_text(
+        f"#!/bin/sh\nPYTHONPATH={SRC_ROOT} exec {sys.executable} -m adlc.control \"$@\"\n",
+        encoding="utf-8",
+    )
+    adlc_bin.chmod(0o755)
+    cfg_path = root / ".adlc" / "config.yml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["linear"] = {"team": ""}
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    ws_dir = root / "docs" / "features" / "fixture"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "spec.md").write_text("# Feature spec\n", encoding="utf-8")
+    (ws_dir / "retrospective.md").write_text("# Retrospective\n\n## Summary\n\nDone.\n", encoding="utf-8")
+    record = yaml.safe_load(resources.read_reference("state-template.yml"))
+    record.update(
+        slug="fixture",
+        title="Fixture",
+        status="closed",
+        stage="close",
+        risk="low",
+        complexity="trivial",
+        task="",
+        branch="fixture",
+        base_commit=base,
+        workflow={"stops": "no-stops", "route": "direct"},
+        created="2026-12-25T00:00:00Z",
+        updated="2026-12-25T00:00:00Z",
+        documents={
+            "feature_spec": "docs/features/fixture/spec.md",
+            "spec": "",
+            "plan": "",
+            "operator_note": "",
+            "threat_model": "",
+            "retrospective": "docs/features/fixture/retrospective.md",
+        },
+        history=[
+            {
+                "seq": 1,
+                "stage": "specification",
+                "started": "2026-12-25T00:00:00Z",
+                "finished": "2026-12-25T00:01:00Z",
+                "tool": "codex",
+                "model": "gpt-6.2-sol",
+                "provider": "openai",
+                "effort": "medium",
+                "base_commit": base,
+                "verdict": "done",
+                "notes": "Spec done.",
+            },
+            {
+                "seq": 2,
+                "stage": "close",
+                "started": "2026-12-25T00:02:00Z",
+                "finished": "2026-12-25T00:03:00Z",
+                "tool": "codex",
+                "model": "gpt-6.2-sol",
+                "provider": "openai",
+                "effort": "medium",
+                "base_commit": git("rev-parse", "HEAD"),
+                "verdict": "closed",
+                "notes": "Closed.",
+            },
+        ],
+        decisions=[
+            {
+                "id": "D1",
+                "at": "2026-12-25T00:00:00Z",
+                "stage": "specification",
+                "review": "",
+                "question": linear.ISSUE_QUESTION,
+                "decision": linear.ISSUE_DECLINED,
+                "decided_by": "user",
+                "class": "product",
+                "promoted": "",
+            }
+        ],
+    )
+    ws = Workspace(root=root, slug="fixture", path=ws_dir / "adlc.yml", state=record)
+    state.save(ws)
+    git("add", "-A")
+    git("commit", "-qm", "commit unlinked workspace")
+
+    # Part A: no linear.team -> zero Linear calls, check stays failed, not retained.
+    def no_linear() -> Any:
+        raise AssertionError("no-Linear flaky delivery must make zero Linear calls")
+
+    monkeypatch.setattr(linear, "client", no_linear)
+    report_no_linear = verify.run_for_merge(ws, base)
+    case = report_no_linear.suites["unit"]["cases"][node]
+    assert report_no_linear.final_result == "failed"
+    assert not report_no_linear.passed
+    assert verify.case_outcome(node, case, root=root) == "failed"
+    assert case.get("owner") == {"status": "no-linear"}
+    next_msg = verify.delivery_next_action(
+        "fixture", report_no_linear.suites, report=report_no_linear
+    )
+    assert "repair" in next_msg and "./adlc link" not in next_msg
+    assert "owner publication is unconfirmed" not in next_msg
+    assert not any(
+        "owner publication is unconfirmed" in line
+        for line in merge._incomplete_causes(report_no_linear)
+    )
+    runs_after, _ = verify._load_records(verify._records_path(root, "fixture"))
+    problems = merge._failed_delivery_problems(root, runs_after, report_no_linear)
+    assert any("repair" in line for line in problems)
+    profile = runs_after[-1]["execution_profiles"][case["invocation"]]
+    assert (
+        verify.retain_completed_case(
+            verify.GitChangeFacts(root),
+            "unit",
+            node,
+            runs_after,
+            report_no_linear.tree_after,
+            scope="final",
+            current_profile=profile,
+        )
+        is None
+    )
+
+    # Part B1: configured linear.team missing from connected workspaces stays
+    # unconfirmed, saves no owner, and surfaces the real cause and next step.
+    project_id = "11111111-2222-4333-8444-555555555555"
+    cfg["linear"] = {
+        "team": "ENG",
+        "project_id": project_id,
+        "flaky_labels": ["Tests", "Bug"],
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "configure linear.team")
+    if counter.exists():
+        counter.unlink()
+
+    fake = Fake(tmp_path, monkeypatch)
+    orca_missing_team = fake.play(
+        raw_step(
+            "linear",
+            "team",
+            "list",
+            teams=[{"key": "OPS", "workspace": {"id": "ws2"}}],
+        )
+    )
+    monkeypatch.setattr(linear, "client", lambda: orca_missing_team)
+    report_missing = verify.run_for_merge(state.load(root, "fixture"), base)
+    case_missing = report_missing.suites["unit"]["cases"][node]
+    assert report_missing.final_result == "incomplete"
+    assert not report_missing.passed
+    assert verify.case_outcome(node, case_missing, root=root) == "incomplete"
+    assert "identifier" not in (case_missing.get("owner") or {})
+    assert len(fake.calls()) == 1
+    missing_next = verify.delivery_next_action(
+        "fixture", report_missing.suites, report=report_missing
+    )
+    assert "ENG" in missing_next and ".adlc/config.yml" in missing_next
+    assert any(
+        "ENG" in line and ".adlc/config.yml" in line
+        for line in merge._incomplete_causes(report_missing)
+    )
+
+    # Part B2 (control): configured linear.team present among two teams confirms
+    # a parentless owner and passes delivery.
+    runs_after, _ = verify._load_records(verify._records_path(root, "fixture"))
+    if counter.exists():
+        counter.unlink()
+    two_teams = [
+        {"key": "ENG", "workspace": {"id": "ws1"}},
+        {"key": "OPS", "workspace": {"id": "ws2"}},
+    ]
+
+    def _run_with_confirm() -> verify.Report:
+        # Wrap confirm_flaky_owner's Orca client with dynamic read-back using Fake.
+        # Note: Part B1 retained its measured retry attempts, so Part B2 resumes
+        # owner confirmation on the same origin run without re-running pytest.
+        real_confirm = linear.confirm_flaky_owner
+
+        def confirm_with_fake(orca_unused, ws_arg, **kwargs):
+            _, _, body = linear.flaky_diagnostic(
+                kwargs["suite"],
+                kwargs["node"],
+                kwargs["case"],
+                kwargs["run"],
+                kwargs["source"],
+                kwargs["target"],
+                root=ws_arg.root,
+            )
+            issue = {
+                "identifier": "ENG-88",
+                "url": "https://linear.app/acme/issue/ENG-88",
+                "state": {"name": "Backlog", "type": "backlog"},
+                "team": {"key": "ENG"},
+                "description": body,
+                "project": {"id": project_id},
+            }
+            orca = fake.play(
+                raw_step("linear", "team", "list", teams=two_teams),
+                raw_step(
+                    "linear",
+                    "list-issues",
+                    issues=[],
+                    truncated=False,
+                    meta={"hasMore": False},
+                ),
+                raw_step(
+                    "linear",
+                    "save-issue",
+                    issue=issue,
+                    meta={"workspaceId": "ws1"},
+                ),
+                raw_step(
+                    "linear",
+                    "issue",
+                    issue=issue,
+                    meta={"resolved": {"workspaceId": "ws1"}},
+                ),
+            )
+            return real_confirm(orca, ws_arg, **kwargs)
+
+        monkeypatch.setattr(linear, "confirm_flaky_owner", confirm_with_fake)
+        monkeypatch.setattr(linear, "client", lambda: None)
+        return verify.run_for_merge(state.load(root, "fixture"), base)
+
+    report_with_team = _run_with_confirm()
+    case_with_team = report_with_team.suites["unit"]["cases"][node]
+    assert report_with_team.final_result == "passed"
+    assert report_with_team.passed
+    assert verify.case_outcome(node, case_with_team, root=root) == "flaky"
+    assert case_with_team["owner"]["identifier"] == "ENG-88"
+    save_call = fake.calls()[2]
+    assert "--parent-id" not in save_call
+    assert "--team" in save_call and save_call[save_call.index("--team") + 1] == "ENG"
 

@@ -183,7 +183,7 @@ One strong agent does the research with the operator, from a task written with `
   Before a series of paid or quota-limited model runs, state the expected cost and make one pilot run to check feasibility before spending more.
   At the first limit error the agent stops, reports the use so far and the remaining runs, and the operator decides whether to continue.
 
-Research ends on its issue with its evidence, kept in the project's place for studies, and one result: a new issue that states the result and its check, which then takes an ordinary route; or "do nothing", with the reason.
+Research ends on its issue with its evidence, kept in the project's place for studies, and one result: a new issue that states the result and its check, which then takes an ordinary route; or "do nothing", with the reason and what would reopen the question.
 
 ## Invocation
 

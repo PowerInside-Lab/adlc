@@ -33,7 +33,9 @@ The brief parses each operation's required sections from this table, so the tabl
 
 The feature's issue is the issue linked to its Orca worktree: `./adlc orca start <slug> --linear-issue <key>` (which passes only the key to `orca worktree create --linear-issue`, saves the request, and opens or recovers the coordinator) when the feature starts from an issue, or the first `begin` of the feature.
 That first `begin` records the worktree's issue when one is linked and moves it to the team's one `started` state under write 1's rule, as `./adlc link` does; otherwise it creates one from `--title` and `--description` (Write 1).
-`--unlinked` records the operator's explicit choice to use no issue; an unlinked feature makes no Linear call except the owner search and the follow-up filing at `close`, which use the one connected team that the first `begin` would create the issue in.
+`--unlinked` records the operator's explicit choice to use no issue.
+When `.adlc/config.yml` configures `linear.team`, an unlinked feature uses that configured team (and `linear.project_id`, if set) without a parent issue for owner searches and follow-ups during `resolve` and `close`, and for flaky-test repair ownership during delivery.
+When `.adlc/config.yml` configures no `linear.team`, an unlinked feature makes no Linear call from start to merge, because the operator chose no issue and the repository configures no Linear team: deferred work stays in `## Follow-ups` of `retrospective.md` and is listed for the operator in plain words at the end, and a flaky delivery test stays failed for repair rather than claiming a Linear owner.
 `./adlc link <slug> <url>` records a linked issue at any later moment; the URL is `https://linear.app/<workspace>/issue/<KEY-n>[/<title>]`, and `execution.py` enforces that form.
 The record's `task` and the worktree's link must name the same issue: every read and write compares them and refuses a mismatch.
 The comparison includes the workspace and issue key; only the optional title slug can differ.
@@ -44,7 +46,7 @@ When `.adlc/config.yml` configures `linear.areas` and `linear.kinds`, every issu
 Repository-specific label meanings and triage rules live in `.adlc/rules/linear.md` when present.
 When `linear.areas` or `linear.kinds` is empty, ADLC enforces no closed label list.
 
-- **Parent**: ADLC files a follow-up under the feature that produced it, so a parent says where a request came from, not where it belongs; a grouping is a milestone or a label, never a parent. A feature with no issue files its follow-up without a parent.
+- **Parent**: ADLC files a follow-up under the feature that produced it, so a parent says where a request came from, not where it belongs; a grouping is a milestone or a label, never a parent. A feature with no issue files its follow-up without a parent when `linear.team` is configured; when `linear.team` is unset, it files no Linear issue and keeps deferred work in `retrospective.md`.
 
 Who sets what:
 
@@ -84,7 +86,7 @@ It writes nothing; the close worker judges whether a candidate owns the same req
 A costed problem that an eligible open issue owns names that key in its problem item and gets no follow-up and no comment on that issue.
 
 - It takes one to three queries of 3 to 120 characters each, and refuses one that carries a credential shape before any call, because a query reaches Linear.
-- It reads the feature's issue through the same-issue check for its team and workspace (an unlinked feature takes the one connected team and its workspace), then each query with `orca linear list-issues --team <key> --query <words> --limit 20 --workspace <id>`, and keeps only issues of that team and workspace.
+- It reads the feature's issue through the same-issue check for its team and workspace (an unlinked feature takes the configured `linear.team` and its workspace, and refuses before any Linear call when `linear.team` is unset), then each query with `orca linear list-issues --team <key> --query <words> --limit 20 --workspace <id>`, and keeps only issues of that team and workspace.
 - It reads a duplicate with `--relations` and the issue it names as `duplicateOf`, so the worker sees that owner's state.
 - Duplicate owners share at most 10 extra reads; an owner left unread is printed as unread.
 - Each issue line names its key, state, and `eligible` or `not eligible: <reason>`.
@@ -149,7 +151,7 @@ Questions and approvals stay in the worker terminal.
    It leaves the worktree link and the feature issue's state unchanged and reads nothing back.
    The child is the next feature's request, not this feature's issue: its title and body are sent as written, without the feature's name, so write them for that feature's specification to read.
    A later feature reads its own issue, so work left only in an archived feature has no owner.
-   A feature whose `task` is empty has no issue to be the parent: the command takes the one connected team, as the first `begin` does, omits `--parent-id`, and refuses when more than one team is connected.
+   A feature whose `task` is empty has no issue to be the parent: when `.adlc/config.yml` configures `linear.team`, the command uses that configured team and `linear.project_id` and omits `--parent-id` even when multiple teams are connected; when `linear.team` is unset, it refuses before any Linear call and advises keeping deferred work in `## Follow-ups` of `retrospective.md`.
 6. **The evidence**, for a follow-up whose request an eligible open owner already owns: `./adlc task evidence <slug> --issue <KEY> --body-file <path|->` posts one comment on that owner instead of filing a second issue for the same work.
    It refuses a key that is not of the form `<TEAM>-<number>` and a body with a credential shape before any call, reads the feature's issue through the same-issue check, then reads the destination immediately before the write with `orca linear issue <KEY> --workspace <the feature issue's workspace>`, because its state can have changed since the owner search.
    It refuses unless the read returns the same key, the destination is eligible by the owner search's rule, and it is not the feature's own issue; then it posts `🤖 adlc — <slug>`, the line `Follow-up evidence from <slug>`, and the body with `orca linear comment add`, and prints the owner's key and URL.
@@ -210,6 +212,8 @@ A stable marker identifies the suite, exact case and validated failure signature
 The owner search uses the verified workspace and team and refuses a truncated or ambiguous result.
 An eligible owner must also belong to a configured project in `.adlc/config.yml` (`linear.project_id`) when any project is configured; a read-back confirms the issue and exact diagnostic body before delivery can use the exception.
 A new owner is a child of the linked feature routed to `linear.project_id`, carrying the labels configured in `linear.flaky_labels` and priority `medium`, because the passing retry supplies a workaround.
+On an unlinked feature with `linear.team` configured, the repair owner is filed in that configured team and `linear.project_id` without a parent issue under the same read-back rules.
+On an unlinked feature with no `linear.team` configured, ADLC makes no Linear call, the test and delivery check stay failed without relaxing any check, and the delivery message states that the test needs a repair without advising `./adlc link`.
 An existing owner's human description, labels and priority stay intact; a new occurrence is a comment, and a confirmed occurrence is not posted again.
 The local verification record saves the attempts before publication and each write's progress before the write.
 An uncertain create with a saved write id follows the existing validated recovery receipt; a lost response without an id is discovered by its exact marker before any further create.

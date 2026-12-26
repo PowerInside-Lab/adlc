@@ -23,13 +23,16 @@ A recorded coordinator `assessment` note is read and used; a problem that rests 
 
 ## Follow-ups
 
-<Optional: omit this section or write "None." when no costed problem needs one.
-Write one numbered item per costed problem that no eligible open issue owns, in this form:
-1. **<the follow-up, in one line>** — problem: <n>[, <n>…]; priority: <urgent | high | medium | low>; area: <Area>; kind: <Kind>; issue: <KEY>.
+<Optional: omit this section or write "None." when no costed problem or deferred work needs one.
+Write one numbered item per costed problem that no eligible open issue owns (and, on a feature with no Linear issue and no configured `linear.team`, per real deferral kept out of Linear), in this form:
+1. **<the follow-up, in one line>** — problem: <n>[, <n>…]; priority: <urgent | high | medium | low>; area: <Area>; kind: <Kind>[; issue: <KEY>].
+When the feature has a linked issue or `.adlc/config.yml` configures `linear.team`:
 Before you write each one, run `./adlc task owners <feature-slug> --query '<the request in your words>'`.
 A follow-up for a request that an open issue already owns splits that work: the earlier follow-up rule filed duplicates of two open issues on first use.
 A costed problem that an eligible open issue owns names that key in its problem item and gets no follow-up.
 File each one with `./adlc task follow-up` before the close completion, in every stops entry, and write its printed key after `issue:`; the area is `ADLC` for a follow-up that changes ADLC.
 Close asks no question about a follow-up: the operator changes its priority, area, or kind, merges a duplicate, or closes it in Linear.
 When a follow-up item names no issue key (and is not `None`/`Deferred`/`Not filed`), `finish` on `close` prints an informational note instead of refusing completion.
-A proposed rule change is a child issue that holds the rule text; close changes no rule.>
+When the feature has no linked issue and `.adlc/config.yml` configures no `linear.team`:
+Make no Linear call, omit `issue: <KEY>`, let `finish` on `close` complete with no unfiled follow-up note, and list these follow-ups for the operator in plain words at the end of the feature.
+A proposed rule change is a child issue (or follow-up item without Linear) that holds the rule text; close changes no rule.>

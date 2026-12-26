@@ -248,7 +248,9 @@ def check_save(ws: state.Workspace) -> dict[str, Any] | None:
                 record.get("history"),
                 record.get("phases"),
                 [
-                    row
+                    coordination.run_identity_fields(row)
+                    if row.get("kind") == "run"
+                    else row
                     for row in record.get("execution") or []
                     if row.get("kind") in ("run", "phase")
                 ],
@@ -287,6 +289,13 @@ def check_save(ws: state.Workspace) -> dict[str, Any] | None:
                     and completed not in contributor["run_seqs"]
                 ):
                     contributor["run_seqs"].append(completed)
+                unmeasured = contributor.get("unmeasured_wait_seqs")
+                if (
+                    isinstance(unmeasured, list)
+                    and prior_run["seq"] in unmeasured
+                    and completed not in unmeasured
+                ):
+                    unmeasured.append(completed)
             for child in proposed.get("children") or []:
                 outcome = child.get("accepted") or child.get("failure") or {}
                 if child["run_seq"] == prior_run["seq"] and outcome and not outcome.get("entry_seq"):
@@ -716,6 +725,102 @@ def resume(root: Path, slug: str) -> dict[str, Any]:
             and previous["terminal"] != orca_cli.in_orca_terminal()
         ):
             raise state.StateError("the caller is not the saved Lead launch terminal")
+        open_now = lifecycle.open_run(ws.state)
+        if old_id and owner_now.get("tool") == "antigravity":
+            from adlc import control, operator_record, workflow_rules
+
+            open_author_run = (
+                open_now is not None
+                and open_now.get("stage") not in workflow_rules.CRITIC_STAGES
+            )
+            pending_child = any(
+                c.get("status") == "pending"
+                for c in (ws.state.get("lead") or {}).get("children") or []
+            )
+            between_stage_wait = (
+                open_now is None
+                and not pending_child
+                and ws.state.get("status") == "active"
+                and (
+                    control.confirmation_unanswered(ws.state)
+                    or control.approval_owed(ws.state)
+                )
+            )
+            owner_digest = str(owner_now.get("session_digest") or "")
+            recoverable_decision_gap = (
+                open_now is None
+                and not pending_child
+                and ws.state.get("status") == "active"
+                and bool(owner_digest)
+                and any(
+                    isinstance(d, dict)
+                    and isinstance(d.get("question_waits"), dict)
+                    and d["question_waits"].get("status") == "unavailable"
+                    and d["question_waits"].get("session_digest") == owner_digest
+                    for d in ws.state.get("decisions") or []
+                )
+            )
+            if open_author_run or between_stage_wait or recoverable_decision_gap:
+                departing_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if k != "ANTIGRAVITY_CONVERSATION_ID"
+                }
+                if previous.get("native_session"):
+                    departing_env["ANTIGRAVITY_CONVERSATION_ID"] = str(
+                        previous["native_session"]
+                    )
+                already_unmeasured = bool(
+                    open_author_run
+                    and open_now is not None
+                    and operator_record._has_prior_unmeasured_handover(
+                        ws.state, open_now.get("seq")
+                    )
+                )
+                _, ag_status = operator_record.sync_antigravity_waits(
+                    ws,
+                    reason=control.owed_decision(ws.state),
+                    tool="antigravity",
+                    stage=str((open_now or {}).get("stage") or ""),
+                    environ=departing_env,
+                )
+                departing_sessions = (ws.state.get("lead") or {}).get("sessions") or []
+                departing_row = (
+                    departing_sessions[-1]
+                    if departing_sessions and isinstance(departing_sessions[-1], dict)
+                    else None
+                )
+                if ag_status == "unavailable" and departing_row is not None:
+                    if (
+                        open_author_run
+                        and open_now is not None
+                        and not already_unmeasured
+                    ):
+                        unmeasured = departing_row.setdefault(
+                            "unmeasured_wait_seqs", []
+                        )
+                        if open_now["seq"] not in unmeasured:
+                            unmeasured.append(open_now["seq"])
+                    elif between_stage_wait:
+                        history_rows = [
+                            e
+                            for e in ws.state.get("history") or []
+                            if isinstance(e, dict)
+                        ]
+                        non_critic = [
+                            seq
+                            for seq, label, _ in execution.lifecycle_records(
+                                history_rows
+                            )
+                            if label not in workflow_rules.CRITIC_STAGES
+                        ]
+                        if non_critic:
+                            target_seq = non_critic[-1]
+                            unmeasured = departing_row.setdefault(
+                                "unmeasured_wait_seqs", []
+                            )
+                            if target_seq not in unmeasured:
+                                unmeasured.append(target_seq)
         lead = ws.state.setdefault(
             "lead",
             {
@@ -1463,7 +1568,7 @@ def record_problems(record: dict[str, Any]) -> list[str]:
         if not isinstance(row, dict) or set(row) != keys:
             found.append(f"{where} has invalid identity fields")
             return
-        for key in keys - {"run_seqs", "phase_ids"}:
+        for key in keys - {"run_seqs", "phase_ids", "unmeasured_wait_seqs"}:
             text = row[key]
             pattern = (
                 execution.SESSION_DIGEST.pattern
@@ -1480,7 +1585,16 @@ def record_problems(record: dict[str, Any]) -> list[str]:
         found.append("lead.sessions must retain the owning sessions")
     else:
         for row in sessions:
-            identity(row, identity_keys | {"run_seqs", "phase_ids"}, "lead.sessions")
+            extra_keys = (
+                {"unmeasured_wait_seqs"}
+                if isinstance(row, dict) and "unmeasured_wait_seqs" in row
+                else set()
+            )
+            identity(
+                row,
+                identity_keys | {"run_seqs", "phase_ids"} | extra_keys,
+                "lead.sessions",
+            )
             if isinstance(row, dict):
                 for key, check in (
                     ("run_seqs", lambda n: type(n) is int and n > 0),
@@ -1496,6 +1610,20 @@ def record_problems(record: dict[str, Any]) -> list[str]:
                         check(n) for n in row[key]
                     ):
                         found.append(f"lead.sessions.{key} must contain references")
+                if "unmeasured_wait_seqs" in row:
+                    if row.get("tool") != "antigravity":
+                        found.append(
+                            "lead.sessions.unmeasured_wait_seqs is only valid for antigravity sessions"
+                        )
+                    seqs = row.get("unmeasured_wait_seqs")
+                    if (
+                        not isinstance(seqs, list)
+                        or not seqs
+                        or not all(type(n) is int and n > 0 for n in seqs)
+                    ):
+                        found.append(
+                            "lead.sessions.unmeasured_wait_seqs must contain references"
+                        )
         if (
             isinstance(sessions[-1], dict)
             and isinstance(value["owner"], dict)
@@ -1947,6 +2075,7 @@ def launch_child(
                 "delegated coding needs an open author implementation or resolve run"
             )
     verification_runs = []
+    diagnostics = {}
     if role == "critic":
         checked = verify.run_with_wait(ws)
         if not checked.passed:
@@ -1967,6 +2096,15 @@ def launch_child(
                                   f"`./adlc critic launch {slug}` again"]),
                     )
                 verification_runs.append(checked_cases.seq)
+                if details := verify.pytest_execution_diagnostics(checked_cases.suites):
+                    diagnostics = {
+                        "verification_run": checked_cases.seq,
+                        "coverage_gaps": details,
+                        "next_action": verify.delivery_next_action(
+                            slug, checked_cases.suites, checked_cases.feature_reader_modules,
+                            report=checked_cases,
+                        ),
+                    }
     with coordination.allocation_lock(root), coordination.coordination_lock(path):
         ws = state.load(root, slug)
         require_writer(ws)
@@ -2176,6 +2314,7 @@ def launch_child(
             "selection": selection,
             "state": child_state(ws, child),
             "quota": reading.facts(chosen.tool, chosen.model),
+            **diagnostics,
         }
 
 

@@ -314,6 +314,15 @@ def start(
             "model": identity.model,
             "provider": identity.provider,
             "effort": identity.effort,
+            **(
+                {
+                    "question_waits": operator_record.antigravity_wait_availability(
+                        ws.root
+                    )
+                }
+                if tool == "antigravity" and stage not in workflow_rules.CRITIC_STAGES
+                else {}
+            ),
             **({"repair": True} if repair else {}),
             **({"phases": list(phases)} if phases and not repair else {}),
             **({"reviews": list(reviews)} if stage == "resolve" and reviews else {}),
@@ -490,7 +499,7 @@ def finish(
                 "retrospective.md`, then run the completion again",
             )
         unfiled = documents.retrospective_unfiled_follow_ups(text)
-        if unfiled:
+        if unfiled and linear.has_scope(ws):
             retro_notes.append(
                 f"note: {path} has unfiled follow-up items ({len(unfiled)})"
             )
@@ -638,7 +647,12 @@ def finish(
                 "released retained browser reference; page " + cleanup["page"]
             )
     extra_applied += coordination.copy_preconditions(ws, instant)
-    extra_applied += operator_record.copy_to(ws)
+    expected_reason = owed_decision(ws.state)
+    extra_applied += operator_record.copy_to(ws, include_antigravity=False)
+    ag_applied, ag_status = operator_record.sync_antigravity_waits(
+        ws, reason=expected_reason, tool=tool, stage=stage
+    )
+    extra_applied += ag_applied
     started = run["started"]
     rows.remove(run)
     if is_repair:
@@ -661,6 +675,7 @@ def finish(
         "base_commit": state.head(ws.root),
         "verdict": verdict,
         "notes": notes,
+        **({"question_waits": ag_status} if ag_status else {}),
         **({"boundary": boundary} if boundary else {}),
         **({"context_check": run["context_check"]} if "context_check" in run else {}),
         **extra,
@@ -1474,7 +1489,15 @@ def resolve_pass(
 
     from adlc import coordination
 
-    copied = coordination.copy_preconditions(ws, instant) + operator_record.copy_to(ws)
+    expected_reason = owed_decision(ws.state)
+    ag_applied, ag_status = operator_record.sync_antigravity_waits(
+        ws, reason=expected_reason, tool=tool, stage="resolve"
+    )
+    copied = (
+        coordination.copy_preconditions(ws, instant)
+        + operator_record.copy_to(ws, include_antigravity=False)
+        + ag_applied
+    )
     started = run["started"]
     rows.remove(run)
     shared = {
@@ -1489,6 +1512,7 @@ def resolve_pass(
         "tree": affected.tree_hash(ws.root, ws.slug),
         "outcome": outcome,
         "summary": summary,
+        **({"question_waits": ag_status} if ag_status else {}),
         **({"phases_added": list(phases_added)} if phases_added else {}),
         **({"remaining": list(remaining)} if remaining else {}),
         **({"blocked": dict(blocked)} if blocked else {}),
@@ -4404,7 +4428,7 @@ def kpi_rollup(root: Path) -> str:
                 f"{execution.format_duration(measured.elapsed)}"
                 f"{' so far' if measured.ongoing else ''} | "
                 f"{execution.format_duration(measured.active)} | "
-                f"{execution.format_duration(measured.human_wait)} | "
+                f"{timeline._duration_or_unavailable(measured.human_wait)} | "
                 f"{measured.rejected} |",
             )
         )
@@ -7038,6 +7062,13 @@ def _run(args: argparse.Namespace, root: Path) -> int:
         return 0
 
     ws = state.load(root, args.slug)
+    before_decisions = len(ws.state.get("decisions") or [])
+    expected_reason = (
+        owed_decision(ws.state)
+        if args.command in {"approve", "confirm", "decide"}
+        or (args.command == "question" and args.action == "answer")
+        else ""
+    )
     if args.command in ("finish", "resolve-pass"):
         run = lifecycle.open_run(ws.state)
         _resolve_audit_arguments(
@@ -7275,10 +7306,19 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             "run `./adlc --help` for the commands `./adlc` has",
         )
 
-    if args.command in {"approve", "confirm"} or (
+    if args.command in {"approve", "confirm", "decide"} or (
         args.command == "question" and args.action == "answer"
     ):
-        applied += operator_record.copy_to(ws)
+        decisions_now = ws.state.get("decisions") or []
+        new_decision = (
+            decisions_now[-1]
+            if len(decisions_now) > before_decisions
+            and isinstance(decisions_now[-1], dict)
+            else None
+        )
+        applied += operator_record.copy_to(
+            ws, reason=expected_reason, decision=new_decision
+        )
     state.save(ws)
     if args.command == "spend" and args.action == "end":
         # After the save: a failed save leaves the row open, so its stop stays.

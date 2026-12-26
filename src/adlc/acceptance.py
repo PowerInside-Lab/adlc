@@ -325,12 +325,12 @@ def answers(
                 if original
                 else {}
             )
-            # Only `prepare` can compare files and reports; a record read has
-            # no repository, so it checks the part the answer was kept for.
+            # The Lead explains edits within the declared files at preparation.
+            # A record read can check the declaration against the original trial.
             if (
                 not original
-                or _implementation_dependencies(part, root=root)
-                != _implementation_dependencies(source, root=root)
+                or _implementation_dependencies(part, root=root).keys()
+                != _implementation_dependencies(source, root=root).keys()
                 or not retained.get("reason", "").strip()
             ):
                 _refuse(
@@ -439,16 +439,16 @@ def _not_kept(
 ) -> str | None:
     """Why `part` cannot keep the answer given for `source`, else `None`.
 
-    The operator judged the promise and the implementation. A reworded worker
-    evidence or inspection text, a merge of main, and a record-folder change
-    are none of them; a part with `*` compares only the files that the
-    feature changed.
+    The Lead compares the actual edit with the result the operator judged.
+    A named file can also supply unrelated results. Keep its fingerprint in
+    each revision, but require the same declaration for explicit retention.
+    With `*` only the feature-wide comparison can establish coverage.
     """
     from adlc import affected
 
     dependencies = _implementation_dependencies(part, root=root)
-    if dependencies != _implementation_dependencies(source, root=root):
-        return "a named dependency file or its list changed"
+    if dependencies.keys() != _implementation_dependencies(source, root=root).keys():
+        return "the list of named dependency files changed"
     if part.get("evidence") != source.get("evidence"):
         try:
             then = _part_row(root, old["report"], part["id"])
@@ -507,7 +507,11 @@ def prepare(
         ):
             requested = {value.partition("=")[0] for value in retain}
             retain += tuple(
-                f"{part['id']}=The restarted trial has unchanged implementation and evidence fingerprints."
+                (
+                    f"{part['id']}={part['retained']['reason']}"
+                    if part.get("retained")
+                    else f"{part['id']}=The restarted trial has unchanged implementation and evidence fingerprints."
+                )
                 for part in old["parts"]
                 if part["id"] not in requested
                 and (part.get("retained") or _part_answers(record, old, part["id"]))

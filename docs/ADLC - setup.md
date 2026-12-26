@@ -41,6 +41,8 @@ If you plan your work in Linear, open **Orca Settings → Integrations → Linea
 Orca keeps the credential, so no agent ever sees it.
 If you do not use Linear, skip this step and tell the agent so.
 When you start a feature, add *"without a Linear issue"*.
+ADLC then sends nothing to Linear.
+If a feature leaves some work for later, the agent keeps the list in the feature's retrospective and shows it to you at the end.
 
 ---
 

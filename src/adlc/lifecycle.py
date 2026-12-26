@@ -124,6 +124,7 @@ PASS_KEYS: tuple[str, ...] = (
     "remaining",
     "blocked",
     "operator_question",
+    "question_waits",
 )
 #: Stages whose entries list the plan phases they covered. `kiss-review` is
 #: retired and stays only so a legacy entry still parses.
@@ -841,9 +842,40 @@ def _decision_problems(state: dict[str, Any], history: list[Any]) -> list[str]:
             problems.extend(workflow_rules.risk_acceptance_problems(decision, where))
         problems.extend(_decision_class_problems(decision, where))
         problems.extend(f"{where} {p}" for p in phase_action_problems(decision))
+        problems.extend(decision_question_waits_problems(decision, where))
     identifiers = [d.get("id") for d in decisions]
     if len(identifiers) != len(set(identifiers)):
         problems.append("duplicate decision ids")
+    return problems
+
+
+def decision_question_waits_problems(
+    decision: dict[str, Any], where: str
+) -> list[str]:
+    """Validate optional `question_waits` gap metadata on a recorded decision."""
+    if "question_waits" not in decision:
+        return []
+    meta = decision.get("question_waits")
+    if not isinstance(meta, dict):
+        return [f"{where}.question_waits must be a map"]
+    unknown = sorted(set(meta) - {"status", "reason", "session_digest"})
+    problems: list[str] = []
+    if unknown:
+        problems.append(f"{where}.question_waits has unknown keys {unknown}")
+    if meta.get("status") != "unavailable":
+        problems.append(
+            f"{where}.question_waits.status {meta.get('status')!r} must be 'unavailable'"
+        )
+    if meta.get("reason") not in ("approval", "confirmation", "question"):
+        problems.append(
+            f"{where}.question_waits.reason {meta.get('reason')!r} must be approval, confirmation, or question"
+        )
+    if "session_digest" in meta:
+        digest = meta.get("session_digest")
+        if not isinstance(digest, str) or not execution.SESSION_DIGEST.fullmatch(digest):
+            problems.append(
+                f"{where}.question_waits.session_digest must be a 16-hex session digest"
+            )
     return problems
 
 
@@ -1217,6 +1249,13 @@ def _entry_problems(entry: dict[str, Any], where: str, *, phase_free: bool = Fal
         problems += execution.context_check_problems(
             entry["context_check"], f"{where}.context_check"
         )
+    if "question_waits" in entry:
+        problems += execution.question_waits_problems(
+            entry["question_waits"],
+            stage=stage,
+            tool=entry.get("tool"),
+            where=f"{where}.question_waits",
+        )
     if stage in workflow_rules.REVIEW_STAGES:
         if not isinstance(entry.get("review"), str) or not entry["review"]:
             problems.append(f"{where} review entry needs review: <review report path>")
@@ -1392,6 +1431,13 @@ def _pass_problems(result: dict[str, Any], where: str) -> list[str]:
     for key in result:
         if key not in PASS_KEYS:
             problems.append(f"{where} unknown pass key {key!r}")
+    if "question_waits" in result:
+        problems += execution.question_waits_problems(
+            result["question_waits"],
+            stage="resolve",
+            tool=result.get("tool"),
+            where=f"{where}.question_waits",
+        )
     return problems
 
 

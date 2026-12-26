@@ -127,6 +127,7 @@ Keep approvals and secrets out of Linear:
    The comment for the specification also includes its scope boundary sentence.
 3. **Automatic child follow-up issues** (`Bug`, `Improvement`, `Feature`, `Chore`, or `Research`) for deferred work or defects uncovered during delivery.
    ADLC checks the open issues first, so that no duplicate is filed, and labels each follow-up with `Area`, `Kind`, and priority.
+   If the feature has no issue of its own, but your project uses Linear, the follow-up is still created, without a parent issue.
 4. **One completion comment after the verified merge**, and the issue moves to **Done**.
    The comment contains the merge commit, a short summary of what shipped and how your feedback was handled, the filed follow-ups, the retrospective, and the **KPI table and execution timetable**.
    Process notes that arrive after the close appear as separate `Late observations` comments.

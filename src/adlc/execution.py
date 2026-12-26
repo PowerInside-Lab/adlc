@@ -235,6 +235,26 @@ TOOLS: tuple[str, ...] = (
     "antigravity",
 )
 
+#: Per-run question-wait measurement status for Antigravity author runs.
+QUESTION_WAITS_VALUES: tuple[str, ...] = ("measured", "unavailable")
+
+
+def question_waits_problems(
+    value: Any, *, stage: Any, tool: Any, where: str
+) -> list[str]:
+    """Validate optional `question_waits` on non-critic Antigravity records."""
+    from adlc import workflow_rules
+
+    found: list[str] = []
+    if value not in QUESTION_WAITS_VALUES:
+        found.append(f"{where} must be one of {QUESTION_WAITS_VALUES}, got {value!r}")
+    if tool != "antigravity":
+        found.append(f"{where} belongs only to antigravity runs")
+    if stage in workflow_rules.CRITIC_STAGES:
+        found.append(f"{where} does not belong to a critic stage")
+    return found
+
+
 #: Every key a row of each kind states. Optional fields are listed separately below;
 #: no key outside these tuples and their optional tuples exists.
 ROW_KEYS: dict[str, tuple[str, ...]] = {
@@ -262,6 +282,7 @@ OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
         "model",
         "provider",
         "effort",
+        "question_waits",
     ),
     "abandoned": (
         "phases",
@@ -273,6 +294,7 @@ OPTIONAL_ROW_KEYS: dict[str, tuple[str, ...]] = {
         "model",
         "provider",
         "effort",
+        "question_waits",
     ),
     "human-wait": ("acceptance",),
     # `session_digest` names the harness session of the row without its
@@ -851,6 +873,15 @@ def _row_value_problems(row: dict[str, Any], kind: str, where: str) -> list[str]
             found.extend(
                 context_check_problems(row["context_check"], f"{where}.context_check")
             )
+        if "question_waits" in row:
+            found.extend(
+                question_waits_problems(
+                    row["question_waits"],
+                    stage=stage,
+                    tool=tool,
+                    where=f"{where}.question_waits",
+                )
+            )
     if "queue" in row:
         found.extend(_queue_problems(row, where))
     if kind == "phase":
@@ -1111,17 +1142,21 @@ class Split:
     """Where the seconds of one window went, each second counted exactly once.
 
     Priority: paused, then human wait, then system wait, then in a run, then
-    unclassified. `elapsed` equals the sum of the other five. `tests` is the
-    wall time during which a recorded test command ran (`reason: tests`),
-    reported per stage on the user's request; it is inside `system_wait`, not
-    beside it. It is `None` when no such row overlaps the window: a zero read
-    as a measured absence, and a test command that the recorder did not start
-    is not in the record.
+    unclassified. `elapsed` equals the sum of the other five when human waits
+    are measured; `human_wait` is `None` when any non-critic run in the window
+    could not measure operator question waits (Grok, an unreadable Antigravity
+    transcript, or an older unmeasured Antigravity record), while `active` and
+    `unclassified` still reflect recorded intervals. `tests` is the wall time
+    during which a recorded test command ran (`reason: tests`), reported per
+    stage on the user's request; it is inside `system_wait`, not beside it. It
+    is `None` when no such row overlaps the window: a zero read as a measured
+    absence, and a test command that the recorder did not start is not in the
+    record.
     """
 
     elapsed: int = 0
     paused: int = 0
-    human_wait: int = 0
+    human_wait: int | None = 0
     system_wait: int = 0
     tests: int | None = None
     active: int = 0
@@ -1332,19 +1367,64 @@ def summarize(state: dict[str, Any]) -> Summary | None:
     end = max(end, start)
 
     spans = _Spans(rows)
+    unmeasured_seqs = _lead_unmeasured_seqs(state)
     runs = [
         Run(
             seq,
             label,
             str(r["started"]),
             str(r["finished"]),
-            spans.split(str(r["started"]), str(r["finished"])),
+            spans.split(
+                str(r["started"]),
+                str(r["finished"]),
+                human_wait_measured=_question_waits_measured(
+                    r, stage=label, unmeasured_seqs=unmeasured_seqs
+                ),
+            ),
         )
         for seq, label, r in records
     ]
     in_run = [(r.started, r.finished) for r in runs]
-    open_runs = _open_runs(rows, spans, end)
+    open_runs = _open_runs(rows, spans, end, unmeasured_seqs=unmeasured_seqs)
     in_run += [(o.started, end) for o in open_runs if o.kind == "run"]
+    terminal_seq = (
+        int(terminal["seq"])
+        if terminal is not None and type(terminal.get("seq")) is int
+        else None
+    )
+    decisions = [d for d in state.get("decisions") or [] if isinstance(d, dict)]
+    unmeasured_decision = any(
+        isinstance(d.get("question_waits"), dict)
+        and d["question_waits"].get("status") == "unavailable"
+        and _is_instant(d.get("at"))
+        and (ongoing or str(d["at"]) <= end)
+        for d in decisions
+    )
+    human_wait_measured = (
+        not unmeasured_decision
+        and all(
+            _question_waits_measured(r, stage=label, unmeasured_seqs=unmeasured_seqs)
+            for seq, label, r in records
+            if ongoing
+            or str(r["started"]) < end
+            or (
+                str(r["started"]) == end
+                and (terminal_seq is None or seq <= terminal_seq)
+            )
+        )
+        and all(
+            _question_waits_measured(
+                row,
+                stage=str(row.get("stage") or ""),
+                unmeasured_seqs=unmeasured_seqs,
+            )
+            for row in rows
+            if row.get("kind") == "run"
+            and row.get("ended") is None
+            and _is_instant(row.get("started"))
+            and (ongoing or str(row["started"]) < end)
+        )
+    )
     agent_rows = [
         r for r in rows if r.get("kind") == "agent" and _intersects(r, start, end)
     ]
@@ -1360,7 +1440,9 @@ def summarize(state: dict[str, Any]) -> Summary | None:
         window_end=end,
         ongoing=ongoing,
         dropped=dropped,
-        split=spans.split(start, end, in_run),
+        split=spans.split(
+            start, end, in_run, human_wait_measured=human_wait_measured
+        ),
         runs=runs,
         open_runs=open_runs,
         phases=_phases(rows, spans, in_run, end),
@@ -1435,7 +1517,12 @@ class _Spans:
         return _closed(self._tests, end)
 
     def split(
-        self, start: str, end: str, runs: list[tuple[str, str]] | None = None
+        self,
+        start: str,
+        end: str,
+        runs: list[tuple[str, str]] | None = None,
+        *,
+        human_wait_measured: bool = True,
     ) -> Split:
         """Where the seconds of `[start, end]` went, by the priority order.
 
@@ -1454,21 +1541,59 @@ class _Spans:
         taken += system
         in_run = window if runs is None else _clip(runs, window)
         active = _clipped(in_run, window, taken)
+        human_seconds = _union_seconds(human)
         counted = (
             _union_seconds(paused)
-            + _union_seconds(human)
+            + human_seconds
             + _union_seconds(system)
             + _union_seconds(active)
         )
         return Split(
             elapsed=elapsed,
             paused=_union_seconds(paused),
-            human_wait=_union_seconds(human),
+            human_wait=human_seconds if human_wait_measured else None,
             system_wait=_union_seconds(system),
             tests=_union_seconds(tests) if recorded_tests else None,
             active=_union_seconds(active),
             unclassified=elapsed - counted,
         )
+
+
+def _lead_unmeasured_seqs(state: dict[str, Any]) -> set[int]:
+    """Sequence references whose departing Antigravity Lead session left unmeasured waits."""
+    lead_state = state.get("lead")
+    if not isinstance(lead_state, dict):
+        return set()
+    seqs: set[int] = set()
+    for session in lead_state.get("sessions") or []:
+        if not isinstance(session, dict):
+            continue
+        for seq in session.get("unmeasured_wait_seqs") or []:
+            if type(seq) is int:
+                seqs.add(seq)
+    return seqs
+
+
+def _question_waits_measured(
+    record: dict[str, Any],
+    *,
+    stage: str,
+    unmeasured_seqs: set[int] | None = None,
+) -> bool:
+    """Whether ADLC could measure operator question waits for this run."""
+    from adlc import workflow_rules
+
+    if stage in workflow_rules.CRITIC_STAGES:
+        return True
+    seq = record.get("seq")
+    if unmeasured_seqs and type(seq) is int and seq in unmeasured_seqs:
+        return False
+    tool = record.get("tool")
+    if tool in ("claude-code", "codex"):
+        return True
+    if tool == "antigravity":
+        return record.get("question_waits") == "measured"
+    return False
 
 
 def _closed(spans: list[tuple[str, str | None]], end: str) -> list[tuple[str, str]]:
@@ -1598,7 +1723,13 @@ def _intersects(row: dict[str, Any], start: str, end: str) -> bool:
     return ended is None or not _is_instant(ended) or ended > start
 
 
-def _open_runs(rows: list[dict[str, Any]], spans: _Spans, end: str) -> list[OpenRun]:
+def _open_runs(
+    rows: list[dict[str, Any]],
+    spans: _Spans,
+    end: str,
+    *,
+    unmeasured_seqs: set[int] | None = None,
+) -> list[OpenRun]:
     """Runs with no completing record: one in progress, or interrupted ones.
 
     A run in progress is measured so far — from its start to the latest
@@ -1611,7 +1742,17 @@ def _open_runs(rows: list[dict[str, Any]], spans: _Spans, end: str) -> list[Open
             continue
         started = str(row["started"])
         split = (
-            spans.split(started, max(started, end)) if row["kind"] == "run" else None
+            spans.split(
+                started,
+                max(started, end),
+                human_wait_measured=_question_waits_measured(
+                    row,
+                    stage=str(row.get("stage") or ""),
+                    unmeasured_seqs=unmeasured_seqs,
+                ),
+            )
+            if row["kind"] == "run"
+            else None
         )
         found.append(
             OpenRun(
