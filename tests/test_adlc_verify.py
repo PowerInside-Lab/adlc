@@ -4510,7 +4510,7 @@ def test_project_selection_full_and_batch_regression_refuse_focused(
     (tmp_path / "behavior.json").write_text(
         json.dumps({"exit_code": 0, "payload": focused_payload}), encoding="utf-8"
     )
-    reg_refused = regression._run_browser_suites(tmp_path, head)
+    reg_refused = regression._run_browser_suites(tmp_path, head, checks_not_run={})
     assert reg_refused is not None and reg_refused["e2e"].counts.get("error") == 1
     seen_reg = json.loads((tmp_path / "seen_input.json").read_text(encoding="utf-8"))
     assert seen_reg["mode"] == "full"
@@ -4522,7 +4522,7 @@ def test_project_selection_full_and_batch_regression_refuse_focused(
     (tmp_path / "behavior.json").write_text(
         json.dumps({"exit_code": 0, "payload": full_payload}), encoding="utf-8"
     )
-    reg_passed = regression._run_browser_suites(tmp_path, head)
+    reg_passed = regression._run_browser_suites(tmp_path, head, checks_not_run={})
     assert reg_passed is not None
     assert reg_passed["e2e"].counts == {"passed": 2}
     assert "error" not in reg_passed["e2e"].counts
@@ -6924,10 +6924,143 @@ def test_exit_zero_focused_failure_stays_open_until_the_check_passes(
         rerun = verify.run_debug_cases(resolve, [], feature=True, rerun=True)
         assert rerun and rerun.passed
         if outcome == "failed":
+            before = path.read_text(encoding="utf-8")
             with pytest.raises(StateError):
                 verify.require_resolved_test_evidence(resolve, ())
+            assert path.read_text(encoding="utf-8") == before
+            runs, _ = verify._load_records(path)
+            assert verify._resolved_test_evidence(resolve, [original], runs) == (
+                None,
+                ["browser-e2e"],
+            )
         else:
             assert verify.require_resolved_test_evidence(resolve, ())
+
+
+def test_resolve_check_gaps_stay_open_and_identify_the_gap(
+    tmp_path: Path,
+    git_template: Path,
+    clone_repository: Callable[[Path, Path], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep list 6, 7 (AD-723): base-proved pytest failures cannot close a
+    finding when a selected project check fails or a suite stops before project
+    checks run; both the refusal and the report name the gap, while a complete
+    passing rerun with base proof closes it."""
+    ws, behavior = _init_review_reuse_fixture(
+        tmp_path, git_template, clone_repository, monkeypatch, with_python=True
+    )
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=tmp_path, check=True)
+    _commit_change(
+        tmp_path,
+        "backend/tests/unit/test_app.py",
+        "def test_ok():\n    assert False\n",
+        "pre-existing unit failure on main",
+    )
+    new_base = state.head(tmp_path)
+    subprocess.run(
+        ["git", "update-ref", "refs/remotes/origin/main", new_base],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "checkout", "-q", "demo"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "merge", "-q", "--no-edit", "-X", "theirs", "main"],
+        cwd=tmp_path,
+        check=True,
+    )
+    _commit_change(tmp_path, "backend/api.py", "API_V = 2\n", "touch backend api")
+    ws = state.load(tmp_path, "demo")
+    ws.state["base_commit"] = new_base
+    state.save(ws)
+
+    review = _set_open_stage(ws, "code-review", 3)
+    base_report = verify.run_base_cases(
+        review, ["backend/tests/unit/test_app.py::test_ok"]
+    )
+    assert base_report is not None and base_report.result == "failed"
+
+    behavior["exit_code"] = 1
+    behavior["payload"]["cases"][0]["status"] = "failed"
+    _select_scope(tmp_path, behavior, "focused")
+    review_run = verify.run_debug_cases(
+        review, ["backend/tests/unit/test_app.py"], feature=True
+    )
+    assert review_run is not None and review_run.result == "failed"
+    records_path = verify._records_path(tmp_path, "demo")
+    runs, _ = verify._load_records(records_path)
+    original = runs[-1]
+
+    resolve = _set_open_stage(ws, "resolve", 4)
+    monkeypatch.setattr(
+        verify, "missing_evidence_requirements", lambda *a, **kw: [original]
+    )
+
+    # Case 2: selected project check fails while pytest failure matches base proof.
+    rerun_project_fail = verify.run_debug_cases(
+        resolve, ["backend/tests/unit/test_app.py"], feature=True, rerun=True
+    )
+    assert rerun_project_fail is not None and rerun_project_fail.result == "failed"
+    before = records_path.read_text(encoding="utf-8")
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(resolve, ())
+    assert records_path.read_text(encoding="utf-8") == before
+    runs, _ = verify._load_records(records_path)
+    assert verify._resolved_test_evidence(resolve, [original], runs) == (
+        None,
+        ["browser-e2e"],
+    )
+
+    # Case 3 (control): complete rerun with all selected checks passed and base proof closes it.
+    behavior["exit_code"] = 0
+    behavior["payload"]["cases"][0]["status"] = "passed"
+    _select_scope(tmp_path, behavior, "focused")
+    rerun_complete = verify.run_debug_cases(
+        resolve, ["backend/tests/unit/test_app.py"], feature=True, rerun=True
+    )
+    assert rerun_complete is not None and rerun_complete.result == "failed"
+    cited = verify.require_resolved_test_evidence(resolve, ())
+    assert any(f"run {rerun_complete.seq}" in item for item in cited)
+    assert any(f"base run {base_report.seq}" in item for item in cited)
+
+    # Case 1: suite shutdown breaks before project checks run (all pytest outcomes recorded).
+    complete_runs, _ = verify._load_records(records_path)
+    interrupted = json.loads(json.dumps(complete_runs[-1]))
+    interrupted["seq"] = complete_runs[-1]["seq"] + 1
+    interrupted["suites"]["unit"]["execution"] = "incomplete"
+    interrupted["checks"] = [
+        c for c in interrupted["checks"] if c.get("name") != "browser-e2e"
+    ]
+    verify._save_records(records_path, [*complete_runs, interrupted])
+    before = records_path.read_text(encoding="utf-8")
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(resolve, ())
+    assert records_path.read_text(encoding="utf-8") == before
+    runs, _ = verify._load_records(records_path)
+    assert verify._resolved_test_evidence(resolve, [original], runs) == (
+        None,
+        ["unit execution"],
+    )
+
+    # Incomplete interruption without failures placed directly after the accepted control.
+    interrupted_clean = json.loads(json.dumps(interrupted))
+    interrupted_clean["result"] = "incomplete"
+    interrupted_clean["required_selection_complete"] = False
+    interrupted_clean["suites"]["unit"]["cases"] = {}
+    interrupted_clean["suites"]["unit"]["failures"] = {}
+    interrupted_clean["suites"]["unit"]["pending"] = [
+        "backend/tests/unit/test_app.py::test_ok"
+    ]
+    verify._save_records(records_path, [*complete_runs, interrupted_clean])
+    before = records_path.read_text(encoding="utf-8")
+    with pytest.raises(StateError):
+        verify.require_resolved_test_evidence(resolve, ())
+    assert records_path.read_text(encoding="utf-8") == before
+    runs, _ = verify._load_records(records_path)
+    assert verify._resolved_test_evidence(resolve, [original], runs) == (
+        None,
+        ["unit execution"],
+    )
 
 
 def test_failed_delivery_supplies_cases_to_focused_repair_then_requires_full_pass(

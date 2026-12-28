@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from adlc import (
@@ -115,6 +116,10 @@ SLOW_SUITES = ("adlc-slow", "integration-slow")
 #: notes ref still holds such records, which state that the slow tier did not
 #: run; a later attempt names no tier here.
 NOT_RUN = ("slow",)
+_STATIC_EXCLUSION = "batch regression excludes static checks"
+# Configured names need not be valid browser suite keys. Keep their spelling
+# distinct without allowing line breaks or free-form text from a remote note.
+_CHECK_NAME = re.compile(r"(?:[A-Za-z0-9._~-]|%[A-F0-9]{2})+")
 #: Origin's records can move between the fetch and the push: two runs at
 #: other commits can each publish once while this one publishes.
 PUBLISH_TRIES = 3
@@ -359,6 +364,8 @@ class Attempt:
     #: older attempt); None for an attempt recorded before browser coverage,
     #: which the notes ref still holds.
     browser: dict[str, BrowserResult] | None = None
+    #: Configured commands that did not start, independent of the batch verdict.
+    checks_not_run: dict[str, str] = field(default_factory=dict)
 
     @property
     def concluded(self) -> bool:
@@ -405,6 +412,7 @@ class Attempt:
         return json.dumps(
             {
                 **extra,
+                **({"checks_not_run": self.checks_not_run} if self.checks_not_run else {}),
                 "commit": self.commit,
                 "result": self.result,
                 "started": self.started,
@@ -487,13 +495,27 @@ def parse_attempt(line: str, commit: str) -> Attempt:
     else: an unknown key, a word outside its vocabulary, an invalid node ID, a
     result word its suites contradict, or another commit."""
     data = json.loads(line)
-    if not isinstance(data, dict) or set(data) - {_BROWSER_RECORD_KEY} != _RECORD_KEYS:
+    if not isinstance(data, dict) or set(data) - {
+        _BROWSER_RECORD_KEY, "checks_not_run"
+    } != _RECORD_KEYS:
         raise ValueError("not a record")
     browser = (
         _parse_browser(data[_BROWSER_RECORD_KEY])
         if _BROWSER_RECORD_KEY in data
         else None
     )
+    checks_not_run = data.get("checks_not_run", {})
+    reasons = {_STATIC_EXCLUSION}
+    for suite in (browser or {}).values():
+        if suite.state == "not-run":
+            reasons.add(suite.reason)
+        elif suite.failed:
+            reasons.update((verify.PREREQUISITE_FAILURE, verify.COMMAND_START_FAILURE))
+    if not isinstance(checks_not_run, dict) or any(
+        not _CHECK_NAME.fullmatch(name) or not isinstance(reason, str) or reason not in reasons
+        for name, reason in checks_not_run.items()
+    ):
+        raise ValueError("invalid checks not run")
     suites: dict[str, SuiteResult] = {}
     body = data["suites"]
     # An attempt recorded before the slow suites holds the ordinary ones only.
@@ -543,6 +565,7 @@ def parse_attempt(line: str, commit: str) -> Attempt:
         suites,
         tuple(not_run),
         browser,
+        checks_not_run,
     )
 
 
@@ -589,13 +612,21 @@ def read(root: Path, ref: str) -> Records:
     return Records(attempts, frozenset(unreadable))
 
 
+def _omissions(attempt: Attempt) -> list[str]:
+    return [
+        f"  {name}: not run — {reason}"
+        for name, reason in sorted(attempt.checks_not_run.items())
+    ]
+
+
 def describe(attempt: Attempt) -> list[str]:
     """The printed record: hashes, words, counts, instants, the address, and
     validated node IDs, never test output."""
     lines = [
         f"{attempt.commit} {attempt.result}: {attempt.started} to "
         f"{attempt.finished} at {attempt.address}"
-        + (f"; not run: {', '.join(attempt.not_run)}" if attempt.not_run else "")
+        + (f"; not run: {', '.join(attempt.not_run)}" if attempt.not_run else ""),
+        *_omissions(attempt),
     ]
     for name, suite in attempt.suites.items():
         counts = ", ".join(
@@ -611,8 +642,9 @@ def describe(attempt: Attempt) -> list[str]:
             if result.counts.get(word)
         )
         detail = counts or result.reason
+        state = "failed" if result.failed else result.state
         lines.append(
-            f"  browser {name}: {result.state}" + (f" — {detail}" if detail else "")
+            f"  browser {name}: {state}" + (f" — {detail}" if detail else "")
         )
     if attempt.failed:
         lines.append(f"  failed: {_shown(attempt.failed)}")
@@ -1139,6 +1171,7 @@ def status(root: Path) -> list[str]:
             if last
             else "  last tested commit: none"
         ),
+        *(["  " + line for line in _omissions(last)] if last else []),
         f"  last passed commit: {passed.commit if passed else 'none'}",
         f"  after the last tested commit: {found.commits_after} commit(s), "
         f"{found.features_after} delivered feature(s)"
@@ -1175,7 +1208,8 @@ def run(root: Path) -> tuple[int, list[str]]:
     does. Remote publication runs only after the test lock is released.
     """
     commit = _clean_head(root)
-    overrides = config.non_default_check_overrides(config.load_config(root))
+    cfg = config.load_config(root)
+    overrides = config.non_default_check_overrides(cfg)
     if overrides and (guarded_branch := _commit_requires_full_check_config(root, commit)):
         raise StateError(
             f"batch regression on {guarded_branch} requires full check configuration in "
@@ -1258,7 +1292,14 @@ def run(root: Path) -> tuple[int, list[str]]:
             )
             scopes |= slow
             checks += slow_checks
-            browser = _run_browser_suites(root, commit, out_checks=checks)
+            checks_not_run = {
+                check.name: _STATIC_EXCLUSION
+                for check in cfg.checks
+                if check.scope == "static"
+            }
+            browser = _run_browser_suites(
+                root, commit, out_checks=checks, checks_not_run=checks_not_run
+            )
             if (
                 _rev(root, "HEAD") != commit
                 or tree == "unknown"
@@ -1273,7 +1314,7 @@ def run(root: Path) -> tuple[int, list[str]]:
                     "run the same command again in a checkout that nothing changes "
                     "during the run",
                 )
-            attempt = _attempt(commit, started, state.now(), scopes, browser)
+            attempt = _attempt(commit, started, state.now(), scopes, browser, checks_not_run)
             notes = _notes(root, NOTES_REF)
             _write_note(
                 root,
@@ -1487,6 +1528,7 @@ def _run_browser_suites(
     root: Path,
     commit: str,
     *,
+    checks_not_run: dict[str, str],
     out_checks: list[verify.Check] | None = None,
 ) -> dict[str, BrowserResult] | None:
     """Run configured `scope: final` checks after pytest suites, or return
@@ -1496,12 +1538,9 @@ def _run_browser_suites(
         return None
     names = tuple(suite_key for _, suite_key in entries)
     if heavy_run.stopping():
-        return {
-            name: BrowserResult(
-                "not-run", {}, "the run was stopped before the browser suites"
-            )
-            for name in names
-        }
+        reason = "the run was stopped before the browser suites"
+        checks_not_run.update((name, reason) for name, _ in entries)
+        return {name: BrowserResult("not-run", {}, reason) for name in names}
     print(f"browser suites: {', '.join(names)}", flush=True)
     executed = verify.run_browser_suites(
         root,
@@ -1516,19 +1555,27 @@ def _run_browser_suites(
     if out_checks is not None:
         out_checks.extend(executed)
     checks = {check.name: check for check in executed}
-    return {
-        suite_key: _browser_result(checks.get(raw_name))
-        for raw_name, suite_key in entries
-    }
+    results = {}
+    for raw_name, suite_key in entries:
+        check = checks.get(raw_name)
+        results[suite_key] = _browser_result(check)
+        if check is None or check.skipped:
+            checks_not_run[raw_name] = results[suite_key].reason
+        elif check.start_failure:
+            checks_not_run[raw_name] = check.start_failure
+    return results
 
 
 def _browser_result(check: verify.Check | None) -> BrowserResult:
     if check is None:
         return BrowserResult("not-run", {}, "the suite did not start")
     if check.skipped:
-        # A prerequisite stop: the reason is ADLC's own text or one of the
-        # suite's fixed prerequisite texts, collapsed to one line.
-        return BrowserResult("not-run", {}, " ".join(check.skipped.split()))
+        # A configured prerequisite can include punctuation outside the note
+        # vocabulary. Keep the attempt readable without copying that value.
+        reason = " ".join(check.skipped.split())
+        if not _BROWSER_REASON.fullmatch(reason):
+            reason = "a required condition was not met"
+        return BrowserResult("not-run", {}, reason)
     if check.stopped:
         return BrowserResult(
             "not-run", {}, "the run was stopped during the browser suites"
@@ -1549,6 +1596,7 @@ def _attempt(
     finished: str,
     scopes: dict[str, Any],
     browser: dict[str, BrowserResult] | None,
+    checks_not_run: dict[str, str],
 ) -> Attempt:
     suites: dict[str, SuiteResult] = {}
     for name, scope in scopes.items():
@@ -1582,6 +1630,7 @@ def _attempt(
         suites,
         (),
         browser,
+        {quote(name, safe=""): reason for name, reason in checks_not_run.items()},
     )
 
 

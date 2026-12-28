@@ -26,6 +26,8 @@ the whole tier.
 
 A non-Python file no entry maps is searched for at selection time, as a new
 Python file is: the modules that name it are its readers (`naming_modules`).
+A Python file the map knows also takes the test modules that import it and the
+users of a conftest fixture that imports it: the recording leaves out import time.
 The whole tier runs only when no module names it. The proved-safe trees, which
 `affected` decides without the map, use the same search plus the modules that
 import a changed Python file (`reading_test_modules`).
@@ -39,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import symtable
 import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
@@ -636,33 +639,148 @@ def missing_map_unit_modules(root: Path) -> tuple[str, ...]:
     )
 
 
-def direct_importers(
-    root: Path, path: str, *, index: SourceIndex | None = None
-) -> set[str]:
-    """Repository modules whose source imports `path`, parsed at selection time.
+def offered_names(index: SourceIndex, path: str) -> set[str]:
+    """The names under which a module can import `path` or a part of it,
+    including those that a package `__init__.py` re-exports from it."""
+    names = set(_module_names(path, index.trees))
+    packages = {m for m in index.direct_imports if m.endswith("/__init__.py")}
+    grew = bool(names)
+    while grew:
+        grew = False
+        # `from .problems import *` names the module, not what it takes.
+        sources = names | {name.rpartition(".")[0] for name in names}
+        for package in packages:
+            if index.direct_imports[package] & sources:
+                exported = _re_exported(index, package, names, path)
+                grew = grew or not exported <= names
+                names |= exported
+    return names
 
-    The fallback for a Python file the map has never seen — a file this change
-    set adds. Every feature adds one, and running the whole tier for each would
-    give the phase back to the ordinary case.
+
+def direct_importers(index: SourceIndex, names: set[str]) -> set[str]:
+    """The modules whose source imports one of `names`.
+
+    They stand in for a Python file the map has never seen, and join the
+    recorded modules of one it has: the recording leaves out import time, so a
+    test that uses only a constant or a dataclass of the file has no record.
     """
-    target = _module_name(path)
-    if target is None:
-        return set()
-    if index is not None:
-        return {
-            module
-            for module, imports in index.direct_imports.items()
-            if target in imports
-        }
-    importers: set[str] = set()
-    for candidate in _repository_modules(root):
-        try:
-            tree = ast.parse((root / candidate).read_text(encoding="utf-8"))
-        except (SyntaxError, UnicodeDecodeError, OSError):
-            continue
-        if _imports(tree, target):
-            importers.add(candidate)
-    return importers
+    return {
+        module for module, imports in index.direct_imports.items() if imports & names
+    }
+
+
+def _re_exported(
+    index: SourceIndex, package: str, names: set[str], path: str
+) -> set[str]:
+    """The names under which `package` offers what it imports from `names`,
+    the names of the changed file `path` and of its parts: an import, or a
+    module-level name for one (`PRICE = prices.PRICE`)."""
+    exported: set[str] = set()
+    aliases: list[tuple[str, str]] = []
+    bindings = _bindings(index.trees[package])
+    for bound, nodes in bindings.items():
+        for node in nodes:
+            if bound == "*":
+                source = _import_source(node, package)
+                exported |= {
+                    name.rpartition(".")[2]
+                    for name in names
+                    if name.rpartition(".")[0] == source
+                }
+                if source in names and (tree := index.trees.get(path)):
+                    exported |= _bindings(tree).keys() - {"*"}
+                continue
+            parts = [node]
+            if isinstance(node, ast.Assign | ast.AnnAssign):
+                value = node.value
+                while isinstance(value, ast.Attribute):
+                    value = value.value
+                if not isinstance(value, ast.Name):
+                    continue
+                aliases.append((bound, value.id))
+                parts = [*ast.walk(node.value), *bindings.get(value.id, ())]
+            elif not isinstance(node, ast.Import | ast.ImportFrom):
+                continue
+            if _imported_names(parts, package) & names:
+                exported.add(bound)
+    while more := {name for name, source in aliases if source in exported} - exported:
+        exported |= more
+    return {
+        f"{name}.{part}"
+        for name in _module_names(package, index.trees)
+        for part in exported
+    }
+
+
+def _name_wildcard_imports(tree: ast.Module, text: str) -> None:
+    """Add to each `from x import *` the names that the module loads and does
+    not bind, so every reader of the tree sees what the import can supply."""
+    if "*" not in text:
+        return
+    # Python allows a wildcard import only at module level.
+    wildcards = [
+        node
+        for node in _module_level(tree)
+        if isinstance(node, ast.ImportFrom) and node.names[0].name == "*"
+    ]
+    if not wildcards:
+        return
+    module = symtable.symtable(text, "", "exec")
+    bound = {
+        symbol.get_name()
+        for symbol in module.get_symbols()
+        if symbol.is_assigned() or symbol.is_imported()
+    }
+    loaded: set[str] = set()
+    scopes = [module]
+    while scopes:
+        scope = scopes.pop()
+        scopes.extend(scope.get_children())
+        loaded.update(
+            symbol.get_name()
+            for symbol in scope.get_symbols()
+            if symbol.is_referenced() and (scope is module or symbol.is_global())
+        )
+    for node in wildcards:
+        node.names.extend(ast.alias(name) for name in sorted(loaded - bound))
+
+
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _module_level(tree: ast.Module | ast.ClassDef) -> Iterator[ast.AST]:
+    """The statements of the module or class, also those inside a condition or
+    a `try`."""
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.If | ast.Try | ast.With | ast.ExceptHandler):
+            pending.extend(ast.iter_child_nodes(node))
+        else:
+            yield node
+
+
+def _bindings(tree: ast.Module) -> dict[str, list[ast.AST]]:
+    """What binds each module-level name; an import is split by name, and the
+    key `*` holds the wildcard imports."""
+    bound: dict[str, list[ast.AST]] = {}
+    for node in _module_level(tree):
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            for alias in node.names:
+                part = (
+                    ast.Import([alias])
+                    if isinstance(node, ast.Import)
+                    else ast.ImportFrom(node.module, [alias], node.level)
+                )
+                name = alias.asname or alias.name.split(".")[0]
+                bound.setdefault(name, []).append(part)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bound.setdefault(node.name, []).append(node)
+        else:
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                    bound.setdefault(child.id, []).append(node)
+    return bound
 
 
 def _module_name(path: str) -> str | None:
@@ -676,6 +794,18 @@ def _module_name(path: str) -> str | None:
     return ".".join(parts) if parts else None
 
 
+def _module_names(path: str, modules: Collection[str]) -> frozenset[str]:
+    """The names `path` is imported by: from the repository root, and from the
+    first directory above it without an `__init__.py`, which a `src` layout and
+    pytest put on the import path."""
+    parts = path.removeprefix("./").split("/")
+    start = len(parts) - 1
+    while start and "/".join((*parts[:start], "__init__.py")) in modules:
+        start -= 1
+    names = (_module_name(path), _module_name("/".join(parts[start:])))
+    return frozenset(name for name in names if name)
+
+
 def _repository_modules(root: Path) -> list[str]:
     modules: list[str] = []
     for tree in dict.fromkeys((*_test_map(root).source_trees, *_test_map(root).test_trees)):
@@ -684,24 +814,9 @@ def _repository_modules(root: Path) -> list[str]:
             continue
         for candidate in ([base] if base.is_file() else base.rglob("*.py")):
             modules.append(str(candidate.relative_to(root)))
+    if (root / "conftest.py").is_file():
+        modules.append("conftest.py")
     return modules
-
-
-def _direct_imported_names(nodes: Iterable[ast.AST]) -> set[str]:
-    """Names matched by the direct-import fallback, including its relative rule."""
-    names: set[str] = set()
-    for node in nodes:
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            names.add(module)
-            names.update(f"{module}.{alias.name}" for alias in node.names)
-    return names
-
-
-def _imports(tree: ast.AST, target: str) -> bool:
-    return target in _direct_imported_names(ast.walk(tree))
 
 
 # --- The searches without a map ----------------------------------------------
@@ -739,7 +854,15 @@ class SourceIndex:
     def tests_at(self, root: Path) -> tuple[str, ...]:
         tm = _test_map(root)
         opt_ins = config.load_config(root).pytest_direct_opt_ins.paths
-        return tuple(path for path in self.names if _is_test_module(path, tm, opt_ins))
+        return tuple(
+            path
+            for path, tree in self.trees.items()
+            if tree is not None and _is_test_module(path, tm, opt_ins)
+        )
+
+    @cached_property
+    def fixtures(self) -> _Fixtures:
+        return _Fixtures(self)
 
     @cached_property
     def tables(self) -> dict[str, str]:
@@ -758,8 +881,8 @@ def source_index(
     names: dict[str, frozenset[str]] = {}
     imports: dict[str, frozenset[str]] = {}
     direct_imports: dict[str, frozenset[str]] = {}
-    sources = set() if direct_only else set(_source_modules(root))
     repository = set(_repository_modules(root))
+    sources = set() if direct_only else set(_source_modules(root, repository))
     wanted = sources | repository
     invalidated = set(changed)
     reusable = (
@@ -775,7 +898,9 @@ def source_index(
     for relative in sorted(wanted):
         if relative not in parsed:
             try:
-                tree = ast.parse((root / relative).read_text(encoding="utf-8"))
+                text = (root / relative).read_text(encoding="utf-8")
+                tree = ast.parse(text)
+                _name_wildcard_imports(tree, text)
                 parsed[relative] = tree
             except (SyntaxError, UnicodeDecodeError, OSError):
                 parsed[relative] = None
@@ -792,11 +917,12 @@ def source_index(
             and relative in previous.imports
         )
         nodes = list(ast.walk(tree)) if (need_full or need_direct) else []
+        imported = frozenset(_imported_names(nodes, relative))
         if relative in repository:
             direct_imports[relative] = (
                 previous.direct_imports[relative]
                 if can_reuse and relative in previous.direct_imports
-                else frozenset(_direct_imported_names(nodes))
+                else imported
             )
         if relative not in sources:
             continue
@@ -808,7 +934,7 @@ def source_index(
         names[relative] = frozenset(words | chains)
         imports[relative] = frozenset(
             prefix
-            for name in _imported_names(nodes, relative)
+            for name in imported
             for prefix in _prefixes(name)
         )
     return SourceIndex(
@@ -821,20 +947,9 @@ def source_index(
     )
 
 
-def _source_modules(root: Path) -> list[str]:
-    tm = _test_map(root)
-    modules: list[str] = []
-    for tree in dict.fromkeys((*tm.source_trees, *tm.test_trees)):
-        base = root / tree
-        if not base.exists():
-            continue
-        for candidate in ([base] if base.is_file() else base.rglob("*.py")):
-            relative = candidate.relative_to(root).as_posix()
-            if not _in_trees(relative, tm.excluded_test_trees):
-                modules.append(relative)
-    if (root / "conftest.py").is_file():
-        modules.append("conftest.py")
-    return sorted(set(modules))
+def _source_modules(root: Path, repository: Iterable[str]) -> list[str]:
+    excluded = _test_map(root).excluded_test_trees
+    return sorted(path for path in repository if not _in_trees(path, excluded))
 
 
 def _named_paths(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
@@ -912,28 +1027,51 @@ def _add_run(run: list[str], names: set[str]) -> None:
         names.add(joined)
 
 
-def _imported_names(nodes: list[ast.AST], relative: str) -> set[str]:
-    """Every module name `relative` imports, relative imports resolved."""
-    module = _module_name(relative) or ""
-    package = module if relative.endswith("__init__.py") else module.rpartition(".")[0]
+def _import_source(node: ast.ImportFrom, relative: str) -> str:
+    """The absolute name of the module that `node` imports from."""
+    if not node.level:
+        return node.module or ""
+    package = (_module_name(relative) or "").split(".")
+    if not relative.endswith("__init__.py"):
+        package.pop()
+    parts = package[: len(package) - (node.level - 1)]
+    return ".".join([*filter(None, parts), *([node.module] if node.module else [])])
+
+
+def _imported_names(nodes: Iterable[ast.AST], relative: str) -> set[str]:
+    """Every module name `relative` imports, relative imports resolved, and
+    each name it reads as an attribute of an import (`import shop; shop.PRICE`)."""
     found: set[str] = set()
+    bound: dict[str, set[str]] = {}
+    attributes: list[ast.Attribute] = []
     for node in nodes:
-        if isinstance(node, ast.Import):
-            found.update(alias.name for alias in node.names)
+        if isinstance(node, ast.Attribute):
+            attributes.append(node)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                found.add(alias.name)
+                top = alias.name.split(".")[0]
+                bound.setdefault(alias.asname or top, set()).add(
+                    alias.name if alias.asname else top
+                )
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                parts = package.split(".") if package else []
-                parts = parts[: len(parts) - (node.level - 1)]
-                source = ".".join([*parts, *([node.module] if node.module else [])])
-            else:
-                source = node.module or ""
+            source = _import_source(node, relative)
             if source:
                 found.add(source)
-            found.update(
-                f"{source}.{alias.name}" if source else alias.name
-                for alias in node.names
-                if alias.name != "*"
-            )
+            for alias in node.names:
+                if alias.name != "*":
+                    name = f"{source}.{alias.name}" if source else alias.name
+                    found.add(name)
+                    bound.setdefault(alias.asname or alias.name, set()).add(name)
+    for attribute in attributes:
+        parts: list[str] = []
+        value: ast.AST = attribute
+        while isinstance(value, ast.Attribute):
+            parts.append(value.attr)
+            value = value.value
+        if isinstance(value, ast.Name) and value.id in bound:
+            path = ".".join(reversed(parts))
+            found.update(f"{name}.{path}" for name in bound[value.id])
     return found
 
 
@@ -1020,7 +1158,7 @@ def importing_modules(index: SourceIndex, seeds: Iterable[str]) -> set[str]:
     """`seeds` and every indexed module that imports one of them, directly or
     through another module."""
     reached = set(seeds)
-    names = {name for seed in reached if (name := _module_name(seed))}
+    names = {name for seed in reached for name in _module_names(seed, index.trees)}
     grew = True
     while grew:
         grew = False
@@ -1028,9 +1166,7 @@ def importing_modules(index: SourceIndex, seeds: Iterable[str]) -> set[str]:
             if module in reached or not imported & names:
                 continue
             reached.add(module)
-            name = _module_name(module)
-            if name:
-                names.add(name)
+            names |= _module_names(module, index.trees)
             grew = True
     return reached
 
@@ -1058,27 +1194,629 @@ def reading_test_modules(index: SourceIndex, path: str) -> tuple[str, ...] | Non
 
     The seeds are the modules that name the path and, for a Python file, the
     path itself; the answer is every test module among them or importing one
-    of them. A conftest among those adds every test module under its own
-    directory: pytest loads it for those modules and no others. An `always_full`
-    file among them makes the answer None, because it reaches every test. So
-    does an empty answer: a file read only by directory iteration names no
-    reader, and selecting nothing would skip it.
+    of them. A conftest that imports one of those adds the modules that use its
+    fixtures (`fixture_readers`); one that names the path adds every test module
+    under its own directory: pytest loads it for those modules and no others.
+    An `always_full` file among them makes the answer None, because it reaches
+    every test. So does an empty answer: a file read only by directory
+    iteration names no reader, and selecting nothing would skip it.
     """
     normalized = path.removeprefix("./")
     seeds = naming_modules(index, normalized)
     if normalized.endswith(".py"):
         seeds.add(normalized)
     reached = importing_modules(index, seeds)
-    if any(is_always_full(module, root=index.root) for module in reached):
+    importing = {
+        module
+        for module in reached - seeds
+        if module.rsplit("/", 1)[-1] == "conftest.py"
+    }
+    if any(is_always_full(module, root=index.root) for module in reached - importing):
         return None
-    for conftest in [m for m in reached if is_session_start(m, root=index.root)]:
-        directory = conftest.rsplit("/", 1)[0] + "/" if "/" in conftest else ""
-        reached |= {
-            m
-            for m in index.imports
-            if m.startswith(directory) and is_test_module(m, root=index.root)
+    for conftest in reached - importing:
+        if is_session_start(conftest, root=index.root):
+            reached |= _tests_under(index, conftest)
+    if importing:
+        names = {
+            name
+            for module in reached
+            for name in _module_names(module, index.trees)
         }
+        users = helper_users(index, names)
+        if users is None:
+            return None
+        reached |= users
     return tuple(sorted(m for m in reached if is_test_module(m, root=index.root))) or None
+
+
+def _tests_under(index: SourceIndex, conftest: str) -> set[str]:
+    directory = conftest.removesuffix("conftest.py")
+    return {module for module in index.test_modules if module.startswith(directory)}
+
+
+def helper_users(index: SourceIndex, names: set[str]) -> set[str] | None:
+    """The test modules that reach `names`, code of a test tree, through a
+    conftest; None when an `always_full` conftest runs it for every test."""
+    users = fixture_readers(index, names, automatic=True)
+    if users is None:
+        return None
+    for conftest in index.fixtures.conftests.values():
+        if index.fixtures.runs_for_every_test(conftest, names):
+            if is_always_full(conftest, root=index.root):
+                return None
+            users |= _tests_under(index, conftest)
+    return users
+
+
+def fixture_readers(
+    index: SourceIndex, names: set[str], *, automatic: bool = False
+) -> set[str] | None:
+    """The test modules that use a fixture that reaches an import of `names`,
+    through functions of the defining module and other fixtures.
+
+    With `automatic`, an automatic fixture of a conftest counts as used by each
+    test under it, and one of an `always_full` conftest makes the answer None.
+    Without it such a fixture adds nothing: the caller has the map's record of
+    what the tests executed, and one shared fixture would otherwise end the
+    pass of every test in the directory.
+    """
+    fixtures = index.fixtures
+    if not any(
+        fixtures.uses(fixture)[0] & names
+        for path, imported in index.direct_imports.items()
+        if imported & names and index.trees[path] is not None
+        for fixture in fixtures.defined(path)
+    ):
+        return set()
+    reached: dict[tuple[tuple[str, ...], int, frozenset[str]], bool] = {}
+    readers: set[str] = set()
+    for module in index.test_modules:
+        scope = fixtures.scope(module)
+        requests = fixtures.requested_by_tests(module)
+        if any(
+            fixtures.reaches(scope, name, names, reached, supplied)
+            for supplied, requested in requests.items()
+            for name in requested
+        ):
+            readers.add(module)
+        # A nearer conftest can replace what an outer automatic fixture
+        # requests, so these are resolved for each module.
+        for name in fixtures.automatic(scope) if automatic else ():
+            if any(
+                fixtures.reaches(scope, name, names, reached, supplied)
+                for supplied in requests
+            ):
+                if any(
+                    is_always_full(path, root=index.root)
+                    and name in fixtures.automatic([path])
+                    for path in scope
+                ):
+                    return None
+                readers.add(module)
+    return readers
+
+
+def fixture_decorators(tree: ast.Module) -> set[str]:
+    """The names by which a module can call pytest's `fixture` decorator."""
+    return {"fixture"} | {
+        alias.asname
+        for node in _module_level(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name == "fixture" and alias.asname
+    }
+
+
+def fixture_of(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, decorators: set[str]
+) -> tuple[str, bool] | None:
+    """The explicit name of the fixture `function` defines, or "", and whether
+    it is automatic; `decorators` are the names of `fixture_decorators`."""
+    for decorator in function.decorator_list:
+        call = decorator if isinstance(decorator, ast.Call) else None
+        target = call.func if call else decorator
+        if not (
+            getattr(target, "attr", "") == "fixture"
+            or getattr(target, "id", "") in decorators
+        ):
+            continue
+        options = {k.arg: k.value for k in call.keywords} if call else {}
+        name = getattr(options.get("name"), "value", None) or ""
+        autouse = options.get("autouse")
+        return name, autouse is not None and getattr(autouse, "value", True) is not False
+    return None
+
+
+@dataclass(frozen=True)
+class _Fixture:
+    path: str
+    function: ast.FunctionDef | ast.AsyncFunctionDef
+    automatic: bool
+
+
+class _Fixtures:
+    """Which fixture a request finds, by pytest's rule: the definition or import
+    in the test module, then in each conftest from the nearest directory
+    outwards. A fixture that requests its own name takes the next one out."""
+
+    def __init__(self, index: SourceIndex) -> None:
+        self.index = index
+        self.conftests = {
+            path.removesuffix("conftest.py"): path
+            for path, tree in index.trees.items()
+            if path.rsplit("/", 1)[-1] == "conftest.py"
+            and tree is not None
+            and not is_excluded_test_tree(path, root=index.root)
+        }
+        self.decorators = {
+            path: fixture_decorators(tree)
+            for path, tree in index.trees.items()
+            if tree is not None
+        }
+        self.paths: dict[str, str] = {}
+        for path in self.decorators:
+            for name in _module_names(path, index.trees):
+                self.paths.setdefault(name, path)
+        self._bound: dict[str, dict[str, list[ast.AST]]] = {}
+        self._offered: dict[str, dict[str, list[_Fixture]]] = {}
+        self._closures: dict[int, list[ast.AST]] = {}
+        self._uses: dict[int, tuple[set[str], set[str]]] = {}
+        self._test_requests: dict[str, dict[frozenset[str], set[str]]] = {}
+
+    def scope(self, module: str) -> tuple[str, ...]:
+        """The files that supply fixtures to `module`, the nearest first."""
+        parts = module.split("/")[:-1]
+        directories = ("/".join((*parts[:n], "")) for n in range(len(parts), -1, -1))
+        files = [module, *(self.conftests[d] for d in directories if d in self.conftests)]
+        return tuple(path for path in dict.fromkeys(files) if self.offered(path))
+
+    def bindings(self, path: str) -> dict[str, list[ast.AST]]:
+        if path not in self._bound:
+            self._bound[path] = _bindings(self.index.trees[path])
+        return self._bound[path]
+
+    def defined(self, path: str) -> Iterator[_Fixture]:
+        """The fixtures that `path` itself defines at module level."""
+        for node in _module_level(self.index.trees[path]):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for _name, fixture in self._defined(path, node, set()):
+                    yield fixture
+
+    def offered(self, path: str) -> dict[str, list[_Fixture]]:
+        """The fixtures that pytest registers for `path`, by their names; more
+        than one for a name that the branches of a condition define."""
+        if path not in self._offered:
+            # Two modules can import from each other.
+            offered = self._offered[path] = {}
+            for symbol, nodes in self.bindings(path).items():
+                for node in nodes:
+                    if symbol == "*":
+                        source = self.paths.get(_import_source(node, path))
+                        for name, found in (
+                            self.offered(source).items() if source else ()
+                        ):
+                            offered.setdefault(name, []).extend(found)
+                        continue
+                    for name, fixture in self._defined(path, node, set()):
+                        offered.setdefault(name or symbol, []).append(fixture)
+        return self._offered[path]
+
+    def _defined(
+        self, path: str, node: ast.AST, seen: set[int]
+    ) -> list[tuple[str, _Fixture]]:
+        """The explicit names and the definitions of the fixtures `node` binds."""
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            described = fixture_of(node, self.decorators[path])
+            if described is None:
+                return []
+            return [(described[0], _Fixture(path, node, described[1]))]
+        if id(node) in seen:
+            return []
+        seen.add(id(node))
+        source, symbol = path, ""
+        if isinstance(node, ast.ImportFrom):
+            source = self.paths.get(_import_source(node, path), "")
+            symbol = node.names[0].name
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            symbol = node.value.id
+        return [
+            found
+            for origin in (self.bindings(source).get(symbol, ()) if source else ())
+            for found in self._defined(source, origin, seen)
+        ]
+
+    def closure(self, path: str, start: ast.AST) -> list[ast.AST]:
+        """The nodes of `start` and of each module-level definition it names."""
+        if id(start) not in self._closures:
+            nodes: list[ast.AST] = []
+            seen = {id(start)}
+            pending = [start]
+            while pending:
+                part = pending.pop()
+                inner = list(ast.walk(part))
+                nodes.extend(inner)
+                arguments = getattr(part, "args", None)
+                local = {
+                    node.arg
+                    # The `args` of a call are a list and bind no name.
+                    for node in (
+                        ast.walk(arguments)
+                        if isinstance(arguments, ast.arguments)
+                        else ()
+                    )
+                    if isinstance(node, ast.arg)
+                }
+                for node in inner:
+                    if isinstance(node, ast.Name) and node.id not in local:
+                        for origin in self.bindings(path).get(node.id, ()):
+                            if id(origin) not in seen:
+                                seen.add(id(origin))
+                                pending.append(origin)
+            self._closures[id(start)] = nodes
+        return self._closures[id(start)]
+
+    def uses(self, fixture: _Fixture) -> tuple[set[str], set[str]]:
+        """The names a fixture imports, and the fixtures it requests."""
+        key = id(fixture.function)
+        if key not in self._uses:
+            nodes = self.closure(fixture.path, fixture.function)
+            self._uses[key] = (
+                _imported_names(nodes, fixture.path),
+                _parameters(fixture.function)
+                | _looked_up(self.index.trees[fixture.path], nodes),
+            )
+        return self._uses[key]
+
+    def reaches(
+        self,
+        scope: tuple[str, ...],
+        name: str,
+        names: set[str],
+        reached: dict[tuple[tuple[str, ...], int, frozenset[str]], bool],
+        supplied: frozenset[str],
+        outside: int = 0,
+    ) -> bool:
+        """Whether the fixture that a request of `name` finds reaches `names`.
+        A value that `parametrize` has `supplied` replaces the fixture for the
+        test and for each fixture that it uses."""
+        if name in supplied:
+            return False
+        if name == "*":
+            # An automatic fixture runs without the request.
+            return any(
+                self.reaches(scope, other, names, reached, supplied)
+                for path in scope
+                for other in self.offered(path).keys() - self.automatic([path])
+            )
+        for level in range(outside, len(scope)):
+            if found := self.offered(scope[level]).get(name):
+                break
+        else:
+            return False
+        for fixture in found:
+            key = scope, id(fixture.function), supplied
+            if key not in reached:
+                reached[key] = False
+                imported, requested = self.uses(fixture)
+                reached[key] = bool(imported & names) or any(
+                    self.reaches(
+                        scope,
+                        other,
+                        names,
+                        reached,
+                        supplied,
+                        level + 1 if other == name else 0,
+                    )
+                    for other in requested
+                )
+            if reached[key]:
+                return True
+        return False
+
+    def automatic(self, scope: Iterable[str]) -> set[str]:
+        return {
+            name
+            for path in scope
+            for name, found in self.offered(path).items()
+            if any(fixture.automatic for fixture in found)
+        }
+
+    def requested_by_tests(self, module: str) -> dict[frozenset[str], set[str]]:
+        """What the tests of `module` request, and what runs for each of them,
+        by the names to which `parametrize` gives a value.
+
+        A test reaches a lookup through its marks, its body, the members of its
+        class, and each module-level name that these use. A name that nothing
+        applies or calls requests nothing."""
+        if module in self._test_requests:
+            return self._test_requests[module]
+        tree = self.index.trees[module]
+        requests: dict[frozenset[str], set[str]] = {}
+        looks_up = any(
+            isinstance(node, ast.Call) and _called(node) in _LOOKUPS
+            for node in ast.walk(tree)
+        )
+
+        def looked_up(nodes: list[ast.AST]) -> set[str]:
+            if not looks_up:
+                return set()
+            return _looked_up(
+                tree, [part for node in nodes for part in self.closure(module, node)]
+            )
+
+        def add(marks: list[ast.AST], nodes: list[ast.AST], names: set[str]) -> None:
+            supplied = _supplied(self._applied(module, marks))
+            requested = names | looked_up([*marks, *nodes])
+            requests.setdefault(supplied, set()).update(requested)
+
+        module_marks: list[ast.AST] = []
+        pending: list[tuple[ast.Module | ast.ClassDef, list[ast.AST]]] = [(tree, [])]
+        while pending:
+            group, outer = pending.pop()
+            marks = [*outer, *getattr(group, "decorator_list", ())]
+            members: list[ast.AST] = [*getattr(group, "bases", ())]
+            classes, tests, assigned, names = [], [], [], set()
+            for node in _module_level(group):
+                if isinstance(node, ast.ClassDef):
+                    classes.append(node)
+                elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                    if fixture_of(node, self.decorators[module]):
+                        members.append(node)
+                        names |= _parameters(node)
+                    elif node.name.startswith("test"):
+                        tests.append(node)
+                    else:
+                        members.append(node)
+                elif "pytestmark" in _names(node):
+                    marks.append(getattr(node, "value", None) or node)
+                elif any(name.startswith(("test", "Test")) for name in _names(node, ast.Store)):
+                    assigned.append(node)
+                else:
+                    members.append(node)
+            if group is tree:
+                # A test names the module-level definitions that it reaches.
+                members, names, module_marks = [], set(), marks
+            for test in tests:
+                add(
+                    [*marks, *test.decorator_list],
+                    [test, *members],
+                    names | _parameters(test),
+                )
+            for node in assigned:
+                # `test_x = _check`: the test is a function that it reaches.
+                reached = [
+                    parameter
+                    for part in self.closure(module, node)
+                    if isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda)
+                    for parameter in _parameters(part)
+                ]
+                add(marks, [node, *members], names.union(reached))
+            if getattr(group, "bases", ()):
+                # It can inherit tests that this module does not define.
+                add(marks, members, names)
+            pending.extend((node, marks) for node in classes)
+        if not requests:
+            add(module_marks, [], set())
+        automatic = self.automatic([module])
+        for requested in requests.values():
+            requested |= automatic
+        self._test_requests[module] = requests
+        return requests
+
+    def _applied(self, module: str, marks: list[ast.AST]) -> list[ast.AST]:
+        """The expressions of `marks`, through a list and an assigned name."""
+        applied = list(marks)
+        for mark in applied:
+            if isinstance(mark, ast.List | ast.Tuple):
+                applied.extend(mark.elts)
+            elif isinstance(mark, ast.Name):
+                origins = self.bindings(module).get(mark.id, ())
+                # An unpacked name holds only a part of the assigned value.
+                if (
+                    len(origins) == 1
+                    and isinstance(origins[0], ast.Assign)
+                    and all(isinstance(t, ast.Name) for t in origins[0].targets)
+                    and origins[0].value not in applied
+                ):
+                    applied.append(origins[0].value)
+        return applied
+
+    def runs_for_every_test(self, conftest: str, names: set[str]) -> bool:
+        """Whether a hook or module-level code of `conftest` reaches `names`."""
+        for node in _module_level(self.index.trees[conftest]):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
+                fixture_of(node, self.decorators[conftest])
+                or not (node.name.startswith("pytest_") or node.decorator_list)
+            ):
+                continue
+            if _imported_names(self.closure(conftest, node), conftest) & names:
+                return True
+        return False
+
+
+def _parameters(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The parameters that pytest fills: those without a default."""
+    arguments = function.args
+    named = arguments.args[: len(arguments.args) - len(arguments.defaults)]
+    named += [
+        argument
+        for argument, default in zip(
+            arguments.kwonlyargs, arguments.kw_defaults, strict=True
+        )
+        if default is None
+    ]
+    return {argument.arg for argument in named}
+
+
+def _supplied(marks: Iterable[ast.AST]) -> frozenset[str]:
+    """The names to which a `parametrize` among `marks` gives a value itself,
+    and not through a fixture; none when the mark does not state it literally."""
+    given: set[str] = set()
+    for call in marks:
+        if not isinstance(call, ast.Call) or _called(call) != "parametrize":
+            continue
+        positions = ("argnames", "argvalues", "indirect")
+        options = dict(zip(positions, call.args, strict=False))
+        options |= {keyword.arg: keyword.value for keyword in call.keywords}
+        try:
+            listed = ast.literal_eval(options["argnames"])
+            indirect = ast.literal_eval(options.get("indirect", ast.Constant(False)))
+            if isinstance(listed, str):
+                listed = [name.strip() for name in listed.split(",")]
+            if None not in options and indirect is not True:
+                given |= set(listed) - set(indirect or ())
+        except (KeyError, TypeError, ValueError):
+            continue
+    return frozenset(given)
+
+
+def _texts(node: ast.AST | None) -> set[str]:
+    return {
+        part.value
+        for part in (ast.walk(node) if node else ())
+        if isinstance(part, ast.Constant) and isinstance(part.value, str)
+    }
+
+
+def _names(node: ast.AST, context: type = ast.expr_context) -> set[str]:
+    return {
+        part.id
+        for part in ast.walk(node)
+        if isinstance(part, ast.Name) and isinstance(part.ctx, context)
+    }
+
+
+def _called(call: ast.Call) -> str:
+    return getattr(call.func, "attr", getattr(call.func, "id", ""))
+
+
+_LOOKUPS = ("usefixtures", "getfixturevalue")
+
+
+def _looked_up(tree: ast.Module, nodes: list[ast.AST]) -> set[str]:
+    """The names that `nodes` pass to `usefixtures` and `getfixturevalue`. A
+    name that the module does not state can be each of its strings."""
+    found: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        if _called(node) == "usefixtures":
+            passed = list(node.args)
+        elif _called(node) == "getfixturevalue":
+            passed = [*node.args, *(keyword.value for keyword in node.keywords)]
+        else:
+            continue
+        for argument in passed:
+            if isinstance(argument, ast.Constant):
+                found |= _texts(argument)
+                continue
+            around = [
+                function
+                for function in ast.walk(tree)
+                if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+                and any(inner is node for inner in ast.walk(function))
+            ]
+            scopes = [list(ast.walk(function)) for function in reversed(around)]
+            module = [
+                part
+                for level in _module_level(tree)
+                for part in (
+                    [level] if isinstance(level, _DEFINITIONS) else ast.walk(level)
+                )
+            ]
+            values = _strings(argument, [*scopes, module], frozenset())
+            found |= _texts(tree) if values is None else values
+    return found
+
+
+def _strings(
+    node: ast.AST, scopes: list[list[ast.AST]], seen: frozenset[tuple[str, int]]
+) -> set[str] | None:
+    """The strings that an expression can be, or hold as a collection; None
+    when a part of it is not stated in the module, and `*`, any fixture, when
+    it is built from parts that the module does not state. `scopes` holds the nodes of
+    each scope that the expression can read, the innermost first."""
+    if isinstance(node, ast.Constant):
+        return _texts(node)
+    if isinstance(node, ast.BinOp | ast.JoinedStr):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = _strings(node.left, scopes, seen)
+            right = _strings(node.right, scopes, seen)
+            if left is not None and right is not None and "*" not in left | right:
+                # Two strings, or two collections of strings.
+                return left | right | {a + b for a in left for b in right}
+        return {"*"}
+    if isinstance(node, ast.List | ast.Tuple | ast.Set):
+        parts = node.elts
+    elif isinstance(node, ast.IfExp):
+        parts = [node.body, node.orelse]
+    elif isinstance(node, ast.BoolOp):
+        parts = node.values
+    elif isinstance(node, ast.Starred | ast.NamedExpr):
+        parts = [node.value]
+    elif isinstance(node, ast.Name):
+        parts = None
+        for level, scope in enumerate(scopes):
+            parts = _values_of(node.id, scope)
+            if parts != []:
+                scopes = scopes[level:]
+                break
+        if not parts:
+            return None
+        if (node.id, len(scopes)) in seen:
+            return None
+        seen = seen | {(node.id, len(scopes))}
+    else:
+        return None
+    values: set[str] = set()
+    for part in parts:
+        found = _strings(part, scopes, seen)
+        if found is None:
+            return None
+        values |= found
+    return values
+
+
+def _values_of(name: str, scope: list[ast.AST]) -> list[ast.AST] | None:
+    """The expressions that bind `name` in `scope`, or None when something else
+    binds it there, such as a parameter or an import."""
+    stated: list[ast.AST] = []
+    targets: set[int] = set()
+    for node in scope:
+        if isinstance(node, ast.Assign):
+            bound, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value:
+            bound, value = [node.target], node.value
+        elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+            bound, value = [node.target], node.iter
+        else:
+            continue
+        matching = {
+            id(part)
+            for target in bound
+            for part in ast.walk(target)
+            if isinstance(part, ast.Name) and part.id == name
+        }
+        if matching:
+            targets |= matching
+            stated.append(value)
+    for node in scope:
+        if (
+            (isinstance(node, ast.arg) and node.arg == name)
+            or (
+                isinstance(node, ast.alias)
+                and (node.asname or node.name.split(".")[0]) == name
+            )
+            or (isinstance(node, _DEFINITIONS) and node.name == name)
+            or (
+                isinstance(node, ast.Name)
+                and node.id == name
+                and isinstance(node.ctx, ast.Store)
+                and id(node) not in targets
+            )
+        ):
+            return None
+    return stated
 
 
 @workspace.defer_cycle_collection()
@@ -1101,21 +1839,17 @@ class _ContentReads:
         self.paths: dict[ast.AST, str] = {}
         self.parents: dict[ast.AST, ast.AST] = {}
         self.bindings: dict[tuple[ast.AST, str], list[ast.AST | str]] = {}
-        adlc_test_prefixes = ("tests/",) if (index.root / "src/adlc").is_dir() else ()
         for path, tree in index.trees.items():
             if tree is None:
                 continue
             name = _module_name(path)
-            if path.startswith("packages/adlc/src/"):
-                name = _module_name(path.removeprefix("packages/adlc/src/"))
-            elif path.startswith("src/"):
-                name = _module_name(path.removeprefix("src/"))
-            elif path.startswith(adlc_test_prefixes):
-                name = Path(path).stem
             if name:
                 self.modules[name] = tree
                 self.module_names[tree] = name
             self.paths[tree] = path
+        for tree, path in self.paths.items():
+            for name in _module_names(path, index.trees):
+                self.modules.setdefault(name, tree)
         for tree in self.paths:
             self._index(tree, tree)
 
@@ -1217,6 +1951,11 @@ class _ContentReads:
         if self.found:
             return
         scope, values = self._binding(scope, name)
+        if (scope, name) not in self.bindings:
+            values = [
+                f"{wildcard.removesuffix('*')}{name}"
+                for wildcard in self.bindings.get((scope, "*"), [])
+            ]
         key = scope, name, attributes, called
         active = scope, name, called
         if key in self.visited or active in self.active:
@@ -1611,6 +2350,24 @@ def select(
             ]
         return built[0]
 
+    def importing_tests(path: str) -> set[str]:
+        facts = index(direct_only=True)
+        names = offered_names(facts, path)
+        if is_test_module(path, root=root):
+            users = helper_users(facts, names)
+            if users is None:
+                unresolved[path] = (
+                    ("unit", "integration"),
+                    "a conftest that every test loads runs its code",
+                )
+        else:
+            users = fixture_readers(facts, names)
+        return {
+            importer
+            for importer in direct_importers(facts, names)
+            if is_test_module(importer, root=root)
+        } | (users or set())
+
     for path in paths:
         # `resolve_bounded_selection` owns a path that requires the whole tier.
         if is_always_full(path, root=root):
@@ -1623,8 +2380,7 @@ def select(
                 selected.update(declared_excluded)
                 continue
         if is_test_module(path, root=root):
-            selected.add(path)
-            selected |= reach.executors(path)
+            selected |= {path, *reach.executors(path), *importing_tests(path)}
             continue
         directory = path.rsplit("/", 1)[0] + "/" if "/" in path else ""
         name = path.rsplit("/", 1)[-1]
@@ -1672,19 +2428,23 @@ def select(
                 text = (root / path).read_text(encoding="utf-8")
                 selected.update(table_readers(root, index(), text) or ())
             if path in known_files:
-                selected |= reach.executors(path)
+                selected |= reach.executors(path) | importing_tests(path)
                 continue
             declared = reverse_entry(path, root=root)
             if declared is not None and declared.declared_only:
                 selected.update(declared.readers)
                 continue
-            importers = direct_importers(root, path, index=index(direct_only=True))
-            if not importers:
+            names = offered_names(index(direct_only=True), path)
+            importers = direct_importers(index(direct_only=True), names)
+            users = fixture_readers(index(direct_only=True), names) or set()
+            if not users and all(m.endswith("conftest.py") for m in importers):
                 unresolved[path] = (
                     ("unit", "integration"),
-                    f"{path} is not in the map and nothing imports it",
+                    f"{path} is not in the map, and no module outside a conftest "
+                    "imports it",
                 )
                 continue
+            selected |= users
             for importer in importers:
                 if is_test_module(importer, root=root):
                     selected.add(importer)

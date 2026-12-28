@@ -125,6 +125,10 @@ BROWSER_ORIGIN_SECONDS = 10
 #: Timeout in seconds for prerequisite commands (e.g. environment or browser checks).
 BROWSER_PREREQUISITE_SECONDS = 60
 
+# Batch notes use fixed reasons because process errors can include local paths.
+PREREQUISITE_FAILURE = "the prerequisite command failed"
+COMMAND_START_FAILURE = "the system could not start the executable"
+
 #: The outcome words a pytest summary states, and the order the record names
 #: them in.
 COUNTED: tuple[str, ...] = (
@@ -237,6 +241,8 @@ class Check:
     signal_events_limit: int | None = None
     # Invocation-local wall-clock stop marker; not part of the check record.
     wall_timed_out: bool = False
+    # A command can return the same exit code as a failure to start it.
+    start_failure: str = ""
 
     @property
     def selection_valid(self) -> bool:
@@ -473,6 +479,7 @@ def run_check(
     suite: str = "",
     expected: list[str] | None = None,
     owned: bool = False,
+    record_start_failure: bool = False,
     env: Mapping[str, str] | None = None,
     wall_seconds: float | None = None,
     operation: str | None = None,
@@ -521,16 +528,23 @@ def run_check(
                 progress_stream.flush()
         return done, passed, failed
 
-    process = heavy_run.start(
-        list(command),
-        owned=events is not None or owned,
-        on_signal=capture_stop,
-        cwd=cwd,
-        env=_disable_git_fsmonitor(env),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    )
+    try:
+        process = heavy_run.start(
+            list(command),
+            owned=events is not None or owned,
+            on_signal=capture_stop,
+            cwd=cwd,
+            env=_disable_git_fsmonitor(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+    except OSError:
+        if not record_start_failure:
+            raise
+        check.returncode = 127
+        check.start_failure = COMMAND_START_FAILURE
+        return check
     if retry_total is not None and progress_stream is not None:
         progress_stream.write(
             f"adlc: retrying {retry_total} failed {suite} case(s) "
@@ -1576,6 +1590,7 @@ def _redacted_check_record(
         selection=selection,
         execution_fingerprint=execution_fingerprint,
         generated=generated or check.generated,
+        start_failure=check.start_failure,
     )
 
 
@@ -1611,13 +1626,17 @@ def _run_configured_command_check(
                 cfg_check.name,
                 command_text,
                 returncode=prerequisite.returncode or 1,
+                start_failure=PREREQUISITE_FAILURE,
                 execution_fingerprint=execution_fingerprint,
             )
     results_path = root / cfg_check.results_json if cfg_check.results_json else None
     if results_path is not None:
         results_path.unlink(missing_ok=True)
     if not cfg_check.selection:
-        check = run_check(cfg_check.name, cfg_check.command, root, owned=owned)
+        check = run_check(
+            cfg_check.name, cfg_check.command, root, owned=owned,
+            record_start_failure=cfg_check.scope == "final",
+        )
         counts = _read_results_counts(results_path) if results_path is not None else {}
         if cfg_check.redact_output:
             return _redacted_check_record(
@@ -1663,6 +1682,7 @@ def _run_configured_command_check(
             cfg_check.command,
             root,
             owned=owned,
+            record_start_failure=cfg_check.scope == "final",
             env=child_env,
         )
     selection, counts, failed_tests, failed_tests_more = (
@@ -2890,6 +2910,7 @@ def render(report: Report) -> str:
             and report.stage == "resolve"
             and report.feature_reader_modules is not None
         )
+        resolve_gaps = _report_check_gaps(report) if covered_resolve else []
         retry_stops = (
             _retry_stop_lines(report.suites) if report.scope == "final" else []
         )
@@ -2908,7 +2929,7 @@ def render(report: Report) -> str:
             incomplete
             or retry_stops
             or no_linear_flaky
-            or (covered_resolve and report.result == "failed")
+            or (covered_resolve and (report.result == "failed" or resolve_gaps))
         ):
             lines.append(
                 "  next action: "
@@ -2917,6 +2938,7 @@ def render(report: Report) -> str:
                     report.suites,
                     report.feature_reader_modules,
                     report=report,
+                    resolve_gaps=resolve_gaps,
                 )
             )
     if report.reused_from is not None:
@@ -6813,7 +6835,9 @@ def _base_input_scope(root: Path, suite: str, commit: str, base: str) -> BaseInp
                 if suite != "adlc":
                     # Application readers skip malformed sources. A partial
                     # index cannot establish an unchanged historical bound.
-                    for path in reach._source_modules(endpoint):
+                    for path in reach._source_modules(
+                        endpoint, reach._repository_modules(endpoint)
+                    ):
                         ast.parse(
                             (endpoint / path).read_text(encoding="utf-8"),
                             filename=path,
@@ -7134,6 +7158,17 @@ def review_check_gaps(run: dict[str, Any]) -> list[str]:
     ]
 
 
+def _report_check_gaps(report: Report) -> list[str]:
+    """Read `review_check_gaps` from an in-memory report without rebuilding a record."""
+    measured = report.reused_from is None or report.delivery_proof is not None
+    return review_check_gaps(
+        {
+            "suites": report.suites,
+            "checks": [_check_to_dict(c, measured=measured) for c in report.checks],
+        }
+    )
+
+
 def review_base_proofs(
     ws: Workspace, runs: list[dict[str, Any]], run: dict[str, Any]
 ) -> list[str]:
@@ -7180,8 +7215,9 @@ def missing_evidence_citation_problems(
 ) -> list[str]:
     """Problems of a review report's `Missing test evidence` citations.
 
-    A finding needs an unexplained failure or a gap in required evidence.
-    A project command can exit zero while reporting a failed case.
+    A finding needs an unexplained failure, an incomplete suite execution,
+    a project check gap (including a project command that exits zero while
+    reporting a failed case), or an incomplete required selection.
     """
     if imported is not None:
         _link_review_runs(imported)
@@ -7331,10 +7367,11 @@ def require_resolved_test_evidence(
     )
     if not required:
         return list(dict.fromkeys(citations))
-    supplied = _resolved_test_evidence(ws, required, runs)
+    supplied, gaps = _resolved_test_evidence(ws, required, runs)
     if supplied is None:
+        detail = f" ({', '.join(gaps)} failed or incomplete)" if gaps else ""
         raise StateError(
-            f"missing test evidence from verification run {required[0]['seq']} remains open",
+            f"missing test evidence from verification run {required[0]['seq']} remains open{detail}",
             "cite the rerun and record a partial resolve pass, or supply feature-selected evidence inside the current resolve with the original readers, a completed required selection, and valid base proof for every failure",
         )
     return list(dict.fromkeys([*citations, *supplied]))
@@ -7342,11 +7379,11 @@ def require_resolved_test_evidence(
 
 def _resolved_test_evidence(
     ws: Workspace, required: list[dict[str, Any]], runs: list[dict[str, Any]]
-) -> list[str] | None:
+) -> tuple[list[str] | None, list[str]]:
     """Assess the evidence shared by resolve closure and its next action."""
     run = lifecycle.open_run(ws.state)
     if run is None or run.get("stage") != "resolve":
-        return None
+        return None, []
     decision, _ = _request(ws.slug, "reach", ws.root, predict=False)
     tree = affected.tree_hash(ws.root, ws.slug)
     if tree != "unknown" and decision.baseline != "unresolved":
@@ -7377,7 +7414,7 @@ def _resolved_test_evidence(
         if not (
             candidate.get("scope") == "debug"
             and candidate.get("stage") == "resolve"
-            and candidate.get("result") in ("passed", "failed")
+            and candidate.get("result") in ("passed", "failed", "incomplete")
             and isinstance(candidate.get("feature_reader_modules"), list)
             and sorted(candidate["feature_reader_modules"]) == readers
             and candidate.get("tree_before")
@@ -7387,9 +7424,12 @@ def _resolved_test_evidence(
             and str(candidate.get("started", "")) >= str((run or {}).get("started", ""))
         ):
             continue
-        # An older pass on the same tree cannot clear a later project failure.
-        if review_check_gaps(candidate):
-            return None
+        # An older pass on the same tree cannot clear a later project or suite gap.
+        gaps = review_check_gaps(candidate)
+        if gaps:
+            return None, gaps
+        if candidate.get("result") not in ("passed", "failed"):
+            continue
         suites = candidate.get("suites") or {}
         matched = _matched_base_failures(ws.root, runs, suites, base, moved, input_scopes)
         if not (
@@ -7412,8 +7452,8 @@ def _resolved_test_evidence(
                 for original in required
             ),
             *matched.values(),
-        ]
-    return None
+        ], []
+    return None, []
 
 
 def _tier_roots(root: Path | None = None) -> tuple[str, ...]:
@@ -8785,6 +8825,7 @@ def delivery_next_action(
     readers: list[str] | None = None,
     *,
     report: Report | None = None,
+    resolve_gaps: list[str] | None = None,
 ) -> str:
     """Name the confirmation, the repair, or the repeat that the run needs."""
     report_root = report.root if report is not None else None
@@ -8819,26 +8860,38 @@ def delivery_next_action(
             f"repair {subject} on the feature branch (or on the target branch if proved at base), "
             f"then run `./adlc merge {slug}` again"
         )
+    gap_prefix = ""
     if (
         report is not None and report.stage == "resolve"
         and report.scope == "debug" and report.feature_reader_modules is not None
         and report.root is not None
     ):
+        gaps: list[str] = []
         try:
             ws = state.load(report.root, slug)
             runs, _ = _load_records(_records_path(ws.root, slug))
             required = missing_evidence_requirements(
                 ws, (lifecycle.open_run(ws.state) or {}).get("reviews") or [], runs
             )
-            supplied = _resolved_test_evidence(ws, required, runs) if required else None
+            supplied, gaps = (
+                _resolved_test_evidence(ws, required, runs) if required else (None, [])
+            )
         except (StateError, OSError, ValueError):
-            supplied = None
+            supplied, gaps = None, []
         if supplied is not None:
             return (
                 "close the covered missing-test-evidence finding with "
                 + "; ".join(supplied)
                 + "; verification remains failed; final delivery still requires its own successful evidence"
             )
+        if not gaps:
+            gaps = (
+                list(resolve_gaps)
+                if resolve_gaps is not None
+                else _report_check_gaps(report)
+            )
+        if gaps:
+            gap_prefix = f"{', '.join(gaps)} failed or incomplete; "
     repair = ""
     if report is not None and report.stage == "resolve":
         repair = "; record a partial resolve pass with the latest verification run and keep the finding open"
@@ -8847,13 +8900,16 @@ def delivery_next_action(
     if report is not None:
         reason = _unsuccessful_reason(report)
         if reason:
-            return reason + repair
+            return gap_prefix + reason + repair
     command = (
         f"./adlc merge {slug}"
         if readers is None
         else shlex.join(["./adlc", "verify", slug, "--debug", "--feature", *readers])
     )
-    return f"an interruption stopped the run; repeat `{command}`; valid completed cases are retained before unfinished required work runs"
+    return (
+        f"{gap_prefix}an interruption stopped the run; repeat `{command}`; "
+        "valid completed cases are retained before unfinished required work runs"
+    )
 
 
 def _unsuccessful_reason(report: Report) -> str | None:

@@ -58,11 +58,18 @@ Method (in order)
    The first `begin` calculates stops from the request (`references/workflow.md`); the brief states whether a direction check is owed.
    `end-only` and `no-stops` skip it for exact requests or bookkeeping.
    Read [question-writing.md](question-writing.md) in full and [Operator questions](operator-questions.md), and ask the operator one question in your terminal through its native question tool: the feature outcome as one decision, with the two route answers (step 4), the risk class, complexity, and workflow as supporting facts (`references/workflow.md`).
-   In the question, say the outcome as you would tell it to a colleague: who gets what, and what is left out.
-   Give the two route answers with the thing that each "yes" names, the risk class, the complexity, and the workflow in one sentence of ordinary words.
-   Keep the list of outputs, rules and files in the specification.
-   Show the literal result of `## Feature outcome`, under `Steps`, and, for a feature that a model evaluation checks, each case of `## Evaluation cases` with what a good reply does in it, and ask if this is the wanted result.
-   This text is the exception to "When the question is long, remove a fact" in [question-writing.md](question-writing.md): that guidance removes other facts, not this text, because a question that describes the result leaves the result only in the specification, and the operator then sees it first at the acceptance.
+   When an incident prompted the request, open with the situation the operator will recognize.
+   Name the project and the point in the work, who did what, what the operator had already decided and what happened as a result.
+   Use the facts the evidence supports.
+   Show what the proposed rule would change in that same situation, who would act and what the operator would still decide.
+   This lets the operator see which part of the work would change even when the problem arose in another product.
+   Show who gets what and what is left out.
+   Use the literal result from `Steps` in `## Feature outcome` to show the change once.
+   For a model evaluation, include each case from `## Evaluation cases` and what a good reply does in it.
+   Give the two route answers with what each "yes" names, risk class, complexity and workflow in one sentence of ordinary words after the result.
+   Ask whether this is the wanted result.
+   To shorten the question, leave lists of files, rules and outputs in the specification and cut investigation details.
+   Keep the facts that explain the decision, the literal result and the evaluation cases, because otherwise the operator may first see what they agreed to at acceptance.
    Ask each independent question that changes the outcome in a separate dialog, with the answer you would take; record each substantive answer before proceeding.
    Write the outcome first, from the words of the request, and keep the request's purpose: it is the `## Feature outcome` section of `templates/spec.md`, which a feature without a direction check writes the same way, and only the direction check shows it to the operator.
    This answer also confirms complexity and workflow; completion applies them without another question.

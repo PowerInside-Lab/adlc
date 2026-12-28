@@ -279,7 +279,11 @@ def test_test_body_selection_preserves_shared_values_and_statement_boundaries(
 ) -> None:
     path = "packages/adlc/tests/test_subject.py"
     shared = 'VALUE = "a  b"\nother = 1\nvalue = 1\n+other\n'
-    fixture = "def shared_fixture():\n    return 1\n"
+    # The name of a test, but a fixture: a change to it reaches other tests.
+    fixture = (
+        "if other:\n    from pytest import fixture as fx\n\n"
+        "@fx\ndef test_data():\n    return 1\n"
+    )
     old = (
         "# coding: utf-8\n"
         + shared

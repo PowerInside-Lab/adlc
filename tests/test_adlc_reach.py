@@ -99,6 +99,61 @@ def test_the_map_selects_the_modules_that_executed_the_changed_file(
     assert selection.unit == ()
 
 
+def test_a_mapped_file_also_selects_the_modules_that_import_it(tmp_path: Path) -> None:
+    """AD-418: the recording leaves out import time, so a test that used only a
+    dataclass of the changed file had no record and kept its earlier pass."""
+    write_fixture_test_map(tmp_path)
+    problems = "src/shop/orders/problems.py"
+    _write(tmp_path, "src/shop/__init__.py", "from .orders import Problem as Trouble\n")
+    _write(tmp_path, "src/shop/orders/__init__.py", "from .problems import Problem\n")
+    _write(tmp_path, "src/shop/every/__init__.py", "from ..orders import *\n")
+    _write(
+        tmp_path,
+        "src/shop/star/__init__.py",
+        "from ..orders.problems import *\n"
+        "import shop.orders.problems as public\nOTHER = 1\n",
+    )
+    _write(tmp_path, problems, "class Problem: ...\n")
+    imports = {
+        "recorded": "",
+        "direct": "from shop.orders.problems import Problem\n",
+        "package": "def test_x():\n    from shop.orders import Problem\n",
+        "renamed": "from shop import Trouble\n",
+        "wildcard": "from shop.orders import *\nCODE = Problem\n",
+        "wildcard_package": "from shop.every import Problem\n",
+        "wildcard_with_argument": "from shop.orders import *\nCODE = Problem\n"
+        "def show(Problem): ...\n",
+        "unrelated": "import shop.orders.prices\n",
+        "unrelated_wildcard": "from shop.orders import *\nPRICE = Price\n",
+        "attribute": "import shop.star as star\nCODE = star.Problem\n",
+        "exported_module": "from shop.star import public\nCODE = public.Problem\n",
+        "unrelated_sibling": "from shop.star import OTHER\n",
+        "unrelated_attribute": "import shop.star as star\nCODE = star.OTHER\n",
+    }
+    for name, source in imports.items():
+        _write(tmp_path, f"tests/test_{name}.py", source)
+    reach.write(
+        tmp_path,
+        reach.ReachMap(
+            head="a" * 40,
+            recorded="2026-12-27T00:00:00+00:00",
+            modules={
+                f"tests/test_{name}.py": frozenset(
+                    {problems} if name == "recorded" else ()
+                )
+                for name in imports
+            },
+        ),
+    )
+
+    selection = reach.select(tmp_path, [problems])
+
+    assert set(selection.unit) == {
+        f"tests/test_{name}.py" for name in imports if "unrelated" not in name
+    }
+    assert not selection.unresolved
+
+
 def test_a_changed_test_module_selects_itself(mapped: Path) -> None:
     """Editing a test runs it, whatever the map says it executed."""
     selection = reach.select(mapped, ["backend/tests/test_lifecycle.py"])
@@ -237,6 +292,287 @@ def test_a_harness_helper_reaches_the_tests_its_conftest_loads_for(
     assert selection.unresolved == {}
     assert selection.unit == ("backend/tests/test_x.py",)
     assert selection.integration == ("backend/tests/integration/test_y.py",)
+
+
+FIXTURE_CONFTEST = """import pytest
+
+def _build():
+    from backend.shop import PRICE
+    from backend.tests.double import VALUE
+    return PRICE, VALUE
+
+@pytest.fixture
+def prepared():
+    return _build()
+
+@pytest.fixture
+def workspace(prepared):
+    return prepared
+"""
+
+
+def _fixture_repository(root: Path, conftest: str) -> set[str]:
+    """A helper and a product file that only `backend/tests/conftest.py`
+    imports, and the test modules around them."""
+    write_fixture_test_map(root)
+    for package in ("backend", "backend/tests"):
+        _write(root, f"{package}/__init__.py", "")
+    _write(root, "backend/shop.py", "PRICE = 1\n")
+    _write(root, "backend/tests/double.py", "VALUE = 1\n")
+    _write(root, "backend/tests/conftest.py", conftest)
+    sources = {
+        "requests": "def test_x(prepared): ...\n",
+        "chained": "def test_x(workspace): ...\n",
+        "marked": "import pytest\npytestmark = pytest.mark.usefixtures('prepared')\n",
+        "mark_in_a_name": "import pytest\nprepares = pytest.mark.usefixtures('prepared')\n"
+        "@prepares\ndef test_x(): ...\n",
+        "inherited_test": "import pytest\nfrom test_unrelated import Base\n"
+        "@pytest.mark.usefixtures('prepared')\nclass TestX(Base): ...\n",
+        "computed": "def test_x(request):\n"
+        "    target = 'prepared'\n    for name in ('tmp_path', target):\n"
+        "        request.getfixturevalue(name)\n",
+        "defines": "import pytest\n@pytest.fixture\ndef local(prepared): ...\n"
+        "@pytest.fixture\ndef other(): ...\n"
+        "@pytest.fixture(name='renamed')\ndef build(prepared): ...\n"
+        "def test_x(local): ...\n",
+        "assigned": "from backend.tests.test_defines import local as _local\n"
+        "given = _local\ndef test_x(given): ...\n",
+        "imports_renamed": "from backend.tests.test_defines import build\n"
+        "def test_x(renamed): ...\n",
+        "hidden_name": "from http import client as prepared\n"
+        "def test_x(prepared): ...\n",
+        "keyword": "def test_x(request):\n"
+        "    request.getfixturevalue(argname='prepared')\n",
+        "imports": "from backend.tests.test_defines import local\n"
+        "def test_x(local): ...\n",
+        "unrelated": "from backend.tests.test_defines import other\n"
+        "def test_x(tmp_path, other): ...\n",
+        "given": "import pytest\n"
+        "@pytest.mark.parametrize('prepared', [1], indirect=False)\n"
+        "def test_x(prepared): ...\n",
+        "default": "def test_x(prepared=None): ...\n",
+        "given_to_all": "import pytest\n"
+        "pytestmark = pytest.mark.parametrize('prepared', [1])\n"
+        "def test_x(prepared): ...\n",
+        "given_chain": "import pytest\n"
+        "pytestmark = pytest.mark.parametrize('prepared', [1])\n"
+        "def test_x(prepared, workspace): ...\n",
+        "given_to_one": "import pytest\n"
+        "@pytest.mark.parametrize('prepared', [1])\n"
+        "def test_x(prepared, workspace): ...\n"
+        "def test_y(workspace): ...\n",
+        "given_local": "import pytest\n@pytest.fixture\n"
+        "def local(request): return request.getfixturevalue('prepared')\n"
+        "@pytest.mark.parametrize('prepared', [1])\n"
+        "def test_x(prepared, local): ...\n",
+        "given_helper": "import pytest\n"
+        "def _read(request): return request.getfixturevalue('prepared')\n"
+        "@pytest.fixture\ndef local(request): return _read(request)\n"
+        "@pytest.mark.parametrize('prepared', [1])\n"
+        "def test_x(prepared, local): ...\n",
+        "given_stored_mark": "import pytest\n"
+        "prepares = pytest.mark.usefixtures('prepared')\n"
+        "gives = pytest.mark.parametrize('prepared', [1])\n"
+        "@prepares\n@gives\ndef test_x(prepared): ...\n",
+        "given_class_fixture": "import pytest\nclass TestX:\n"
+        "    @pytest.fixture\n    def local(self, prepared): ...\n"
+        "    @pytest.mark.parametrize('prepared', [1])\n"
+        "    def test_x(self, prepared, local): ...\n",
+        "unused_mark": "import pytest\n"
+        "TEST_SETUP = pytest.mark.usefixtures('prepared')\ndef test_x(): ...\n",
+        "assigned_method": "def _read(self, prepared): ...\n"
+        "class TestX:\n    test_x = _read\n",
+        "unpacked_mark": "import pytest\n"
+        "direct, through = (\n"
+        "    pytest.mark.parametrize('prepared', [1]),\n"
+        "    pytest.mark.parametrize('prepared', [1], indirect=True),\n)\n"
+        "@through\ndef test_x(prepared): ...\n",
+        "built_name": "def test_x(request):\n"
+        "    request.getfixturevalue('pre' + 'pared')\n",
+        "built_from_parameter": "import pytest\n"
+        "@pytest.mark.parametrize('kind', ['pre'])\ndef test_x(request, kind):\n"
+        "    request.getfixturevalue(f'{kind}pared')\n",
+        "class_fixture": "import pytest\nclass TestX:\n"
+        "    @pytest.fixture\n    def local(self, prepared): ...\n"
+        "    def test_x(self, local): ...\n",
+        "built_class_mark": "import pytest\n"
+        "def _prepares(): return pytest.mark.usefixtures('prepared')\n"
+        "@_prepares()\nclass TestX:\n    def test_x(self): ...\n",
+        "calls_helper": "def _read(request): request.getfixturevalue('prepared')\n"
+        "def test_x(request): _read(request)\n",
+        "calls_method": "class TestX:\n"
+        "    def _read(self, request): request.getfixturevalue('prepared')\n"
+        "    def test_x(self, request): self._read(request)\n",
+        "made": "def _make():\n"
+        "    def test(request): request.getfixturevalue('prepared')\n"
+        "    return test\n"
+        "test_x = _make()\n",
+        "indirect_name": "import pytest\nNAME = 'prepared'\n"
+        "@pytest.mark.parametrize('prepared', [1], indirect=[NAME])\n"
+        "def test_x(prepared): ...\n",
+        "indirect_position": "import pytest\n"
+        "@pytest.mark.parametrize('prepared', [1], True)\n"
+        "def test_x(prepared): ...\n",
+        "comprehension": "target = 'prepared'\ndef test_x(request):\n"
+        "    [request.getfixturevalue(target) for target in ('tmp_path', target)]\n",
+        "computed_other": "name = 'tmp_path'\ndef test_x(request):\n"
+        "    assert request.getfixturevalue(name) != 'prepared'\n",
+        "same_name": "def _show(prepared): ...\ndef test_x(): _show('prepared')\n",
+        "replaced": "import pytest\n@pytest.fixture\ndef prepared(): ...\n"
+        "def test_x(prepared): ...\n",
+        "recorded": "",
+    }
+    for name, source in sources.items():
+        _write(root, f"backend/tests/test_{name}.py", source)
+    modules = {f"backend/tests/test_{name}.py" for name in sources}
+    reach.write(
+        root,
+        reach.ReachMap(
+            head="a" * 40,
+            recorded="2026-12-27T00:00:00+00:00",
+            modules={
+                module: frozenset(
+                    {"backend/shop.py"} if module.endswith("_recorded.py") else ()
+                )
+                for module in modules
+            },
+        ),
+    )
+    return modules
+
+
+def test_an_import_inside_a_fixture_selects_the_modules_that_use_it(
+    tmp_path: Path,
+) -> None:
+    """AD-418: the helper of a shared fixture had no reader, and a product file
+    that only a fixture imports lost the tests the map had not recorded."""
+    _fixture_repository(tmp_path, FIXTURE_CONFTEST)
+    users = {
+        f"backend/tests/test_{name}.py"
+        for name in (
+            "requests",
+            "chained",
+            "marked",
+            "computed",
+            "defines",
+            "imports",
+            "assigned",
+            "imports_renamed",
+            "hidden_name",
+            "keyword",
+            "given_to_one",
+            "mark_in_a_name",
+            "inherited_test",
+            "indirect_name",
+            "indirect_position",
+            "comprehension",
+            "calls_helper",
+            "calls_method",
+            "made",
+            "class_fixture",
+            "built_class_mark",
+            "assigned_method",
+            "unpacked_mark",
+            "built_name",
+            "built_from_parameter",
+        )
+    }
+
+    helper = reach.select(tmp_path, ["backend/tests/double.py"])
+    product = reach.select(tmp_path, ["backend/shop.py"])
+
+    assert set(helper.unit) == users
+    assert set(product.unit) == users | {"backend/tests/test_recorded.py"}
+    assert not helper.unresolved and not product.unresolved
+
+
+@pytest.mark.parametrize("name", ["double", "test_shared"])
+def test_an_inherited_automatic_fixture_takes_the_nearest_dependency(
+    tmp_path: Path, name: str
+) -> None:
+    """AD-418: an outer automatic fixture runs for a test that requests nothing,
+    with the nearer fixture. Only one of these imports the changed helper."""
+    independent = "import pytest\n@pytest.fixture\ndef prepared(): ...\n"
+    check = "@pytest.fixture(autouse=True)\ndef check(prepared): ...\n"
+    dependent = FIXTURE_CONFTEST.replace("tests.double", f"tests.{name}")
+    helper = f"backend/tests/{name}.py"
+    silent = "backend/tests/api/test_silent.py"
+    modules = _fixture_repository(tmp_path, independent + check)
+    _write(tmp_path, helper, "VALUE = 1\n")
+    _write(tmp_path, "backend/tests/api/conftest.py", dependent)
+    _write(tmp_path, silent, "def test_x(): ...\n")
+
+    assert set(reach.select(tmp_path, [helper]).unit) - {helper} == {silent}
+    # The last code review runs what `qualified_readers` names.
+    assert affected.qualified_readers(tmp_path, [helper]) == (silent,)
+
+    _write(tmp_path, "backend/tests/conftest.py", dependent + check)
+    _write(tmp_path, "backend/tests/api/conftest.py", independent)
+
+    selected = set(reach.select(tmp_path, [helper]).unit)
+    assert silent not in selected
+    # These have their own independent `prepared`, or give a value for it.
+    assert modules - selected == {
+        f"backend/tests/test_{name}.py"
+        for name in (
+            "replaced",
+            "given",
+            "given_to_all",
+            "given_chain",
+            "given_local",
+            "given_helper",
+            "given_stored_mark",
+            "given_class_fixture",
+        )
+    }
+
+
+def test_the_nearest_conftest_decides_which_fixture_a_test_uses(
+    tmp_path: Path,
+) -> None:
+    """AD-418: `backend/tests/api/conftest.py` sorts before its parent, so the
+    parent's independent fixture replaced the nearer one that imports the file."""
+    _fixture_repository(tmp_path, FIXTURE_CONFTEST)
+    independent = "import pytest\n@pytest.fixture\ndef prepared(): ...\n"
+    nested = {
+        "backend/tests/api/conftest.py": independent,
+        "backend/tests/api/test_replaced.py": "def test_x(prepared): ...\n",
+        "backend/tests/api/test_chained.py": "def test_x(workspace): ...\n",
+        "backend/tests/api/deep/conftest.py": FIXTURE_CONFTEST,
+        "backend/tests/api/deep/test_uses.py": "def test_x(prepared): ...\n",
+    }
+    for path, text in nested.items():
+        _write(tmp_path, path, text)
+
+    selection = reach.select(tmp_path, ["backend/shop.py"])
+
+    assert {path for path in selection.unit if "/api/" in path} == {
+        "backend/tests/api/deep/test_uses.py"
+    }
+
+
+@pytest.mark.parametrize(
+    "shared",
+    [
+        "@pytest.fixture(autouse=True)\ndef automatic():\n    _build()\n",
+        "def pytest_configure(config):\n    _build()\n",
+        "SETTINGS = _build()\n",
+    ],
+    ids=["automatic fixture", "hook", "module level"],
+)
+def test_conftest_code_that_every_test_runs_keeps_the_directory_of_a_helper(
+    tmp_path: Path, shared: str
+) -> None:
+    """The narrower answer of AD-418 must not drop a test that runs the helper
+    without a request; a mapped product file keeps its recording instead."""
+    build = FIXTURE_CONFTEST.partition("@pytest.fixture")[0]
+    modules = _fixture_repository(tmp_path, build + shared)
+
+    helper = reach.select(tmp_path, ["backend/tests/double.py"])
+    product = reach.select(tmp_path, ["backend/shop.py"])
+
+    assert set(helper.unit) == modules
+    assert product.unit == ("backend/tests/test_recorded.py",)
 
 
 def _schema_repository(root: Path) -> None:

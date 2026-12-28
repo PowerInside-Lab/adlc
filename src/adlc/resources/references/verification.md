@@ -96,7 +96,7 @@ Its completed cases can join a current final check only when their original exec
 
 ```bash
 ./adlc verify my-feature --debug --rerun tests/integration/test_pages.py::test_one tests/integration/test_auth.py::test_two
-PYTEST_WORKERS=0 ./adlc verify my-feature --debug --rerun tests/integration/test_auth.py tests/integration/test_pages.py::test_one
+CASE_WORKERS=0 ./adlc verify my-feature --debug --rerun tests/integration/test_auth.py tests/integration/test_pages.py::test_one
 ./adlc verify my-feature --debug --rerun --env PYTHON_DOTENV_DISABLED=1 tests/integration/test_auth.py
 ```
 
@@ -108,7 +108,7 @@ Write the selections together, directly after `--debug` or after the last option
 
 - **Ordered sequence.**
   Name the node IDs in the wanted order: a selection of node IDs runs in one serial process for each suite, in the written order, also when the list names every case of a module.
-  A selection with a module path runs with the pytest workers; put `PYTEST_WORKERS=0` before the command to run it in one serial process, in the written order (the cases of each named module in file order, module by module).
+  A selection with a module path runs with the pytest workers; put `CASE_WORKERS=0` before the command to run it in one serial process, in the written order (the cases of each named module in file order, module by module).
   Cases of different suites run in one process for each suite.
 - **Repeated run.**
   Run the same command with `--rerun` again; each run executes every selected case.
@@ -281,10 +281,21 @@ ADLC, unit, and integration scopes remain separate; the selector gives each a bo
 An empty bound states its unaffected reason.
 Decide `test_group` (`adlc`, `application`, `mixed`) independently of `selection_mode` (`reach`, `full`) and check scope.
 Preserve safe trees, declared readers, importers, reach maps, and paid/slow exclusions.
+A source file that the reachability map knows selects the test modules recorded as executing it and the test modules that import it, directly or through a package `__init__.py` that re-exports it.
+A changed test module selects its importers the same way.
+The recording leaves out import time, so a test that uses only a constant or a dataclass of the file has no recorded link.
+It also selects the modules that request a `conftest.py` fixture that imports it, through the functions of that `conftest.py` and other fixtures.
+A request is a parameter without a default of a test or a fixture, or a name in `usefixtures` or `getfixturevalue`.
+A value that `parametrize` gives the test replaces the fixture for that test and for its other fixtures.
+It finds the fixture as pytest does: in the module itself, then in the nearest `conftest.py` outwards.
+A fixture that a test module defines counts for the test modules that import it.
+An automatic fixture, a hook, or a module-level import of a `conftest.py` adds no module for such a source file, because every test of the directory would lose its pass; the recording covers what those tests execute.
+A test helper has no recording: a fixture that imports it selects the modules that use the fixture, and code that every test runs selects the whole directory.
 Prediction can select bounded modules; unavailable prediction leaves bounded reader rules in force.
 The selection gives each suite its status and reason only: the delivery check runs its required work and no other module of the selection.
 It collects that work once and executes it in one parallel request per suite: changed test modules, applicable smoke modules, migration additions, named source audits, supplied feature-review readers, qualified content readers within the existing per-path selection bound, and selected prior failures.
 A reader qualifies through definitions that a test body loads or calls, including named helpers and direct content reads.
+A module that requests a fixture importing the changed file also qualifies.
 Loading a module-level factory result stops at that result; shared initialization alone establishes no content consumption.
 Prediction cannot remove a qualified reader from final required work.
 If required collection or execution is unfinished, use the printed repair or repeat procedure.

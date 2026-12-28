@@ -4,6 +4,44 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.57 — 2026-12-28
+
+### Action needed
+
+- Upgrade each checkout that reads shared regression results with `./adlc upgrade --version 0.2.57` before writing new results with `./adlc regression run`.
+  Version 0.2.56 rejects notes with the new `checks_not_run` field, which can interrupt `./adlc regression status` and merge preparation.
+  Existing notes need no migration.
+
+### Changed
+
+- `./adlc regression run` and `./adlc regression status` list the configured checks that did not start and explain why.
+  The selection and the conditions for passing stay the same.
+- The Lead starts a question about an incident with what happened and what the operator already decided.
+  When the operator asks for clarification, the Lead gives the missing fact first.
+- `./adlc verify` and `./adlc resolve-pass` identify the failed project check or unfinished suite that keeps a finding about missing test evidence open.
+
+### Fixed
+
+- `./adlc verify` selects tests that import a changed Python file or request a fixture that imports it.
+  These tests run again even if the reachability map missed the import.
+  The final code review also checks the affected fixture users.
+- `./adlc lead resume` can recover from an interrupted process update and keep the operator's decision for the same merge.
+- After the operator drops a specification, `./adlc lead status` and `./adlc lead resume` no longer suggest a merge.
+  Orca marks the workspace as complete and shows that the specification was dropped.
+- The `./adlc verify --debug --rerun` examples now use `CASE_WORKERS=0` to run test modules in order.
+- `./adlc verify` waits for the test command to exit before checking its descendants.
+  A temporary error while the last process exits no longer triggers an immediate warning.
+  ADLC keeps waiting if a descendant is still running or it cannot confirm exit.
+
+### Known issues
+
+- Test selection can miss dependencies created at runtime, such as fixtures that load a module with `importlib`, or a re-export accessed through a second package alias.
+  If the map also missed the dependency, an earlier pass can be reused.
+  Use `./adlc verify <slug> --debug --rerun <test-id>` to run a specific test again.
+- `./adlc finish` can record a premature `close` with an invalid verdict.
+  Check `./adlc next <slug>` for a pending review before closing.
+  Merge still requires the review.
+
 ## 0.2.56 — 2026-12-26
 
 ### Action needed

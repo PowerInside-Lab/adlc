@@ -99,35 +99,88 @@ def control_state(ws: state.Workspace) -> dict[str, Any]:
         ) from None
 
 
-def local(ws: state.Workspace) -> dict[str, Any]:
-    path = ws.directory / LOCAL_FILE
-    if not path.exists() and not has_control(ws):
-        return {}
+def _discard_prompts(runtime: dict[str, Any]) -> None:
+    # Older releases saved the launch text. No child result depends on it.
+    for child in runtime.get("children", {}).values():
+        child.pop("prompt", None)
+
+
+def _worktree_copy(runtime: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in runtime.items() if key != "writer_children"}
+
+
+def _writers(runtime: dict[str, Any]) -> list[dict[str, Any]]:
+    writers = runtime.get("writer_children", [])
+    if not isinstance(writers, list) or any(
+        not isinstance(item, dict)
+        or item.keys() != {"pid", "started"}
+        or type(item["pid"]) is not int
+        or item["pid"] <= 0
+        or not isinstance(item["started"], str)
+        or not item["started"]
+        for item in writers
+    ):
+        raise ValueError("invalid writer identity")
+    return writers
+
+
+def _checked_control(ws: state.Workspace) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Check the worktree against independent evidence before any update."""
     saved = control_state(ws)
+    runtime = saved["runtime"]
     try:
-        if json.loads(path.read_text(encoding="utf-8")) != saved["runtime"]:
-            raise ValueError("the runtime copy changed")
+        mirror = json.loads((ws.directory / LOCAL_FILE).read_text(encoding="utf-8"))
+        if not isinstance(mirror, dict):
+            raise ValueError("invalid worktree runtime")
         if saved.get("files") is not None and saved["files"] != control_files(ws):
             raise ValueError("a lifecycle control file changed during child work")
-        return saved["runtime"]
-    except (OSError, ValueError):
+        # An old checkpoint could stop after replacing only the worktree copy.
+        # Either list can retain a reparented writer. Neither can clear the other.
+        writers = _writers(runtime)
+        for item in _writers(mirror):
+            if item not in writers:
+                writers.append(item)
+        if writers:
+            runtime["writer_children"] = writers
+        expected = _worktree_copy(runtime)
+        actual = _worktree_copy(mirror)
+        if actual != expected:
+            # The independent write may already have removed old prompts.
+            _discard_prompts(actual)
+            if actual != expected:
+                raise ValueError("the runtime copy changed")
+            mirror = None  # Finish removing the prompts on the next save.
+        return saved, mirror
+    except (OSError, ValueError, AttributeError, TypeError):
         raise state.StateError(
             "the Lead control files differ from their independent saved evidence",
             "retain the changed files for inspection and restore the saved control files before continuing",
         ) from None
 
 
+def local(ws: state.Workspace) -> dict[str, Any]:
+    if not (ws.directory / LOCAL_FILE).exists() and not has_control(ws):
+        return {}
+    saved, _ = _checked_control(ws)
+    return saved["runtime"]
+
+
 def save_local(ws: state.Workspace, value: dict[str, Any]) -> None:
     path = control_path(ws)
     if path.exists() or (ws.directory / LOCAL_FILE).exists():
-        local(ws)
-        saved = control_state(ws)
+        saved, mirror = _checked_control(ws)
     else:
         saved = {"files": None}
+        mirror = None
     ws.directory.mkdir(parents=True, exist_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    critic_process.save(ws.directory / LOCAL_FILE, value)
+    _discard_prompts(value)
+    # Only the independent file tracks the Lead's changing descendants.
+    # A checkpoint that only updates these processes has one atomic replace.
     critic_process.save(path, {**saved, "runtime": value})
+    stable = _worktree_copy(value)
+    if mirror != stable:
+        critic_process.save(ws.directory / LOCAL_FILE, stable)
 
 
 def record_saved(ws: state.Workspace, files: dict[str, str | None]) -> None:
@@ -368,6 +421,7 @@ def update_card(
         return
     try:
         checkout = ws.root
+        dropped = execution.is_dropped_scope(ws.state) and not lifecycle.open_run(ws.state)
         if delivered:
             from adlc import merge
 
@@ -378,6 +432,8 @@ def update_card(
                 return
             checkout = Path(target).resolve()
             comment = "delivered"
+        elif dropped:
+            comment = "dropped"
         else:
             owner = ws.state["lead"]["owner"]
             try:
@@ -408,7 +464,7 @@ def update_card(
             client.worktree_set(
                 worktree=f"path:{checkout}",
                 comment=comment,
-                workspace_status="completed" if delivered else "in-progress",
+                workspace_status="completed" if delivered or dropped else "in-progress",
             )
     except operator_record.HOOK_FAILURES as error:
         print(f"adlc: the worktree card was not updated: {error}", file=sys.stderr)
@@ -504,6 +560,7 @@ def pending(ws: state.Workspace) -> dict[str, Any]:
         and not owed
         and not derived.stage
         and ws.state.get("status") == "closed"
+        and execution.close_entry(ws.state) is not None
     ):
         hold = delivery_hold.read(ws.root, ws.slug)
         if hold is not None:
@@ -2221,7 +2278,6 @@ def launch_child(
         log = str(control_path(ws).parent / f".critic-{request}.log")
         runtime.setdefault("children", {})[request] = {
             "log": log,
-            "prompt": prompt,
             "owner_id": ws.state["lead"]["owner"]["id"],
             "before": input_files(ws, result=result),
             "reviewed_tree": affected.tree_hash(root, slug) if role == "critic" else "",

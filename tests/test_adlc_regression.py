@@ -749,6 +749,7 @@ def test_a_termination_signal_before_the_slow_tier_leaves_it_unfinished(
     [line] = _origin_lines(batch, head)
     attempt = regression.parse_attempt(line, head)
     assert attempt.result == "incomplete" and not attempt.failed
+    assert attempt.checks_not_run["browser-e2e"] == attempt.browser["e2e"].reason
     assert attempt.unfinished == ["adlc-slow", "integration-slow"]
     assert attempt.suites["adlc-slow"].counts == {}
     assert attempt.suites["integration-slow"].counts == {}
@@ -824,6 +825,7 @@ def test_batch_outcomes_do_not_depend_on_case_totals_or_saved_explanations(reduc
         {
             "e2e": regression.BrowserResult("finished", {"passed": 1}, "")
         },
+        checks_not_run={},
     )
     assert attempt.result == "failed"
     assert attempt.suites["unit"].counts == {
@@ -871,6 +873,7 @@ def test_a_suite_stopped_on_a_prerequisite_keeps_the_attempt_incomplete(
     assert attempt.browser == {
         "e2e": regression.BrowserResult("not-run", {}, PUBLIC_TEXT),
     }
+    assert attempt.checks_not_run == {"browser-e2e": PUBLIC_TEXT}
     assert regression.history(batch)[0].last_tested is None
 
 
@@ -904,6 +907,7 @@ def test_a_suite_that_started_and_failed_fails_the_attempt(
     assert code == 1
     assert attempt.result == "failed" and attempt.concluded
     assert attempt.browser == {"e2e": regression.BrowserResult("finished", counts, "")}
+    assert not attempt.checks_not_run
     assert attempt.browser_failed == ["e2e"]
     assert regression.history(batch)[0].open_failure == attempt
 
@@ -1188,6 +1192,7 @@ def test_regression_runs_non_deferred_final_checks_and_guards_default_branch(
     assert recorded.browser is not None
     assert recorded.browser["e2e"].state == "finished"
     assert recorded.browser["e2e"].counts == {"passed": 2}
+    assert "checks_not_run" not in json.loads(_origin_lines(batch, main_head)[0])
 
     # Stopped browser check records `not-run` (`incomplete`), not `failed`, while
     # an already-finished failure stays `finished` even if `heavy_run.stopping()` is true.
@@ -1252,6 +1257,12 @@ def test_regression_runs_non_deferred_final_checks_and_guards_default_branch(
     _git(batch, "switch", "-q", "-c", "batch/new-pricing")
     cfg["checks"]["commands"][0]["enabled"] = False
     cfg["checks"]["pytest"] = {"integration": {"selection": "changed-tests"}}
+    static_marker = batch.parent / "static-ran"
+    cfg["checks"]["commands"].extend([
+        {"name": "frontend-tests", "command": ["touch", str(static_marker)]},
+        {"name": "API smoke", "command": ["false"], "scope": "static"},
+        {"name": "API.smoke", "command": ["false"], "scope": "static"},
+    ])
     batch_head = _commit(
         batch,
         {".adlc/config.yml": yaml.safe_dump(cfg, sort_keys=False)},
@@ -1268,3 +1279,44 @@ def test_regression_runs_non_deferred_final_checks_and_guards_default_branch(
     assert batch_recorded.result == "passed"
     assert batch_recorded.browser is not None
     assert batch_recorded.browser["e2e"].counts == {"passed": 2}
+    assert not static_marker.exists()
+    [line] = _origin_lines(batch, batch_head)
+    omissions = regression.parse_attempt(line, batch_head).checks_not_run
+    assert omissions.keys() == {"frontend-tests", "API%20smoke", "API.smoke"}
+    assert all(omissions.values())
+
+    # Remote note fields must not introduce arbitrary text into a report.
+    for invalid in ({"check\npassed": omissions["frontend-tests"]}, {"check": "raw output"}):
+        with pytest.raises(ValueError):
+            regression.parse_attempt(
+                json.dumps({**json.loads(line), "checks_not_run": invalid}), batch_head
+            )
+
+    # A failed prerequisite prevents the command from starting but still fails the batch.
+    _git(batch, "switch", "-q", "batch/new-pricing")
+    marker_path.unlink()
+    cfg["checks"]["commands"][0]["prerequisite"] = ["false"]
+    # A missing executable must not discard the completed suites or their note.
+    missing = str(batch.parent / "missing-executable")
+    cfg["checks"]["commands"].extend([
+        {"name": "missing", "command": [missing], "scope": "final"},
+        {
+            "name": "selected", "command": [missing], "scope": "final",
+            "selection": True, "results_json": "selected.json", "redact_output": True,
+        },
+    ])
+    failed_head = _commit(
+        batch, {".adlc/config.yml": yaml.safe_dump(cfg)}, "fail the prerequisite"
+    )
+    assert _command(batch, capsys, "run")[0] == 1
+    assert not marker_path.exists()
+    [failed_line] = _origin_lines(batch, failed_head)
+    failed = regression.parse_attempt(failed_line, failed_head)
+    assert failed.result == "failed"
+    assert failed.checks_not_run["browser-e2e"]
+    assert failed.checks_not_run["browser-e2e"] != omissions["frontend-tests"]
+    assert failed.suites["unit"].counts["passed"]
+    assert failed.checks_not_run["selected"] == failed.checks_not_run["missing"]
+    assert failed.checks_not_run["missing"] != failed.checks_not_run["browser-e2e"]
+    assert set(failed.browser_failed) == {"e2e", "missing", "selected"}
+    assert missing not in failed_line

@@ -120,6 +120,25 @@ def feature(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> state.Workspace:
     return state.load(tmp_path, "demo")
 
 
+def test_dropped_specification_finishes_without_delivery(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 7: AD-591 left the card active and told the Lead to merge after cancellation."""
+    control.start(feature, "specification", "codex", state.now())
+    control.finish(
+        feature, state.now(), tool="codex", model="gpt-6.1-sol", provider="openai",
+        effort="xhigh", verdict="dropped", risk="low", notes="Do not build.",
+    )
+    state.save(feature)
+
+    assert not lead.status(feature.root, feature.slug)["next"]["next_command"]
+    assert not lead.resume(feature.root, feature.slug)["next_command"]
+    monkeypatch.setenv(orca_cli.TERMINAL_HANDLE, "term-lead")
+    card = {}
+    lead.update_card(feature, orca=SimpleNamespace(worktree_set=card.update))
+    assert card["workspace_status"] == "completed"
+
+
 @pytest.mark.parametrize("case", ["no-start", "unclaimed-start", "unowned-record"])
 def test_begin_without_a_lead_opens_no_run(
     tmp_path: Path,
@@ -334,6 +353,30 @@ def test_command_outliving_lead_prevents_replacement(
         state.load(feature.root, feature.slug).state["lead"]["owner"]["session_digest"]
         == "b" * 16
     )
+
+
+def test_split_checkpoint_keeps_writers_from_both_copies(
+    feature: state.Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 5: neither copy can release a command that survived its Lead."""
+    runtime = lead.local(feature)
+    runtime["writer_children"] = [{"pid": 101, "started": SAVED_START}]
+    lead.save_local(feature, runtime)
+    runtime["writer_children"] = [{"pid": 102, "started": SAVED_START}]
+    (feature.directory / lead.LOCAL_FILE).write_text(json.dumps(runtime))
+    inventory = {
+        100: (1, "start-a", "codex"),
+        101: (1, SAVED_START, "python"),
+        102: (1, SAME_IN_ANOTHER_ZONE, "python"),
+    }
+    monkeypatch.setattr(worker_observation, "_processes", lambda: inventory)
+    lead.checkpoint(feature)
+    del inventory[100]
+    assert lead.release_state(feature) == "running"
+    del inventory[101]
+    assert lead.release_state(feature) == "unresolved"
+    del inventory[102]
+    assert lead.release_state(feature) == "exited"
 
 
 @pytest.mark.parametrize("moved,reused", [(True, False), (False, True), (True, True)])
@@ -918,11 +961,11 @@ def test_child_control_file_edit_cannot_be_imported_or_release_writer(
     assert lead.control_path(ws).read_bytes() == trusted
     assert lead.release_state(ws) == "unresolved"
     # Only the child's control-file edit is restored for the passing control.
-    restored = (
-        (json.dumps(saved["runtime"]) + "\n").encode()
-        if name == ".lead.json"
-        else saved["files"][path.name].encode()
-    )
+    if name == ".lead.json":
+        saved["runtime"].pop("writer_children")
+        restored = (json.dumps(saved["runtime"]) + "\n").encode()
+    else:
+        restored = saved["files"][path.name].encode()
     assert restored == original
     path.write_bytes(restored)
     result = lead.child_command(ws.root, ws.slug, "child-trial", action)

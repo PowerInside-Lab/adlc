@@ -42,13 +42,17 @@ In Claude Code two hooks enforce this at the moment it matters: a `PreToolUse` h
   The report, usage row, contribution, and acceptance reference enter one validated save.
   Repeated acceptance returns the same reference and adds no usage.
   The bound Lead owns every lifecycle record save; a replacement receives a new ownership ID only after reconciliation proves writer release.
-  Ignored `.lead.json` holds terminal, native session, exact process evidence, launch reservations, and child input snapshots.
-  The shared Git directory retains an independent runtime copy and the complete record/timeline contents saved before child launch, under `adlc/lead/<checkout digest>/<slug>.json`.
+  Ignored `.lead.json` holds the terminal, native session, Lead identity, launch reservations and child input snapshots.
+  The shared Git directory retains these fields and the complete record and timeline saved before child launch under `adlc/lead/<checkout digest>/<slug>.json`.
+  Only that independent file tracks the Lead's changing list of descendant processes, so a process update needs one file replacement.
+  When an older checkpoint left different lists, ADLC checks the processes in both lists because a command can outlive the Lead.
   Validated owner writes advance those snapshots from their rendered output, so a child edit after a write cannot replace the recovery evidence.
   Child process logs and exit evidence also live beside that independent copy, outside the child worktree.
-  Collection, acceptance, and lifecycle writes refuse changes to the saved control files; altered or missing independent runtime evidence proves no writer release.
+  Collection, acceptance and lifecycle writes still refuse conflicting owner, child or protected record evidence.
+  Missing or unreadable independent evidence proves no writer release.
   Retain changed files for inspection and restore the saved control files before continuing; do not create replacement ownership evidence from an unverified worktree copy.
-  Native locators, raw logs, and prompts stay local; losing local evidence leaves ownership unresolved.
+  Native locators and raw logs stay local.
+  The child receives its prompt at launch and the next runtime save removes prompts from earlier releases.
   Resume returns the derived pending action and preserves unanswered decisions and open runs.
   Running and unresolved child requests return a wait action; completed or failed unaccepted requests return collection.
   A completed stage, phase, or child acceptance remains evidence across session replacement and is not repeated.

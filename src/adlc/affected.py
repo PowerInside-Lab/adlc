@@ -1330,7 +1330,8 @@ def qualified_readers(
     head: str = "",
     source_facts: Callable[[bool], reach.SourceIndex] | None = None,
 ) -> tuple[str, ...]:
-    """Establish reads inside each path's existing pre-prediction bound.
+    """Establish reads inside each path's existing pre-prediction bound: what a
+    test body consumes, and what a fixture it requests imports.
 
     Uses the reachability map when present and falls back to per-path static
     readers when the map is absent or unreadable. Installed ADLC paths need
@@ -1375,9 +1376,17 @@ def qualified_readers(
         # The named cases already cover the reads. Qualifying their modules
         # here would also require every unrelated test in those modules.
         return ()
+    readers = set(reach.content_readers(index, candidates))
+    for path, bound in candidates.items():
+        if path.endswith(".py"):
+            names = reach.offered_names(index, path)
+            # The map records what a product file's automatic fixtures execute.
+            helper = path.startswith(_test_map(root).test_trees)
+            users = reach.fixture_readers(index, names, automatic=helper)
+            readers |= bound if users is None else bound & users
     return tuple(
         module
-        for module in reach.content_readers(index, candidates)
+        for module in sorted(readers)
         if not _is_slow_test(index.trees[module], "")
     )
 
@@ -1454,14 +1463,7 @@ def find_isolated_test_edits(
         tree = ast.parse(text)
         lines = text.splitlines(keepends=True)
         sections: list[tuple[int, int, str]] = []
-        fixture_names = {"fixture"}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "pytest":
-                fixture_names.update(
-                    alias.asname or alias.name
-                    for alias in node.names
-                    if alias.name == "fixture"
-                )
+        decorators = reach.fixture_decorators(tree)
 
         def visit(nodes: list[ast.stmt], prefix: str = "") -> None:
             for node in nodes:
@@ -1470,21 +1472,7 @@ def find_isolated_test_edits(
                 elif isinstance(
                     node, (ast.FunctionDef, ast.AsyncFunctionDef)
                 ) and node.name.startswith("test_"):
-                    decorators = [
-                        decorator.func if isinstance(decorator, ast.Call) else decorator
-                        for decorator in node.decorator_list
-                    ]
-                    if any(
-                        (
-                            isinstance(decorator, ast.Name)
-                            and decorator.id in fixture_names
-                        )
-                        or (
-                            isinstance(decorator, ast.Attribute)
-                            and decorator.attr == "fixture"
-                        )
-                        for decorator in decorators
-                    ):
+                    if reach.fixture_of(node, decorators):
                         continue
                     begin = (
                         min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1

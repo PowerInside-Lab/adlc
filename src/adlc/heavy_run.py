@@ -80,6 +80,7 @@ class _OwnedProcess:
     holds_lock: bool = False
     stopping_since: float | None = None
     forced: bool = False
+    unknown_since: float | None = None
     reported_at: float | None = None
     on_signal: Callable[[], None] | None = None
 
@@ -384,11 +385,12 @@ def _holder_record(stream: TextIO) -> str:
     return UNREADABLE_HOLDER
 
 
-def _report_unconfirmed(child: _OwnedProcess) -> None:
+def _report_unconfirmed(child: _OwnedProcess, reason: str) -> None:
     now = time.monotonic()
     if child.reported_at is None or now - child.reported_at >= 30:
         print(
-            f"adlc: cannot confirm exit of owned process group {child.process.pid}; retaining ownership",
+            f"adlc: cannot confirm exit of owned process group {child.process.pid} "
+            f"({reason}); retaining ownership",
             file=sys.stderr,
             flush=True,
         )
@@ -396,15 +398,21 @@ def _report_unconfirmed(child: _OwnedProcess) -> None:
 
 
 def _live(child: _OwnedProcess) -> bool:
-    # Reap the direct child before checking its descendants.
-    reaped = child.process.poll() is not None
-    runs = critic_process.group_runs(child.process.pid, reaped=reaped)
+    if child.process.poll() is None:
+        return True
+    runs = critic_process.group_runs(child.process.pid, reaped=True)
     if runs is False:
         if child in _children:
             _children.remove(child)
         return False
-    if runs is None:
-        _report_unconfirmed(child)
+    # macOS can return EPERM while the last descendant exits. The next
+    # regular poll can confirm exit without releasing ownership early.
+    if runs is True:
+        child.unknown_since = None
+    elif child.unknown_since is None:
+        child.unknown_since = time.monotonic()
+    elif time.monotonic() - child.unknown_since >= POLL_SECONDS:
+        _report_unconfirmed(child, "group probe still fails")
     return True
 
 
@@ -417,7 +425,8 @@ def _request_stop(child: _OwnedProcess, number: int) -> None:
     except ProcessLookupError:
         pass
     except PermissionError:
-        _report_unconfirmed(child)
+        if child.unknown_since is None:
+            _report_unconfirmed(child, "stop signal denied")
 
 
 def _forward(number: int, frame: FrameType | None = None) -> None:
@@ -492,10 +501,10 @@ def poll_cleanup(process: subprocess.Popen[Any]) -> bool:
                     except ProcessLookupError:
                         pass
                     except PermissionError:
-                        _report_unconfirmed(child)
+                        _report_unconfirmed(child, "SIGKILL denied")
                     else:
                         child.forced = True
-            _report_unconfirmed(child)
+            _report_unconfirmed(child, "cleanup still pending")
         return False
     return process.poll() is not None
 

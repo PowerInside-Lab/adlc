@@ -118,7 +118,8 @@ For an optional question that improves the work, an empty answer proceeds with t
 
 Offer `explain` as a clarification response.
 When the operator asks for plain language or more context, identify the missing fact, read supporting evidence as needed, and rewrite the explanation and affected choices in the operator's language.
-Explain it as you would to a colleague who has just walked in: start from what the feature does for the customer, then the problem, then the choice.
+Answer the request for context first.
+For example, if the operator asks who decides when, name the person or agent, what triggers the request, who asks whom and what each decides.
 Keep the same decision pending, show the improved question again the same way, with the question tool or as the last message of a Codex turn, and record no approval or decision until the substantive answer arrives.
 Repeating the same presentation leaves the stated gap unresolved and costs another question round.
 Question preparation changes no decision class, default, security action, approval object, or requirement for acceptance in the operator's own words.

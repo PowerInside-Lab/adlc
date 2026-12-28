@@ -5206,6 +5206,141 @@ def test_ad559_last_code_review_runs_qualified_content_readers_and_catches_failu
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "files", "test"),
+    [
+        (
+            "backend/problems.py",
+            {},
+            "from backend.problems import CODE\n\n"
+            "def test_reads():\n    assert CODE == 'no_prompts'\n",
+        ),
+        (
+            "backend/tests/test_shared.py",
+            {},
+            "from test_shared import CODE\n\n"
+            "def test_reads():\n    assert CODE == 'no_prompts'\n",
+        ),
+        (
+            "backend/problems.py",
+            {
+                "backend/__init__.py": "from .problems import *\nOTHER = 1\n",
+                "backend/tests/test_unrelated.py": "from backend import *\n\n"
+                "def test_reads():\n    assert OTHER == 1\n",
+            },
+            "from backend import *\n\ndef _same(CODE):\n    return CODE\n\n"
+            "def test_reads():\n    assert CODE == 'no_prompts'\n",
+        ),
+        (
+            "backend/problems.py",
+            {
+                "backend/__init__.py": "from . import problems\n"
+                "CODE = problems.CODE\nLEGACY_CODE = CODE\nOTHER = 1\n",
+                "backend/tests/test_unrelated.py": "import backend as api\n\n"
+                "def test_reads():\n    assert api.OTHER == 1\n",
+            },
+            "import backend as api\n\n"
+            "def test_reads():\n    assert api.LEGACY_CODE == 'no_prompts'\n",
+        ),
+        (
+            "backend/tests/_double.py",
+            {
+                "backend/tests/conftest.py": "import os\nimport pytest\n\n"
+                "if os.getenv('CI'):\n    CI = True\ntry:\n"
+                "    @pytest.fixture\n    def code():\n"
+                "        from _double import CODE\n        return CODE\n"
+                "finally:\n    pass\n"
+            },
+            "def test_reads(code):\n    assert code == 'no_prompts'\n",
+        ),
+        (
+            "backend/problems.py",
+            {
+                "backend/tests/conftest.py": "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n    fx = None\n"
+                "else:\n    from pytest import fixture as fx\n\n"
+                "    @fx\n    def code():\n"
+                "        from backend.problems import CODE\n        return CODE\n"
+            },
+            "from http import client as code\n\n"
+            "target = 'co' + 'de'\nLOOKUPS = ('tmp_path', target)\n\n"
+            "def test_reads(request):\n"
+            "    for target in LOOKUPS:\n"
+            "        value = request.getfixturevalue(argname=target)\n"
+            "    assert value == 'no_prompts'\n",
+        ),
+        (
+            "backend/problems.py",
+            {
+                "backend/tests/conftest.py": "import pytest\n\n"
+                "@pytest.fixture\ndef code(request):\n"
+                "    from backend.problems import CODE\n"
+                "    request.module.value = CODE\n"
+            },
+            "import pytest\n\n"
+            "def _requires_code():\n    return pytest.mark.usefixtures('code')\n\n"
+            "pytestmark = _requires_code()\nvalue = None\n\n"
+            "def test_reads():\n    assert value == 'no_prompts'\n",
+        ),
+    ],
+    ids=[
+        "import",
+        "import of a test module",
+        "wildcard import of a package",
+        "attribute of a package",
+        "helper through a fixture",
+        "product file through a fixture under a condition",
+        "product file through a mark that a helper builds",
+    ],
+)
+def test_a_changed_module_ends_the_pass_of_a_test_that_the_map_does_not_connect(
+    debug_workspace: Workspace, source: str, files: dict[str, str], test: str
+) -> None:
+    """AD-418: the map knew the changed file and the test but not the import,
+    so a named check reported the earlier pass of a test that now failed.
+    The unrelated test only shares a name with the fixture or the package."""
+    root = debug_workspace.root
+    (root / "backend/__init__.py").write_text("")
+    (root / source).write_text("CODE = 'no_prompts'\n")
+    reader = write_test(root, test, "test_reader.py")
+    unrelated = write_test(
+        root,
+        "def _same(code):\n    return code\n\n"
+        "def test_reads():\n    assert _same(1) == 1\n",
+        "test_unrelated.py",
+    )
+    for path, text in files.items():
+        (root / path).write_text(text)
+    commit_all(root)
+    advance_default_branch(root)
+    reach.write(
+        root,
+        reach.ReachMap(
+            head=state.head(root),
+            recorded="",
+            modules={
+                reader: frozenset(),
+                unrelated: frozenset(),
+                "backend/tests/test_recorded.py": frozenset({source}),
+            },
+        ),
+    )
+    ws = _set_open_stage_run(debug_workspace, "implement")
+    named = [reader, unrelated]
+    first = verify.run_debug_cases(ws, named)
+    assert first is not None and first.result == "passed"
+
+    (root / source).write_text("CODE = 'wrong'\n")
+    second = verify.run_debug_cases(ws, named)
+
+    assert second is not None and second.result == "failed"
+    cases = second.suites["unit"]["cases"]
+    assert cases[f"{reader}::test_reads"]["outcome"] == "failed"
+    assert cases[f"{unrelated}::test_reads"]["retained"] is True
+    # The last code review runs what `qualified_readers` names.
+    assert affected.qualified_readers(root, [source]) == (reader,)
+
+
 def test_ad559_review_reuse_and_resolve_closure_reject_missing_qualified_readers(
     debug_workspace: Workspace,
 ) -> None:
@@ -5550,10 +5685,15 @@ def test_incremental_historical_source_index_matches_full_scan_and_invalidates_r
     (root / target).write_text("X = 1\n\ndef test_target():\n    assert X >= 1\n", encoding="utf-8")
     (root / other).write_text("Y = 1\n", encoding="utf-8")
     (root / deleted_later).write_text("Z = 1\n", encoding="utf-8")
+    # The current tree has a map, which finds direct importers only. The import
+    # goes through a second module, so only the historical tree connects it.
+    (root / "backend/tests/hist_middle.py").write_text(
+        "from backend.tests import test_hist_target\n", encoding="utf-8"
+    )
     (root / mod_reader).write_text(
-        "from backend.tests import test_hist_target\n\n"
+        "from backend.tests import hist_middle\n\n"
         "def test_reads_target():\n"
-        "    assert test_hist_target.X >= 1\n",
+        "    assert hist_middle.test_hist_target.X >= 1\n",
         encoding="utf-8",
     )
     (root / mod_other).write_text(
@@ -5643,7 +5783,8 @@ def test_incremental_historical_source_index_matches_full_scan_and_invalidates_r
         current_profile=profile,
     )
     assert retained is None
-    assert sum(1 for r, _ in si_calls if r == root) == 1
+    # A second build for the checkout extends the first, which parsed its files.
+    assert sum(1 for r, has_prev in si_calls if r == root and not has_prev) == 1
     assert any(r != root and has_prev for r, has_prev in si_calls)
 
 

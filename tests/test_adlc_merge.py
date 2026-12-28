@@ -601,6 +601,34 @@ def test_a_feature_that_is_not_closed_is_refused(
     assert _writes(calls) == []
 
 
+def test_interrupted_lead_checkpoint_keeps_the_merge_answer(
+    checkouts: tuple[Path, Path],
+) -> None:
+    """AD-725: a split process list blocked the owner before it could record go."""
+    from adlc import lead
+
+    _, root = checkouts
+    ws = state.load(root, SLUG)
+    proposal = merge.prepare(ws)
+    assert proposal.approval == "pending"
+    # The old checkpoint stopped after replacing just the worktree copy.
+    runtime = lead.local(ws)
+    runtime["writer_children"] = [{"pid": 101, "started": "checkpoint"}]
+    mirror = ws.directory / lead.LOCAL_FILE
+    mirror.write_text(json.dumps(runtime))
+    assert lead.resume(root, SLUG)["next_command"] == f"./adlc merge {SLUG}"
+    assert merge._read_record(ws)[1]["answer"] == "pending"
+    _approve(root, proposal)
+    mirror.write_text(json.dumps(runtime))
+    lead.resume(root, SLUG)
+    assert merge.approval_status(ws, proposal).approval == "valid for this refresh"
+    assert _proposal(root) == proposal.proposal
+    assert _answer(root, proposal.proposal, "stop") == 0
+    mirror.write_text(json.dumps(runtime))
+    lead.resume(root, SLUG)
+    assert merge.approval_status(ws, proposal).approval == "suspended"
+
+
 def test_go_delivers_in_order_and_never_forces_a_push(
     checkouts: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
