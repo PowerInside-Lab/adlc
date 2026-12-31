@@ -80,14 +80,6 @@ Once a feature starts, you step in only when the **Lead's** tab ends with ` · w
 You answer every question of a feature in that one tab.
 Coding harnesses run in terminals under the hood, but Orca lets you work with every agent tab as a clean chat or switch to its terminal view.
 
-### What a question looks like
-
-| The Lead runs on | How it asks you |
-| --- | --- |
-| **Claude Code** | An interactive multiple-choice dialog. |
-| **Codex** | The question is the final message of its turn; you type your reply in the input line. |
-| **Antigravity** | Its own dialog, and Orca marks the tab. |
-
 **You get one decision at a time.**
 Independent product questions and review decisions are never bundled together.
 

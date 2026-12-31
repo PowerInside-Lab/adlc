@@ -184,13 +184,14 @@ A message that does not ask for a hold holds nothing.
 ### Answer a question
 
 ADLC waits for you only for a question that the Lead showed and that has no answer.
-The question hook of a Claude Code dialog, or the end of a Codex turn whose last message holds the checked question, records the display, and the tab title of that terminal then ends with ` · waiting for you`.
+The Claude Code dialog and Codex panel hooks record the display and add ` · waiting for you` to the terminal tab title.
 Answer in that dialog or input line: your answer closes the record and removes the mark, and `explain` asks for clearer context and approves nothing.
 A dialog that closes with no answer keeps the record open, and a message that Orca or ADLC sends to the terminal closes nothing.
 A Grok question has no record, so reports show `unavailable` for human wait.
 A running session keeps the hooks it loaded, so a session started before a hook change records with its old hooks until you start a new one.
-A Codex Lead asks in natural plain text: the question is its last output, its turn has ended, and you type the answer in its input line.
-Its form is turned off, because outside Plan mode Codex 0.164.0 closes the form after 120 seconds with an empty answer; a text question has no time limit.
+A Codex Lead keeps its turn open so you can choose an option or enter free text in the panel, including from the phone.
+Without the panel, the Lead ends its turn with the checked question.
+The `Stop` hook then records the display and you answer in the input line.
 For an Antigravity Lead, ADLC records answered `ask_question` waits from the verified session transcript when an author command saves the lifecycle record, or reports `unavailable` when the transcript cannot be read.
 Each dialog follows [Operator questions](operator-questions.md).
 
@@ -290,10 +291,11 @@ Being the Lead grants no extra merge, push, paid-run, archive, or worktree-remov
 
 - **Hooks in a running session.** Editing hook or launch files on disk does not load new hooks into a session that already runs.
 
-- **A native question closes with no answer.** Codex closes its `request_user_input` form after 120 seconds outside Plan mode, so ADLC turns that form off and a Codex Lead asks as the final message of its turn ([openai/codex#28969](https://github.com/openai/codex/issues/28969) requests a setting).
-A Claude Code Lead follows the [bounded presentation procedure](operator-questions.md).
-Its saved decision remains pending.
-Operator waits are tracked solely through `.operator-question.json`, written by the Claude Code `AskUserQuestion` hook or the Codex `Stop` hook.
+- **A native question closes with no answer.** The saved decision remains pending.
+Follow [Operator questions](operator-questions.md) to resume it.
+For Codex, a sleep limit or unrelated wake leaves the decision pending.
+If a separate terminal message dismissed the panel, the Lead restores the same question.
+The question hooks keep the display and answer times in `.operator-question.json`.
 
 
 - **`claude · message:system:init` in the session view.** Orca's native chat labels Claude Code's normal startup event (`type: system, subtype: init`) with an error tone because it has no renderer for it.
@@ -363,7 +365,7 @@ default_mode_request_user_input = false
 
 Fresh trusted manual sessions load them without command-line overrides.
 The first disables the built-in collaboration instruction block; the second disables the form that can close with an empty answer.
-ADLC questions appear in text and need an actual reply.
+The separate asynchronous question panel still needs an actual reply.
 An untrusted checkout can ignore project configuration; report that condition rather than claiming the settings worked or changing trust silently.
 
 Initialization installs no command allow rule.

@@ -4,6 +4,21 @@ The changes of each ADLC release, newest first.
 Read the entry of each release between the pinned one and the new one before you upgrade, and do its "Action needed" steps in the upgrade commit.
 [ADLC setup](https://github.com/PowerInside-Lab/adlc/blob/main/docs/ADLC%20-%20setup.md#upgrade-adlc) states the upgrade procedure.
 
+## 0.2.58 — 2026-12-31
+
+### Action needed
+
+- Run `./adlc upgrade --version 0.2.58` and include the generated `.codex/adlc-worker.hooks.json` with `.adlc/lock` in the upgrade commit.
+  Start a new Codex Lead session to load the panel hooks.
+
+### Changed
+
+- A Codex Lead now shows operator decisions in the native question panel when available.
+  You can answer from your phone in Orca and continue in the same session, even after a long wait.
+  The Lead keeps the turn open while it waits and uses a text question when the panel is unavailable.
+- If a separate terminal message dismisses the panel without answering the question, the Lead restores the question and preserves the original wait time.
+  When the Lead records a separate message as your answer, ADLC counts the wait once and ends it at the time you sent the message.
+
 ## 0.2.57 — 2026-12-28
 
 ### Action needed

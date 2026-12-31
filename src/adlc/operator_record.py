@@ -8,11 +8,10 @@ only they see the display and the answer:
 - Claude Code: `hook operator-question` opens an entry at an `AskUserQuestion`
   call that passes the structure check, and `hook operator-answer` closes it
   at the dialog's answer or at the operator's next message in that terminal.
-- Codex has no question tool. The structure check saves a digest of the
-  checked question, and the entry opens when the turn ends with that question
-  as one line of its last message. A check alone opens nothing, because it
-  runs before the question is on the screen, and an interrupted turn shows
-  none.
+- Codex: a successful asynchronous panel call opens the entry. A panel reply
+  identifies its call. A plain message needs a user decision in the same
+  session to confirm it was the answer. Without the tool, the check saves a digest
+  and the entry opens when the turn ends with the checked question.
 
 The file is `<features_dir>/<slug>/.operator-question.json`, ignored by Git. It
 has its own lock, because a hook must not wait for the coordination lock. An
@@ -35,7 +34,14 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
-from adlc import SESSION_ID, SESSION_VARIABLES, orca_cli, state, workspace
+from adlc import (
+    SESSION_ID,
+    SESSION_VARIABLES,
+    operator_questions,
+    orca_cli,
+    state,
+    workspace,
+)
 from adlc.state import StateError
 
 RECORD_FILE = ".operator-question.json"
@@ -219,19 +225,29 @@ def _open(
     session: str,
     harness: str,
     reason: str,
+    panel: dict[str, str] | None = None,
 ) -> bool:
     """Add the entry of a shown question; `False` when this terminal and
     session already have an open one, which a repeated display keeps."""
-    if any(
-        _is_open(e) and e.get("terminal") == terminal and e.get("session") == session
-        for e in data["entries"]
-    ):
-        return False
+    for entry in reversed(data["entries"]):
+        if entry.get("terminal") != terminal or entry.get("session") != session:
+            continue
+        if panel and entry.get("panel") == panel:
+            return False
+        if _is_open(entry):
+            # A replacement presentation keeps the original display time.
+            entry.pop("submitted", None)
+            if panel:
+                entry["panel"] = panel
+            else:
+                entry.pop("panel", None)
+            return False
     data["entries"].append(
         {
             "terminal": terminal,
             "session": session,
             "harness": harness,
+            **({"panel": panel} if panel else {}),
             "reason": reason,
             "shown": _instant(),
             "answered": "",
@@ -304,11 +320,10 @@ def display(
 ) -> None:
     """Record a question that passed the structure check.
 
-    A Claude `PreToolUse` of `AskUserQuestion` opens the entry. A Codex
-    `request_user_input` payload, which the agent pipes in by hand, saves the
-    digest of its question for the turn end."""
+    Only the checked Codex text fallback waits for turn end."""
     environ = os.environ if environ is None else environ
     tool = payload.get("tool_name")
+    panel = None
     if tool == CLAUDE_QUESTION_TOOL:
         if payload.get("hook_event_name") != "PreToolUse":
             return
@@ -316,6 +331,28 @@ def display(
         if not _valid_session(session):
             return
         harness = "claude-code"
+    elif tool in operator_questions.CODEX_PANELS:
+        session = payload.get("session_id")
+        panel_id = payload.get("tool_use_id")
+        response = payload.get("tool_response")
+        if isinstance(response, str):
+            try:
+                response = json.loads(response)
+            except ValueError:
+                return
+        if (
+            payload.get("hook_event_name") != "PostToolUse"
+            or not _valid_session(session)
+            or not isinstance(panel_id, str)
+            or not panel_id
+            or not isinstance(response, dict)
+            or response.get("accepted") is not True
+            or operator_questions.validate(dict(payload))
+        ):
+            return
+        title = payload["tool_input"]["questions"][0]["title"]
+        panel = {"id": panel_id, "digest": _digest(title)}
+        harness = "codex"
     elif tool == CODEX_QUESTION_TOOL:
         # The agent's shell runs the check, so the session is its thread.
         session = environ.get(SESSION_VARIABLES["codex"]) or ""
@@ -328,7 +365,7 @@ def display(
         if not slug:
             return
         with _changing(root, slug) as data:
-            if harness == "codex":
+            if tool == CODEX_QUESTION_TOOL:
                 question = payload["tool_input"]["questions"][0]["question"]
                 data["checks"][terminal] = {
                     "digest": _digest(question),
@@ -341,6 +378,7 @@ def display(
                 session=str(session),
                 harness=harness,
                 reason=_reason(root, slug),
+                panel=panel,
             )
     except HOOK_FAILURES as error:
         _report("recording the shown question", error)
@@ -349,12 +387,44 @@ def display(
         _refresh_views(root, slug, orca, terminal, waiting=True)
 
 
+def _panel_answer(prompt: str, panel: Mapping[str, str]) -> bool:
+    """Orca can quote the panel title instead of sending the terminal item ID."""
+    start = "<send_user_message_question_reply>"
+    end = "</send_user_message_question_reply>"
+    text = prompt.strip()
+    if text.startswith("# Context from my IDE setup:\n"):
+        text = text.rpartition("\n## My request for Codex:\n")[2].strip()
+    if text.startswith("> "):
+        quote, _, answer = text[2:].partition("\n\n")
+        return bool(answer.strip()) and _digest(quote) == panel["digest"]
+    if not text.startswith(start) or not text.endswith(end):
+        return False
+    try:
+        replies = json.loads(text[len(start) : -len(end)])
+    except ValueError:
+        return False
+    for reply in replies if isinstance(replies, list) else [replies]:
+        if not isinstance(reply, dict):
+            continue
+        answer = reply.get("answer")
+        if not isinstance(answer, str) or not answer.strip():
+            continue
+        try:
+            item = json.loads(reply.get("questionItemId"))
+        except (TypeError, ValueError):
+            continue
+        if item == ["request_user_input_async", panel["id"], 0]:
+            return True
+    return False
+
+
 def _close(
     root: Path,
     slug: str,
     terminal: str,
     session: str,
     orca: Any,
+    prompt: str,
 ) -> None:
     """Close the open entry of this terminal and session with the answer."""
     closed = False
@@ -365,6 +435,13 @@ def _close(
                 and entry.get("terminal") == terminal
                 and entry.get("session") == session
             ):
+                if entry.get("panel") and not _panel_answer(prompt, entry["panel"]):
+                    # A separate input may be an answer or an unrelated request.
+                    # Only a user decision can confirm it. Keep no message text.
+                    if prompt.strip():
+                        entry["submitted"] = _instant()
+                    continue
+                entry.pop("submitted", None)
                 entry["answered"] = _instant()
                 closed = True
     if closed:
@@ -383,6 +460,7 @@ def answer(
     and it never blocks the prompt."""
     environ = os.environ if environ is None else environ
     event = payload.get("hook_event_name")
+    prompt = ""
     if event == "UserPromptSubmit":
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or automated_prompt(prompt):
@@ -396,7 +474,7 @@ def answer(
     try:
         slug = _slug(root) if terminal else ""
         if slug:
-            _close(root, slug, terminal, session, orca)
+            _close(root, slug, terminal, session, orca, prompt)
     except HOOK_FAILURES as error:
         _report("recording the operator's answer", error)
 
@@ -854,6 +932,24 @@ def sync_antigravity_waits(
     return applied, status
 
 
+def panel_reply(ws: Any, *, by: str | None) -> dict[str, Any] | None:
+    """Bind a plain reply to the current terminal's new user decision."""
+    if by != "user":
+        return None
+    terminal = os.environ.get(orca_cli.TERMINAL_HANDLE)
+    session = os.environ.get(SESSION_VARIABLES["codex"])
+    if terminal and session:
+        for entry in pending(ws.root, ws.slug):
+            if (
+                entry.get("panel")
+                and entry.get("submitted")
+                and entry.get("terminal") == terminal
+                and entry.get("session") == session
+            ):
+                return entry
+    return None
+
+
 def copy_to(
     ws: Any,
     *,
@@ -861,6 +957,7 @@ def copy_to(
     tool: str = "",
     stage: str = "",
     decision: dict[str, Any] | None = None,
+    reply: dict[str, Any] | None = None,
     include_antigravity: bool = True,
     environ: Mapping[str, str] | None = None,
     home: Path | None = None,
@@ -875,6 +972,8 @@ def copy_to(
     rows = ws.state.setdefault("execution", [])
     written = 0
     for entry in _read_entries(ws.root, ws.slug):
+        if entry == reply:
+            entry["answered"] = entry["submitted"]
         if not entry.get("answered") or entry.get("copied") or _covered(rows, entry):
             continue
         rows.append(
@@ -904,23 +1003,29 @@ def copy_to(
     return applied
 
 
-def mark_copied(ws: Any) -> None:
+def mark_copied(ws: Any, *, reply: dict[str, Any] | None = None) -> None:
     """Mark each answered entry that the saved lifecycle record covers, after
     the save, so no entry is marked for a row that was not saved."""
-    if not any(
+    if not reply and not any(
         e.get("answered") and not e.get("copied")
         for e in _read_entries(ws.root, ws.slug)
     ):
         return
     rows = ws.state.get("execution") or []
+    closed = ""
     with _changing(ws.root, ws.slug) as data:
         for entry in data["entries"]:
+            if entry == reply:
+                entry["answered"] = entry.pop("submitted")
+                closed = entry["terminal"]
             if (
                 entry.get("answered")
                 and not entry.get("copied")
                 and _covered(rows, entry)
             ):
                 entry["copied"] = True
+    if closed:
+        _refresh_views(ws.root, ws.slug, None, closed, waiting=False)
 
 
 #: What an agent's tab title gains while it waits for the operator, so Orca's

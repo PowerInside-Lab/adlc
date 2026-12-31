@@ -4215,25 +4215,51 @@ def _target_branch_decisions(
 
 
 def hook_operator_question(payload: dict[str, Any], root: Path) -> tuple[int, str]:
-    """Check question structure, then record the checked question
-    (`operator_record.display`) without changing lifecycle records."""
-    from adlc import operator_questions, operator_record
+    """Checkpoint before presentation. Codex confirms panel display separately."""
+    from adlc import operator_questions
 
-    problem = operator_questions.validate(payload)
-    if not problem:
-        from adlc import driver_state, lead
-
-        slug = operator_record._slug(root)
-        if slug and workspace.state_path(root, slug).is_file():
-            ws = state.load(root, slug)
-            if lead.enabled(ws.state):
-                try:
-                    with driver_state.coordination_lock(ws.directory / driver_state.STATE_FILE):
-                        lead.checkpoint(state.load(root, slug))
-                except StateError as error:
-                    return 2, state.refusal(error)
+    panel = payload.get("tool_name") in operator_questions.CODEX_PANELS
+    if panel and payload.get("hook_event_name") == "PostToolUse":
         operator_record.display(payload, root)
-    return (2, "adlc question: " + problem) if problem else (0, "")
+        return 0, ""
+    problem = operator_questions.validate(payload)
+    if problem:
+        return 2, "adlc question: " + problem
+
+    session = payload.get("session_id")
+    if panel and (
+        payload.get("hook_event_name") != "PreToolUse"
+        or not isinstance(session, str)
+        or not SESSION_ID.fullmatch(session)
+        or os.environ.get("CODEX_THREAD_ID", session) != session
+        or not isinstance(payload.get("tool_use_id"), str)
+        or not payload["tool_use_id"]
+    ):
+        return 2, "adlc question: missing or inconsistent Codex panel identity"
+
+    from adlc import driver_state, lead
+
+    slug = operator_record._slug(root)
+    if slug and workspace.state_path(root, slug).is_file() and lead.enabled(
+        state.load(root, slug).state
+    ):
+        # A Codex hook receives its thread in the payload. Supply it to the
+        # same session and process checks that a shell invocation uses.
+        supply_thread = panel and "CODEX_THREAD_ID" not in os.environ
+        if supply_thread:
+            os.environ["CODEX_THREAD_ID"] = session
+        try:
+            directory = workspace.workspace_dir(root, slug)
+            with driver_state.coordination_lock(directory / driver_state.STATE_FILE):
+                lead.checkpoint(state.load(root, slug))
+        except StateError as error:
+            return 2, state.refusal(error)
+        finally:
+            if supply_thread:
+                del os.environ["CODEX_THREAD_ID"]
+    if not panel:
+        operator_record.display(payload, root)
+    return 0, ""
 
 
 def hook_stop(payload: dict[str, Any], root: Path) -> tuple[int, str]:
@@ -4329,6 +4355,15 @@ def _run_hook(name: str, root: Path, tool: str = "claude-code") -> int:
     if name == "operator-turn-end":
         operator_record.turn_end(payload, root)
         return 0
+    if (
+        name == "operator-question"
+        and tool == "codex"
+        and "tool_name" not in payload
+        and "questions" in payload
+    ):
+        # A manually piped text form has no harness envelope. Without a tool
+        # name the checker would silently pass it and save no question digest.
+        payload = {"tool_name": operator_record.CODEX_QUESTION_TOOL, "tool_input": payload}
 
     handler = {
         "pre-tool-use": hook_pre_tool_use,
@@ -5958,14 +5993,20 @@ def _run(args: argparse.Namespace, root: Path) -> int:
     if args.command == "approve" and args.object == "merge":
         from adlc import merge as merge_operation
 
+        ws = state.load(root, args.slug)
         lines = merge_operation.answer(
-            state.load(root, args.slug),
+            ws,
             prepared=args.prepared,
             answer=args.answer,
             summary=args.summary,
             reason=args.reason,
             full_run=args.full_run,
         )
+        # Merge answers live outside the closed feature's execution window.
+        if args.answer in {"go", "stop"}:
+            reply = operator_record.panel_reply(ws, by="user")
+            if reply:
+                operator_record.mark_copied(ws, reply=reply)
         print("\n".join(lines))
         return 0
 
@@ -6399,24 +6440,23 @@ def _run(args: argparse.Namespace, root: Path) -> int:
             "run `./adlc --help` for the commands `./adlc` has",
         )
 
-    if args.command in {"approve", "confirm", "decide"} or (
-        args.command == "question" and args.action == "answer"
-    ):
-        decisions_now = ws.state.get("decisions") or []
-        new_decision = (
-            decisions_now[-1]
-            if len(decisions_now) > before_decisions
-            and isinstance(decisions_now[-1], dict)
-            else None
-        )
+    added = (ws.state.get("decisions") or [])[before_decisions:]
+    # A risk change can append calculated defaults after the user's answer.
+    answered = any(d.get("decided_by") == "user" for d in added)
+    reply = operator_record.panel_reply(ws, by="user" if answered else None)
+    if expected_reason or reply:
         applied += operator_record.copy_to(
-            ws, reason=expected_reason, decision=new_decision
+            ws,
+            reason=expected_reason,
+            decision=added[-1] if added else None,
+            reply=reply,
+            include_antigravity=bool(expected_reason),
         )
     state.save(ws)
     if args.command == "spend" and args.action == "end":
         # After the save: a failed save leaves the row open, so its stop stays.
         applied += spending.clear_stop(ws, args.paid_run)
-    operator_record.mark_copied(ws)
+    operator_record.mark_copied(ws, reply=reply)
     if args.command == "operator-hold":
         applied += commit_operator_hold(ws, release=args.release)
     for line in applied:

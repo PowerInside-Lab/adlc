@@ -76,6 +76,10 @@ The product's own names stay: Account, Project, Tracker, Check, Answer, and the 
 
 Write options that answer the question:
 
+- The Codex asynchronous panel has a single `title` and string options.
+  Put the subject, context, question and consequences in the title so each option needs only its label.
+  Put the recommendation first when there is one.
+  The separate header and description fields below apply to forms that have them and to the text fallback.
 - The header is one or two plain words for the subject in the operator's language (for example `Merge`, `Seats`, or `Paid run` in English), with no code.
 - Give two or three options; the structure check refuses more.
 - Make every option answer only the current question so each answer stands alone.

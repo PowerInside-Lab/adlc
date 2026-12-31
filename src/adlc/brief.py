@@ -666,11 +666,17 @@ def render(
     lines += [
         "",
         "Question waits:",
-        "  The operator waits only for a question that your question tool shows, "
-        "or that a Codex turn ends with after its structure check; the hooks "
-        "record the display and the answer, so no command opens or closes a wait.",
+        "  The hooks record the display and the answer. Use the procedure in "
+        "operator-questions.md for your harness.",
         "  Each independent decision needs its own dialog.",
     ]
+    if tool == "codex":
+        lines += [
+            "  Use request_user_input_async when available. Keep this turn open with "
+            "long interruptible sleeps until the operator answers. After expiry or an "
+            "unrelated wake, keep waiting. Restore the question only if the panel "
+            "was dismissed. Use checked text only when the tool is unavailable.",
+        ]
     if stage == "plan":
         lines += ["", *measured_phase_lines(root, parsed)]
     if stage == "plan-review":

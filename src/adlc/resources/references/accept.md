@@ -88,7 +88,8 @@ Method (in order)
    For a gap part, `accepted` means the feature can be accepted without the check, and `defects` means it cannot: the missing check is then its finding.
    Give the part's number and the count of parts, such as "Part 2 of 9", so the operator can see progress; the names of the other parts stay in `accept.md`.
    Keep the full trial table, commands, comparisons, and diff instructions in `accept.md`.
-   Use the harness's native question tool for acceptance (Claude Code `AskUserQuestion`, Grok `ask_user_question`); Codex asks as the final message of its turn, as that section states.
+   Use the harness's native question tool for acceptance (Claude Code `AskUserQuestion`, Grok `ask_user_question`, Codex `request_user_input_async`).
+   A Codex Lead keeps the turn open as [Operator questions](operator-questions.md#codex-lead) specifies and uses checked text only when the panel is unavailable.
    Request the operator's verdict through an explicit submitted option, the dialog's free-text input, or the Codex input line.
    Ask for the operator's own words when no substantive verdict has arrived: accepted, defects, not tried with a reason, or ended by the operator.
    Offer clarification through `explain` and time through `still trying`; neither closes the acceptance wait.

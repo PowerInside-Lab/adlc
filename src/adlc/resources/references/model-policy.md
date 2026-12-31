@@ -516,5 +516,6 @@ An unknown or unlisted identity is not proof of a mismatch.
 ## Codex question settings
 
 A Codex Lead launch passes `features.default_mode_request_user_input=false` and `include_collaboration_mode_instructions=false` through `-c`, so no key of the user configuration file changes them.
-The first turns the `request_user_input` form off, because outside Plan mode Codex 0.164.0 closes it after 120 seconds with an empty answer; a Codex Lead asks in its final message instead ([Operator questions](operator-questions.md)).
+The first disables the synchronous `request_user_input` form because it can time out with an empty answer.
+The separate `request_user_input_async` panel remains available on models that supply it ([Operator questions](operator-questions.md#codex-lead)).
 The second removes the built-in block that tells the agent to continue on an empty answer.

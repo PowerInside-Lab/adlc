@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -624,11 +625,12 @@ def test_ad596_help_and_empty_operator_question_keep_affected_unloaded(
         assert checked.returncode == 0, (argv, checked.stderr)
 
 
+@pytest.mark.parametrize("bare", [False, True], ids=["envelope", "bare"])
 def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, bare: bool
 ) -> None:
-    """ADLC keep-list item 7 (AD-594): a Codex turn ending with a checked question opens the
-    shown-question record."""
+    """ADLC item 7 (AD-594, AD-745): the checked text fallback records the wait
+    even when the presenter pipes the bare form as in the instruction trial."""
     from adlc import lead, operator_record
 
     (repo / ".codex").mkdir(exist_ok=True)
@@ -693,6 +695,8 @@ def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
             },
         }
     )
+    if bare:
+        question_payload = json.dumps(json.loads(question_payload)["tool_input"])
     check_run = subprocess.run(
         [str(local_bin), "hook", "operator-question", "--tool", "codex"],
         cwd=repo,
@@ -733,6 +737,188 @@ def test_ad594_codex_worker_stop_hook_opens_checked_question_at_turn_end(
         SESSION_ID,
     )
     assert entry["shown"] and not entry["answered"]
+    operator_record.answer(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": SESSION_ID,
+            "prompt": "ADLC",
+        },
+        repo,
+        env,
+    )
+    assert not operator_record.pending(repo, "demo")
+
+
+@pytest.mark.parametrize("channel", ["terminal", "orca", "input"])
+def test_codex_panel_waits_through_sleep_limit_until_its_reply(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    """ADLC items 2 and 7 (AD-745): keep one wait across an interrupted night."""
+    from datetime import UTC, datetime, timedelta
+
+    from _lifecycle_double import SLUG, _adlc
+
+    from adlc import operator_record
+
+    monkeypatch.setenv("ORCA_TERMINAL_HANDLE", "term_panel")
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    marks = []
+    monkeypatch.setattr(
+        operator_record, "_refresh_views", lambda *a, waiting: marks.append(waiting)
+    )
+    hooks = install._default_codex_worker_hooks()["hooks"]
+    now = datetime.now(UTC).replace(microsecond=0)
+    monkeypatch.setattr(state, "now", lambda: now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def hook(event: str, **fields: object) -> int:
+        (group,) = hooks[event]
+        if "matcher" in group:
+            assert re.search(group["matcher"], fields["tool_name"])
+        payload = {"hook_event_name": event, "session_id": SESSION_ID, **fields}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        return _adlc(repo, *shlex.split(group["hooks"][0]["command"])[1:])
+
+    def submit(call: str, answer: str) -> None:
+        item = json.dumps(["request_user_input_async", call, 0], separators=(",", ":"))
+        replies = json.dumps(
+            [{"questionItemId": item, "question": title, "answer": answer}]
+        )
+        prompt = f"<send_user_message_question_reply>\n{replies}\n</send_user_message_question_reply>"
+        assert hook("UserPromptSubmit", prompt=prompt) == 0
+
+    title = "Draft\n\nMay I use the draft?"
+    assert (
+        _adlc(
+            repo,
+            "question",
+            "add",
+            SLUG,
+            title,
+            "--class",
+            "product",
+            "--default",
+            "Keep the draft private",
+        )
+        == 0
+    )
+    question = {"title": title, "options": ["Use it", "No"]}
+    panel = {
+        "tool_name": "request_user_input_async",
+        "tool_use_id": "call_panel",
+        "tool_input": {"questions": [question]},
+    }
+    before = state.load(repo, SLUG).state
+    invalid = {**panel, "tool_input": {"questions": [question, question]}}
+    assert hook("PreToolUse", **invalid) == 2
+    assert state.load(repo, SLUG).state == before
+    assert hook("PreToolUse", **panel) == 0
+    assert state.load(repo, SLUG).state["lead"]["checkpoint"]["question_ids"] == ["Q1"]
+    assert not operator_record.pending(repo, SLUG)
+    shown = state.now()
+    assert hook("PostToolUse", **panel, tool_response='{"accepted":true}') == 0
+    (entry,) = operator_record.pending(repo, SLUG)
+    assert entry["shown"] == shown
+
+    now += timedelta(hours=12)
+    assert hook("UserPromptSubmit", prompt="How far along are you?") == 0
+    assert hook("UserPromptSubmit", prompt="<task-notification>done") == 0
+    assert hook("UserPromptSubmit", prompt="> A different question?\n\nYes") == 0
+    assert hook("UserPromptSubmit", prompt="> Draft May I use the draft?\n\n ") == 0
+    submit("call_panel", " ")
+    (pending,) = operator_record.pending(repo, SLUG)
+    assert pending["shown"] == shown
+    # In the terminal a separate prompt can dismiss the interactive panel.
+    panel["tool_use_id"] = "call_restored"
+    assert hook("PreToolUse", **panel) == 0
+    assert hook("PostToolUse", **panel, tool_response='{"accepted":true}') == 0
+    submit("call_panel", "Use it")
+    (restored,) = operator_record.pending(repo, SLUG)
+    assert restored["shown"] == shown
+    now += timedelta(minutes=20)
+    answer = "Use it for the demo only."
+
+    def reply() -> None:
+        if channel == "terminal":
+            submit("call_restored", answer)
+        elif channel == "input":
+            assert hook("UserPromptSubmit", prompt=answer) == 0
+        else:
+            assert (
+                hook(
+                    "UserPromptSubmit",
+                    prompt=f"> Draft May I use the draft?\n\n{answer}",
+                )
+                == 0
+            )
+
+    monkeypatch.setenv("CODEX_THREAD_ID", SESSION_ID)
+    replied = state.now()
+    reply()
+    assert bool(operator_record.pending(repo, SLUG)) == (channel == "input")
+    if channel == "input":
+        ws = state.load(repo, SLUG)
+        assert operator_record.panel_reply(ws, by="default") is None
+        with monkeypatch.context() as other:
+            other.setenv("ORCA_TERMINAL_HANDLE", "term_other")
+            assert operator_record.panel_reply(ws, by="user") is None
+    now += timedelta(minutes=1)
+    assert (
+        _adlc(
+            repo,
+            "question",
+            "answer",
+            SLUG,
+            "Q1",
+            "--by",
+            "user",
+            "--decision",
+            answer,
+            "--default-accepted",
+            "false",
+        )
+        == 0
+    )
+    assert not operator_record.pending(repo, SLUG)
+    assert marks == [True, False]
+    reply()
+    ws = state.load(repo, SLUG)
+    assert [
+        d["decision"] for d in ws.state["decisions"] if "[Q1]" in d["question"]
+    ] == [answer]
+    assert operator_record.copy_to(ws) == []
+    (wait,) = [r for r in ws.state["execution"] if r["kind"] == "human-wait"]
+    assert (wait["started"], wait["ended"]) == (shown, replied)
+    local = operator_record.record_path(repo, SLUG).read_text()
+    assert title not in local and answer not in local
+
+    if channel == "input":
+        now += timedelta(hours=5)
+        second = state.now()
+        assert (
+            _adlc(
+                repo, "question", "add", SLUG, "Use a map?",
+                "--class", "product", "--default", "No",
+            )
+            == 0
+        )
+        question["title"] = "Use a map?"
+        panel["tool_use_id"] = "call_map"
+        assert hook("PreToolUse", **panel) == 0
+        assert hook("PostToolUse", **panel, tool_response='{"accepted":true}') == 0
+        now += timedelta(minutes=5)
+        submit("call_map", "No")
+        assert (
+            _adlc(
+                repo, "question", "answer", SLUG, "Q2",
+                "--by", "user", "--decision", "No", "--default-accepted", "true",
+            )
+            == 0
+        )
+        assert [
+            (r["started"], r["ended"])
+            for r in state.load(repo, SLUG).state["execution"]
+            if r["kind"] == "human-wait"
+        ] == [(shown, replied), (second, state.now())]
 
 
 def test_ad595_same_second_answered_question_copies_once(repo: Path) -> None:

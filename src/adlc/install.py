@@ -833,8 +833,20 @@ def _default_claude_hooks() -> dict[str, Any]:
 
 
 def _default_codex_worker_hooks() -> dict[str, Any]:
+    panel = {
+        "matcher": "^(message_user)?request_user_input_async$",
+        "hooks": [
+            {
+                "type": "command",
+                "command": "./adlc hook operator-question --tool codex",
+                "timeout": 60,
+            }
+        ],
+    }
     return {
         "hooks": {
+            "PreToolUse": [panel],
+            "PostToolUse": [panel],
             "UserPromptSubmit": [
                 {
                     "hooks": [
